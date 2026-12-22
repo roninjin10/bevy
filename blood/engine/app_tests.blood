@@ -1,0 +1,60 @@
+namespace bevy.app
+
+test "startup once, insertion order, repeated updates and duplicate plugins" {
+    let app = App.new<u8>()
+    app.add_plugin("sample", { mut a =>
+        a.add_system(.Startup, 10)
+        a.add_system(.First, 1)
+        a.add_system(.First, 2)
+        .Ok(())
+    })?
+    assert (try app.add_plugin("sample", { mut _ => .Ok(()) })).is_err()
+    let steps: Vec<u8> = []
+    app.update(.Duration(bevy.time.Duration {}), { system, _ => steps.push(system); .Ok(()) })?
+    app.update(.Duration(bevy.time.Duration {}), { system, _ => steps.push(system); .Ok(()) })?
+    assert steps == [10, 1, 2, 1, 2]
+}
+
+test "fixed update draws from accumulated time and returns to virtual time" {
+    let app = App.new<Stage>()
+    app.add_time()?
+    assert (try app.add_time()).is_err()
+    app.add_system(.FixedUpdate, .FixedUpdate)
+    app.add_system(.Update, .Update)
+    let steps: Vec<u64> = []
+    for _ in 0..2 {
+        app.update(.FixedTimesteps(2), { _, clock => steps.push(clock.delta.low_nanos()); .Ok(()) })?
+    }
+    assert steps == [0, 15625000, 15625000, 31250000]
+    assert app.current.delta.low_nanos() == 31250000
+}
+
+test "failed fixed update restores generic time, retaining unused budget" {
+    let app = App.new<u8>()
+    app.add_time()?
+    app.add_system(.FixedUpdate, 1)
+    app.update(.FixedTimesteps(2), { _, _ => .Ok(()) })?
+    let failed: Option<()> = try app.update(.FixedTimesteps(2), { _, _ => .Err(.SystemFailed) })
+    assert failed.is_none()
+    assert app.current.delta.low_nanos() == 31250000
+    assert app.fixed.context.overstep.low_nanos() == 15625000
+}
+
+test "failed build poisons the app" {
+    let app = App.new<u8>()
+    assert (try app.add_plugin("broken", { mut _ => .Err(.SystemFailed) })).is_err()
+    let updated: Option<()> = try app.update(.FixedTimesteps(1), { _, _ => .Ok(()) })
+    assert updated.is_none()
+}
+
+test "app uses the host clock when no manual delta is supplied" {
+    provide { std.sys.Clock.Test } {
+        let app = App.new<u8>()
+        app.add_time()?
+        app.update_now({ _, _ => .Ok(()) })?
+        assert app.current.delta.is_zero()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 25000000 })
+        app.update_now({ _, _ => .Ok(()) })?
+        assert app.current.delta.low_nanos() == 25000000
+    }
+}

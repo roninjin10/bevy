@@ -6,4 +6,5 @@ rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
 cargo run --quiet --manifest-path verify/ecs/Cargo.toml --bin ecs > .blood/reference/world.bin
+cargo run --quiet --manifest-path verify/ecs/Cargo.toml --bin app > .blood/reference/app.bin
 blood run parity.main
