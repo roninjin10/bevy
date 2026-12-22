@@ -12,10 +12,18 @@ struct Mode(u8);
 #[derive(Default, Resource)]
 struct Trace(Vec<u8>);
 
+#[derive(Default, Resource)]
+struct Changes(u32);
+
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.add_plugins(StatesPlugin)
         .init_resource::<Trace>()
+        .init_resource::<Changes>()
+        .add_systems(
+            Update,
+            (|mut c: ResMut<Changes>| c.0 += 1).run_if(state_changed::<Mode>),
+        )
         .insert_state(Mode(2))
         .insert_state(Mode(0))
         .add_message::<Pulse>()
@@ -98,6 +106,7 @@ fn main() -> io::Result<()> {
             w.get_entity(entering).is_ok() as u8,
             w.resource::<Messages<Pulse>>().is_empty() as u8,
         ])?;
+        out.write_all(&w.resource::<Changes>().0.to_le_bytes())?;
         let _ = w.despawn(exiting);
         let _ = w.despawn(entering);
     }

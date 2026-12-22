@@ -32,7 +32,7 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
 
-- [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. Use run_scoped to apply entity rules and custom predicates after each phase. The reference checks current and previous values, schedule order, recursive visibility, despawns and scoped message clearing for 1,024 frames.
+- [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. Use run_scoped to apply entity rules and custom predicates after each phase. The reference checks current and previous values, schedule order, recursive visibility, despawns, change detection and scoped message clearing for 1,024 frames.
 
 - [Dependent states](engine/state/plan.blood) support computed values, optional substates and scheduling across types. Pass source events through `derive`, then add changes to a `TransitionPlan` with parents first. Another 1,024 upstream runs compare current and previous resources and hook ordering over three levels.
 

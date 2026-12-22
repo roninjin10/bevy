@@ -37,35 +37,58 @@ pub fn StateTransitionEvent.runs_hooks<S: Eq>(event: StateTransitionEvent<S>) ->
 @derive(Copy, Eq)
 pub enum Step<S> { Run(Schedule<S>), Cleanup(Phase<S>) }
 
-pub fn StateTransitionEvent.steps<S: Eq + std.Copy>(event: StateTransitionEvent<S>) -> Vec<Step<S>> {
-    let result: Vec<Step<S>> = []
-    if event.exited.clone() is .Some(old) {
-        if event.runs_hooks() {
-            result.push(.Run(.Exit(old)))
-            result.push(.Cleanup(.Exit(old)))
-        }
+/// A transition has at most six ordered steps. Keep just the event and
+/// current position so normal dispatch needs no intermediate allocation.
+@derive(Copy)
+pub struct Steps<S> {
+    event: StateTransitionEvent<S>
+    index: u8 = 0
+    hooks: bool
+}
+
+pub fn StateTransitionEvent.steps<S: Eq + std.Copy>(event: StateTransitionEvent<S>) -> Steps<S> {
+    Steps { event: event.clone(), hooks: event.runs_hooks() }
+}
+
+priv fn step_at<S: std.Copy>(move event: StateTransitionEvent<S>, move index: u8) -> Option<Step<S>> {
+    match index {
+        0 => { if event.exited is .Some(src) { return .Some(.Run(.Exit(src))) } },
+        1 => { if event.exited is .Some(src) { return .Some(.Cleanup(.Exit(src))) } },
+        2 => {
+            if event.exited is .Some(src) {
+                if event.entered is .Some(dst) { return .Some(.Run(.Transition(src, dst))) }
+            }
+        },
+        3 => { return .Some(.Cleanup(.When(event))) },
+        4 => { if event.entered is .Some(dst) { return .Some(.Run(.Enter(dst))) } },
+        _ => { if event.entered is .Some(dst) { return .Some(.Cleanup(.Enter(dst))) } },
+    }
+    .None
+}
+
+pub fn Steps.next<S: std.Copy>(mut cursor: Steps<S>) -> Option<Step<S>> {
+    while cursor.index < 6 {
+        let i = cursor.index
+        cursor.index += 1
         // OnTransition also runs for a suppressed reentry.
-        if event.entered.clone() is .Some(value) { result.push(.Run(.Transition(old, value))) }
+        if !cursor.hooks && i != 2 { continue }
+        let step = step_at(cursor.event.clone(), move i)
+        if step.is_some() { return step }
     }
-    if event.runs_hooks() {
-        result.push(.Cleanup(.When(event.clone())))
-        if event.entered.clone() is .Some(value) {
-            result.push(.Run(.Enter(value)))
-            result.push(.Cleanup(.Enter(value)))
-        }
-    }
-    result
+    .None
 }
 
 pub fn StateTransitionEvent.schedules<S: Eq + std.Copy>(event: StateTransitionEvent<S>) -> Vec<Schedule<S>> {
     let result: Vec<Schedule<S>> = []
-    for step in event.steps() {
+    let cursor = event.steps()
+    while cursor.next() is .Some(step) {
         if step is .Run(hook) { result.push(hook.clone()) }
     }
     result
 }
 
 pub struct State<S> {
+    priv revision: u64 = 1
     priv current: Option<S>
     priv previous: Option<S>
     pub next: NextState<S>
@@ -86,10 +109,10 @@ pub fn State.new<S: std.Copy>(value: S) -> State<S> {
 
 pub fn State.dependent<S: std.Copy>(allow_same: bool) -> State<S> {
     State.initial(.None, allow_same)
-
 }
 
 pub fn State.insert<S: std.Copy>(mut s: State<S>, value: S) {
+    s.revision = s.revision.wrapping_add(1)
     s.current = .Some(value)
     s.events.clear()
     let _ = s.events.write(StateTransitionEvent { exited: .None, entered: .Some(value), allow_same_state_transitions: true })
@@ -102,16 +125,19 @@ pub fn State.in_state<S: Eq>(s: State<S>, value: S) -> bool {
 
 pub fn State.update_messages<S: std.Storable>(mut s: State<S>) { s.events.update() }
 
-priv fn State.transition<S: std.Copy>(mut s: State<S>, entered: Option<S>, allow: bool) {
+priv fn State.transition<S: Eq + std.Copy>(mut s: State<S>, entered: Option<S>, allow: bool) {
     if entered.is_none() && s.current.is_none() { return }
     s.previous = s.current
-    s.current = entered
+    if s.current != entered {
+        s.revision = s.revision.wrapping_add(1)
+        s.current = entered
+    }
     let _ = s.events.write(StateTransitionEvent { exited: s.previous, entered, allow_same_state_transitions: allow })
 }
 
 /// Consume the request once. Independent readers can still observe every
 /// event, while the schedules only act on the last one since the previous run.
-pub fn State.apply<S: std.Copy + std.Storable>(mut s: State<S>) -> Option<StateTransitionEvent<S>> {
+pub fn State.apply<S: Eq + std.Copy + std.Storable>(mut s: State<S>) -> Option<StateTransitionEvent<S>> {
     s.apply_substate(.Unchanged)
 }
 
@@ -130,12 +156,12 @@ priv fn State.last_event<S: std.Copy + std.Storable>(mut s: State<S>) -> Option<
     last
 }
 
-pub fn State.recompute<S: std.Copy + std.Storable>(mut s: State<S>, source: Source<S>, allow_same: bool) -> Option<StateTransitionEvent<S>> {
+pub fn State.recompute<S: Eq + std.Copy + std.Storable>(mut s: State<S>, source: Source<S>, allow_same: bool) -> Option<StateTransitionEvent<S>> {
     if source is .Changed(entered) { s.transition(entered.clone(), allow_same) }
     s.last_event()
 }
 
-pub fn State.apply_substate<S: std.Copy + std.Storable>(mut s: State<S>, source: Source<S>) -> Option<StateTransitionEvent<S>> {
+pub fn State.apply_substate<S: Eq + std.Copy + std.Storable>(mut s: State<S>, source: Source<S>) -> Option<StateTransitionEvent<S>> {
     let request = s.next
     s.next.reset()
     let initial = match source {
@@ -157,4 +183,17 @@ pub fn State.apply_substate<S: std.Copy + std.Storable>(mut s: State<S>, source:
     }
     s.transition(entered, allow)
     s.last_event()
+}
+
+/// Keep one condition per observing system. Inserting the resource counts
+/// as a change, but running the reentry schedules alone does not.
+@derive(Copy)
+pub struct StateChanged<S> { seen: u64 }
+
+pub fn StateChanged.new<S>() -> StateChanged<S> { StateChanged { seen: 0 } }
+
+pub fn StateChanged.check<S>(mut condition: StateChanged<S>, state: State<S>) -> bool {
+    let changed = condition.seen != state.revision
+    condition.seen = state.revision
+    state.current.is_some() && changed
 }
