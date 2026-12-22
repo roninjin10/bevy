@@ -20,8 +20,12 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
 
-- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles and mutable row queries with default disabled filtering. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
+- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
 
 - [App](engine/app.blood) dispatches typed system identifiers through startup, per-frame and fixed schedules in registration order. The time plugin supports the host clock and deterministic steps. The reference checks 3,293 schedule records across 128 frames, including pause, speed changes and a changed fixed timestep.
 
-The full engine is not yet available.
+Resource names identify singleton bundles in a typed World. Removing a value retains its entity and disabled state. The full engine is not yet available.
+
+## Headless example
+
+Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6.

@@ -27,11 +27,14 @@ pub fn Component.take<T: std.Storable>(mut c: Component<T>) -> Option<T> {
 }
 
 @derive(Copy)
-priv struct Row<B> { id: Entity, bundle: B, disabled: bool = false }
+priv struct Row<B> { id: Entity, bundle: B }
 
 pub struct World<B> {
     priv entities: Entities
     priv rows: Map<Entity, Row<B>>
+    priv disabled: Set<Entity>
+    priv resources: Map<str, Entity>
+    priv markers: Map<Entity, str>
     priv default_filters: Entity
     priv tick: Tick
 }
@@ -40,7 +43,15 @@ pub fn World.new<B>() -> World<B> fails { EntityError } {
     let pool = Entities.new()
     // The default query filters resource is the first entity in a Bevy world.
     let filters = pool.spawn()?
-    World { entities: move pool, rows: Map.new(), default_filters: filters, tick: Tick { value: 1 } }
+    World {
+        entities: move pool
+        rows: Map.new()
+        disabled: Set.new()
+        resources: Map.new()
+        markers: Map.new()
+        default_filters: filters
+        tick: Tick { value: 1 }
+    }
 }
 
 pub fn World.spawn<B>(mut w: World<B>, move bundle: B) -> Entity fails { EntityError } {
@@ -54,6 +65,8 @@ pub fn World.contains<B>(w: World<B>, id: Entity) -> bool { w.entities.contains(
 pub fn World.despawn<B>(mut w: World<B>, id: Entity) -> bool {
     if !w.entities.despawn(id) { return false }
     let _ = w.rows.remove(id)
+    let _ = w.disabled.remove(id)
+    if w.markers.remove(id) is .Some(name) { let _ = w.resources.remove(name) }
     true
 }
 
@@ -71,9 +84,8 @@ pub fn World.modify<B>(mut w: World<B>, id: Entity, f: (mut B, Tick) -> () from 
 }
 
 pub fn World.set_disabled<B>(mut w: World<B>, id: Entity, disabled: bool) -> bool {
-    let .Some(i) = w.rows.index_of_opt(id) else { return false }
-    let rows = w.rows.values_view_mut()
-    rows[i].disabled = disabled
+    if !w.contains(id) { return false }
+    if disabled { let _ = w.disabled.insert(id) } else { let _ = w.disabled.remove(id) }
     true
 }
 
@@ -82,7 +94,7 @@ pub fn World.each<B>(mut w: World<B>, f: (move Entity, mut B, Tick) -> () from {
     let filter = w.entities.contains(w.default_filters)
     let rows = w.rows.values_view_mut()
     for row in mut rows {
-        if !filter || !row.disabled {
+        if !filter || !w.disabled.contains(row.id) {
             let id = row.id
             f(move id, mut row.bundle, tick)?
         }
@@ -93,4 +105,42 @@ pub fn World.advance_tick<B>(mut w: World<B>) -> Tick {
     let previous = w.tick
     w.tick.value = previous.value.wrapping_add(1)
     previous
+}
+
+/// A resource key identifies a singleton row. Keep its entity alive when
+/// removing the value, as Bevy does while IsResource is still present.
+pub fn World.resource_entity<B>(w: World<B>, key: str) -> Option<Entity> {
+    w.resources.lookup_str(key)
+}
+
+pub fn World.insert_resource<B>(mut w: World<B>, key: str, move bundle: B) -> Entity fails { EntityError } {
+    if w.resource_entity(key) is .Some(id) {
+        w.rows.insert(id, Row { id, bundle: move bundle })
+        return id
+    }
+    let id = w.spawn(move bundle)?
+    w.resources.insert_str_view(key, id)
+    w.markers.insert(id, key.clone())
+    id
+}
+
+pub fn World.resource<B>(w: World<B>, key: str) -> view B fails { EntityError } {
+    let .Some(id) = w.resource_entity(key) else { fail .NotSpawned }
+    w.get(id)?
+}
+
+pub fn World.remove_resource<B>(mut w: World<B>, key: str) -> Option<B> {
+    let .Some(id) = w.resource_entity(key) else { return .None }
+    let item = w.rows.remove(id)
+    match move item {
+        .Some(row) => .Some(move row.bundle),
+        .None => .None,
+    }
+}
+
+pub fn World.remove_resource_marker<B>(mut w: World<B>, key: str) -> bool {
+    let .Some(id) = w.resources.remove(key) else { return false }
+    let _ = w.markers.remove(id)
+    let _ = w.rows.remove(id)
+    true
 }
