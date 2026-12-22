@@ -38,6 +38,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Curves](engine/curve) cover bounded and infinite intervals, evenly spaced points, even and irregular keyframes, and borrowed groups of samples. Remapping times rejects results with fewer than two distinct finite keys. [Color gradients](engine/color/gradient.blood) sample concrete types and tagged colors, including mixed-model segments. The verifier compares key indices, interpolation factors, values, grouped data, domain checks and HSL gradients exactly at 4,096 times.
 
+- [Easing](engine/curve/easing.blood) covers all 39 functions, including custom elastic frequencies and step boundaries. [EasingCurve](engine/curve/ease.blood) supports scalars, 2D and 3D vectors, planar and quaternion rotations, and five Cartesian color models. The verifier compares 11,655 samples across 45 configurations, including overshoot, clamping and shortest-path rotation.
+
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
