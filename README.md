@@ -1,3 +1,7 @@
+# Bevy in Zig
+
+This fork is porting [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff) to Zig 0.17.1. The [Zig implementation](zig/) is in progress. The original Rust sources remain available for reference tests. The upstream README follows below.
+
 # [![Bevy](https://bevy.org/assets/bevy_logo_light_dark_and_dimmed.svg)](https://bevy.org)
 
 [![License](https://img.shields.io/badge/license-MIT%2FApache-blue.svg)](https://github.com/bevyengine/bevy#license)
