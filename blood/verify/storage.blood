@@ -1,0 +1,73 @@
+namespace parity
+
+priv const STORAGE_BYTES: u64 = 8192 * 129
+
+priv fn probe_storage(
+    w: bevy.ecs.World<i32>, id: bevy.ecs.Entity, keys: [bevy.ecs.ComponentId],
+    data: [u8], offset: u64, step: u64
+) needs { std.sys.Stdio } fails { VerificationError, bevy.ecs.ComponentError } {
+    let .Some(loc) = w.location(id) else { fail .StorageMismatch }
+    if id.to_bits() != std.bytes.load_u64_le(data, offset) {
+        std.sys.Stdio.eprintln("storage step $step entity generation mismatch")
+        fail .StorageMismatch
+    }
+    let fields = [loc.archetype, loc.archetype_row, loc.table, loc.table_row]
+    for i in 0..fields.len() {
+        let expected = data[offset + 8 + i].to_u64()
+        let actual = fields[i]
+        if actual != expected {
+            std.sys.Stdio.eprintln("storage step $step location field $i expected $expected actual $actual")
+            fail .StorageMismatch
+        }
+    }
+    if w.is_disabled(id) != (data[offset + 12] != 0) {
+        std.sys.Stdio.eprintln("storage step $step disabled mismatch")
+        fail .StorageMismatch
+    }
+    for i in 0..keys.len() {
+        let at = offset + 13 + i * 12
+        let expected = std.bytes.load_u32_le(data, at).to_i32()
+        let added = std.bytes.load_u32_le(data, at + 4)
+        let changed = std.bytes.load_u32_le(data, at + 8)
+        if w.has_component(id, keys[i]) != (added != 0) {
+            std.sys.Stdio.eprintln("storage step $step component $i membership mismatch")
+            fail .StorageMismatch
+        }
+        if added == 0 { continue }
+        let cell: view bevy.ecs.Stored<i32> = w.component(id, keys[i])?
+        if cell.value != expected || cell.added.value != added || cell.changed.value != changed {
+            std.sys.Stdio.eprintln("storage step $step component $i expected $expected $added $changed actual ${cell.value} ${cell.added.value} ${cell.changed.value}")
+            fail .StorageMismatch
+        }
+    }
+}
+
+priv fn storage(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    assert data.len() == STORAGE_BYTES
+    let w = bevy.ecs.World.new<i32>()?
+    let keys = [
+        w.register_component("X", .Table)?, w.register_component("Y", .Table)?,
+        w.register_component("A", .SparseSet)?, w.register_component("B", .SparseSet)?,
+    ]
+    let slots: Vec<bevy.ecs.Entity> = []
+    for _ in 0..64 { slots.push(w.spawn_empty()?) }
+    for step in 0..8192 {
+        let at = step * 129
+        let op = data[at]
+        let index = data[at + 1].to_u64()
+        let other = data[at + 2].to_u64()
+        let value = std.bytes.load_u32_le(data, at + 3).to_i32()
+        let id = slots[index]
+        let key = keys[op.to_u64() % 4]
+        match op {
+            4 | 5 | 6 | 7 => { let _ = w.take_component(id, key) },
+            8 | 9 | 10 | 11 => { let _ = w.modify_component(id, key, { mut n, _ => n += value }) },
+            12 => { let disabled = w.is_disabled(id); assert w.set_disabled(id, !disabled) },
+            13 => { assert w.despawn(id); slots[index] = w.spawn_empty()? },
+            _ => { let _ = w.insert_component(id, key, value)? },
+        }
+        probe_storage(w, slots[index], keys, data, at + 7, step)?
+        probe_storage(w, slots[other], keys, data, at + 68, step)?
+        let _ = w.advance_tick()
+    }
+}

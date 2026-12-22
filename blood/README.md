@@ -20,7 +20,9 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
 
-- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering, read-only queries including disabled rows and deferred recursive enable, disable and despawn commands. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
+- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering, read-only queries including disabled rows and deferred recursive enable, disable and despawn commands. The reference checks entity identity, liveness and component values over 4,096 operations.
+
+- [Component storage](engine/ecs/storage.blood) registers names with table or sparse storage. The world caches transitions between archetypes, shares dense tables across sparse combinations and moves owned values without cloning. The verifier checks 8,192 structural and value changes against Bevy, including exact row locations, disabled state, component ticks and a second entity after each operation. Component IDs belong to their registering world. The value type is the world's type parameter, which can be a tagged union for heterogeneous components. Parallel system execution remains open.
 
 - [Hierarchy](engine/ecs/hierarchy.blood) maintains parent links and ordered child lists. The verifier compares both directions after 2,048 edits. Despawning removes descendants iteratively, with a separate 4,096-level test. The Blood API rejects cycles before mutation and computes global transforms on demand.
 

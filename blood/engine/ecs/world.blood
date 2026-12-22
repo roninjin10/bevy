@@ -26,13 +26,9 @@ pub fn Component.take<T: std.Storable>(mut c: Component<T>) -> Option<T> {
     c.value.take()
 }
 
-@derive(Copy)
-priv struct Row<B> { id: Entity, bundle: B }
-
 pub struct World<B> {
     priv entities: Entities
-    priv rows: Map<Entity, Row<B>>
-    priv disabled: Set<Entity>
+    priv storage: Storage<B>
     priv parents: Map<Entity, Entity>
     priv child_lists: Map<Entity, Vec<Entity>>
     priv resources: Map<str, Entity>
@@ -45,10 +41,12 @@ pub fn World.new<B>() -> World<B> fails { EntityError } {
     let pool = Entities.new()
     // The default query filters resource is the first entity in a Bevy world.
     let filters = pool.spawn()?
+    let storage = new_storage<B>()
+    add_empty_row(mut storage, filters)
+    toggle_marker(mut storage, filters, FILTERS)
     World {
         entities: move pool
-        rows: Map.new()
-        disabled: Set.new()
+        storage: move storage
         parents: Map.new()
         child_lists: Map.new()
         resources: Map.new()
@@ -59,8 +57,8 @@ pub fn World.new<B>() -> World<B> fails { EntityError } {
 }
 
 pub fn World.spawn<B>(mut w: World<B>, move bundle: B) -> Entity fails { EntityError } {
-    let id = w.entities.spawn()?
-    w.rows.insert(id, Row { id, bundle: move bundle })
+    let id = w.spawn_empty()?
+    let _ = put_component(mut w.storage, id, BUNDLE, move bundle, w.tick)
     id
 }
 
@@ -72,10 +70,9 @@ pub fn World.despawn<B>(mut w: World<B>, id: Entity) -> bool {
     let pending: Vec<Entity> = []
     let current = id
     loop {
+        drop_row(mut w.storage, current)
         let _ = w.entities.despawn(current)
         let _ = w.parents.remove(current)
-        let _ = w.rows.remove(current)
-        let _ = w.disabled.remove(current)
         if w.markers.remove(current) is .Some(name) { let _ = w.resources.remove(name) }
         if w.child_lists.remove(current) is .Some(list) {
             list.reverse()
@@ -88,32 +85,32 @@ pub fn World.despawn<B>(mut w: World<B>, id: Entity) -> bool {
 }
 
 pub fn World.get<B>(w: World<B>, id: Entity) -> view B fails { EntityError } {
-    let .Some(row) = w.rows.get_view(id) else { fail .NotSpawned }
-    row.bundle
+    let .Some(loc) = w.location(id) else { fail .NotSpawned }
+    let .Some(i) = column_index(w.storage.tables[loc.table], BUNDLE) else { fail .NotSpawned }
+    let .Some(cell) = w.storage.tables[loc.table].columns[i].cells.get_view(loc.table_row) else { fail .NotSpawned }
+    cell.value
 }
 
 pub fn World.modify<B>(mut w: World<B>, id: Entity, f: (mut B, Tick) -> () from {} fails E) -> bool fails E {
-    let tick = w.tick
-    let .Some(i) = w.rows.index_of_opt(id) else { return false }
-    let rows = w.rows.values_view_mut()
-    f(mut rows[i].bundle, tick)?
-    true
+    w.modify_component(id, BUNDLE, f)?
 }
 
 pub fn World.set_disabled<B>(mut w: World<B>, id: Entity, disabled: bool) -> bool {
     if !w.contains(id) { return false }
-    if disabled { let _ = w.disabled.insert(id) } else { let _ = w.disabled.remove(id) }
+    if w.is_disabled(id) != disabled { toggle_marker(mut w.storage, id, DISABLED) }
     true
 }
 
 pub fn World.each<B>(mut w: World<B>, f: (move Entity, mut B, Tick) -> () from {} fails E) fails E {
     let tick = w.tick
     let filter = w.entities.contains(w.default_filters)
-    let rows = w.rows.values_view_mut()
-    for row in mut rows {
-        if !filter || !w.disabled.contains(row.id) {
-            let id = row.id
-            f(move id, mut row.bundle, tick)?
+    for t in 0..w.storage.tables.len() {
+        if filter && w.storage.tables[t].disabled { continue }
+        let .Some(i) = column_index(w.storage.tables[t], BUNDLE) else { continue }
+        for row in 0..w.storage.tables[t].ids.len() {
+            let id = w.storage.tables[t].ids[row]
+            w.storage.tables[t].columns[i].cells[row].changed = tick
+            f(move id, mut w.storage.tables[t].columns[i].cells[row].value, tick)?
         }
     }
 }
@@ -132,7 +129,7 @@ pub fn World.resource_entity<B>(w: World<B>, key: str) -> Option<Entity> {
 
 pub fn World.insert_resource<B>(mut w: World<B>, key: str, move bundle: B) -> Entity fails { EntityError } {
     if w.resource_entity(key) is .Some(id) {
-        w.rows.insert(id, Row { id, bundle: move bundle })
+        let _ = put_component(mut w.storage, id, BUNDLE, move bundle, w.tick)
         return id
     }
     let id = w.spawn(move bundle)?
@@ -148,17 +145,13 @@ pub fn World.resource<B>(w: World<B>, key: str) -> view B fails { EntityError } 
 
 pub fn World.remove_resource<B>(mut w: World<B>, key: str) -> Option<B> {
     let .Some(id) = w.resource_entity(key) else { return .None }
-    let item = w.rows.remove(id)
-    match move item {
-        .Some(row) => .Some(move row.bundle),
-        .None => .None,
-    }
+    remove_component(mut w.storage, id, BUNDLE)
 }
 
 pub fn World.remove_resource_marker<B>(mut w: World<B>, key: str) -> bool {
     let .Some(id) = w.resources.remove(key) else { return false }
     let _ = w.markers.remove(id)
-    let _ = w.rows.remove(id)
+    let _ = remove_component(mut w.storage, id, BUNDLE)
     true
 }
 
@@ -166,18 +159,21 @@ pub fn World.remove_resource_marker<B>(mut w: World<B>, key: str) -> bool {
 pub enum Visibility { Default, AllowDisabled, OnlyDisabled }
 
 pub fn World.is_disabled<B>(w: World<B>, id: Entity) -> bool {
-    w.disabled.contains(id)
+    w.has_component(id, DISABLED)
 }
 
 pub fn World.inspect<B>(w: World<B>, visibility: Visibility, visit: (move Entity, B) -> () from {} fails E) fails E {
     let filter = w.entities.contains(w.default_filters)
-    for row in w.rows.values_view() {
-        let id = row.id
+    for table in w.storage.tables {
         match visibility {
-            .Default => { if filter && w.is_disabled(id) { continue } },
-            .OnlyDisabled => { if !w.is_disabled(id) { continue } },
+            .Default => { if filter && table.disabled { continue } },
+            .OnlyDisabled => { if !table.disabled { continue } },
             .AllowDisabled => {},
         }
-        visit(move id, row.bundle)?
+        let .Some(i) = column_index(table, BUNDLE) else { continue }
+        for row in 0..table.ids.len() {
+            let id = table.ids[row]
+            visit(move id, table.columns[i].cells[row].value)?
+        }
     }
 }

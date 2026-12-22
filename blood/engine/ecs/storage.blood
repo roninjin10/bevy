@@ -1,0 +1,320 @@
+namespace bevy.ecs
+
+@derive(Copy, Eq, Hash)
+pub struct ComponentId { priv index: u64 }
+
+@derive(Copy, Eq)
+pub enum StorageType { Table, SparseSet }
+
+@derive(Copy, Eq)
+pub enum ComponentError { StorageConflict, UnknownComponent, NotSpawned, MissingComponent }
+
+// Reserved keys occupy a separate namespace from application registrations.
+priv const BUNDLE: ComponentId = ComponentId { index: 0 }
+priv const DISABLED: ComponentId = ComponentId { index: 1 }
+priv const FILTERS: ComponentId = ComponentId { index: 2 }
+
+@derive(Copy, Eq)
+pub struct EntityLocation {
+    priv archetype: u64
+    priv archetype_row: u64
+    priv table: u64
+    priv table_row: u64
+}
+
+@derive(Copy)
+pub struct Stored<B> {
+    priv value: B
+    priv added: Tick
+    priv changed: Tick
+}
+
+priv struct Registration<B> {
+    kind: StorageType
+    sparse: Map<Entity, Stored<B>>
+}
+
+priv struct Column<B> {
+    key: ComponentId
+    cells: Vec<Stored<B>>
+}
+
+priv struct Table<B> {
+    disabled: bool = false
+    ids: Vec<Entity>
+    columns: Vec<Column<B>>
+}
+
+priv struct Archetype {
+    keys: Vec<ComponentId>
+    ids: Vec<Entity>
+    table: u64
+    edges: Map<ComponentId, u64>
+}
+
+priv struct Storage<B> {
+    names: Map<str, ComponentId>
+    registry: Vec<Registration<B>>
+    archetypes: Vec<Archetype>
+    by_keys: Map<Vec<ComponentId>, u64>
+    tables: Vec<Table<B>>
+    by_dense: Map<Vec<ComponentId>, u64>
+    locations: Vec<EntityLocation>
+}
+
+priv fn new_storage<B>() -> Storage<B> {
+    let s = Storage<B> {
+        names: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
+        tables: [], by_dense: Map.new(), locations: []
+    }
+    for _ in 0..3 { s.registry.push(Registration { kind: .Table, sparse: Map.new() }) }
+    s.tables.push(Table { ids: [], columns: [] })
+    s.by_dense.insert([], 0)
+    s.archetypes.push(Archetype { keys: [], ids: [], table: 0, edges: Map.new() })
+    s.by_keys.insert([], 0)
+    move s
+}
+
+pub fn World.component_id<B>(w: World<B>, name: str) -> Option<ComponentId> {
+    w.storage.names.lookup_str(name)
+}
+
+pub fn World.storage_type<B>(w: World<B>, key: ComponentId) -> Option<StorageType> {
+    let .Some(registration) = w.storage.registry.get_view(key.index) else { return .None }
+    .Some(registration.kind)
+}
+
+pub fn World.register_component<B>(mut w: World<B>, name: str, kind: StorageType) -> ComponentId fails { ComponentError } {
+    if w.component_id(name) is .Some(key) {
+        if w.storage_type(key) != .Some(kind) { fail .StorageConflict }
+        return key
+    }
+    let key = ComponentId { index: w.storage.registry.len() }
+    w.storage.registry.push(Registration { kind, sparse: Map.new() })
+    w.storage.names.insert_str_view(name, key)
+    key
+}
+
+priv fn Storage.intern<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u64 {
+    if s.by_keys.lookup(keys) is .Some(found) { return found }
+    let dense: Vec<ComponentId> = []
+    for key in keys {
+        if s.registry[key.index].kind == .Table { dense.push(key) }
+    }
+    let table = s.by_dense.lookup(dense) ?? s.tables.len()
+    if table == s.tables.len() {
+        let columns: Vec<Column<B>> = []
+        for key in dense {
+            if key != DISABLED && key != FILTERS {
+                columns.push(Column { key, cells: [] })
+            }
+        }
+        s.tables.push(Table { ids: [], columns: move columns, disabled: dense.contains(DISABLED) })
+        s.by_dense.insert(move dense, table)
+    }
+    let index = s.archetypes.len()
+    s.by_keys.insert(keys.clone(), index)
+    s.archetypes.push(Archetype { keys: move keys, ids: [], table, edges: Map.new() })
+    index
+}
+
+// Each edge toggles one component. The reverse transition shares the same edge.
+priv fn Storage.destination<B>(mut s: Storage<B>, source: u64, key: ComponentId) -> u64 {
+    if s.archetypes[source].edges.lookup(key) is .Some(dest) { return dest }
+    let keys = s.archetypes[source].keys.clone()
+    if keys.contains(key) {
+        keys.retain { k => k != key }
+    } else {
+        keys.push(key)
+        let i = keys.len() - 1
+        while i > 0 && keys[i - 1].index > key.index {
+            keys.swap(i - 1, i)
+            i -= 1
+        }
+    }
+    let dest = s.intern(move keys)
+    s.archetypes[source].edges.insert(key, dest)
+    s.archetypes[dest].edges.insert(key, source)
+    dest
+}
+
+priv fn add_empty_row<B>(mut s: Storage<B>, id: Entity) {
+    let loc = EntityLocation {
+        archetype: 0, archetype_row: s.archetypes[0].ids.len()
+        table: 0, table_row: s.tables[0].ids.len()
+    }
+    s.archetypes[0].ids.push(id)
+    s.tables[0].ids.push(id)
+    let i = id.index.to_u64()
+    if i == s.locations.len() { s.locations.push(loc) }
+    else { s.locations[i] = loc }
+}
+
+pub fn World.spawn_empty<B>(mut w: World<B>) -> Entity fails { EntityError } {
+    let id = w.entities.spawn()?
+    add_empty_row(mut w.storage, id)
+    id
+}
+
+pub fn World.location<B>(w: World<B>, id: Entity) -> Option<EntityLocation> {
+    if !w.contains(id) { return .None }
+    .Some(w.storage.locations[id.index.to_u64()])
+}
+
+priv fn remove_id(mut ids: Vec<Entity>, row: u64) -> Option<Entity> {
+    let last = ids.len() - 1
+    if row < last { ids.swap(row, last) }
+    ids.truncate(last)
+    if row < last { .Some(ids[row]) } else { .None }
+}
+
+priv fn Storage.unlink_archetype<B>(mut s: Storage<B>, loc: EntityLocation) {
+    if remove_id(mut s.archetypes[loc.archetype].ids, loc.archetype_row) is .Some(other) {
+        s.locations[other.index.to_u64()].archetype_row = loc.archetype_row
+    }
+}
+
+priv fn Storage.unlink_table<B>(mut s: Storage<B>, loc: EntityLocation) {
+    if remove_id(mut s.tables[loc.table].ids, loc.table_row) is .Some(other) {
+        s.locations[other.index.to_u64()].table_row = loc.table_row
+    }
+}
+
+priv fn column_index<B>(table: Table<B>, key: ComponentId) -> Option<u64> {
+    table.columns.find_index { col => col.key == key }
+}
+
+priv fn pop_row<B>(mut cells: Vec<Stored<B>>, row: u64) -> Option<Stored<B>> {
+    let last = cells.len() - 1
+    if row < last { cells.swap(row, last) }
+    cells.try_pop()
+}
+
+// Sparse changes move only the archetype row. Dense migrations transfer ownership
+// of every retained cell, including its ticks, without cloning application data.
+priv fn Storage.transition<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> Option<Stored<B>> {
+    let slot = id.index.to_u64()
+    let old = s.locations[slot]
+    let dest = s.destination(old.archetype, key)
+    s.unlink_archetype(old)
+    s.locations[slot].archetype = dest
+    s.locations[slot].archetype_row = s.archetypes[dest].ids.len()
+    s.archetypes[dest].ids.push(id)
+    let table = s.archetypes[dest].table
+    if old.table == table { return .None }
+    s.unlink_table(old)
+    let removed: Option<Stored<B>> = .None
+    // Column order is canonical. At most one column differs across an edge.
+    let j: u64 = 0
+    for i in 0..s.tables[old.table].columns.len() {
+        let current = s.tables[old.table].columns[i].key
+        let item = pop_row(mut s.tables[old.table].columns[i].cells, old.table_row)
+        if current == key {
+            removed = move item
+        } else {
+            let .Some(cell) = move item else { assert false; continue }
+            if s.tables[table].columns[j].key == key { j += 1 }
+            assert s.tables[table].columns[j].key == current
+            s.tables[table].columns[j].cells.push(move cell)
+            j += 1
+        }
+    }
+    s.locations[slot].table = table
+    s.locations[slot].table_row = s.tables[table].ids.len()
+    s.tables[table].ids.push(id)
+    move removed
+}
+
+priv fn drop_row<B>(mut s: Storage<B>, id: Entity) {
+    let loc = s.locations[id.index.to_u64()]
+    s.unlink_archetype(loc)
+    s.unlink_table(loc)
+    for col in mut s.tables[loc.table].columns { let _ = pop_row(mut col.cells, loc.table_row) }
+    for key in s.archetypes[loc.archetype].keys {
+        if s.registry[key.index].kind == .SparseSet { let _ = s.registry[key.index].sparse.remove(id) }
+    }
+}
+
+pub fn World.has_component<B>(w: World<B>, id: Entity, key: ComponentId) -> bool {
+    let .Some(loc) = w.location(id) else { return false }
+    w.storage.archetypes[loc.archetype].keys.contains(key)
+}
+
+pub fn World.component<B>(w: World<B>, id: Entity, key: ComponentId) -> view Stored<B> from { w } fails { ComponentError } {
+    let .Some(loc) = w.location(id) else { fail .NotSpawned }
+    let .Some(kind) = w.storage_type(key) else { fail .UnknownComponent }
+    if kind == .SparseSet {
+        let .Some(cell) = w.storage.registry[key.index].sparse.get_view(id) else { fail .MissingComponent }
+        return cell
+    }
+    let .Some(column) = column_index(w.storage.tables[loc.table], key) else { fail .MissingComponent }
+    let .Some(cell) = w.storage.tables[loc.table].columns[column].cells.get_view(loc.table_row) else { fail .MissingComponent }
+    cell
+}
+
+priv fn put_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move value: B, tick: Tick) -> bool {
+    let slot = id.index.to_u64()
+    let arch = s.locations[slot].archetype
+    let added = !s.archetypes[arch].keys.contains(key)
+    if added { let _ = s.transition(id, key) }
+    if s.registry[key.index].kind == .SparseSet {
+        if s.registry[key.index].sparse.index_of_opt(id) is .Some(i) {
+            let entries = s.registry[key.index].sparse.values_view_mut()
+            entries[i].value = move value
+            entries[i].changed = tick
+        } else {
+            s.registry[key.index].sparse.insert(id, Stored { value: move value, added: tick, changed: tick })
+        }
+    } else {
+        let loc = s.locations[slot]
+        let .Some(i) = column_index(s.tables[loc.table], key) else { assert false; return false }
+        if added {
+            s.tables[loc.table].columns[i].cells.push(Stored { value: move value, added: tick, changed: tick })
+        } else {
+            s.tables[loc.table].columns[i].cells[loc.table_row].value = move value
+            s.tables[loc.table].columns[i].cells[loc.table_row].changed = tick
+        }
+    }
+    added
+}
+
+/// Returns true for a new component and false for a replacement.
+pub fn World.insert_component<B>(mut w: World<B>, id: Entity, key: ComponentId, move value: B) -> bool fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    if key.index < 3 || key.index >= w.storage.registry.len() { fail .UnknownComponent }
+    put_component(mut w.storage, id, key, move value, w.tick)
+}
+
+priv fn remove_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> Option<B> {
+    let loc = s.locations[id.index.to_u64()]
+    if !s.archetypes[loc.archetype].keys.contains(key) { return .None }
+    let item = s.transition(id, key)
+    if s.registry[key.index].kind == .SparseSet { item = s.registry[key.index].sparse.remove(id) }
+    match move item { .Some(cell) => .Some(move cell.value), .None => .None }
+}
+
+pub fn World.take_component<B>(mut w: World<B>, id: Entity, key: ComponentId) -> Option<B> {
+    if key.index < 3 || !w.contains(id) { return .None }
+    remove_component(mut w.storage, id, key)
+}
+
+priv fn toggle_marker<B>(mut s: Storage<B>, id: Entity, key: ComponentId) {
+    let _ = s.transition(id, key)
+}
+
+pub fn World.modify_component<B>(mut w: World<B>, id: Entity, key: ComponentId, f: (mut B, Tick) -> () from {} fails E) -> bool fails E {
+    let .Some(loc) = w.location(id) else { return false }
+    let .Some(kind) = w.storage_type(key) else { return false }
+    let tick = w.tick
+    if kind == .SparseSet {
+        let .Some(row) = w.storage.registry[key.index].sparse.index_of_opt(id) else { return false }
+        let cells = w.storage.registry[key.index].sparse.values_view_mut()
+        cells[row].changed = tick
+        f(mut cells[row].value, tick)?
+    } else {
+        let .Some(i) = column_index(w.storage.tables[loc.table], key) else { return false }
+        w.storage.tables[loc.table].columns[i].cells[loc.table_row].changed = tick
+        f(mut w.storage.tables[loc.table].columns[i].cells[loc.table_row].value, tick)?
+    }
+    true
+}

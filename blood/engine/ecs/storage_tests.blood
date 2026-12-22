@@ -1,0 +1,126 @@
+namespace bevy.ecs
+
+test "component registry assigns stable keys and rejects conflicting storage" {
+    let w = World.new<str>()?
+    let title = w.register_component("title", .Table)?
+    let alias = w.register_component("title", .Table)?
+    let note = w.register_component("note", .SparseSet)?
+    assert title == alias
+    assert title != note
+    assert w.component_id("note") == .Some(note)
+    assert w.component_id("missing").is_none()
+    assert w.storage_type(title) == .Some(.Table)
+    assert w.storage_type(note) == .Some(.SparseSet)
+    assert (try w.register_component("title", .SparseSet)) is .Err(.StorageConflict)
+    assert w.component_id("title") == .Some(title)
+}
+
+test "moving a dense row repairs swapped locations and preserves unrelated ticks" {
+    let w = World.new<str>()?
+    let title = w.register_component("title", .Table)?
+    let note = w.register_component("note", .Table)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    assert w.insert_component(a, title, "left")?
+    assert w.insert_component(b, title, "right")?
+    let initial = w.location(a).get()?
+    assert initial.table == w.location(b).get()?.table
+    let first = w.advance_tick()
+    assert w.insert_component(a, note, "keep")?
+    assert w.location(a).get()?.table != initial.table
+    assert w.location(b).get()? == initial
+    assert w.component(b, title)?.value == "right"
+    assert w.component(a, title)?.changed == first
+    assert !w.insert_component(a, title, "new")?
+    assert w.component(a, title)?.added == first
+    assert w.component(a, title)?.changed == w.tick
+    assert w.take_component(a, title) == .Some("new")
+    assert w.take_component(a, title).is_none()
+    assert w.component(a, note)?.value == "keep"
+    assert w.take_component(a, note) == .Some("keep")
+    assert w.location(a).get()?.archetype == 0
+    assert w.despawn(a)
+    assert w.location(a).is_none()
+    assert (try w.insert_component(a, title, "stale")) is .Err(.NotSpawned)
+    assert w.component(b, title)?.value == "right"
+}
+
+test "sparse transitions change archetypes in place and despawn cleans every column" {
+    let w = World.new<str>()?
+    let dense = w.register_component("position", .Table)?
+    let sparse = w.register_component("selection", .SparseSet)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    assert w.insert_component(a, dense, "a")?
+    assert w.insert_component(b, dense, "b")?
+    let before = w.location(a).get()?
+    assert w.insert_component(a, sparse, "active")?
+    let after = w.location(a).get()?
+    assert before.archetype != after.archetype
+    assert before.table == after.table
+    assert before.table_row == after.table_row
+    assert w.location(b).get()?.archetype_row == 0
+    assert w.component(a, sparse)?.value == "active"
+    assert !w.has_component(b, sparse)
+    assert w.take_component(a, sparse) == .Some("active")
+    assert w.location(a).get()?.archetype == before.archetype
+    assert w.insert_component(a, sparse, "again")?
+    assert w.location(a).get()? == after
+    assert w.despawn(a)
+    assert !w.has_component(a, sparse)
+    assert !w.has_component(a, dense)
+    assert w.component(b, dense)?.value == "b"
+    assert w.location(b).get()?.table_row == 0
+}
+
+test "bundle, disabled marker and dynamic components share one location" {
+    let w = World.new<str>()?
+    let k = w.register_component("label", .Table)?
+    let a = w.spawn("bundle")?
+    let b = w.spawn("second")?
+    let base = w.location(a).get()?
+    assert base.table != 0
+    assert w.set_disabled(a, true)
+    let hidden = w.location(a).get()?
+    assert hidden.table != base.table
+    assert w.location(b).get()? == base
+    assert w.insert_component(a, k, "label")?
+    assert w.get(a)? == "bundle"
+    assert w.set_disabled(a, false)
+    assert w.component(a, k)?.value == "label"
+    assert w.modify(a, { mut v, _ => v = "changed" })
+    assert w.take_component(a, k) == .Some("label")
+    assert w.location(a).get()?.table == base.table
+    assert w.get(a)? == "changed"
+    assert w.get(b)? == "second"
+}
+
+test "removing and restoring a resource moves only its bundle column" {
+    let w = World.new<i32>()?
+    let id = w.insert_resource("count", 5)?
+    let tag = w.register_component("other", .SparseSet)?
+    assert w.insert_component(id, tag, 8)?
+    let before = w.location(id).get()?
+    assert w.remove_resource("count") == .Some(5)
+    assert w.location(id).get()?.table != before.table
+    assert w.component(id, tag)?.value == 8
+    assert w.insert_resource("count", 7)? == id
+    assert w.location(id).get()?.table == before.table
+    assert w.component(id, tag)?.value == 8
+}
+
+test "dynamic mutations track changes for both storage types without reinsertion" {
+    let w = World.new<i32>()?
+    let a = w.spawn_empty()?
+    let x = w.register_component("x", .Table)?
+    let v = w.register_component("v", .SparseSet)?
+    assert !w.modify_component(a, x, { mut _, _ => assert false })
+    for key in [x, v] { assert w.insert_component(a, key, 3)? }
+    let prior = w.advance_tick()
+    for key in [x, v] {
+        assert w.modify_component(a, key, { mut n, _ => n += 2 })
+        assert w.component(a, key)?.value == 5
+        assert w.component(a, key)?.added == prior
+        assert w.component(a, key)?.changed == w.tick
+    }
+}
