@@ -1,0 +1,133 @@
+namespace bevy.ecs
+
+@derive(Copy)
+pub enum EntityError { InvalidEntity, TooManyEntities, NotSpawned }
+
+@derive(Copy, Eq, Hash)
+pub struct Entity {
+    priv index: u32
+    priv generation: u32
+}
+
+pub const PLACEHOLDER: Entity = Entity { index: 4294967294, generation: 0 }
+
+pub fn Entity.new(index: u32, generation: u32) -> Entity fails { EntityError } {
+    if index == std.u32.MAX { fail .InvalidEntity }
+    Entity { index, generation }
+}
+
+pub fn Entity.to_bits(id: Entity) -> u64 {
+    (id.generation.to_u64() << 32) | (std.u32.MAX - id.index).to_u64()
+}
+
+pub fn Entity.from_bits(bits: u64) -> Entity fails { EntityError } {
+    let raw = (bits & 4294967295).to_u32()
+    Entity.new(std.u32.MAX - raw, (bits >> 32).to_u32())?
+}
+
+pub fn Entity.display(id: Entity) -> str {
+    if id == PLACEHOLDER { return "PLACEHOLDER" }
+    "${id.index}v${id.generation}"
+}
+
+priv fn number(s: str) -> u32 fails { EntityError } {
+    let start: u64 = if s.starts_with("+") { 1 } else { 0 }
+    if start == s.len() { fail .InvalidEntity }
+    let n: u64 = 0
+    for i in start..s.len() {
+        let digit = s.byte(i)
+        if digit < 48 || digit > 57 { fail .InvalidEntity }
+        n = n * 10 + digit.to_u64() - 48
+        if n > std.u32.MAX_U64 { fail .InvalidEntity }
+    }
+    n.to_u32()
+}
+
+pub fn Entity.parse(s: str) -> Entity fails { EntityError } {
+    if s == "PLACEHOLDER" { return PLACEHOLDER }
+    let at = s.find("v") catch { NotFound { .. } => { fail .InvalidEntity } }
+    Entity.new(number(s[0..at])?, number(s[at + 1..s.len()])?)?
+}
+
+@derive(Copy)
+priv struct Slot {
+    generation: u32 = 0
+    live: bool = true
+    next: Option<u32> = .None
+}
+
+/// Vacant slots form two linked lists. As in Bevy's local allocator,
+/// the batch of 128 frees becomes available on the following free.
+pub struct Entities {
+    priv slots: Vec<Slot>
+    priv count: u32 = 0
+    priv available: Option<u32> = .None
+    priv pending: Option<u32> = .None
+    priv tail: u32 = 0
+    priv pending_count: u8 = 0
+}
+
+pub fn Entities.new() -> Entities { Entities { slots: [] } }
+
+pub fn Entities.at(pool: Entities, index: u32) -> Option<Entity> {
+    let .Some(slot) = pool.slots.get_view(index.to_u64()) else { return .None }
+    if !slot.live { return .None }
+    .Some(Entity { index, generation: slot.generation })
+}
+
+pub fn Entities.contains(pool: Entities, id: Entity) -> bool {
+    pool.at(id.index) == .Some(id)
+}
+
+pub fn Entities.spawn(mut pool: Entities) -> Entity fails { EntityError } {
+    if pool.available is .Some(index) {
+        let i = index.to_u64()
+        let slot = pool.slots[i]
+        pool.available = slot.next
+        pool.slots[i] = Slot { generation: slot.generation }
+        pool.count += 1
+        return Entity { index, generation: slot.generation }
+    }
+    if pool.slots.len() == std.u32.MAX_U64 { fail .TooManyEntities }
+    let index = pool.slots.len().to_u32()
+    pool.slots.push(Slot {})
+    pool.count += 1
+    Entity { index, generation: 0 }
+}
+
+pub fn Entities.despawn(mut pool: Entities, id: Entity) -> bool {
+    if !pool.contains(id) { return false }
+    if pool.pending_count == 128 {
+        pool.slots[pool.tail.to_u64()].next = pool.available
+        pool.available = pool.pending
+        pool.pending = .None
+        pool.pending_count = 0
+    }
+    if pool.pending_count == 0 { pool.tail = id.index }
+    pool.slots[id.index.to_u64()] = Slot {
+        live: false
+        generation: id.generation.wrapping_add(1)
+        next: pool.pending
+    }
+    pool.pending = .Some(id.index)
+    pool.pending_count += 1
+    pool.count -= 1
+    true
+}
+
+pub const CHECK_THRESHOLD: u32 = 518400000
+pub const MAX_AGE: u32 = 3258167296
+
+@derive(Copy, Eq)
+pub struct Tick { pub value: u32 }
+
+pub fn Tick.newer_than(tick: Tick, last: Tick, now: Tick) -> bool {
+    let age = now.value.wrapping_sub(tick.value)
+    age < std.num.min(MAX_AGE, now.value.wrapping_sub(last.value))
+}
+
+pub fn Tick.clamp_age(mut tick: Tick, now: Tick) -> bool {
+    if now.value.wrapping_sub(tick.value) <= MAX_AGE { return false }
+    tick.value = now.value.wrapping_sub(MAX_AGE)
+    true
+}

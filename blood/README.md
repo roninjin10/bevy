@@ -20,4 +20,6 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
 
-ECS and schedule tests are being migrated. The full engine is not yet available.
+- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles and mutable row queries with default disabled filtering. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
+
+Schedule tests are being migrated. The full engine is not yet available.

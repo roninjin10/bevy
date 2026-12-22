@@ -1,0 +1,96 @@
+namespace bevy.ecs
+
+/// Optional component with insertion and mutation ticks tracked independently.
+@derive(Copy)
+pub struct Component<T> {
+    priv value: Option<T>
+    priv added: Tick
+    priv changed: Tick
+}
+
+pub fn Component.empty<T>() -> Component<T> {
+    Component { value: .None, added: Tick { value: 0 }, changed: Tick { value: 0 } }
+}
+
+pub fn Component.new<T>(move value: T, tick: Tick) -> Component<T> {
+    Component { value: .Some(move value), added: tick, changed: tick }
+}
+
+pub fn Component.insert<T>(mut c: Component<T>, move value: T, tick: Tick) {
+    if c.value.is_none() { c.added = tick }
+    c.changed = tick
+    c.value = .Some(move value)
+}
+
+pub fn Component.take<T: std.Storable>(mut c: Component<T>) -> Option<T> {
+    c.value.take()
+}
+
+@derive(Copy)
+priv struct Row<B> { id: Entity, bundle: B, disabled: bool = false }
+
+pub struct World<B> {
+    priv entities: Entities
+    priv rows: Map<Entity, Row<B>>
+    priv default_filters: Entity
+    priv tick: Tick
+}
+
+pub fn World.new<B>() -> World<B> fails { EntityError } {
+    let pool = Entities.new()
+    // The default query filters resource is the first entity in a Bevy world.
+    let filters = pool.spawn()?
+    World { entities: move pool, rows: Map.new(), default_filters: filters, tick: Tick { value: 1 } }
+}
+
+pub fn World.spawn<B>(mut w: World<B>, move bundle: B) -> Entity fails { EntityError } {
+    let id = w.entities.spawn()?
+    w.rows.insert(id, Row { id, bundle: move bundle })
+    id
+}
+
+pub fn World.contains<B>(w: World<B>, id: Entity) -> bool { w.entities.contains(id) }
+
+pub fn World.despawn<B>(mut w: World<B>, id: Entity) -> bool {
+    if !w.entities.despawn(id) { return false }
+    let _ = w.rows.remove(id)
+    true
+}
+
+pub fn World.get<B>(w: World<B>, id: Entity) -> view B fails { EntityError } {
+    let .Some(row) = w.rows.get_view(id) else { fail .NotSpawned }
+    row.bundle
+}
+
+pub fn World.modify<B>(mut w: World<B>, id: Entity, f: (mut B, Tick) -> () from {} fails E) -> bool fails E {
+    let tick = w.tick
+    let .Some(i) = w.rows.index_of_opt(id) else { return false }
+    let rows = w.rows.values_view_mut()
+    f(mut rows[i].bundle, tick)?
+    true
+}
+
+pub fn World.set_disabled<B>(mut w: World<B>, id: Entity, disabled: bool) -> bool {
+    let .Some(i) = w.rows.index_of_opt(id) else { return false }
+    let rows = w.rows.values_view_mut()
+    rows[i].disabled = disabled
+    true
+}
+
+pub fn World.each<B>(mut w: World<B>, f: (move Entity, mut B, Tick) -> () from {} fails E) fails E {
+    let tick = w.tick
+    let filter = w.entities.contains(w.default_filters)
+    let rows = w.rows.values_view_mut()
+    for row in mut rows {
+        if !filter || !row.disabled {
+            let id = row.id
+            f(move id, mut row.bundle, tick)?
+        }
+    }
+}
+
+pub fn World.advance_tick<B>(mut w: World<B>) -> Tick {
+    let previous = w.tick
+    w.tick.value = previous.value.wrapping_add(1)
+    previous
+}

@@ -5,4 +5,5 @@ mkdir -p .blood/reference
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
+cargo run --quiet --manifest-path verify/ecs/Cargo.toml --bin ecs > .blood/reference/world.bin
 blood run parity.main

@@ -1,0 +1,55 @@
+namespace bevy.ecs
+
+@derive(Copy)
+priv struct Body {
+    position: Component<i32>
+    velocity: Component<i32>
+}
+
+priv fn body(x: i32) -> Body {
+    Body { position: Component.new(x, Tick { value: 1 }), velocity: Component.empty() }
+}
+
+test "typed rows preserve replacements, removals and stale ID isolation" {
+    let w = World.new<Body>()?
+    let a = w.spawn(body(10))?
+    let b = w.spawn(body(3))?
+    assert a.index == 1
+    let prior = w.advance_tick()
+    assert w.modify(a, { mut row, tick => row.position.insert(11, tick) })
+    let row = w.get(a)?
+    assert row.position.value == .Some(11)
+    assert row.position.added == prior
+    assert row.position.changed == w.tick
+    assert w.modify(a, { mut r, _ => assert r.position.take() == .Some(11) })
+    assert w.get(a)?.position.value.is_none()
+    assert w.despawn(a)
+    assert !w.despawn(a)
+    assert !w.modify(a, { mut r, tick => r.position.insert(12, tick) })
+    assert (try w.get(a)).is_err()
+    assert w.get(b)?.position.value == .Some(3)
+}
+
+test "joins only mutate matched enabled entities" {
+    let w = World.new<Body>()?
+    let a = w.spawn(body(1))?
+    let b = w.spawn(body(4))?
+    let hidden = w.spawn(body(8))?
+    assert w.modify(a, { mut r, tick => r.velocity.insert(2, tick) })
+    assert w.modify(hidden, { mut r, tick => r.velocity.insert(20, tick) })
+    assert w.set_disabled(hidden, true)
+    let first = w.advance_tick()
+    w.each { move _, mut row, tick =>
+        if row.velocity.value is .Some(dx) {
+            if row.position.value is .Some(x) { row.position.insert(x + dx, tick) }
+        }
+    }
+    assert w.get(a)?.position.value == .Some(3)
+    assert w.get(a)?.position.changed == w.tick
+    assert w.get(b)?.position.changed == first
+    assert w.get(hidden)?.position.value == .Some(8)
+    assert w.set_disabled(hidden, false)
+    let count: u64 = 0
+    w.each { move _, mut row, _ => if row.position.value.is_some() { count += 1 } }
+    assert count == 3
+}
