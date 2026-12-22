@@ -1,0 +1,120 @@
+namespace bevy.curve
+
+pub trait VectorSpace {
+    fn origin(value: Self) -> Self
+    fn plus(a: Self, b: Self) -> Self
+    fn times(a: Self, k: f32) -> Self
+}
+
+impl VectorSpace for f32 {
+    fn origin(_: Self) -> Self { 0.0 }
+    fn plus(a: Self, b: Self) -> Self { a + b }
+    fn times(a: Self, k: f32) -> Self { a * k }
+}
+
+impl VectorSpace for bevy.math.Vec2 {
+    fn origin(_: Self) -> Self { bevy.math.Vec2.splat(0.0) }
+    fn plus(a: Self, b: Self) -> Self { a.add(b) }
+    fn times(a: Self, k: f32) -> Self { a.scale(k) }
+}
+
+impl VectorSpace for bevy.math.Vec3 {
+    fn origin(_: Self) -> Self { bevy.math.ZERO }
+    fn plus(a: Self, b: Self) -> Self { a.add(b) }
+    fn times(a: Self, k: f32) -> Self { a.scale(k) }
+}
+
+@derive(Copy)
+pub struct CubicSegment<P> { pub coeff: [P; 4] }
+
+pub fn CubicSegment.position<P: VectorSpace>(c: CubicSegment<P>, t: f32) -> P {
+    let high = c.coeff[2].plus(c.coeff[3].times(t))
+    c.coeff[0].plus(c.coeff[1].plus(high.times(t)).times(t))
+}
+
+pub fn CubicSegment.velocity<P: VectorSpace>(c: CubicSegment<P>, t: f32) -> P {
+    let high = c.coeff[2].times(2.0).plus(c.coeff[3].times(3.0).times(t))
+    c.coeff[1].plus(high.times(t))
+}
+
+pub fn CubicSegment.acceleration<P: VectorSpace>(c: CubicSegment<P>, t: f32) -> P {
+    c.coeff[2].times(2.0).plus(c.coeff[3].times(6.0).times(t))
+}
+
+pub fn CubicSegment.sample<P: VectorSpace>(c: CubicSegment<P>, t: f32) -> Option<P> {
+    if UNIT.contains(t) { .Some(c.position(t)) } else { .None }
+}
+
+pub fn CubicSegment.sample_clamped<P: VectorSpace>(c: CubicSegment<P>, t: f32) -> P {
+    c.position(UNIT.clamp(t))
+}
+
+priv fn weighted<P: VectorSpace>(p: [P; 4], row: [f32; 4]) -> P {
+    p[0].times(row[0]).plus(p[1].times(row[1])).plus(p[2].times(row[2])).plus(p[3].times(row[3]))
+}
+
+priv fn coefficients<P: VectorSpace>(p: [P; 4], basis: [[f32; 4]; 4]) -> CubicSegment<P> {
+    CubicSegment { coeff: [
+        weighted(p, basis[0]), weighted(p, basis[1]),
+        weighted(p, basis[2]), weighted(p, basis[3]),
+    ] }
+}
+
+pub fn CubicSegment.new_bezier<P: VectorSpace>(controls: [P; 4]) -> CubicSegment<P> {
+    coefficients(controls, [
+        [1.0, 0.0, 0.0, 0.0],
+        [-3.0, 3.0, 0.0, 0.0],
+        [3.0, -6.0, 3.0, 0.0],
+        [-1.0, 3.0, -3.0, 1.0],
+    ])
+}
+
+pub struct CubicCurve<P> { priv segments: Vec<CubicSegment<P>> }
+
+pub fn CubicCurve.from_segments<P>(move segments: Vec<CubicSegment<P>>) -> Option<CubicCurve<P>> {
+    if segments.is_empty() { return .None }
+    .Some(CubicCurve { segments: move segments })
+}
+
+pub fn CubicCurve.push_segment<P>(mut curve: CubicCurve<P>, move segment: CubicSegment<P>) {
+    curve.segments.push(move segment)
+}
+
+pub fn CubicCurve.domain<P>(curve: CubicCurve<P>) -> Interval {
+    Interval { start: 0.0, end: curve.segments.len().to_f32() }
+}
+
+// Clamp the index alone. Parametric evaluation can extrapolate at either end.
+priv fn CubicCurve.local<P>(curve: CubicCurve<P>, t: f32) -> (u64, f32) {
+    if !(t > 0.0) || curve.segments.len() == 1 { return (0, t) }
+    let last = curve.segments.len() - 1
+    let i = if t >= last.to_f32() { last } else { t.floor().to_u64() }
+    (i, t - i.to_f32())
+}
+
+pub fn CubicCurve.position<P: VectorSpace>(curve: CubicCurve<P>, t: f32) -> P {
+    let (i, u) = curve.local(t)
+    curve.segments[i].position(u)
+}
+
+pub fn CubicCurve.velocity<P: VectorSpace>(curve: CubicCurve<P>, t: f32) -> P {
+    let (i, u) = curve.local(t)
+    curve.segments[i].velocity(u)
+}
+
+pub fn CubicCurve.acceleration<P: VectorSpace>(curve: CubicCurve<P>, t: f32) -> P {
+    let (i, u) = curve.local(t)
+    curve.segments[i].acceleration(u)
+}
+
+pub fn CubicCurve.sample<P: VectorSpace>(curve: CubicCurve<P>, t: f32) -> Option<P> {
+    if curve.domain().contains(t) { .Some(curve.position(t)) } else { .None }
+}
+
+pub fn CubicCurve.sample_clamped<P: VectorSpace>(curve: CubicCurve<P>, t: f32) -> P {
+    curve.position(curve.domain().clamp(t))
+}
+
+pub fn CubicCurve.iter_uniformly<P>(curve: CubicCurve<P>, subdivisions: u64) -> SpacedPoints {
+    SpacedPoints { start: 0.0, step: curve.domain().end / subdivisions.to_f32(), count: subdivisions.saturating_add(1) }
+}

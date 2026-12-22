@@ -1,0 +1,126 @@
+namespace bevy.curve
+
+test "cubic segment evaluates the polynomial and both derivatives outside the domain" {
+    let p = CubicSegment<f32> { coeff: [1.0, 2.0, 3.0, 4.0] }
+    assert p.position(0.0) == 1.0
+    assert p.position(-1.0) == -2.0
+    assert p.velocity(-1.0) == 8.0
+    assert p.acceleration(-1.0) == -18.0
+    assert p.position(2.0) == 49.0
+    assert p.velocity(2.0) == 62.0
+    assert p.acceleration(2.0) == 54.0
+    assert p.sample(-1.0).is_none()
+    assert p.sample_clamped(2.0) == 10.0
+}
+
+test "Bezier endpoint tangents and midpoint from four vector controls" {
+    let c = CubicSegment.new_bezier([bevy.math.ZERO, bevy.math.X, bevy.math.Y, bevy.math.Z])
+    assert c.position(0.0) == bevy.math.ZERO
+    assert c.position(1.0) == bevy.math.Z
+    assert c.position(0.5) == bevy.math.Vec3.new(0.375, 0.375, 0.125)
+    assert c.velocity(0.0) == bevy.math.X.scale(3.0)
+    assert c.velocity(1.0) == bevy.math.Z.sub(bevy.math.Y).scale(3.0)
+    assert c.acceleration(0.0) == bevy.math.Vec3.new(-12.0, 6.0, 0.0)
+}
+
+test "piecewise cubics choose the right segment on internal boundaries and extrapolate" {
+    assert CubicCurve.from_segments<f32>([]).is_none()
+    let left = CubicSegment<f32> { coeff: [1.0, 2.0, 0.0, 0.0] }
+    let right = CubicSegment<f32> { coeff: [7.0, 1.0, 1.0, 0.0] }
+    let curve = CubicCurve.from_segments<f32>([left]).get()?
+    assert curve.position(1.0) == 3.0
+    curve.push_segment(right)
+    assert curve.domain() == Interval.new(0.0, 2.0)?
+    assert curve.position(-1.0) == -1.0
+    assert curve.position(1.0) == 7.0
+    assert curve.velocity(1.0) == 1.0
+    assert curve.acceleration(1.0) == 2.0
+    assert curve.position(3.0) == 13.0
+    assert curve.sample(3.0).is_none()
+    assert curve.sample_clamped(3.0) == 9.0
+    assert curve.position(std.f32.from_bits(0x7fc00000)).is_nan()
+    let values: Vec<f32> = []
+    for t in curve.iter_uniformly(4) { values.push(curve.position(t)) }
+    assert values == [1.0, 2.0, 7.0, 7.75, 9.0]
+    let empty = curve.iter_uniformly(0)
+    assert empty.next().get()?.is_nan()
+    assert empty.next().is_none()
+}
+
+test "linear and Bezier splines handle disconnected segments and cyclic closure" {
+    assert (try CubicCurve.linear<f32>([1.0], .Open)) is .Err(.InsufficientData(2, 1))
+    assert (try CubicCurve.bezier<f32>([])) is .Err(.EmptyBezier)
+    let c = CubicCurve.linear<f32>([3.0, 8.0, 2.0], .Cyclic)?
+    assert c.domain().end == 3.0
+    assert c.velocity(1.0) == -6.0
+    assert c.position(2.5) == 2.5
+    assert c.position(3.0) == 3.0
+    let b = CubicCurve.bezier<f32>([[0.0, 1.0, 2.0, 3.0], [9.0, 6.0, 3.0, 0.0]])?
+    assert b.position(0.5) == 1.5
+    assert b.position(1.0) == 9.0
+    assert b.position(1.5) == 4.5
+}
+
+test "Hermite pairs points with tangents, discarding unmatched data" {
+    assert (try CubicCurve.hermite<f32>([0.0, 1.0], [5.0], .Open)) is .Err(.InsufficientData(2, 1))
+    let c = CubicCurve.hermite<f32>([1.0, 4.0, 9.0], [2.0, -1.0], .Cyclic)?
+    assert c.domain().end == 2.0
+    assert c.velocity(0.0) == 2.0
+    assert c.velocity(1.0) == -1.0
+    assert c.velocity(2.0) == 2.0
+    assert c.position(1.0) == 4.0
+    assert c.position(2.0) == 1.0
+}
+
+test "cardinal splines mirror open ends and wrap around the first control" {
+    assert (try CubicCurve.cardinal<f32>([1.0], 0.5, .Cyclic)) is .Err(.InsufficientData(2, 1))
+    let c = CubicCurve.catmull_rom<f32>([2.0, 5.0, 3.0], .Open)?
+    assert c.position(0.0) == 2.0
+    assert c.position(2.0) == 3.0
+    assert c.velocity(0.0) == 3.0
+    assert c.velocity(1.0) == 0.5
+    assert c.velocity(2.0) == -2.0
+    let looped = CubicCurve.cardinal<f32>([2.0, 5.0, 3.0], 0.25, .Cyclic)?
+    assert looped.position(0.0) == 2.0
+    assert looped.position(3.0) == 2.0
+    assert looped.velocity(0.0) == 0.5
+    assert looped.velocity(3.0) == 0.5
+}
+
+test "uniform B splines smooth controls and allow cyclic windows shorter than four" {
+    assert (try CubicCurve.b_spline<f32>([1.0, 2.0, 3.0], .Open)) is .Err(.InsufficientData(4, 3))
+    let c = CubicCurve.b_spline<f32>([0.0, 0.0, 6.0, 0.0], .Open)?
+    assert c.position(0.0) == 1.0
+    assert c.position(1.0) == 4.0
+    let looped = CubicCurve.b_spline<f32>([0.0, 6.0], .Cyclic)?
+    assert looped.position(0.0) == 4.0
+    assert looped.position(1.0) == 2.0
+    assert looped.position(2.0) == 4.0
+}
+
+test "Bezier easing clamps horizontal controls and preserves vertical overshoot" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    let ease = CubicBezierEasing.new(bevy.math.Vec2.new(nan, -1.0), bevy.math.Vec2.new(2.0, 2.0))
+    assert ease.p1 == bevy.math.Vec2.new(0.0, -1.0)
+    assert ease.p2 == bevy.math.Vec2.new(1.0, 2.0)
+    assert ease.ease(-1.0) == 0.0
+    assert ease.ease(2.0) == 1.0
+    assert ease.ease(0.05) < 0.0
+    assert ease.ease(0.95) > 1.0
+    assert ease.sample(1.1).is_none()
+    assert ease.sample(0.5) == .Some(0.5)
+    assert ease.with_p1(bevy.math.Vec2.splat(-4.0)).p1.x == 0.0
+    assert ease.with_p2(bevy.math.Vec2.splat(4.0)).p2.x == 1.0
+}
+
+test "Bezier easing handles a flat midpoint and standard CSS presets" {
+    let ease = CubicBezierEasing.new(bevy.math.Vec2.new(1.0, 0.0), bevy.math.Vec2.new(0.0, 1.0))
+    assert ease.ease(0.5) == 0.5
+    assert ease.ease(0.5001) > 0.54
+    assert ease.ease(0.4999) < 0.46
+    assert (LINEAR.ease(0.12) - 0.12).abs() <= 0.00001
+    assert (EASE.ease(0.5) - 0.8024).abs() <= 0.0001
+    assert (EASE_IN.ease(0.5) - 0.31536).abs() <= 0.0001
+    assert (EASE_OUT.ease(0.5) - 0.68464).abs() <= 0.0001
+    assert EASE_IN_OUT.ease(0.5) == 0.5
+}
