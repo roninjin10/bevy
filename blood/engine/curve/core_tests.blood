@@ -1,0 +1,69 @@
+namespace bevy.curve
+
+test "even sampling clamps to tails but treats internal keys as zero factor blends" {
+    let curve = EvenCore.new<f32>(Interval.new(-2.0, 2.0)?, [5.0, 10.0, 30.0])?
+    assert curve.sample_interp(-3.0) == .LeftTail(5.0)
+    assert curve.sample_interp(-2.0) == .LeftTail(5.0)
+    assert curve.sample_interp(0.0) == .Between(10.0, 30.0, 0.0)
+    assert curve.sample_interp(2.0) == .RightTail(30.0)
+    assert curve.sample_interp(4.0) == .RightTail(30.0)
+    assert curve.sample_interp_timed(-1.0) == .Between((-2.0, 5.0), (0.0, 10.0), 0.5)
+    assert curve.sample_with(1.5, { a, b, t => a + (b - a) * t }) == 25.0
+    let calls: u64 = 0
+    assert curve.sample_with(4.0, { _, _, _ => calls += 1; 0.0 }) == 30.0
+    assert calls == 0
+}
+
+test "even core validates count before boundedness and supports owned samples" {
+    assert (try EvenCore.new<u8>(EVERYWHERE, [0])) is .Err(.NotEnoughSamples(1))
+    assert (try EvenCore.new<u8>(EVERYWHERE, [0, 1])) is .Err(.UnboundedDomain)
+    let curve = EvenCore.new<str>(UNIT, ["left", "right"])?
+    assert curve.sample_with(0.5, { a, b, _ => "$a-$b" }) == "left-right"
+    assert curve.sample_interp(0.25) == .Between("left", "right", 0.25)
+}
+
+test "uneven samples sort with their times and exact keys skip blending" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    let c = UnevenCore.new<f32>([(4.0, 40.0), (1.0, 10.0), (-2.0, 0.0), (1.0, 10.0), (nan, 3.0), (std.f32.INFINITY, 2.0)])?
+    assert c.domain == Interval.new(-2.0, 4.0)?
+    assert c.sample_interp(-2.0) == .Exact(0.0)
+    assert c.sample_interp(-3.0) == .LeftTail(0.0)
+    assert c.sample_interp(4.0) == .Exact(40.0)
+    assert c.sample_interp(6.0) == .RightTail(40.0)
+    assert c.sample_interp_timed(2.5) == .Between((1.0, 10.0), (4.0, 40.0), 0.5)
+    assert c.sample_with(1.0, { _, _, _ => -123.0 }) == 10.0
+    assert c.sample_with(2.5, { a, b, t => a + (b - a) * t }) == 25.0
+    assert c.indices(2.5).map({ i => i + 5 }) == .Between(6, 7, 0.5)
+}
+
+test "uneven resampling handles signed zero, collapsed times and reversed order" {
+    assert (try UnevenCore.new<u8>([(0.0, 3), (-0.0, 2)])) is .Err(.NotEnoughSamples(1))
+    let c = UnevenCore.new<str>([(0.0, "a"), (2.0, "b"), (3.0, "c")])?
+    let reversed = c.map_sample_times({ t => -t })?
+    assert reversed.sample_interp(-3.0) == .Exact("c")
+    assert reversed.sample_interp(-1.0) == .Between("b", "a", 0.5)
+    assert (try reversed.map_sample_times({ _ => 1.0 })) is .Err(.NotEnoughSamples(1))
+}
+
+test "chunked curves count values after filtering and ordering times" {
+    let c = ChunkedUnevenCore.new<u8>([2.0, 1.0, 2.0, std.f32.INFINITY, 4.0], [10, 11, 20, 21, 40, 41], 2)?
+    assert c.domain == Interval.new(1.0, 4.0)?
+    assert c.width == 2
+    assert c.indices(2.0) == .Exact(1)
+    let .Between(a, b, t) = c.sample_interp(3.0) else { assert false; return }
+    assert a.len() == 2 && a[0] == 20 && a[1] == 21
+    assert b.len() == 2 && b[0] == 40 && b[1] == 41
+    assert t == 0.5
+    let k = ChunkedUnevenCore.infer_width<u8>([0.0, 2.0], [1, 2, 3, 4, 5, 6])?
+    assert k.width == 3
+    let .LeftTail(chunk) = k.sample_interp_timed(-1.0) else { assert false; return }
+    assert chunk.0 == 0.0 && chunk.1[2] == 3
+}
+
+test "chunked validation distinguishes width, sample count and length failures" {
+    assert (try ChunkedUnevenCore.new<u8>([], [], 0)) is .Err(.ZeroWidth)
+    assert (try ChunkedUnevenCore.new<u8>([0.0, 0.0], [], 2)) is .Err(.NotEnoughSamples(1))
+    assert (try ChunkedUnevenCore.new<u8>([0.0, 1.0], [1], 2)) is .Err(.MismatchedLengths(4, 1))
+    assert (try ChunkedUnevenCore.infer_width<u8>([0.0, 1.0], [1])) is .Err(.NonDivisibleLengths(1, 2))
+    assert (try ChunkedUnevenCore.infer_width<u8>([0.0, 1.0], [])) is .Err(.ZeroWidth)
+}

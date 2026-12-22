@@ -36,6 +36,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Color](engine/color/color.blood) retains the model in a tagged union. Conversion, blending and adjustments are checked for all 169 ordered pairs of the 13 models on eight sets of inputs. The native comparison allows 0.0001° hue error and 0.000005 absolute error on other components.
 
+- [Curves](engine/curve) cover bounded and infinite intervals, evenly spaced points, even and irregular keyframes, and borrowed groups of samples. Remapping times rejects results with fewer than two distinct finite keys. [Color gradients](engine/color/gradient.blood) sample concrete types and tagged colors, including mixed-model segments. The verifier compares key indices, interpolation factors, values, grouped data, domain checks and HSL gradients exactly at 4,096 times.
+
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.

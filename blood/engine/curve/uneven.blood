@@ -1,0 +1,72 @@
+namespace bevy.curve
+
+/// Inputs are finite, so only signed zero needs special ordering.
+priv fn compare_time(a: f32, b: f32) -> Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    b.to_bits().cmp(a.to_bits())
+}
+
+pub struct UnevenCore<T> {
+    priv domain: Interval
+    priv times: Vec<f32>
+    priv samples: Vec<T>
+}
+
+pub fn UnevenCore.new<T>(move frames: Vec<(f32, T)>) -> UnevenCore<T> fails { SampleError } {
+    frames.retain { pair => pair.0.is_finite() }
+    frames.sort_by { a, b => compare_time(a.0, b.0) }
+    frames.dedup_by { a, b => a.0 == b.0 }
+    if frames.len() < 2 { fail .NotEnoughSamples(frames.len()) }
+    let times: Vec<f32> = []
+    let samples: Vec<T> = []
+    for pair in move frames {
+        times.push(pair.0)
+        samples.push(move pair.1)
+    }
+    let domain = Interval { start: times[0], end: times[times.len() - 1] }
+    UnevenCore { domain, times: move times, samples: move samples }
+}
+
+pub fn uneven_interp(times: [f32], t: f32) -> InterpolationDatum<u64> requires times.len() >= 2 {
+    assert !t.is_nan()
+    let lo: u64 = 0
+    let hi = times.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if times[mid] == t { return .Exact(mid) }
+        if times[mid] < t { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return .LeftTail(0) }
+    if lo == times.len() { return .RightTail(lo - 1) }
+    let lower = times[lo - 1]
+    .Between(lo - 1, lo, (t - lower) / (times[lo] - lower))
+}
+
+pub fn UnevenCore.indices<T>(c: UnevenCore<T>, t: f32) -> InterpolationDatum<u64> {
+    uneven_interp(c.times, t)
+}
+
+pub fn UnevenCore.sample_with<T: std.Clone>(c: UnevenCore<T>, t: f32, blend: (T, T, f32) -> T from {}) -> T {
+    interpolate(c.samples, c.indices(t), blend)
+}
+
+pub fn UnevenCore.sample_interp<T: std.Clone>(c: UnevenCore<T>, t: f32) -> InterpolationDatum<T> {
+    resolve(c.samples, c.indices(t))
+}
+
+pub fn UnevenCore.sample_interp_timed<T: std.Clone>(c: UnevenCore<T>, t: f32) -> InterpolationDatum<(f32, T)> {
+    timed(c.samples, c.indices(t), { i => c.times[i] })
+}
+
+/// Revalidate after mapping so collapsed or nonfinite time sets cannot
+/// produce a curve with an invalid domain.
+pub fn UnevenCore.map_sample_times<T>(move c: UnevenCore<T>, f: (f32) -> f32) -> UnevenCore<T> fails { SampleError } {
+    let frames: Vec<(f32, T)> = []
+    let i: u64 = 0
+    for sample in move c.samples {
+        frames.push((f(c.times[i]), move sample))
+        i += 1
+    }
+    UnevenCore.new(move frames)?
+}

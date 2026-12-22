@@ -1,0 +1,89 @@
+namespace bevy.curve
+
+@derive(Copy, Eq)
+pub enum SampleError {
+    NotEnoughSamples(u64), UnboundedDomain, ZeroWidth,
+    MismatchedLengths(u64, u64), NonDivisibleLengths(u64, u64)
+}
+
+@derive(Copy, Eq)
+pub enum InterpolationDatum<T> {
+    Exact(T), LeftTail(T), RightTail(T), Between(T, T, f32)
+}
+
+pub fn InterpolationDatum.map<T, U>(d: InterpolationDatum<T>, f: (T) -> U from { f }) -> InterpolationDatum<U> {
+    match d {
+        .Exact(v) => .Exact(f(v)),
+        .LeftTail(v) => .LeftTail(f(v)),
+        .RightTail(v) => .RightTail(f(v)),
+        .Between(a, b, t) => .Between(f(a), f(b), t),
+    }
+}
+
+pub struct EvenCore<T> { priv domain: Interval, priv samples: Vec<T> }
+
+pub fn EvenCore.new<T>(domain: Interval, move samples: Vec<T>) -> EvenCore<T> fails { SampleError } {
+    if samples.len() < 2 { fail .NotEnoughSamples(samples.len()) }
+    if !domain.is_bounded() { fail .UnboundedDomain }
+    EvenCore { domain, samples: move samples }
+}
+
+pub fn even_interp(domain: Interval, count: u64, t: f32) -> InterpolationDatum<u64> requires count >= 2 {
+    let divisions = count - 1
+    let step = domain.length() / divisions.to_f32()
+    let position = (t - domain.start) / step
+    if position <= 0.0 { return .LeftTail(0) }
+    if position >= divisions.to_f32() { return .RightTail(divisions) }
+    let index: u64 = if position.is_nan() { 0 } else { position.floor().to_u64() }
+    .Between(index, index + 1, position.fract())
+}
+
+pub fn EvenCore.indices<T>(c: EvenCore<T>, t: f32) -> InterpolationDatum<u64> {
+    even_interp(c.domain, c.samples.len(), t)
+}
+
+priv fn interpolate<T: std.Clone>(samples: [T], indices: InterpolationDatum<u64>, blend: (T, T, f32) -> T from {}) -> T {
+    match indices {
+        .Exact(i) | .LeftTail(i) | .RightTail(i) => samples[i].clone(),
+        .Between(a, b, s) => blend(samples[a], samples[b], s),
+    }
+}
+
+pub fn EvenCore.sample_with<T: std.Clone>(c: EvenCore<T>, t: f32, blend: (T, T, f32) -> T from {}) -> T {
+    interpolate(c.samples, c.indices(t), blend)
+}
+
+priv fn resolve<T: std.Clone>(samples: [T], indices: InterpolationDatum<u64>) -> InterpolationDatum<T> {
+    match indices {
+        .Exact(i) => .Exact(samples[i].clone()),
+        .LeftTail(i) => .LeftTail(samples[i].clone()),
+        .RightTail(i) => .RightTail(samples[i].clone()),
+        .Between(a, b, s) => .Between(samples[a].clone(), samples[b].clone(), s),
+    }
+}
+
+priv fn timed<T: std.Clone>(samples: [T], indices: InterpolationDatum<u64>, time: (u64) -> f32) -> InterpolationDatum<(f32, T)> {
+    match indices {
+        .Exact(i) => .Exact((time(i), samples[i].clone())),
+        .LeftTail(i) => .LeftTail((time(i), samples[i].clone())),
+        .RightTail(i) => .RightTail((time(i), samples[i].clone())),
+        .Between(a, b, s) => .Between((time(a), samples[a].clone()), (time(b), samples[b].clone()), s),
+    }
+}
+
+pub fn EvenCore.sample_interp<T: std.Clone>(c: EvenCore<T>, t: f32) -> InterpolationDatum<T> {
+    resolve(c.samples, c.indices(t))
+}
+
+pub fn EvenCore.sample_interp_timed<T: std.Clone>(c: EvenCore<T>, t: f32) -> InterpolationDatum<(f32, T)> {
+    let step = c.domain.length() / (c.samples.len() - 1).to_f32()
+    timed(c.samples, c.indices(t), { i => c.domain.start + step * i.to_f32() })
+}
+
+/// A domain of sample indices, used by Bevy color gradients.
+pub fn EvenCore.indexed<T>(move samples: Vec<T>) -> EvenCore<T> fails { SampleError } {
+    let count = samples.len()
+    if count < 2 { fail .NotEnoughSamples(count) }
+    let domain = Interval { start: 0.0, end: (count - 1).to_f32() }
+    EvenCore.new(domain, move samples)?
+}

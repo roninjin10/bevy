@@ -1,0 +1,62 @@
+namespace parity
+
+priv fn key_indices(data: [u8], at: u64) -> bevy.curve.InterpolationDatum<u64> {
+    let index = data[at + 1].to_u64()
+    match data[at] {
+        0 => .LeftTail(index),
+        1 => .RightTail(index),
+        2 => .Exact(index),
+        _ => .Between(index, data[at + 2].to_u64(), scalar(data, at + 3)),
+    }
+}
+
+priv fn curves(data: [u8]) needs { std.sys.Stdio, bevy.color.ColorMath } fails {
+    VerificationError, bevy.curve.IntervalError, bevy.curve.SampleError
+} {
+    assert data.len() == 4096 * 45
+    let domain = bevy.curve.Interval.new(-1.0, 3.0)?
+    let even = bevy.curve.EvenCore.new<f32>(domain, [2.0, 7.0, 4.0, -3.0, 8.0])?
+    let uneven = bevy.curve.UnevenCore.new<f32>([
+        (3.0, 8.0), (0.25, 7.0), (-1.0, 2.0), (1.75, 4.0), (2.5, -3.0),
+    ])?
+    let chunk = bevy.curve.ChunkedUnevenCore.new<u8>(
+        [3.0, 0.25, -1.0, 1.75, 2.5], [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14], 3
+    )?
+    let gradient = bevy.color.ColorCurve.new<bevy.color.Hsla>([
+        bevy.color.Hsla { hue: 350.0, saturation: 0.2, lightness: 0.3, alpha: 0.0 },
+        bevy.color.Hsla { hue: 10.0, saturation: 0.8, lightness: 0.5 },
+        bevy.color.Hsla { hue: 190.0, saturation: 0.4, lightness: 0.9, alpha: 0.25 },
+    ])?
+    for row in 0..4096 {
+        let at = row * 45
+        let t = scalar(data, at)
+        if even.indices(t) != key_indices(data, at + 4) || uneven.indices(t) != key_indices(data, at + 11) {
+            std.sys.Stdio.eprintln("curve row $row time $t key or interpolation factor mismatch")
+            fail .CurveMismatch
+        }
+        let a = even.sample_with(t, { x, y, s => x + (y - x) * s })
+        let b = uneven.sample_with(t, { x, y, s => x + (y - x) * s })
+        if a != scalar(data, at + 18) || b != scalar(data, at + 22) {
+            std.sys.Stdio.eprintln("curve row $row time $t unexpected samples $a $b")
+            fail .CurveMismatch
+        }
+        let span = match chunk.sample_interp(t) {
+            .LeftTail(x) | .RightTail(x) | .Exact(x) => (x[0], x[2]),
+            .Between(x, y, _) => (x[0], y[2]),
+        }
+        if span.0 != data[at + 26] || span.1 != data[at + 27] {
+            std.sys.Stdio.eprintln("curve row $row time $t grouped sample mismatch")
+            fail .CurveMismatch
+        }
+        assert gradient.sample(t).is_some() == (data[at + 28] == 1)
+        let channels = gradient.sample_clamped(t).to_f32_array()
+        for j in 0..4 {
+            let expected = scalar(data, at + 29 + j * 4)
+            let actual = channels[j]
+            if expected != actual {
+                std.sys.Stdio.eprintln("gradient row $row time $t channel $j expected $expected actual $actual")
+                fail .CurveMismatch
+            }
+        }
+    }
+}
