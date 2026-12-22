@@ -32,6 +32,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
 
+- [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. The reference checks current and previous values and exact schedule order for 1,024 frames.
+
 - [App](engine/app.blood) dispatches typed system identifiers through startup, per-frame and fixed schedules in registration order. The time plugin supports the host clock and deterministic steps. The reference checks 3,293 schedule records across 128 frames, including pause, speed changes and a changed fixed timestep.
 
 Resource names identify singleton bundles in a typed World. Removing a value retains its entity and disabled state. The full engine is not yet available.
