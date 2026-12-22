@@ -1,0 +1,110 @@
+namespace bevy.ecs
+
+@derive(Copy, Eq)
+pub struct MessageId<M> { priv value: u64 }
+
+@derive(Copy, Eq)
+pub struct BatchIds<M> { priv start: u64, priv end: u64 }
+
+/// Two consecutive update intervals. The tail count never rewinds, even
+/// when a queue is cleared, so old identifiers cannot refer to new values.
+pub struct Messages<M> {
+    priv previous: Vec<M>
+    priv current: Vec<M>
+    priv count: u64 = 0
+}
+
+pub fn Messages.new<M>() -> Messages<M> {
+    Messages { previous: [], current: [] }
+}
+
+pub fn Messages.len<M>(q: Messages<M>) -> u64 {
+    q.previous.len() + q.current.len()
+}
+
+pub fn Messages.oldest<M>(q: Messages<M>) -> u64 { q.count - q.len() }
+
+pub fn Messages.write<M>(mut q: Messages<M>, move value: M) -> MessageId<M> {
+    let id = q.count
+    q.current.push(move value)
+    q.count += 1
+    MessageId { value: id }
+}
+
+pub fn Messages.write_batch<M>(mut q: Messages<M>, move values: Vec<M>) -> BatchIds<M> {
+    let start = q.count
+    q.count += values.len()
+    q.current.append_move(move values)
+    BatchIds { start, end: q.count }
+}
+
+pub fn Messages.update<M: std.Storable>(mut q: Messages<M>) {
+    std.mem.swap(mut q.previous, mut q.current)
+    q.current.clear()
+}
+
+pub fn Messages.update_drain<M: std.Storable>(mut q: Messages<M>) -> Vec<M> {
+    std.mem.swap(mut q.previous, mut q.current)
+    std.mem.take(mut q.current)
+}
+
+pub fn Messages.clear<M>(mut q: Messages<M>) {
+    q.previous.clear()
+    q.current.clear()
+}
+
+pub fn Messages.drain<M: std.Storable>(mut q: Messages<M>) -> Vec<M> {
+    let values = std.mem.take(mut q.previous)
+    values.append_move(std.mem.take(mut q.current))
+    values
+}
+
+pub fn Messages.get_view<M>(q: Messages<M>, id: MessageId<M>) -> Option<view M> {
+    if id.value < q.oldest() || id.value >= q.count { return .None }
+    let offset = id.value - q.oldest()
+    if offset < q.previous.len() { return q.previous.get_view(offset) }
+    q.current.get_view(offset - q.previous.len())
+}
+
+pub fn Messages.get<M: std.Clone + std.Storable>(q: Messages<M>, id: MessageId<M>) -> Option<M> {
+    if id.value < q.oldest() || id.value >= q.count { return .None }
+    let offset = id.value - q.oldest()
+    if offset < q.previous.len() { return q.previous.get_cloned(offset) }
+    q.current.get_cloned(offset - q.previous.len())
+}
+
+@derive(Copy)
+pub struct MessageCursor<M> { priv next: u64 }
+
+pub fn Messages.cursor<M>(_q: Messages<M>) -> MessageCursor<M> {
+    MessageCursor { next: 0 }
+}
+
+pub fn Messages.cursor_current<M>(q: Messages<M>) -> MessageCursor<M> {
+    MessageCursor { next: q.count }
+}
+
+pub fn MessageCursor.clear<M>(mut reader: MessageCursor<M>, q: Messages<M>) {
+    reader.next = q.count
+}
+
+pub fn MessageCursor.missed<M>(reader: MessageCursor<M>, q: Messages<M>) -> u64 {
+    q.oldest().saturating_sub(reader.next)
+}
+
+pub fn MessageCursor.unread<M>(reader: MessageCursor<M>, q: Messages<M>) -> u64 {
+    std.num.min(q.len(), q.count.saturating_sub(reader.next))
+}
+
+pub fn MessageCursor.next_id<M>(mut reader: MessageCursor<M>, q: Messages<M>) -> Option<MessageId<M>> {
+    reader.next = q.count - reader.unread(q)
+    if reader.next == q.count { return .None }
+    let id = reader.next
+    reader.next += 1
+    .Some(MessageId { value: id })
+}
+
+pub fn MessageCursor.read_next<M: std.Clone + std.Storable>(mut reader: MessageCursor<M>, q: Messages<M>) -> Option<M> {
+    let .Some(id) = reader.next_id(q) else { return .None }
+    q.get(id)
+}

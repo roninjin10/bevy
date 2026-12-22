@@ -1,0 +1,71 @@
+namespace bevy.ecs
+
+test "partial reads resume in order and independent cursors see their own history" {
+    let q = Messages.new<i32>()
+    let a = q.cursor()
+    assert q.write(10).value == 0
+    let b = q.cursor_current()
+    let range = q.write_batch([20, 30])
+    assert range.start == 1
+    assert range.end == 3
+    assert a.unread(q) == 3
+    assert b.unread(q) == 2
+    assert a.read_next(q) == .Some(10)
+    q.update()
+    assert q.write(40).value == 3
+    assert a.read_next(q) == .Some(20)
+    assert b.read_next(q) == .Some(20)
+    b.clear(q)
+    assert b.unread(q) == 0
+    assert a.unread(q) == 2
+    q.update()
+    assert a.missed(q) == 1
+    assert a.read_next(q) == .Some(40)
+    assert a.missed(q) == 0
+    assert a.read_next(q).is_none()
+}
+
+test "update drain expires only previous messages, clear preserves identifiers" {
+    let q = Messages.new<i32>()
+    let cursor = q.cursor()
+    let first = q.write(1)
+    assert q.update_drain().is_empty()
+    let second = q.write(2)
+    assert q.get(first) == .Some(1)
+    assert q.update_drain() == [1]
+    assert q.get(first).is_none()
+    assert q.get(second) == .Some(2)
+    let _ = q.write_batch([3, 4])
+    assert q.drain() == [2, 3, 4]
+    assert q.len() == 0
+    assert cursor.missed(q) == 4
+    assert q.write(5).value == 4
+    q.clear()
+    assert cursor.read_next(q).is_none()
+    assert cursor.missed(q) == 0
+    assert q.write(6).value == 5
+}
+
+test "message ownership moves into and out of the queue" {
+    let q = Messages.new<str>()
+    let first = q.write("first")
+    q.update()
+    let second = q.write("second")
+    assert q.get_view(first).is_some()
+    assert q.get_view(second).is_some()
+    assert q.drain() == ["first", "second"]
+}
+
+test "lagging readers miss old batches and retain the last two" (seed: u64) {
+    let q = Messages.new<u64>()
+    let reader = q.cursor()
+    let updates = seed % 32 + 2
+    for index in 0..updates {
+        q.update()
+        let _ = q.write(index)
+    }
+    assert reader.missed(q) == updates - 2
+    assert reader.unread(q) == 2
+    assert reader.read_next(q) == .Some(updates - 2)
+    assert reader.read_next(q) == .Some(updates - 1)
+}
