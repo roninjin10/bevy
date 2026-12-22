@@ -30,6 +30,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Color](engine/color) supports sRGB hex parsing and formatting, linear RGBA, packing, mixing, luminance and lightness adjustments. The reference checks 4,096 cases including extended-range channels. Packed bytes match exactly and floating-point outputs are compared with an absolute tolerance of 0.000002.
 
+- [Hue](engine/color/hue.blood) covers HWB, HSV and HSL conversions, shortest-arc interpolation, hue rotation and dispersed palettes. The verifier checks 2,048 inputs against Bevy, including all 256 grays and negative angles. Run `blood test --engine vm --seeds 1024 -k "HSL conversion"` for byte round trips.
+
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
