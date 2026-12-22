@@ -32,6 +32,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Hue](engine/color/hue.blood) covers HWB, HSV and HSL conversions, shortest-arc interpolation, hue rotation and dispersed palettes. The verifier checks 2,048 inputs against Bevy, including all 256 grays and negative angles. Run `blood test --engine vm --seeds 1024 -k "HSL conversion"` for byte round trips.
 
+- [CIE Lab](engine/color/lab.blood) and [Oklab](engine/color/oklab.blood) include XYZ with D65 white, cylindrical coordinates, mixing and reverse conversions. The 2,048-case verifier checks polar coordinates from identical linear RGB inputs within 0.00005 and end-to-end Cartesian components within 0.000002, with 0.000003 for reconstructed linear RGB. On Apple Silicon, Blood and Rust decoded sRGB one float step apart in 47 rows. In five of these, polar hue differed by more than 0.00005° before accounting for input rounding. Hue near zero chroma can differ substantially. The verifier reports these differences. Run `blood test --engine vm --seeds 2048 -k "perceptual color spaces"` for packed-byte round trips.
+
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.

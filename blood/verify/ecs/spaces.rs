@@ -1,4 +1,6 @@
-use bevy_color::{ColorToComponents, Hsla, Hsva, Hwba, Srgba};
+use bevy_color::{
+    ColorToComponents, Hsla, Hsva, Hwba, Laba, Lcha, LinearRgba, Oklaba, Oklcha, Srgba, Xyza,
+};
 use std::io::{self, Write};
 
 fn main() -> io::Result<()> {
@@ -33,6 +35,14 @@ fn main() -> io::Result<()> {
                 hwb.alpha,
             ))
             .to_f32_array(),
+            Xyza::from(c).to_f32_array(),
+            Laba::from(c).to_f32_array(),
+            Oklaba::from(c).to_f32_array(),
+            Lcha::from(c).to_f32_array(),
+            Oklcha::from(c).to_f32_array(),
+            LinearRgba::from(Lcha::from(c)).to_f32_array(),
+            LinearRgba::from(Oklcha::from(c)).to_f32_array(),
+            LinearRgba::from(c).to_f32_array(),
         ] {
             for value in sample {
                 out.write_all(&value.to_le_bytes())?;
