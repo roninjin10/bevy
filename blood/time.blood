@@ -1,0 +1,160 @@
+namespace bevy.time
+
+/// Matches core::time::Duration, including its unsigned seconds range.
+@derive(Copy, Eq, Ord)
+pub struct Duration {
+    pub secs: u64 = 0
+    pub nanos: u32 = 0
+}
+
+pub const MAX_DURATION: Duration = Duration { secs: std.u64.MAX, nanos: 999999999 }
+
+pub fn Duration.from_nanos(ns: u64) -> Duration {
+    Duration { secs: ns / 1000000000, nanos: (ns % 1000000000).to_u32() }
+}
+
+pub fn Duration.is_zero(d: Duration) -> bool {
+    d.secs == 0 && d.nanos == 0
+}
+
+pub fn Duration.low_nanos(d: Duration) -> u64 {
+    d.secs.wrapping_mul(1000000000).wrapping_add(d.nanos.to_u64())
+}
+
+pub fn Duration.seconds(d: Duration) -> f32 {
+    d.secs.to_f32() + d.nanos.to_f32() / 1000000000.0
+}
+
+pub fn Duration.seconds_f64(d: Duration) -> f64 {
+    d.secs.to_f64() + d.nanos.to_f64() / 1000000000.0
+}
+
+pub fn Duration.plus(a: Duration, b: Duration) -> Duration {
+    let ns = a.nanos + b.nanos
+    let secs = a.secs.checked_add(b.secs) catch { std.Overflow { .. } => { return MAX_DURATION } }
+    if ns < 1000000000 { return Duration { secs, nanos: ns } }
+    if secs == std.u64.MAX { return MAX_DURATION }
+    Duration { secs: secs + 1, nanos: ns - 1000000000 }
+}
+
+pub fn Duration.minus(a: Duration, b: Duration) -> Duration {
+    if a < b { return Duration {} }
+    if a.nanos >= b.nanos {
+        return Duration { secs: a.secs - b.secs, nanos: a.nanos - b.nanos }
+    }
+    Duration { secs: a.secs - b.secs - 1, nanos: a.nanos + 1000000000 - b.nanos }
+}
+
+/// Return the saturated crossing count and the exact remainder. Only the
+/// uncommon case beyond 584 years needs a wider division than u64.
+priv fn Duration.crossings(d: Duration, period: Duration) -> (u32, Duration) {
+    if period.is_zero() { return (std.u32.MAX, Duration {}) }
+    if d < period { return (0, d) }
+    if d.secs < 18446744073 {
+        let total = d.low_nanos()
+        let step = period.low_nanos()
+        return (std.num.min(total / step, std.u32.MAX_U64).to_u32(), Duration.from_nanos(total % step))
+    }
+    let rest = d
+    let count: u32 = 0
+    while rest >= period {
+        let step = period
+        let n: u32 = 1
+        while rest.minus(step) >= step {
+            step = step.plus(step)
+            n = n.saturating_add(n)
+        }
+        rest = rest.minus(step)
+        count = count.saturating_add(n)
+    }
+    (count, rest)
+}
+
+@derive(Copy)
+pub struct Stopwatch {
+    pub elapsed: Duration = Duration {}
+    pub paused: bool = false
+}
+
+pub fn Stopwatch.tick(mut watch: Stopwatch, delta: Duration) {
+    if !watch.paused { watch.elapsed = watch.elapsed.plus(delta) }
+}
+
+pub fn Stopwatch.reset(mut watch: Stopwatch) {
+    watch.elapsed = Duration {}
+}
+
+@derive(Copy, Eq)
+pub enum TimerMode { Once, Repeating }
+
+@derive(Copy)
+pub struct Timer {
+    pub watch: Stopwatch = Stopwatch {}
+    pub duration: Duration
+    priv mode: TimerMode
+    priv finished: bool = false
+    priv crossings: u32 = 0
+}
+
+pub fn Timer.new(duration: Duration, mode: TimerMode) -> Timer {
+    Timer { duration, mode }
+}
+
+pub fn Timer.just_finished(t: Timer) -> bool { t.crossings > 0 }
+
+pub fn Timer.set_mode(mut t: Timer, mode: TimerMode) {
+    if t.mode == .Once && mode == .Repeating && t.finished {
+        t.watch.reset()
+        t.finished = t.just_finished()
+    }
+    t.mode = mode
+}
+
+pub fn Timer.tick(mut t: Timer, delta: Duration) {
+    t.crossings = 0
+    if t.watch.paused {
+        if t.mode == .Repeating { t.finished = false }
+        return
+    }
+    if t.mode == .Once && t.finished { return }
+    t.watch.tick(delta)
+    t.finished = t.watch.elapsed >= t.duration
+    if !t.finished { return }
+    match t.mode {
+        .Once => {
+            t.crossings = 1
+            t.watch.elapsed = t.duration
+        },
+        .Repeating => {
+            let result = t.watch.elapsed.crossings(t.duration)
+            t.crossings = result.0
+            // Bevy rebuilds the remainder via Duration::from_nanos(u64).
+            t.watch.elapsed = Duration.from_nanos(result.1.low_nanos())
+        },
+    }
+}
+
+pub fn Timer.reset(mut t: Timer) {
+    t.watch.reset()
+    t.finished = false
+    t.crossings = 0
+}
+
+pub fn Timer.remaining(t: Timer) -> Duration { t.duration.minus(t.watch.elapsed) }
+
+pub fn Timer.fraction(t: Timer) -> f32 {
+    if t.duration.is_zero() { return 1.0 }
+    t.watch.elapsed.seconds() / t.duration.seconds()
+}
+
+pub fn Timer.fraction_remaining(t: Timer) -> f32 { 1.0 - t.fraction() }
+
+pub fn Timer.finish(mut t: Timer) {
+    let delta = t.remaining()
+    t.tick(delta)
+}
+
+pub fn Timer.almost_finish(mut t: Timer) {
+    let delta = t.remaining().minus(Duration.from_nanos(1))
+    t.tick(delta)
+}

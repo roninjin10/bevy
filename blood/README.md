@@ -1,0 +1,21 @@
+# Bevy in Blood
+
+This is an in-progress port of [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff). All ported engine code and its tests use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), pinned in `package.blood`. The upstream Rust tree provides reference behavior.
+
+From this directory run
+
+```sh
+blood test
+blood test --release
+blood check
+blood lint
+./verify/parity.sh
+```
+
+The last command requires Rust 1.100 with Cargo. It runs the Rust reference programs against the original Bevy sources, then checks their traces in Blood. There is no Rust dependency in the engine implementation.
+
+## Verified behavior
+
+- [Time](time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
+
+Clock, ECS and schedule tests from the previous language are being migrated. The full engine is not yet available.

@@ -1,0 +1,49 @@
+namespace bevy.verify
+
+// Timer input operations each carry at most u64::MAX nanoseconds, but the
+// stopwatch can accumulate several operations before crossing its period.
+priv fn duration_at(data: [u8], offset: u64) -> bevy.time.Duration {
+    let lo = std.bytes.load_u64_le(data, offset)
+    let hi = std.bytes.load_u64_le(data, offset + 8)
+    let d = bevy.time.Duration.from_nanos(lo)
+    let limb = bevy.time.Duration { secs: 18446744073, nanos: 709551616 }
+    for _ in 0..hi { d = d.plus(limb) }
+    d
+}
+
+priv fn timers(data: [u8]) {
+    assert data.len() == 8192 * 51
+    let t = bevy.time.Timer.new(bevy.time.Duration {}, .Once)
+    for i in 0..8192 {
+        let at = i * 51
+        let delta = bevy.time.Duration.from_nanos(std.bytes.load_u64_le(data, at + 1))
+        match data[at] {
+            0 => { t.watch.paused = true },
+            1 => { t.watch.paused = false },
+            2 => t.reset(),
+            3 => t.finish(),
+            4 => t.almost_finish(),
+            5 => t.set_mode(.Once),
+            6 => t.set_mode(.Repeating),
+            7 => { t.watch.elapsed = delta },
+            8 | 9 => { t.duration = delta },
+            _ => t.tick(delta),
+        }
+        assert t.watch.elapsed == duration_at(data, at + 9)
+        assert t.remaining() == duration_at(data, at + 25)
+        assert t.crossings == std.bytes.load_u32_le(data, at + 41)
+        assert t.fraction().to_bits() == std.bytes.load_u32_le(data, at + 45)
+        assert t.finished == (data[at + 49] != 0)
+        assert t.watch.paused == (data[at + 50] != 0)
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            timers(std.sys.Fs.read_regular_bounded(".blood/reference/timer.bin", 8192 * 51)?)
+            std.sys.Stdio.write_out("Matched 8192 timer operations.\n")?
+            0
+        } catch { std.sys.IoError { .. } => 1 }
+    }
+}
