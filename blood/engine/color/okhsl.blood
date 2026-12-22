@@ -1,0 +1,85 @@
+namespace bevy.color
+
+@derive(Copy, Eq)
+pub struct Okhsla {
+    pub hue: f32 = 0.0
+    pub saturation: f32 = 0.0
+    pub lightness: f32 = 1.0
+    pub alpha: f32 = 1.0
+}
+
+pub fn Okhsla.to_f32_array(c: Okhsla) -> [f32; 4] {
+    [c.hue, c.saturation, c.lightness, c.alpha]
+}
+
+pub fn Okhsla.from_f32_array(channels: [f32; 4]) -> Okhsla {
+    Okhsla { hue: channels[0], saturation: channels[1], lightness: channels[2], alpha: channels[3] }
+}
+
+pub fn Okhsla.mix(a: Okhsla, b: Okhsla, t: f32) -> Okhsla {
+    Okhsla {
+        hue: lerp_hue(a.hue, b.hue, t)
+        saturation: lerp(a.saturation, b.saturation, t)
+        lightness: lerp(a.lightness, b.lightness, t)
+        alpha: lerp(a.alpha, b.alpha, t)
+    }
+}
+
+pub fn Okhsla.rotate_hue(c: Okhsla, degrees: f32) -> Okhsla {
+    Okhsla { hue: (c.hue + degrees).rem_euclid(360.0), ..c }
+}
+
+pub fn Okhsla.darker(c: Okhsla, amount: f32) -> Okhsla {
+    Okhsla { lightness: (c.lightness - amount).clamp(0.0, 1.0), ..c }
+}
+
+pub fn Okhsla.lighter(c: Okhsla, amount: f32) -> Okhsla {
+    Okhsla { lightness: (c.lightness + amount).min(1.0), ..c }
+}
+
+priv const MID: f32 = 0.8
+
+// The same rational curve is evaluated in opposite directions by the
+// forward and inverse transformations.
+@derive(Copy)
+priv struct Segment { start: f32, scale: f32, bend: f32 }
+
+priv fn segment(bounds: ChromaRange, upper: bool) -> Segment {
+    if upper {
+        let scale = (1.0 - MID) * bounds.mid * bounds.mid * 1.25 * 1.25 / bounds.base
+        return Segment { start: bounds.mid, scale, bend: 1.0 - scale / (bounds.maximum - bounds.mid) }
+    }
+    let scale = MID * bounds.base
+    Segment { start: 0.0, scale, bend: 1.0 - scale / bounds.mid }
+}
+
+pub fn Oklaba.to_okhsla(c: Oklaba) -> Okhsla {
+    if c.lightness >= 1.0 { return Okhsla { alpha: c.alpha } }
+    if c.lightness <= 0.0 { return Okhsla { lightness: 0.0, alpha: c.alpha } }
+    let chroma = (c.a * c.a + c.b * c.b).sqrt()
+    let lightness = toe(c.lightness)
+    if chroma == 0.0 { return Okhsla { lightness, alpha: c.alpha } }
+    let d = Direction { a: c.a / chroma, b: c.b / chroma }
+    let bounds = chroma_range(d, c.lightness)
+    let upper = chroma >= bounds.mid
+    let curve = segment(bounds, upper)
+    let x = chroma - curve.start
+    let t = x / (curve.scale + curve.bend * x)
+    let saturation = if upper { MID + (1.0 - MID) * t } else { t * MID }
+    Okhsla { hue: ok_hue(c), saturation, lightness, alpha: c.alpha }
+}
+
+pub fn Okhsla.to_oklaba(c: Okhsla) -> Oklaba needs { ColorMath } {
+    if c.lightness >= 1.0 { return LinearRgba { alpha: c.alpha }.to_oklaba() }
+    if c.lightness <= 0.0 { return Oklaba { lightness: 0.0, alpha: c.alpha } }
+    let lightness = toe_inverse(c.lightness)
+    let d = hue_direction(c.hue)
+    let upper = c.saturation >= MID
+    let curve = segment(chroma_range(d, lightness), upper)
+    let t = if upper { (c.saturation - MID) / (1.0 - MID) } else { 1.25 * c.saturation }
+    let chroma = curve.start + t * curve.scale / (1.0 - curve.bend * t)
+    directed_lab(d, lightness, chroma, c.alpha)
+}
+
+pub fn Srgba.to_okhsla(c: Srgba) -> Okhsla needs { ColorMath } { c.to_oklaba().to_okhsla() }
+pub fn Okhsla.to_srgba(c: Okhsla) -> Srgba needs { ColorMath } { c.to_oklaba().to_srgba() }

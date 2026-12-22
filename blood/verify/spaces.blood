@@ -1,6 +1,6 @@
 namespace parity
 
-priv const SPACE_BYTES: u64 = 4 + 15 * 16
+priv const SPACE_BYTES: u64 = 4 + 22 * 16
 
 priv fn check_space(data: [u8], row: u64, field: u64, actual: [f32; 4], tolerance: f32) needs { std.sys.Stdio } fails { VerificationError } {
     let start = row * SPACE_BYTES + 4 + field * 16
@@ -19,25 +19,21 @@ priv fn sample_at(data: [u8], row: u64, field: u64) -> [f32; 4] {
     [scalar(data, start), scalar(data, start + 4), scalar(data, start + 8), scalar(data, start + 12)]
 }
 
-priv fn gamma_differs(actual: bevy.color.LinearRgba, expected: bevy.color.LinearRgba, row: u64) -> bool needs { std.sys.Stdio } fails { VerificationError } {
+priv fn check_gamma(actual: bevy.color.LinearRgba, expected: bevy.color.LinearRgba, row: u64) needs { std.sys.Stdio } fails { VerificationError } {
     let input = actual.to_f32_array()
     let reference = expected.to_f32_array()
     for j in 0..4 {
         let a = input[j].to_bits()
         let b = reference[j].to_bits()
-        let limit: u32 = if j == 3 { 0 } else { 1 }
-        if std.num.max(a, b) - std.num.min(a, b) > limit {
+        if a != b {
             std.sys.Stdio.eprintln("gamma row $row channel $j expected bits $b actual $a")
             fail .ColorMismatch
         }
     }
-    actual != expected
 }
 
-priv fn spaces(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+priv fn spaces(data: [u8]) needs { std.sys.Stdio, bevy.color.ColorMath } fails { VerificationError } {
     assert data.len() == 2048 * SPACE_BYTES
-    let gamma_differences: u64 = 0
-    let hue_differences: u64 = 0
     for i in 0..2048 {
         let at = i * SPACE_BYTES
         let c = bevy.color.Srgba.rgba_u8(data[at], data[at + 1], data[at + 2], data[at + 3])
@@ -56,33 +52,27 @@ priv fn spaces(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
         let lab = c.to_laba()
         let ok = c.to_oklaba()
         let source = bevy.color.LinearRgba.from_f32_array(sample_at(data, i, 14))
-        let differs = gamma_differs(c.to_linear(), source, i)?
-        if differs { gamma_differences += 1 }
-        // Isolate the angular calculation from platform powf rounding.
-        // Near zero chroma, a single linear RGB step can change hue by 180°.
-        check_space(data, i, 7, source.to_xyza().to_f32_array(), 0.0)?
-        check_space(data, i, 7, c.to_xyza().to_f32_array(), 0.000002)?
-        check_space(data, i, 8, lab.to_f32_array(), 0.000002)?
-        check_space(data, i, 9, ok.to_f32_array(), 0.000002)?
-        let ref_lab = source.to_xyza().to_laba()
-        let ref_ok = source.to_oklaba()
-        check_space(data, i, 10, ref_lab.to_lcha().to_f32_array(), 0.00005)?
-        check_space(data, i, 11, ref_ok.to_oklcha().to_f32_array(), 0.00005)?
+        check_gamma(c.to_linear(), source, i)?
         let cie = lab.to_lcha()
         let polar = ok.to_oklcha()
-        if (cie.hue - sample_at(data, i, 10)[2]).abs() > 0.00005 || (polar.hue - sample_at(data, i, 11)[2]).abs() > 0.00005 {
-            hue_differences += 1
-            if !differs {
-                std.sys.Stdio.eprintln("polar hue mismatch at row $i with identical linear inputs")
-                fail .ColorMismatch
-            }
-        }
+        check_space(data, i, 7, c.to_xyza().to_f32_array(), 0.0)?
+        check_space(data, i, 8, lab.to_f32_array(), 0.000002)?
+        check_space(data, i, 9, ok.to_f32_array(), 0.000002)?
+        check_space(data, i, 10, cie.to_f32_array(), 0.00005)?
+        check_space(data, i, 11, polar.to_f32_array(), 0.00005)?
         check_space(data, i, 8, cie.to_laba().to_f32_array(), 0.000002)?
         check_space(data, i, 9, polar.to_oklaba().to_f32_array(), 0.000002)?
         check_space(data, i, 12, cie.to_laba().to_xyza().to_linear().to_f32_array(), 0.000003)?
         check_space(data, i, 13, polar.to_oklaba().to_linear().to_f32_array(), 0.000003)?
-    }
-    if gamma_differences > 0 {
-        std.sys.Stdio.eprintln("sRGB decoding differed by one float step in $gamma_differences rows. Hue differed by over 0.00005 degrees in $hue_differences of those rows.")
+        let picker: [f32; 4] = [palette.hue, c.green, c.blue, c.alpha]
+        check_space(data, i, 15, ok.to_okhsla().to_f32_array(), 0.00005)?
+        check_space(data, i, 16, ok.to_okhsva().to_f32_array(), 0.00005)?
+        check_space(data, i, 17, ok.to_okhsva().to_okhwba().to_f32_array(), 0.00005)?
+        check_space(data, i, 18, bevy.color.Okhsla.from_f32_array(picker).to_oklaba().to_f32_array(), 0.000003)?
+        check_space(data, i, 19, bevy.color.Okhsva.from_f32_array(picker).to_oklaba().to_f32_array(), 0.000003)?
+        let angle = std.f32.TAU * (palette.hue / 360.0)
+        let pair = bevy.color.ColorMath.sin_cos(angle)
+        check_space(data, i, 21, [angle, pair.0, pair.1, 0.0], 0.0)?
+        check_space(data, i, 20, bevy.color.Okhwba.from_f32_array(picker).to_okhsva().to_oklaba().to_f32_array(), 0.000003)?
     }
 }

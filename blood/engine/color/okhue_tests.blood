@@ -1,0 +1,79 @@
+namespace bevy.color
+
+test "Okhsv handles neutrals and clips endpoints without losing alpha" {
+    provide { PortableMath } {
+        let gray = Oklaba { lightness: 0.5, alpha: 0.25 }
+        let hsv = gray.to_okhsva()
+        assert hsv.hue == 0.0 && hsv.saturation == 0.0
+        assert hsv.to_oklaba().distance_squared(gray) < 0.000000000001
+        assert hsv.alpha == gray.alpha
+        assert Oklaba { lightness: 1.2, a: 0.4 }.to_okhsva() == Okhsva {}
+        assert Oklaba { lightness: -1.0 }.to_okhsva().value == 0.0
+        assert Okhsva { value: -0.1, alpha: 0.75 }.to_oklaba() == Oklaba { lightness: 0.0, alpha: 0.75 }
+        assert Okhwba {}.to_okhsva().value == 0.0
+    }
+}
+
+test "Okhsv uses the Oklab gamut and reverses all primary hues" {
+    provide { PortableMath } {
+        for hex in ["f00", "ff0", "0f0", "0ff", "00f", "f0f", "8bd9"] {
+            let c = Srgba.from_hex(hex)?
+            let hsv = c.to_okhsva()
+            assert hsv.to_srgba().to_hex() == c.to_hex()
+            assert hsv.to_okhwba().to_srgba().to_hex() == c.to_hex()
+        }
+        let red = Srgba.from_hex("f00")?.to_okhsva()
+        assert (red.hue - 29.2339).abs() < 0.001
+        assert (red.value - 1.0).abs() < 0.00001
+    }
+}
+
+test "Okhsl clips endpoints and maps a neutral through the lightness curve" {
+    provide { PortableMath } {
+        let gray = Oklaba { lightness: 0.5, alpha: 0.25 }
+        let hsl = gray.to_okhsla()
+        assert hsl.saturation == 0.0 && hsl.hue == 0.0
+        assert hsl.lightness < gray.lightness
+        assert hsl.to_oklaba().distance_squared(gray) < 0.000000000001
+        assert hsl.alpha == gray.alpha
+        assert Okhsla { lightness: -0.5 }.to_srgba().to_hex() == "#000000"
+        assert Okhsla { lightness: 1.1, alpha: 0.5 }.to_srgba().to_hex() == "#FFFFFF80"
+        assert Oklaba { lightness: -0.1 }.to_okhsla().lightness == 0.0
+        assert Oklaba { lightness: 1.2 }.to_okhsla() == Okhsla {}
+    }
+}
+
+test "Okhsl chroma interpolation joins at eighty percent saturation" {
+    provide { PortableMath } {
+        let sats: [f32; 5] = [0.1, 0.7999, 0.8, 0.8001, 1.0]
+        for angle in 0..36 {
+            let last: f32 = 0.0
+            for s in sats {
+                let hsl = Okhsla { lightness: 0.6, hue: angle.to_f32() * 10.0, saturation: s }
+                let c = hsl.to_oklaba()
+                let chroma = c.to_oklcha().chroma
+                assert chroma > last
+                last = chroma
+                assert (c.to_okhsla().saturation - s).abs() < 0.00001
+            }
+        }
+    }
+}
+
+test "perceptual pickers preserve sRGB bytes" (seed: u64) {
+    provide { PortableMath } {
+        let c = Srgba.rgba_u8((seed & 255).to_u8(), ((seed >> 8) & 255).to_u8(), ((seed >> 16) & 255).to_u8(), ((seed >> 24) & 255).to_u8())
+        assert c.to_okhsla().to_srgba().to_u8_array() == c.to_u8_array()
+        assert c.to_okhsva().to_srgba().to_u8_array() == c.to_u8_array()
+    }
+}
+
+test "Okhwb preserves Bevy's out-of-gamut values when white and black exceed one" {
+    provide { PortableMath } {
+        let c = Okhwba { hue: 248.67230224609375, whiteness: 149.0 / 255.0, blackness: 240.0 / 255.0 }
+        let result = c.to_okhsva().to_oklaba()
+        assert (result.lightness + 4.5400186).abs() <= 0.000003
+        assert (result.a + 2.8876312).abs() <= 0.000003
+        assert (result.b + 7.3958235).abs() <= 0.000003
+    }
+}
