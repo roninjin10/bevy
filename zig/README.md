@@ -33,3 +33,9 @@ while (movers.next()) |row| row[0].x += row[1].x;
 Pass a tuple of components to spawn. The world takes ownership only on success. A component with a public `bevyDeinit(self: *T, allocator: std.mem.Allocator) void` releases owned data on replacement, removal, despawn and world destruction.
 
 Queries accept `Entity`, `*T`, `*const T` and optional pointers. Mutable borrows count as changes when obtained. The compiler rejects conflicting mutable fields. Finish using query iterators and borrowed pointers before structural changes to the world.
+
+## App and time plugin
+
+`app.App` runs startup schedules once and frame schedules on each `update()`. Systems currently execute sequentially in registration order. Plugins provide `build` and are unique by type unless they declare `pub const unique = false`. If a plugin fails to build, deinitialize the app and construct a fresh one.
+
+Install `app.TimePlugin.init(io)` for automatic monotonic samples or supply a strategy such as `app.TimePlugin{ .strategy = .{ .fixed_timesteps = 1 } }` for deterministic stepping. During a fixed update, the generic `time.Time(void)` resource reflects fixed time. Outside that loop it reflects virtual time. The [app trace](verify/ecs/app.rs) compares schedule order, elapsed time and delta against Rust across 128 frames of pauses, speed changes, clamping and timestep changes.

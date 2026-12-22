@@ -184,6 +184,14 @@ pub const World = struct {
         return self.get(self.resourceEntity(T) orelse return null, T);
     }
 
+    pub fn resourceMut(self: *World, comptime T: type) ?*T {
+        return self.getMut(self.resourceEntity(T) orelse return null, T);
+    }
+
+    pub fn initResource(self: *World, value: anytype) !void {
+        if (self.resource(@TypeOf(value)) == null) try self.insertResource(value);
+    }
+
     pub fn advanceTick(self: *World) Tick {
         const previous = self.tick;
         self.tick.value +%= 1;

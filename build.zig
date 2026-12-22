@@ -19,11 +19,13 @@ pub fn build(b: *std.Build) void {
     const parity = b.step("parity", "Compare the Zig port with upstream Rust");
     addComparison(b, bevy, parity, "zig/verify/timer.zig", reference);
 
-    const ecs = b.addSystemCommand(&.{ "cargo", "run", "--quiet", "--manifest-path" });
-    ecs.addFileArg(b.path("zig/verify/ecs/Cargo.toml"));
-    // Cargo tracks all path dependencies, including edits to the upstream crates.
-    ecs.has_side_effects = true;
-    addComparison(b, bevy, parity, "zig/verify/ecs/world.zig", ecs);
+    for ([_][]const u8{ "ecs", "app" }, [_][]const u8{ "world", "app" }) |bin, file| {
+        const run = b.addSystemCommand(&.{ "cargo", "run", "--quiet", "--bin", bin, "--manifest-path" });
+        run.addFileArg(b.path("zig/verify/ecs/Cargo.toml"));
+        // Let Cargo track changes in all upstream path dependencies.
+        run.has_side_effects = true;
+        addComparison(b, bevy, parity, b.fmt("zig/verify/ecs/{s}.zig", .{file}), run);
+    }
 }
 
 fn addComparison(b: *std.Build, bevy: *std.Build.Module, parity: *std.Build.Step, path: []const u8, reference: *std.Build.Step.Run) void {
