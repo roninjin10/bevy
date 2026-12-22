@@ -42,6 +42,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Cubic splines](engine/curve/splines.blood) generate linear, Bézier, Hermite, cardinal, Catmull–Rom and uniform B-spline curves from borrowed controls. Cyclic paths wrap their control windows. Direct evaluation extrapolates while checked and clamped sampling use the segment count as the end time. The verifier checks positions, velocities, accelerations and clamped values exactly at 7,182 samples. [Bézier easing](engine/curve/bezier.blood) adds five CSS presets and custom controls, checked exactly across 7,189 samples.
 
+- [Cubic NURBS](engine/curve/nurbs.blood) support default, uniform, repeated and nonuniform knots, optional weights, and analytic [rational derivatives](engine/curve/rational.blood). Construction validates and normalizes knots before generating segments. The verifier compares 2,406 vector samples exactly, including derivatives in local segment time and extrapolation past a single span.
+
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.

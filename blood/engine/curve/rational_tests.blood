@@ -1,0 +1,75 @@
+namespace bevy.curve
+
+test "rational polynomial derivatives apply the quotient rule and retain poles" {
+    let segment = RationalSegment<f32> {
+        numerator: CubicSegment { coeff: [0.0, 1.0, 0.0, 0.0] }
+        denominator: CubicSegment { coeff: [1.0, 1.0, 0.0, 0.0] }
+        knot_span: 2.0
+    }
+    assert segment.position(1.0) == 0.5
+    assert segment.velocity(1.0) == 0.25
+    assert segment.acceleration(1.0) == -0.25
+    assert segment.position(-1.0) == std.f32.NEG_INFINITY
+}
+
+test "rational span selection uses local derivatives and right-hand joins" {
+    let segment = RationalSegment<f32> {
+        numerator: CubicSegment { coeff: [0.0, 2.0, 0.0, 0.0] }
+        denominator: CubicSegment { coeff: [1.0, 0.0, 0.0, 0.0] }
+        knot_span: 2.0
+    }
+    assert RationalCurve.from_segments<f32>([]).is_none()
+    let c = RationalCurve.from_segments<f32>([segment]).get()?
+    assert c.length() == 2.0
+    assert c.position(-1.0) == 0.0
+    assert c.position(3.0) == 3.0
+    assert c.sample_clamped(3.0) == 2.0
+    assert c.velocity(0.5) == 2.0
+    c.push_segment(segment)
+    assert c.position(2.0) == 0.0
+    assert c.position(3.5) == 1.5
+    assert c.position(5.0) == 2.0
+    assert c.acceleration(3.0) == 0.0
+    assert c.sample(5.0).is_none()
+    let times: Vec<f32> = []
+    for t in c.iter_uniformly(2) { times.push(t) }
+    assert times == [0.0, 2.0, 4.0]
+}
+
+test "NURBS knot helpers and validation preserve Bevy error order" {
+    assert uniform_knots(3).is_none()
+    assert open_uniform_knots(3).is_none()
+    assert uniform_knots(4).get()? == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    assert open_uniform_knots(5).get()? == [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 2.0, 2.0, 2.0]
+    let p: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    assert (try RationalCurve.nurbs<f32>([], .None, .None)) is .Err(.NotEnoughControlPoints(0))
+    assert (try RationalCurve.nurbs(p, .Some([]), .Some([]))) is .Err(.KnotsNumberMismatch(8, 0))
+    assert (try RationalCurve.nurbs(p, .None, .Some([1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]))) is .Err(.DescendingKnots)
+    assert (try RationalCurve.nurbs(p, .Some([]), .Some([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]))) is .Err(.ConstantKnots)
+    assert (try RationalCurve.nurbs(p, .Some([1.0]), .None)) is .Err(.WeightsNumberMismatch(4, 1))
+    assert (try RationalCurve.nurbs(p, .None, .Some([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0]))) is .Err(.NoPositiveSpans(4))
+}
+
+test "NURBS default knots interpolate endpoints and weights act in homogeneous coordinates" {
+    let p = [bevy.math.ZERO, bevy.math.X, bevy.math.Y, bevy.math.Z]
+    let c = RationalCurve.nurbs(p, .None, .None)?
+    assert c.length() == 1.0
+    assert c.position(0.5) == CubicSegment.new_bezier(p).position(0.5)
+    assert c.position(0.0) == bevy.math.ZERO
+    assert c.position(1.0) == bevy.math.Z
+    let weighted = RationalCurve.nurbs(p, .Some([1.0, 2.0, 2.0, 1.0]), .None)?
+    assert weighted.position(0.5) == bevy.math.Vec3.new(6.0 / 14.0, 6.0 / 14.0, 1.0 / 14.0)
+    assert weighted.velocity(0.0) == bevy.math.X.scale(6.0)
+    assert weighted.acceleration(0.0) == bevy.math.Vec3.new(-60.0, 12.0, 0.0)
+}
+
+test "NURBS nonuniform knots normalize their extent and skip empty spans" {
+    let p: [f32; 6] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    let c = RationalCurve.nurbs(p, .None, .Some([4.0, 4.0, 4.0, 4.0, 5.0, 5.0, 8.0, 8.0, 8.0, 8.0]))?
+    assert c.length() == 3.0
+    assert c.segments.len() == 2
+    assert c.segments[0].knot_span == 0.75
+    assert c.segments[1].knot_span == 2.25
+    assert c.position(0.0) == 0.0
+    assert c.position(3.0) == 5.0
+}

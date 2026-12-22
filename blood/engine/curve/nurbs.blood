@@ -1,0 +1,95 @@
+namespace bevy.curve
+
+@derive(Copy, Eq)
+pub enum NurbsError {
+    NotEnoughControlPoints(u64), KnotsNumberMismatch(u64, u64), DescendingKnots,
+    ConstantKnots, WeightsNumberMismatch(u64, u64), NoPositiveSpans(u64)
+}
+
+pub fn uniform_knots(count: u64) -> Option<Vec<f32>> {
+    if count < 4 { return .None }
+    let knots: Vec<f32> = []
+    for i in 0..(count + 4) { knots.push(i.to_f32()) }
+    .Some(move knots)
+}
+
+priv fn open_knots(count: u64) -> Vec<f32> requires count >= 4 {
+    let knots: Vec<f32> = []
+    for _ in 0..4 { knots.push(0.0) }
+    for i in 1..(count - 3) { knots.push(i.to_f32()) }
+    for _ in 0..4 { knots.push((count - 3).to_f32()) }
+    move knots
+}
+
+pub fn open_uniform_knots(count: u64) -> Option<Vec<f32>> {
+    if count < 4 { return .None }
+    .Some(open_knots(count))
+}
+
+priv fn nurbs_basis(knots: [f32], i: u64) -> [[f32; 4]; 4] {
+    let start = knots[i + 3]
+    let end = knots[i + 4]
+    let span = end - start
+    let prior = start - knots[i + 2]
+    let left = end - knots[i + 2]
+    let across = knots[i + 5] - knots[i + 2]
+    let right = knots[i + 5] - start
+    let a = span * span / (left * (end - knots[i + 1]))
+    let b = prior * prior / (across * left)
+    let c = 3.0 * span * prior / (across * left)
+    let d = 3.0 * (span * span) / (across * left)
+    let f = span * span / ((knots[i + 6] - start) * right)
+    let e = -d / 3.0 - f - span * span / (right * across)
+    [
+        [a, 1.0 - a - b, b, 0.0],
+        [-3.0 * a, 3.0 * a - c, c, 0.0],
+        [3.0 * a, -3.0 * a - d, d, 0.0],
+        [-a, a - e - f, e, f],
+    ]
+}
+
+priv fn normalize_knots(mut knots: Vec<f32>, n: u64) fails { NurbsError } {
+    if knots.len() != n + 4 { fail .KnotsNumberMismatch(n + 4, knots.len()) }
+    let constant = true
+    for i in 1..knots.len() {
+        if knots[i - 1] > knots[i] { fail .DescendingKnots }
+        if knots[i - 1] != knots[i] { constant = false }
+    }
+    if constant { fail .ConstantKnots }
+    let min = knots[0]
+    let extent = knots[knots.len() - 1] - min
+    for knot in mut knots {
+        knot = (knot - min) * (n - 3).to_f32() / extent
+    }
+}
+
+// Fuse construction and conversion. Only the curve owns storage after this call.
+pub fn RationalCurve.nurbs<P: VectorSpace + std.Copy>(
+    p: [P], weights: Option<Vec<f32>>, move knots: Option<Vec<f32>>
+) -> RationalCurve<P> fails { NurbsError } {
+    let n = p.len()
+    if n < 4 { fail .NotEnoughControlPoints(n) }
+    let k = match move knots { .Some(v) => move v, .None => open_knots(n) }
+    normalize_knots(mut k, n)?
+    if weights is .Some(w) {
+        if w.len() != n { fail .WeightsNumberMismatch(n, w.len()) }
+    }
+    let segments: Vec<RationalSegment<P>> = []
+    for i in 0..(n - 3) {
+        let span = k[i + 4] - k[i + 3]
+        if !(span > 0.0) { continue }
+        let basis = nurbs_basis(k, i)
+        let w: [f32; 4] = match weights {
+            .Some(v) => [v[i], v[i + 1], v[i + 2], v[i + 3]],
+            .None => [1.0, 1.0, 1.0, 1.0],
+        }
+        let controls = [p[i].times(w[0]), p[i + 1].times(w[1]), p[i + 2].times(w[2]), p[i + 3].times(w[3])]
+        segments.push(RationalSegment {
+            numerator: coefficients(controls, basis)
+            denominator: coefficients(w, basis)
+            knot_span: span
+        })
+    }
+    if segments.is_empty() { fail .NoPositiveSpans(n) }
+    RationalCurve { segments: move segments }
+}
