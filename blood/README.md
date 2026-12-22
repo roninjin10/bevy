@@ -22,6 +22,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
 
+- [2D math](engine/math) includes vectors, rectangle operations and rotation interpolation. For 2,048 generated cases, rectangle coordinates match exactly and rotated unit-vector components differ from Rust by less than 0.000002.
+
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
