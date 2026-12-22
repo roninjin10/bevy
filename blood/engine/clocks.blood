@@ -1,0 +1,211 @@
+namespace bevy.time
+
+@derive(Copy)
+pub enum TimeError { InvalidDuration, InvalidPeriod, InvalidSpeed, Overflow, Backwards }
+
+pub fn Duration.from_seconds(value: f64) -> Duration fails { TimeError } {
+    if !value.is_finite() || value < 0.0 || value >= 18446744073709551616.0 {
+        fail .InvalidDuration
+    }
+    let whole = value.floor()
+    let fraction = value - whole
+    let scaled = fraction * 1000000000.0
+    let ns = scaled.round_ties_even()
+    // Scaling may round onto a half nanosecond. Recover the discarded
+    // fraction with one fused multiply-add before choosing either side.
+    if scaled.fract() == 0.5 {
+        let residual = fraction.fma(1000000000.0, -scaled)
+        if residual > 0.0 { ns = scaled.floor() + 1.0 }
+        if residual < 0.0 { ns = scaled.floor() }
+    }
+    if ns == 1000000000.0 { return Duration { secs: whole.to_u64() + 1 } }
+    Duration { secs: whole.to_u64(), nanos: ns.to_u32() }
+}
+
+pub fn Timer.from_seconds(value: f32, mode: TimerMode) -> Timer fails { TimeError } {
+    Timer.new(Duration.from_seconds(value.to_f64())?, mode)
+}
+
+pub fn Duration.checked_plus(a: Duration, b: Duration) -> Duration fails { TimeError } {
+    if MAX_DURATION.minus(a) < b { fail .Overflow }
+    a.plus(b)
+}
+
+priv fn Duration.wrapped(d: Duration, period: Duration) -> Duration {
+    if d < period { return d }
+    // Upstream duration_rem truncates its quotient to u32. Remove only
+    // whole periods in the last block of 2^32 periods.
+    let block = period
+    for _ in 0..32 {
+        if d.minus(block) < block { return d.crossings(period).1 }
+        block = block.plus(block)
+    }
+    let last = d.crossings(block).1
+    d.minus(last.minus(last.crossings(period).1))
+}
+
+@derive(Copy, Eq)
+pub struct Generic {}
+
+@derive(Copy)
+pub struct Time<C> {
+    pub context: C
+    priv delta: Duration = Duration {}
+    priv elapsed: Duration = Duration {}
+    priv wrapped: Duration = Duration {}
+    priv wrap_period: Duration = Duration { secs: 3600 }
+}
+
+pub fn Time.new<C>(move context: C) -> Time<C> {
+    Time { context }
+}
+
+pub fn Time.set_wrap_period<C>(mut t: Time<C>, period: Duration) fails { TimeError } {
+    if period.is_zero() { fail .InvalidPeriod }
+    t.wrap_period = period
+}
+
+pub fn Time.advance_by<C>(mut t: Time<C>, delta: Duration) fails { TimeError } {
+    let next = t.elapsed.checked_plus(delta)?
+    t.elapsed = next
+    t.delta = delta
+    t.wrapped = next.wrapped(t.wrap_period)
+}
+
+pub fn Time.advance_to<C>(mut t: Time<C>, elapsed: Duration) fails { TimeError } {
+    if elapsed < t.elapsed { fail .Backwards }
+    let delta = elapsed.minus(t.elapsed)
+    t.advance_by(delta)?
+}
+
+pub fn Time.as_generic<C>(t: Time<C>) -> Time<Generic> {
+    Time { context: Generic {}, delta: t.delta, elapsed: t.elapsed, wrapped: t.wrapped, wrap_period: t.wrap_period }
+}
+
+@derive(Copy, Eq)
+pub struct Moment<C> { priv instant: Duration }
+
+pub fn Time.capture<C>(t: Time<C>) -> Moment<C> {
+    Moment { instant: t.elapsed }
+}
+
+pub fn Moment.cast<T, C>(m: Moment<C>) -> Moment<T> {
+    Moment { instant: m.instant }
+}
+
+pub fn Moment.elapsed<C>(m: Moment<C>, t: Time<C>) -> Duration {
+    t.elapsed.minus(m.instant)
+}
+
+pub fn Moment.duration_since<C>(m: Moment<C>, earlier: Moment<C>) -> Duration {
+    m.instant.minus(earlier.instant)
+}
+
+pub fn Moment.checked_duration_since<C>(m: Moment<C>, earlier: Moment<C>) -> Option<Duration> {
+    if m.instant < earlier.instant { return .None }
+    .Some(m.duration_since(earlier))
+}
+
+pub fn Moment.checked_add<C>(m: Moment<C>, delta: Duration) -> Option<Moment<C>> {
+    if MAX_DURATION.minus(m.instant) < delta { return .None }
+    .Some(Moment { instant: m.instant.plus(delta) })
+}
+
+pub fn Moment.checked_sub<C>(m: Moment<C>, delta: Duration) -> Option<Moment<C>> {
+    if m.instant < delta { return .None }
+    .Some(Moment { instant: m.instant.minus(delta) })
+}
+
+@derive(Copy)
+pub struct Real {
+    pub startup: Duration = Duration {}
+    priv first: Option<Duration> = .None
+    priv last: Option<Duration> = .None
+}
+
+pub fn Time.update_at(mut t: Time<Real>, instant: Duration) fails { TimeError } {
+    if t.context.last is .Some(last) {
+        t.advance_by(instant.minus(last))?
+    } else {
+        t.context.first = .Some(instant)
+    }
+    t.context.last = .Some(instant)
+}
+
+pub fn Time.update_by(mut t: Time<Real>, delta: Duration) fails { TimeError } {
+    let last = t.context.last ?? t.context.startup
+    t.update_at(last.checked_plus(delta)?)?
+}
+
+pub fn Time.update_real(mut t: Time<Real>) needs { std.sys.Clock } fails { TimeError } {
+    t.update_at(Duration.from_nanos(std.sys.Clock.now()))?
+}
+
+@derive(Copy)
+pub struct Virtual {
+    priv max_delta: Duration = Duration { nanos: 250000000 }
+    priv relative_speed: f64 = 1.0
+    priv effective_speed: f64 = 1.0
+    pub paused: bool = false
+}
+
+pub fn Virtual.set_speed(mut v: Virtual, speed: f64) fails { TimeError } {
+    if !speed.is_finite() || speed < 0.0 { fail .InvalidSpeed }
+    v.relative_speed = speed
+}
+
+pub fn Virtual.set_max_delta(mut v: Virtual, delta: Duration) fails { TimeError } {
+    if delta.is_zero() { fail .InvalidPeriod }
+    v.max_delta = delta
+}
+
+pub fn Virtual.was_paused(v: Virtual) -> bool { v.effective_speed == 0.0 }
+
+pub fn Time.update_virtual(mut t: Time<Virtual>, raw: Duration) fails { TimeError } {
+    let speed = if t.context.paused { 0.0 } else { t.context.relative_speed }
+    let scaled = if speed == 1.0 { raw } else { Duration.from_seconds(raw.seconds_f64() * speed)? }
+    let limit = t.context.max_delta
+    if scaled > limit {
+        t.advance_by(limit)?
+        t.context.effective_speed = limit.seconds_f64() / raw.seconds_f64()
+    } else {
+        t.advance_by(scaled)?
+        t.context.effective_speed = speed
+    }
+}
+
+@derive(Copy)
+pub struct Fixed {
+    priv timestep: Duration = Duration { nanos: 15625000 }
+    priv overstep: Duration = Duration {}
+}
+
+pub fn Fixed.set_timestep(mut f: Fixed, step: Duration) fails { TimeError } {
+    if step.is_zero() { fail .InvalidPeriod }
+    f.timestep = step
+}
+
+pub fn Fixed.set_hz(mut f: Fixed, hz: f64) fails { TimeError } {
+    if !hz.is_finite() || hz <= 0.0 { fail .InvalidPeriod }
+    f.set_timestep(Duration.from_seconds(1.0 / hz)?)?
+}
+
+pub fn Fixed.accumulate(mut f: Fixed, delta: Duration) fails { TimeError } {
+    f.overstep = f.overstep.checked_plus(delta)?
+}
+
+pub fn Fixed.discard(mut f: Fixed, delta: Duration) {
+    f.overstep = f.overstep.minus(delta)
+}
+
+pub fn Fixed.overstep_fraction(f: Fixed) -> f64 {
+    f.overstep.seconds_f64() / f.timestep.seconds_f64()
+}
+
+pub fn Time.expend(mut t: Time<Fixed>) -> bool fails { TimeError } {
+    let step = t.context.timestep
+    if t.context.overstep < step { return false }
+    t.advance_by(step)?
+    t.context.discard(step)
+    true
+}

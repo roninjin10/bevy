@@ -1,0 +1,120 @@
+namespace bevy.time
+
+test "seconds conversion rounds ties to even" {
+    assert Duration.from_seconds(0.0009765625)? == Duration.from_nanos(976562)
+    assert Duration.from_seconds(0.0029296875)? == Duration.from_nanos(2929688)
+    let t = Timer.from_seconds(0.1, .Once)?
+    assert t.duration == Duration.from_nanos(100000001)
+    assert (try Duration.from_seconds(-1.0)).is_err()
+    assert (try Duration.from_seconds(std.f64.NAN)).is_err()
+    assert (try Duration.from_seconds(18446744073709551616.0)).is_err()
+}
+
+test "clock wraps on advance, rejects backwards and overflowing updates" {
+    let clock = Time.new(Generic {})
+    let start = Duration { secs: 3600, nanos: 4 }
+    clock.advance_by(start)?
+    assert clock.wrapped == Duration.from_nanos(4)
+    clock.set_wrap_period(Duration { secs: 7000 })?
+    assert clock.wrapped == Duration.from_nanos(4)
+    clock.advance_to(start)?
+    assert clock.wrapped == start
+    assert clock.delta.is_zero()
+    assert (try clock.set_wrap_period(Duration {})).is_err()
+    assert (try clock.advance_to(Duration {})).is_err()
+    assert (try clock.advance_by(MAX_DURATION)).is_err()
+    assert clock.elapsed == start
+}
+
+test "wrap count truncates to u32 as in duration_rem" {
+    let clock = Time.new(Generic {})
+    clock.set_wrap_period(Duration.from_nanos(1))?
+    clock.advance_by(Duration.from_nanos(4294967298))?
+    assert clock.wrapped == Duration.from_nanos(4294967296)
+}
+
+test "moments track their clock and check both bounds" {
+    let v = Time.new(Virtual {})
+    v.advance_by(Duration.from_nanos(10))?
+    let first = v.capture()
+    v.advance_by(Duration.from_nanos(15))?
+    let second = v.capture()
+    assert first.elapsed(v) == Duration.from_nanos(15)
+    assert first.duration_since(second).is_zero()
+    assert first.checked_duration_since(second).is_none()
+    assert second.checked_add(MAX_DURATION).is_none()
+    assert first.checked_sub(Duration.from_nanos(11)).is_none()
+    assert second.checked_sub(Duration.from_nanos(15)) == .Some(first)
+    let generic: Moment<Generic> = second.cast()
+    assert generic == v.as_generic().capture()
+}
+
+test "real time ignores startup delay and saturates backwards samples" {
+    let clock = Time.new(Real { startup: Duration.from_nanos(100) })
+    clock.update_by(Duration.from_nanos(10))?
+    assert clock.context.first == .Some(Duration.from_nanos(110))
+    assert clock.elapsed.is_zero()
+    clock.update_at(Duration.from_nanos(105))?
+    assert clock.delta.is_zero()
+    clock.update_by(Duration.from_nanos(20))?
+    assert clock.elapsed == Duration.from_nanos(20)
+    assert clock.context.last == .Some(Duration.from_nanos(125))
+}
+
+test "virtual time scales before clamping, effective pause lags input" {
+    let v = Time.new(Virtual {})
+    v.context.set_speed(2.0)?
+    v.update_virtual(Duration.from_nanos(200000000))?
+    assert v.delta == Duration.from_nanos(250000000)
+    assert v.context.effective_speed == 1.25
+    v.context.paused = true
+    assert !v.context.was_paused()
+    v.update_virtual(Duration { secs: 1 })?
+    assert v.context.was_paused()
+    assert v.delta.is_zero()
+    v.context.paused = false
+    v.context.set_speed(0.5)?
+    v.update_virtual(Duration.from_nanos(100000000))?
+    assert v.elapsed == Duration.from_nanos(300000000)
+    assert (try v.context.set_speed(-1.0)).is_err()
+    assert (try v.context.set_speed(std.f64.INFINITY)).is_err()
+    assert (try v.context.set_max_delta(Duration {})).is_err()
+}
+
+test "fixed time preserves overstep across timestep changes" {
+    let f = Time.new(Fixed {})
+    assert f.context.timestep == Duration.from_nanos(15625000)
+    f.context.set_hz(4.0)?
+    f.context.accumulate(Duration.from_nanos(625000000))?
+    assert f.expend()?
+    assert f.expend()?
+    assert !f.expend()?
+    assert f.context.overstep_fraction() == 0.5
+    f.context.set_timestep(Duration.from_nanos(100000000))?
+    assert f.expend()?
+    assert f.elapsed == Duration.from_nanos(600000000)
+    assert f.context.overstep_fraction() == 0.25
+    f.context.discard(Duration { secs: 1 })
+    assert f.context.overstep.is_zero()
+    assert (try f.context.set_hz(0.0)).is_err()
+    assert (try f.context.set_hz(1e20)).is_err()
+    assert (try f.context.set_timestep(Duration {})).is_err()
+}
+
+test "binary values close to half a nanosecond round like core Duration" {
+    assert Duration.from_seconds(0.0000000005)? == Duration.from_nanos(1)
+    assert Duration.from_seconds(0.0000000015)? == Duration.from_nanos(1)
+    assert Duration.from_seconds(0.0000000025)? == Duration.from_nanos(3)
+    assert Duration.from_seconds(0.0000000035)? == Duration.from_nanos(3)
+    assert Duration.from_seconds(0.9999999995)? == Duration.from_nanos(999999999)
+}
+
+test "real updates use the provided monotonic clock" {
+    provide { std.sys.Clock.Fixed } {
+        let clock = Time.new(Real {})
+        clock.update_real()?
+        assert clock.context.first == .Some(Duration {})
+        clock.update_real()?
+        assert clock.delta.is_zero()
+    }
+}
