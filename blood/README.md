@@ -22,6 +22,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
 
+- [Hierarchy](engine/ecs/hierarchy.blood) maintains parent links and ordered child lists. The verifier compares both directions after 2,048 edits. Despawning removes descendants iteratively, with a separate 4,096-level test. The Blood API rejects cycles before mutation and computes global transforms on demand.
+
 - [2D math](engine/math) includes vectors, rectangle operations and rotation interpolation. For 2,048 generated cases, rectangle coordinates match exactly and rotated unit-vector components differ from Rust by less than 0.000002.
 
 - [3D transforms](engine/transform.blood) cover quaternion orientation, local composition, affine composition with shear, aiming, pivot rotation and transforming points and vectors. Across 2,048 generated cases the Euclidean error of each checked vector is below 0.00001.
