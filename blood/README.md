@@ -28,11 +28,13 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [3D transforms](engine/transform.blood) cover quaternion orientation, local composition, affine composition with shear, aiming, pivot rotation and transforming points and vectors. Across 2,048 generated cases the Euclidean error of each checked vector is below 0.00001.
 
-- [Color](engine/color) supports sRGB hex parsing and formatting, linear RGBA, packing, mixing, luminance and lightness adjustments. The reference checks 4,096 cases including extended-range channels. Packed bytes match exactly and floating-point outputs are compared with an absolute tolerance of 0.000002.
+- [RGB](engine/color/rgb.blood) supports sRGB hex parsing and formatting, linear RGBA, packing, mixing, luminance and lightness adjustments. The reference checks 4,096 cases including extended-range channels. Packed bytes match exactly and floating-point outputs are compared with an absolute tolerance of 0.000002.
 
 - [Hue](engine/color/hue.blood) covers HWB, HSV and HSL conversions, shortest-arc interpolation, hue rotation and dispersed palettes. The verifier checks 2,048 inputs against Bevy, including all 256 grays and negative angles. Run `blood test --engine vm --seeds 1024 -k "HSL conversion"` for byte round trips.
 
 - [CIE Lab](engine/color/lab.blood) and [Oklab](engine/color/oklab.blood) include XYZ with D65 white, cylindrical coordinates, mixing and reverse conversions. [Okhsl](engine/color/okhsl.blood), [Okhsv and Okhwb](engine/color/okhsv.blood) share [gamut calculations](engine/color/gamut.blood). The 2,048-case verifier checks exact native sRGB decoding and hue directions, polar and picker components within 0.00005, Cartesian components within 0.000002 and reconstructed colors within 0.000003.
+
+- [Color](engine/color/color.blood) retains the model in a tagged union. Conversion, blending and adjustments are checked for all 169 ordered pairs of the 13 models on eight sets of inputs. The native comparison allows 0.0001° hue error and 0.000005 absolute error on other components.
 
 - [Input](engine/input) covers button states and frame edges, per-button and bulk resets, analog axis values and clamped reads. The reference checks every button after each of 4,096 operations and compares the floating-point bits of axis results.
 
