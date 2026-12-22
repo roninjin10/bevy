@@ -10,6 +10,7 @@ The public module is `bevy`, rooted at [root.zig](root.zig). Build from the repo
 | Upstream | Zig | Evidence |
 | --- | --- | --- |
 | bevy_time stopwatch and timer | [time.zig](time.zig) | Saturation, pause, reset, boundaries and 8,192 operations compared against Rust, including exact f32 fraction bits |
+| bevy_time clocks and moments | [clocks.zig](time/clocks.zig) | Monotonic samples, scale and clamp order, fixed step accumulation, wrapping and typed timestamps |
 
 Durations use integer nanoseconds. Fields ending in `_ns` accept values from zero through `time.max_ns`. Set elapsed time, duration and pause state directly. Use `setMode` for timer transitions.
 

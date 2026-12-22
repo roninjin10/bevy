@@ -87,6 +87,10 @@ pub const Timer = struct {
     finished: bool = false,
     times_finished_this_tick: u32 = 0,
 
+    pub fn fromSeconds(value: f32, mode: Mode) !Timer {
+        return init(try nanosFromSeconds(value), mode);
+    }
+
     pub fn init(duration_ns: u128, mode: Mode) Timer {
         return .{ .duration_ns = duration_ns, .mode = mode };
     }
@@ -155,3 +159,36 @@ pub const Timer = struct {
         self.tick(self.remaining() -| 1);
     }
 };
+
+pub const clocks = @import("time/clocks.zig");
+pub const Time = clocks.Time;
+pub const Moment = clocks.Moment;
+pub const Fixed = clocks.Fixed;
+pub const Virtual = clocks.Virtual;
+pub const Real = clocks.Real;
+test {
+    _ = clocks;
+}
+
+test "seconds round to nearest nanosecond with ties to even" {
+    try testing.expectEqual(976562, try fromSeconds(1.0 / 1024.0));
+    try testing.expectEqual(2929688, try fromSeconds(3.0 / 1024.0));
+    try testing.expectEqual(0, try fromSeconds(0));
+    try testing.expectError(error.InvalidDuration, fromSeconds(-1));
+    try testing.expectError(error.InvalidDuration, fromSeconds(std.math.nan(f64)));
+    try testing.expectError(error.InvalidDuration, fromSeconds(0x1p64));
+    const timer = try Timer.fromSeconds(0.1, .once);
+    try testing.expectEqual(100000001, timer.duration_ns);
+}
+
+pub const fromSeconds = nanosFromSeconds;
+
+/// Scale the exact binary significand before rounding. An f64 multiplied by
+/// 10^9 needs up to 83 bits, so f128 preserves all significant digits.
+fn nanosFromSeconds(value: f64) !u128 {
+    if (!(value >= 0 and value < 0x1p64)) return error.InvalidDuration;
+    const ns = @as(f128, value) * std.time.ns_per_s;
+    const floor: u128 = @intFromFloat(ns);
+    const fraction = ns - @as(f128, @floatFromInt(floor));
+    return floor + @as(u128, @intFromBool(fraction > 0.5 or (fraction == 0.5 and floor & 1 == 1)));
+}
