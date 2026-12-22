@@ -34,6 +34,8 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. Use run_scoped to apply entity rules and custom predicates after each phase. The reference checks current and previous values, schedule order, recursive visibility, despawns and scoped message clearing for 1,024 frames.
 
+- [Dependent states](engine/state/plan.blood) support computed values, optional substates and scheduling across types. Pass source events through `derive`, then add changes to a `TransitionPlan` with parents first. Another 1,024 upstream runs compare current and previous resources and hook ordering over three levels.
+
 - [App](engine/app.blood) dispatches typed system identifiers through startup, per-frame and fixed schedules in registration order. The time plugin supports the host clock and deterministic steps. The reference checks 3,293 schedule records across 128 frames, including pause, speed changes and a changed fixed timestep.
 
 Resource names identify singleton bundles in a typed World. Removing a value retains its entity and disabled state. The full engine is not yet available.

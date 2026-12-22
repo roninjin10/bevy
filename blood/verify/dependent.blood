@@ -1,0 +1,59 @@
+namespace parity
+
+priv fn request(mut next: bevy.state.NextState<u8>, op: u8, count: u8) {
+    if op == 0 { return }
+    let value = (op - 1) % count
+    if op <= count { next.set(value) } else { next.set_if_different(value) }
+}
+
+priv fn hook_code(step: bevy.state.Step<u8>, base: u8) -> Option<u8> {
+    match step {
+        .Run(.Exit(value)) => .Some(base + value),
+        .Run(.Enter(value)) => .Some(10 + base + value),
+        _ => .None,
+    }
+}
+
+priv fn dependent(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    assert data.len() == 1024 * 13
+    let root = bevy.state.State.new<u8>(0)
+    let active = bevy.state.State.dependent<u8>(false)
+    let page = bevy.state.State.dependent<u8>(true)
+    let plan = bevy.state.TransitionPlan.new<Option<u8>>()
+    for frame in 0..1024 {
+        let offset = frame * 13
+        request(mut root.next, data[offset], 3)
+        request(mut page.next, data[offset + 1], 2)
+        let mode = root.apply()
+        let computed = active.recompute(bevy.state.derive(mode, { source =>
+            match source {
+                .Some(1) => .Some(0),
+                .Some(2) => .Some(1),
+                _ => .None,
+            }
+        }), false)
+        let sub = page.apply_substate(bevy.state.derive(computed, { source =>
+            if source == .Some(1) { return .Some(0) }
+            .None
+        }))
+        plan.add(mode, { step => hook_code(step, 0) })
+        plan.add(computed, { step => hook_code(step, 3) })
+        plan.add(sub, { step => hook_code(step, 5) })
+        let row: Vec<u8> = [active.current ?? 255, active.previous ?? 255, page.current ?? 255, page.previous ?? 255, 0]
+        for hook in plan.drain() {
+            if hook is .Some(value) { row.push(value); row[4] += 1 }
+        }
+        for i in 0..row.len() {
+            let field = i + 2
+            let expected = data[offset + field]
+            let actual = row[i]
+            if actual != expected {
+                std.sys.Stdio.eprintln("dependent frame $frame field $field expected $expected actual $actual")
+                fail .DependentMismatch
+            }
+        }
+        root.update_messages()
+        active.update_messages()
+        page.update_messages()
+    }
+}

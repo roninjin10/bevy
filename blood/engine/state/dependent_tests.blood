@@ -1,0 +1,85 @@
+namespace bevy.state
+
+test "computed state is evaluated on source events including suppressed reentry" {
+    let parent = State.new<u8>(1)
+    let child = State.dependent<bool>(false)
+    let calls: u64 = 0
+    for i in 0..3 {
+        if i == 2 { parent.next.set_if_different(1) }
+        let source = derive(parent.apply(), { value =>
+            calls += 1
+            if value == .Some(1) { return .Some(true) }
+            .None
+        })
+        let changed = child.recompute(source, false)
+        assert child.in_state(true)
+        if i == 1 { assert changed.is_none() }
+        if i == 2 {
+            let .Some(event) = changed else { assert false; return }
+            assert event.schedules() == [.Transition(true, true)]
+        }
+    }
+    assert calls == 2
+    let .Some(removed) = child.recompute(.Changed(.None), false) else { assert false; return }
+    assert removed.schedules() == [.Exit(true)]
+    assert child.current.is_none()
+    assert child.previous == .Some(true)
+    assert child.recompute(.Changed(.None), false).is_none()
+    let .Some(recreated) = child.recompute(.Changed(.Some(false)), false) else { assert false; return }
+    assert recreated.schedules() == [.Enter(false)]
+    assert child.previous.is_none()
+}
+
+test "substate consumes rejected requests and chooses pending then current then default" {
+    let s = State.dependent<u8>(true)
+    s.next.set(3)
+    let .Some(initial) = s.apply_substate(.Changed(.None)) else { assert false; return }
+    assert initial.entered.is_none() && initial.exited.is_none()
+    assert !s.next.pending()
+    assert s.apply_substate(.Changed(.Some(0))).is_some()
+    assert s.in_state(0)
+    s.next.set(2)
+    assert s.apply_substate(.Unchanged).is_some()
+    assert s.in_state(2)
+    let .Some(same) = s.apply_substate(.Changed(.Some(0))) else { assert false; return }
+    assert same.schedules() == [.Transition(2, 2)]
+    s.next.set(1)
+    assert s.apply_substate(.Changed(.None)).is_some()
+    assert !s.in_state(1)
+    assert s.previous == .Some(2)
+    assert s.apply_substate(.Unchanged).is_none()
+    s.next.set_if_different(3)
+    assert s.apply_substate(.Changed(.Some(0))).is_some()
+    assert s.in_state(3)
+    assert s.previous.is_none()
+}
+
+test "dependent schedule exits inside out and enters outside in" {
+    let parent = State.new<u8>(0)
+    let child = State.dependent<bool>(true)
+    let steps = TransitionPlan.new<u8>()
+    parent.next.set(1)
+    let _ = child.recompute(.Changed(.Some(false)), true)
+    steps.add(parent.apply(), { step =>
+        match step {
+            .Run(.Exit(_)) => 1,
+            .Cleanup(.Exit(_)) => 2,
+            .Run(.Transition(_, _)) => 3,
+            .Cleanup(.When(_)) => 4,
+            .Run(.Enter(_)) => 5,
+            .Cleanup(.Enter(_)) => 6,
+        }
+    })
+    steps.add(child.recompute(.Changed(.Some(true)), true), { step =>
+        match step {
+            .Run(.Exit(_)) => 11,
+            .Cleanup(.Exit(_)) => 12,
+            .Run(.Transition(_, _)) => 13,
+            .Cleanup(.When(_)) => 14,
+            .Run(.Enter(_)) => 15,
+            .Cleanup(.Enter(_)) => 16,
+        }
+    })
+    assert steps.drain() == [11, 12, 1, 2, 3, 4, 13, 14, 5, 6, 15, 16]
+    assert steps.drain().is_empty()
+}

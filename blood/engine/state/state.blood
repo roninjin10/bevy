@@ -73,12 +73,20 @@ pub struct State<S> {
     reader: bevy.ecs.MessageCursor<StateTransitionEvent<S>>
 }
 
-pub fn State.new<S: std.Copy>(value: S) -> State<S> {
+priv fn State.initial<S: std.Copy>(value: Option<S>, allow: bool) -> State<S> {
     let events = bevy.ecs.Messages.new<StateTransitionEvent<S>>()
     let reader = events.cursor()
-    let s = State<S> { current: .None, previous: .None, next: .Unchanged, events: move events, reader }
-    s.insert(value)
-    s
+    let _ = events.write(StateTransitionEvent { exited: .None, entered: value, allow_same_state_transitions: allow })
+    State { current: value, previous: .None, next: .Unchanged, events: move events, reader }
+}
+
+pub fn State.new<S: std.Copy>(value: S) -> State<S> {
+    State.initial(.Some(value), true)
+}
+
+pub fn State.dependent<S: std.Copy>(allow_same: bool) -> State<S> {
+    State.initial(.None, allow_same)
+
 }
 
 pub fn State.insert<S: std.Copy>(mut s: State<S>, value: S) {
@@ -104,16 +112,49 @@ priv fn State.transition<S: std.Copy>(mut s: State<S>, entered: Option<S>, allow
 /// Consume the request once. Independent readers can still observe every
 /// event, while the schedules only act on the last one since the previous run.
 pub fn State.apply<S: std.Copy + std.Storable>(mut s: State<S>) -> Option<StateTransitionEvent<S>> {
-    let request = s.next
-    s.next.reset()
-    if s.current.is_some() {
-        match request {
-            .Pending(value) => s.transition(.Some(value), true),
-            .PendingIfDifferent(value) => s.transition(.Some(value), false),
-            .Unchanged => {},
-        }
-    }
+    s.apply_substate(.Unchanged)
+}
+
+/// A parent that did not transition differs from one that removed its child.
+@derive(Copy, Eq)
+pub enum Source<S> { Unchanged, Changed(Option<S>) }
+
+pub fn derive<P, S>(parent: Option<StateTransitionEvent<P>>, compute: (Option<P>) -> Option<S> from {}) -> Source<S> {
+    let .Some(event) = parent else { return .Unchanged }
+    .Changed(compute(event.entered))
+}
+
+priv fn State.last_event<S: std.Copy + std.Storable>(mut s: State<S>) -> Option<StateTransitionEvent<S>> {
     let last: Option<StateTransitionEvent<S>> = .None
     while s.reader.read_next(s.events) is .Some(event) { last = .Some(event) }
     last
+}
+
+pub fn State.recompute<S: std.Copy + std.Storable>(mut s: State<S>, source: Source<S>, allow_same: bool) -> Option<StateTransitionEvent<S>> {
+    if source is .Changed(entered) { s.transition(entered.clone(), allow_same) }
+    s.last_event()
+}
+
+pub fn State.apply_substate<S: std.Copy + std.Storable>(mut s: State<S>, source: Source<S>) -> Option<StateTransitionEvent<S>> {
+    let request = s.next
+    s.next.reset()
+    let initial = match source {
+        .Changed(value) => value.clone(),
+        .Unchanged => {
+            if !request.pending() { return s.last_event() }
+            s.current
+        },
+    }
+    let entered: Option<S> = .None
+    let allow = false
+    if request is .Pending(_) { allow = true }
+    if initial is .Some(fallback) {
+        entered = match request {
+            .Pending(value) => .Some(value.clone()),
+            .PendingIfDifferent(value) => .Some(value.clone()),
+            .Unchanged => .Some(s.current ?? fallback),
+        }
+    }
+    s.transition(entered, allow)
+    s.last_event()
 }

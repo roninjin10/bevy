@@ -1,10 +1,10 @@
 use bevy_app::{App, PreStartup, PreUpdate, Update};
 use bevy_ecs::{entity_disabling::Disabled, prelude::*};
+use bevy_state::{app::StatesPlugin, prelude::*};
+use std::io::{self, Write};
 
 #[derive(Message)]
 struct Pulse;
-use bevy_state::{app::StatesPlugin, prelude::*};
-use std::io::{self, Write};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, States)]
 struct Mode(u8);
