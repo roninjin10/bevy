@@ -1,0 +1,80 @@
+namespace bevy.state
+
+test "exit cleanup sees disabled entities and finishes before transition systems" {
+    let w = bevy.ecs.World.new<Scope<u8>>()?
+    let root = w.spawn(Scope { despawn_on_exit: .Some(0) })?
+    let child = w.spawn(Scope {})?
+    w.add_child(root, child)?
+    assert w.set_disabled(root, true)
+    let survivor = w.spawn(Scope { despawn_on_enter: .Some(2) })?
+    let event = StateTransitionEvent<u8> { exited: .Some(0), entered: .Some(1), allow_same_state_transitions: false }
+    let called: Vec<u8> = []
+    event.run_scoped(mut w, { move hook, mut world =>
+        match hook {
+            .Exit(_) => { assert world.contains(root); called.push(0) },
+            .Transition(_, _) => { assert !world.contains(child); called.push(1) },
+            .Enter(_) => { assert !world.contains(root); called.push(2) },
+        }
+    }, { scope, phase => scope.action(phase) })
+    assert called == [0, 1, 2]
+    assert w.contains(survivor)
+}
+
+test "state cleanup supports recursive visibility and custom predicates on initial entry" {
+    let w = bevy.ecs.World.new<Scope<u8>>()?
+    let root = w.spawn(Scope { disable_on_enter: .Some(1), enable_on_exit: .Some(1) })?
+    let child = w.spawn(Scope {})?
+    w.add_child(root, child)?
+    let temporary = w.spawn(Scope { despawn_on_enter: .Some(1) })?
+    let custom = w.spawn(Scope { disable_on_exit: .Some(9) })?
+    let s = State.new<u8>(1)
+    let .Some(initial) = s.apply() else { assert false; return }
+    initial.run_scoped(mut w, { move _, mut _ => () }, { scope, phase =>
+        if phase is .When(e) {
+            if e.exited.is_none() && scope.disable_on_exit == .Some(9) { return .Some(.Despawn) }
+        }
+        scope.action(phase)
+    })
+    assert !w.contains(custom)
+    assert !w.contains(temporary)
+    assert w.is_disabled(root)
+    assert w.is_disabled(child)
+    s.next.set(2)
+    let .Some(next) = s.apply() else { assert false; return }
+    next.run_scoped(mut w, { move _, mut _ => () }, { scope, phase => scope.action(phase) })
+    assert !w.is_disabled(root)
+    assert !w.is_disabled(child)
+}
+
+test "suppressed reentry runs transition systems without scoped cleanup" {
+    let w = bevy.ecs.World.new<Scope<u8>>()?
+    let root = w.spawn(Scope { despawn_on_exit: .Some(0) })?
+    let event = StateTransitionEvent<u8> { exited: .Some(0), entered: .Some(0), allow_same_state_transitions: false }
+    let calls: u64 = 0
+    event.run_scoped(mut w, { move hook, mut _ =>
+        assert hook == .Transition(0, 0)
+        calls += 1
+    }, { _, _ => .Some(.Despawn) })
+    assert calls == 1
+    assert w.contains(root)
+}
+
+test "scoped messages clear both buffers only on matching entry or exit" {
+    let q = bevy.ecs.Messages.new<u8>()
+    let _ = q.write(1)
+    q.update()
+    let _ = q.write(2)
+    let event = StateTransitionEvent<u8> { exited: .Some(0), entered: .Some(1), allow_same_state_transitions: true }
+    event.clear_messages(mut q, .Exit(1))
+    event.clear_messages(mut q, .Enter(0))
+    assert q.len() == 2
+    event.clear_messages(mut q, .Exit(0))
+    assert q.len() == 0
+    let _ = q.write(3)
+    event.clear_messages(mut q, .Enter(1))
+    assert q.len() == 0
+    let _ = q.write(4)
+    let same = StateTransitionEvent<u8> { exited: .Some(1), entered: .Some(1), allow_same_state_transitions: false }
+    same.clear_messages(mut q, .Enter(1))
+    assert q.len() == 1
+}

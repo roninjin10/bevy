@@ -1,5 +1,8 @@
 use bevy_app::{App, PreStartup, PreUpdate, Update};
-use bevy_ecs::prelude::*;
+use bevy_ecs::{entity_disabling::Disabled, prelude::*};
+
+#[derive(Message)]
+struct Pulse;
 use bevy_state::{app::StatesPlugin, prelude::*};
 use std::io::{self, Write};
 
@@ -15,6 +18,9 @@ fn main() -> io::Result<()> {
         .init_resource::<Trace>()
         .insert_state(Mode(2))
         .insert_state(Mode(0))
+        .add_message::<Pulse>()
+        .clear_messages_on_exit::<Pulse>(Mode(1))
+        .clear_messages_on_enter::<Pulse>(Mode(2))
         .add_systems(PreStartup, |mut t: ResMut<Trace>| t.0.push(1))
         .add_systems(PreUpdate, |mut t: ResMut<Trace>| t.0.push(2))
         .add_systems(Update, |mut t: ResMut<Trace>| t.0.push(3));
@@ -36,10 +42,22 @@ fn main() -> io::Result<()> {
         }
     }
 
+    let w = app.world_mut();
+    let root = w
+        .spawn((DisableOnEnter(Mode(1)), EnableOnExit(Mode(1))))
+        .id();
+    let child = w.spawn(ChildOf(root)).id();
+    let other = w
+        .spawn((DisableOnExit(Mode(2)), EnableOnEnter(Mode(2))))
+        .id();
     let mut out = io::stdout().lock();
     for i in 0..1024 {
         let op = (i * 13 % 7) as u8;
         let target = Mode(((i * 37 / 11) % 3) as u8);
+        let w = app.world_mut();
+        let exiting = w.spawn((Disabled, DespawnOnExit(target))).id();
+        let entering = w.spawn(DespawnOnEnter(target)).id();
+        w.write_message(Pulse);
         let mut next = app.world_mut().resource_mut::<NextState<Mode>>();
         match op {
             0 => (),
@@ -72,6 +90,16 @@ fn main() -> io::Result<()> {
         out.write_all(&[op, target.0, current, previous, trace.0.len() as u8])?;
         out.write_all(&trace.0)?;
         trace.0.clear();
+        out.write_all(&[
+            w.get::<Disabled>(root).is_some() as u8,
+            w.get::<Disabled>(child).is_some() as u8,
+            w.get::<Disabled>(other).is_some() as u8,
+            w.get_entity(exiting).is_ok() as u8,
+            w.get_entity(entering).is_ok() as u8,
+            w.resource::<Messages<Pulse>>().is_empty() as u8,
+        ])?;
+        let _ = w.despawn(exiting);
+        let _ = w.despawn(entering);
     }
     Ok(())
 }

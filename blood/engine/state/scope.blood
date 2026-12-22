@@ -1,0 +1,79 @@
+namespace bevy.state
+
+@derive(Copy, Eq)
+pub enum Action { Despawn, Disable, Enable }
+
+@derive(Copy, Eq)
+pub enum Phase<S> { Exit(S), When(StateTransitionEvent<S>), Enter(S) }
+
+/// Include a Scope field in an entity bundle to opt in to automatic cleanup.
+@derive(Copy)
+pub struct Scope<S> {
+    pub despawn_on_exit: Option<S> = .None
+    pub despawn_on_enter: Option<S> = .None
+    pub disable_on_exit: Option<S> = .None
+    pub disable_on_enter: Option<S> = .None
+    pub enable_on_exit: Option<S> = .None
+    pub enable_on_enter: Option<S> = .None
+}
+
+pub fn Scope.action<S: Eq + std.Copy>(scope: Scope<S>, phase: Phase<S>) -> Option<Action> {
+    match phase {
+        .Exit(value) => {
+            if scope.despawn_on_exit == .Some(value) { return .Some(.Despawn) }
+            if scope.disable_on_exit == .Some(value) { return .Some(.Disable) }
+            if scope.enable_on_exit == .Some(value) { return .Some(.Enable) }
+        },
+        .Enter(value) => {
+            if scope.despawn_on_enter == .Some(value) { return .Some(.Despawn) }
+            if scope.disable_on_enter == .Some(value) { return .Some(.Disable) }
+            if scope.enable_on_enter == .Some(value) { return .Some(.Enable) }
+        },
+        .When(_) => {},
+    }
+    .None
+}
+
+priv fn cleanup<B, S>(mut w: bevy.ecs.World<B>, phase: Phase<S>, evaluate: (B, Phase<S>) -> Option<Action> from {}) {
+    let commands = bevy.ecs.Commands.new()
+    w.inspect(.AllowDisabled, { move id, bundle =>
+        if evaluate(bundle, phase) is .Some(action) {
+            match action {
+                .Despawn => commands.try_despawn(id),
+                .Disable => commands.disable_recursive(id),
+                .Enable => { if w.is_disabled(id) { commands.enable_recursive(id) } },
+            }
+        }
+    })
+    commands.apply(mut w)
+}
+
+/// The predicates run after each corresponding schedule, even when no
+/// systems are registered. The When phase also covers creation and removal.
+pub fn StateTransitionEvent.run_scoped<B, S: Eq + std.Copy>(
+    move event: StateTransitionEvent<S>,
+    mut w: bevy.ecs.World<B>,
+    run: (move Schedule<S>, mut bevy.ecs.World<B>) -> () from {} fails E,
+    evaluate: (B, Phase<S>) -> Option<Action> from {}
+) fails E {
+    for step in event.steps() {
+        match step {
+            .Run(hook) => run(hook.clone(), mut w)?,
+            .Cleanup(phase) => cleanup(mut w, phase, evaluate),
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Boundary<S> { Exit(S), Enter(S) }
+
+pub fn StateTransitionEvent.clear_messages<S: Eq + std.Copy, M>(
+    event: StateTransitionEvent<S>, mut messages: bevy.ecs.Messages<M>, boundary: Boundary<S>
+) {
+    if !event.runs_hooks() { return }
+    let matches = match boundary {
+        .Exit(src) => event.exited == .Some(src),
+        .Enter(dst) => event.entered == .Some(dst),
+    }
+    if matches { messages.clear() }
+}

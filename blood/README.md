@@ -20,7 +20,7 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
 
-- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
+- [ECS](engine/ecs) supports generational IDs, batched reuse, change ticks, typed component bundles, named singleton resources and mutable row queries with default disabled filtering, read-only queries including disabled rows and deferred recursive enable, disable and despawn commands. The reference checks entity identity, liveness and component values over 4,096 operations. Dynamic component registration, archetype tables and parallel systems remain open.
 
 - [Hierarchy](engine/ecs/hierarchy.blood) maintains parent links and ordered child lists. The verifier compares both directions after 2,048 edits. Despawning removes descendants iteratively, with a separate 4,096-level test. The Blood API rejects cycles before mutation and computes global transforms on demand.
 
@@ -32,7 +32,7 @@ The last command requires Rust 1.100 with Cargo. It runs the Rust reference prog
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
 
-- [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. The reference checks current and previous values and exact schedule order for 1,024 frames.
+- [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. Use run_scoped to apply entity rules and custom predicates after each phase. The reference checks current and previous values, schedule order, recursive visibility, despawns and scoped message clearing for 1,024 frames.
 
 - [App](engine/app.blood) dispatches typed system identifiers through startup, per-frame and fixed schedules in registration order. The time plugin supports the host clock and deterministic steps. The reference checks 3,293 schedule records across 128 frames, including pause, speed changes and a changed fixed timestep.
 

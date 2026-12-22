@@ -1,6 +1,6 @@
 namespace parity
 
-priv fn states(data: [u8]) fails { bevy.app.AppError, bevy.time.TimeError } {
+priv fn states(data: [u8]) fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.EntityError, bevy.ecs.HierarchyError } {
     let app = bevy.app.App.new<u8>()
     app.add_states()?
     app.add_system(.StateTransition, 0)
@@ -9,11 +9,21 @@ priv fn states(data: [u8]) fails { bevy.app.AppError, bevy.time.TimeError } {
     app.add_system(.Update, 3)
     let s = bevy.state.State.new<u8>(2)
     s.insert(0)
+    let w = bevy.ecs.World.new<bevy.state.Scope<u8>>()?
+    let root = w.spawn(bevy.state.Scope { disable_on_enter: .Some(1), enable_on_exit: .Some(1) })?
+    let child = w.spawn(bevy.state.Scope {})?
+    w.add_child(root, child)?
+    let other = w.spawn(bevy.state.Scope { disable_on_exit: .Some(2), enable_on_enter: .Some(2) })?
+    let pulses = bevy.ecs.Messages.new<u8>()
     let offset: u64 = 0
     let trace: Vec<u8> = []
     for _ in 0..1024 {
         assert offset + 5 <= data.len()
         let target = data[offset + 1]
+        let exiting = w.spawn(bevy.state.Scope { despawn_on_exit: .Some(target) })?
+        assert w.set_disabled(exiting, true)
+        let entering = w.spawn(bevy.state.Scope { despawn_on_enter: .Some(target) })?
+        let _ = pulses.write(1)
         match data[offset] {
             0 => {},
             1 => s.next.set(target),
@@ -28,13 +38,15 @@ priv fn states(data: [u8]) fails { bevy.app.AppError, bevy.time.TimeError } {
             if id != 0 {
                 trace.push(id)
             } else if s.apply() is .Some(event) {
-                for hook in event.schedules() {
+                event.clear_messages(mut pulses, .Exit(1))
+                event.clear_messages(mut pulses, .Enter(2))
+                event.run_scoped(mut w, { move hook, mut _ =>
                     match hook {
                         .Exit(src) => trace.push(10 + src),
                         .Transition(src, dst) => trace.push(20 + src * 3 + dst),
                         .Enter(dst) => trace.push(30 + dst),
                     }
-                }
+                }, { scope, phase => scope.action(phase) })
             }
             .Ok(())
         })?
@@ -44,6 +56,17 @@ priv fn states(data: [u8]) fails { bevy.app.AppError, bevy.time.TimeError } {
         offset += 5
         assert offset + trace.len() <= data.len()
         for v in trace { assert v == data[offset]; offset += 1 }
+        assert offset + 6 <= data.len()
+        assert w.is_disabled(root) == (data[offset] != 0)
+        assert w.is_disabled(child) == (data[offset + 1] != 0)
+        assert w.is_disabled(other) == (data[offset + 2] != 0)
+        assert w.contains(exiting) == (data[offset + 3] != 0)
+        assert w.contains(entering) == (data[offset + 4] != 0)
+        assert (pulses.len() == 0) == (data[offset + 5] != 0)
+        offset += 6
+        let _ = w.despawn(exiting)
+        let _ = w.despawn(entering)
+        pulses.update()
         trace.clear()
         s.update_messages()
     }
