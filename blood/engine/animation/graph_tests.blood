@@ -1,0 +1,66 @@
+namespace bevy.animation
+
+test "animation blend graph weights, duplicate edges and checked node identifiers" {
+    let graph = BlendGraph.new<u32>()
+    let root = graph.root()
+    assert root.index == 0 && graph.len() == 1
+    let p = AnimationPlayer.new()
+    assert graph.get(root) is .Some(base) && base.node_type is .Blend && base.weight == 1.0
+    let group = graph.add_additive_blend(0.5, root)
+    let clip = graph.add_clip(bevy.asset.AssetId.default_id<u32>(), 0.25, group)
+    assert group.index == 1 && clip.index == 2
+    assert graph.is_blend(root) && graph.is_blend(group) && !graph.is_blend(clip)
+    assert graph.active_weight(group, p) == .Some(0.5)
+    p.play(group)
+    assert p.edit(group, { mut a => a.weight = 0.125 })
+    assert graph.active_weight(group, p) == .Some(0.0625)
+    let missing = BlendNodeIndex { index: 99 }
+    assert graph.get(missing).is_none() && graph.active_weight(missing, p).is_none()
+    assert !graph.add_edge(root, missing) && !graph.remove_edge(missing, root)
+    assert graph.add_edge(group, clip)
+    assert graph.remove_edge(group, clip) && graph.remove_edge(group, clip)
+    assert !graph.remove_edge(group, clip)
+}
+
+test "animation blend graph targets accumulate mask groups through bit 63" {
+    let graph = BlendGraph.new<u32>()
+    let joint = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    let root = graph.root()
+    assert graph.target_mask(joint) == 0
+    assert graph.add_target_to_mask_group(joint, 63)
+    assert graph.add_target_to_mask_group(joint, 0)
+    assert !graph.add_target_to_mask_group(joint, 64)
+    assert graph.target_mask(joint) == 0x8000000000000001
+    assert graph.edit(root, { mut node =>
+        node.add_mask(7)
+        node.remove_mask(2)
+        assert node.add_mask_group(63)
+        assert node.remove_mask_group(2)
+        assert !node.add_mask_group(64) && !node.remove_mask_group(64)
+    })
+    assert graph.get(root) is .Some(base) && base.mask == graph.target_mask(joint)
+}
+
+test "animation blend graph resolves only live clip assets for playback" {
+    let clips = bevy.asset.Assets.new<AnimationClip<ConstantCurve<f32>, u32>>()
+    let clip = AnimationClip.new<ConstantCurve<f32>, u32>()
+    clip.duration = 0.5
+    let handle = clips.add(move clip)
+    let graph = BlendGraph.new<AnimationClip<ConstantCurve<f32>, u32>>()
+    let root = graph.root()
+    let loaded = graph.add_clip(handle.id(), 1.0, root)
+    let missing = graph.add_clip(bevy.asset.AssetId.default_id<AnimationClip<ConstantCurve<f32>, u32>>(), 1.0, root)
+    let p = AnimationPlayer.new()
+    p.play(root)
+    p.play(loaded)
+    p.play(missing)
+    graph.advance(mut p, clips, 0.25)
+    assert p.animation(loaded) is .Some(a) && a.seek_time() == 0.25
+    assert p.animation(missing) is .Some(b) && b.seek_time() == 0.0
+    assert p.animation(root) is .Some(c) && c.seek_time() == 0.0
+    handle.release()
+    clips.track()
+    graph.advance(mut p, clips, 0.25)
+    assert p.animation(loaded) is .Some(frozen) && frozen.seek_time() == 0.25
+    clips.deinit()
+}

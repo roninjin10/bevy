@@ -1,0 +1,93 @@
+namespace bevy.animation
+
+test "animation threading sorts edges and accumulates a separate mask for each incoming path" {
+    let graph = BlendGraph.new<u32>()
+    let root = graph.root()
+    let left = graph.add_blend_with_mask(1, 0.25, root)
+    let right = graph.add_additive_blend_with_mask(2, 0.5, root)
+    let shared = graph.add_clip_with_mask(bevy.asset.AssetId.default_id<u32>(), 4, 1.0, left)
+    assert graph.add_edge(right, shared)
+    assert graph.remove_edge(root, left)
+    assert graph.add_edge(root, left)
+    let order = graph.thread()?
+    assert order.nodes() == [shared, right, shared, left, root]
+    assert order.masks() == [6, 2, 5, 1, 0]
+    assert order.children(root) == [left, right]
+    assert order.children(shared).is_empty()
+    assert order.children(BlendNodeIndex { index: 99 }).is_empty()
+}
+
+test "animation threading rejects a reachable loop and ignores detached nodes" {
+    let graph = BlendGraph.new<u32>()
+    let root = graph.root()
+    let group = graph.add_blend(0.5, root)
+    let child = graph.add_blend(1.0, group)
+    assert graph.add_edge(child, group)
+    assert (try graph.thread()) is .Err(.Cycle(parent, node)) && parent == child && node == group
+    assert graph.remove_edge(root, group)
+    let order = graph.thread()?
+    assert order.nodes() == [root]
+}
+
+test "animation threading handles deep graphs without using the call stack" {
+    let graph = BlendGraph.new<u32>()
+    let root = graph.root()
+    let last = root
+    for _ in 0..2048 { last = graph.add_blend(1.0, last) }
+    let order = graph.thread()?
+    assert order.nodes().len() == 2049 && order.nodes()[0] == last && order.nodes()[2048] == root
+}
+
+test "animation subgraph keeps masked shared descendants once per relevant path" {
+    let clips = bevy.asset.Assets.new<AnimationClip<ConstantCurve<f32>, u32>>()
+    let target = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    let clip = AnimationClip.new<ConstantCurve<f32>, u32>()
+    clip.add_curve_to_target(target, ConstantCurve { domain: bevy.curve.UNIT, value: 2.0 })
+    let handle = clips.add(move clip)
+    let graph = BlendGraph.new<AnimationClip<ConstantCurve<f32>, u32>>()
+    let root = graph.root()
+    let left = graph.add_blend_with_mask(1, 0.25, root)
+    let right = graph.add_additive_blend_with_mask(2, 0.5, root)
+    let shared = graph.add_clip(handle.id(), 1.0, left)
+    assert graph.add_edge(right, shared)
+    assert graph.add_target_to_mask_group(target, 0)
+    match (try graph.thread()) {
+        .Ok(order) => {
+            let sub = order.for_target(graph, clips, target)
+            assert sub.nodes() == [shared, right, root]
+            assert sub.children_at(0).is_empty()
+            assert sub.children_at(1) == [shared] && sub.children_at(2) == [right]
+            assert graph.add_target_to_mask_group(target, 1)
+            let hidden = order.for_target(graph, clips, target)
+            assert hidden.nodes().is_empty()
+        },
+        .Err(_) => { assert false }
+    }
+    handle.release()
+    clips.deinit()
+}
+
+test "animation samples paused keyframes and skips unselected properties" {
+    let target = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    let clip = AnimationClip.new<BlendableKeyframeCurve<f32>, u32>()
+    clip.add_curve_to_target(target, BlendableKeyframeCurve.new<f32>([(0.0, 1.0), (2.0, 5.0)])?)
+    let graph = BlendGraph.new<AnimationClip<BlendableKeyframeCurve<f32>, u32>>()
+    let root = graph.root()
+    let key = bevy.asset.AssetId.default_id<AnimationClip<BlendableKeyframeCurve<f32>, u32>>()
+    let node = graph.add_clip(key, 0.5, root)
+    let order = graph.thread()?
+    let p = AnimationPlayer.new()
+    p.play(node)
+    assert p.edit(node, { mut a => a.set_seek_time(1.25); a.pause() })
+    let clips = bevy.asset.Assets.new<AnimationClip<BlendableKeyframeCurve<f32>, u32>>()
+    assert (try clips.insert(key, move clip)) is .Ok(_)
+    graph.advance(mut p, clips, 1.0)
+    let sub = order.for_target(graph, clips, target)
+    let evaluator = CurveEvaluator.new<f32>()
+    let value = sub.evaluate(graph, clips, p, mut evaluator, { curve, time, mut out =>
+        out = .Some(curve.sample_clamped(time))
+    })
+    assert value == .Some(3.5)
+    assert sub.evaluate(graph, clips, p, mut evaluator, { _, _, mut _ => }) == .None
+    clips.deinit()
+}

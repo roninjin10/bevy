@@ -1,0 +1,124 @@
+namespace bevy.animation
+
+@derive(Copy)
+pub struct BlendInput<T> { pub weight: f32, pub value: T, pub additive: bool }
+
+pub trait Blendable {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self from {}
+    fn blend(inputs: [BlendInput<Self>]) -> Self from {}
+}
+
+priv fn linear<T: bevy.curve.VectorSpace>(a: T, b: T, t: f32) -> T {
+    a.times(1.0 - t).plus(b.times(t))
+}
+
+priv fn blend_vectors<T: bevy.curve.VectorSpace>(inputs: [BlendInput<T>], move zero: T) -> T {
+    for item in inputs {
+        if item.additive { zero = zero.plus(item.value.times(item.weight)) }
+        else { zero = linear(zero, item.value, item.weight) }
+    }
+    move zero
+}
+
+impl Blendable for f32 {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self { linear(a, b, t) }
+    fn blend(inputs: [BlendInput<Self>]) -> Self { blend_vectors(inputs, 0.0) }
+}
+
+impl Blendable for bevy.math.Vec2 {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self { linear(a, b, t) }
+    fn blend(inputs: [BlendInput<Self>]) -> Self { blend_vectors(inputs, bevy.math.Vec2.splat(0.0)) }
+}
+
+impl Blendable for bevy.math.Vec3 {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self { linear(a, b, t) }
+    fn blend(inputs: [BlendInput<Self>]) -> Self { blend_vectors(inputs, bevy.math.ZERO) }
+}
+
+impl Blendable for f64 {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self { a * (1.0 - t.to_f64()) + b * t.to_f64() }
+    fn blend(inputs: [BlendInput<Self>]) -> Self {
+        let value: f64 = 0.0
+        for item in inputs {
+            if item.additive { value += item.weight.to_f64() * item.value }
+            else { value = value.interpolate(item.value, item.weight) }
+        }
+        value
+    }
+}
+
+impl Blendable for bool {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self { if t < 1.0 { a } else { b } }
+    fn blend(inputs: [BlendInput<Self>]) -> Self {
+        let best = std.f32.NAN
+        let value = false
+        for item in inputs {
+            if best.is_nan() || item.weight >= best {
+                best = item.weight
+                value = item.value
+            }
+        }
+        value
+    }
+}
+
+@derive(Copy)
+priv struct Weighted<T> { value: T, weight: f32 }
+
+@derive(Copy)
+priv struct Contribution<T> { node: BlendNodeIndex, sample: Weighted<T> }
+
+pub struct CurveEvaluator<T> {
+    priv stack: Vec<Contribution<T>> = []
+    priv current: Option<Weighted<T>> = .None
+}
+
+pub fn CurveEvaluator.new<T>() -> CurveEvaluator<T> { CurveEvaluator {} }
+
+pub fn CurveEvaluator.apply<T>(mut e: CurveEvaluator<T>, node: BlendNodeIndex, weight: f32, move value: T) {
+    e.stack.push(Contribution { node, sample: Weighted { value: move value, weight } })
+}
+
+priv fn combine<T: Blendable + std.Copy>(mut e: CurveEvaluator<T>, node: BlendNodeIndex, additive: bool) {
+    if e.stack.is_empty() || e.stack[e.stack.len() - 1].node != node { return }
+    let .Ok(entry) = try e.stack.pop() else { return }
+    let term = entry.sample
+    let input = BlendInput { value: term.value, weight: term.weight, additive: true }
+    if e.current is .Some(prior) {
+        let weight = prior.weight + term.weight
+        let value = prior.value
+        if additive {
+            value = Blendable.blend<T>([BlendInput { value: prior.value, weight: 1.0, additive: true }, input])
+        } else if weight != 0.0 {
+            value = value.interpolate(term.value, term.weight / weight)
+        }
+        e.current = .Some(Weighted { value, weight })
+    } else if additive {
+        e.current = .Some(Weighted { value: Blendable.blend<T>([input]), weight: term.weight })
+    } else { e.current = .Some(term) }
+}
+
+pub fn CurveEvaluator.blend<T: Blendable + std.Copy>(mut e: CurveEvaluator<T>, node: BlendNodeIndex) {
+    combine(mut e, node, false)
+}
+
+pub fn CurveEvaluator.add<T: Blendable + std.Copy>(mut e: CurveEvaluator<T>, node: BlendNodeIndex) {
+    combine(mut e, node, true)
+}
+
+pub fn CurveEvaluator.push_blend_register<T: std.Copy>(mut e: CurveEvaluator<T>, weight: f32, node: BlendNodeIndex) {
+    let .Some(result) = e.current else { return }
+    e.current = .None
+    if result.weight != 0.0 { e.apply(node, weight, result.value) }
+}
+
+pub fn CurveEvaluator.commit<T: std.Copy>(mut e: CurveEvaluator<T>) -> Option<T> {
+    let .Ok(entry) = try e.stack.pop() else { return .None }
+    e.stack.clear()
+    .Some(entry.sample.value)
+}
+
+impl Blendable for bevy.math.Vec4 {
+    fn interpolate(a: Self, b: Self, t: f32) -> Self { linear(a, b, t) }
+    fn blend(inputs: [BlendInput<Self>]) -> Self { blend_vectors(inputs, bevy.math.Vec4.new(0.0, 0.0, 0.0, 0.0)) }
+}

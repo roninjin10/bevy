@@ -1,0 +1,51 @@
+namespace parity
+
+priv fn key_value(i: u64, j: u64) -> f32 { ((j * 167 + i * 131) % 997).to_f32() * 0.0625 - 30.0 }
+
+priv fn key_values(i: u64, n: u64) -> Vec<f32> {
+    let values: Vec<f32> = []
+    for j in 0..n { values.push(key_value(i, j)) }
+    move values
+}
+
+priv fn key_batch(i: u64, data: [u8], mut at: u64) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let times: Vec<f32> = [-0.5, 0.0, 0.625, 1.25 + (i % 7).to_f32() * 0.125, 3.25]
+    let width = i % 7 + 1
+    let frames: Vec<(f32, f32)> = []
+    for n in 0..times.len() { frames.push((times[n], key_value(i, n))) }
+    let vectors: Vec<bevy.math.Vec4> = []
+    for n in 0..15 {
+        vectors.push(bevy.math.Vec4.new(key_value(i, n), key_value(i, n + 1), key_value(i, n + 3), key_value(i, n + 7)))
+    }
+    let .Ok(line) = try bevy.animation.BlendableKeyframeCurve.new(frames.clone()) else { fail .KeyframeMismatch }
+    let .Ok(step) = try bevy.animation.SteppedKeyframeCurve.new(move frames) else { fail .KeyframeMismatch }
+    let .Ok(cubic) = try bevy.animation.CubicKeyframeCurve.new(times.clone(), key_values(i, 15)) else { fail .KeyframeMismatch }
+    let .Ok(rot) = try bevy.animation.CubicRotationCurve.new(times.clone(), move vectors) else { fail .KeyframeMismatch }
+    let .Ok(wide) = try bevy.animation.WideKeyframeCurve.linear(times.clone(), key_values(i, 5 * width)) else { fail .KeyframeMismatch }
+    let .Ok(held) = try bevy.animation.WideKeyframeCurve.stepped(times.clone(), key_values(i, 5 * width)) else { fail .KeyframeMismatch }
+    let .Ok(spline) = try bevy.animation.WideKeyframeCurve.cubic(move times, key_values(i, 15 * width)) else { fail .KeyframeMismatch }
+    for j in 0..40 {
+        let t = j.to_f32() * 0.125 - 1.0
+        let q = rot.sample_clamped(t)
+        let values: Vec<f32> = [line.sample_clamped(t), step.sample_clamped(t), cubic.sample_clamped(t), q.xyz.x, q.xyz.y, q.xyz.z, q.w]
+        values.append_move(wide.sample_clamped(t))
+        values.append_move(held.sample_clamped(t))
+        values.append_move(spline.sample_clamped(t))
+        for k in 0..values.len() {
+            if at + 4 > data.len() { fail .KeyframeMismatch }
+            let expected = std.bytes.load_u32_le(data, at)
+            let actual = values[k].to_bits()
+            if expected != actual {
+                std.sys.Stdio.write_out("Keyframe batch $i time $j channel $k at $at expected $expected found $actual\n")?
+                fail .KeyframeMismatch
+            }
+            at += 4
+        }
+    }
+}
+
+priv fn keyframes(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..128 { key_batch(i, data, mut at)? }
+    if at != data.len() { fail .KeyframeMismatch }
+}

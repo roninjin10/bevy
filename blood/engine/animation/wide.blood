@@ -1,0 +1,71 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+pub enum WideKeyframeCurveError { LengthMismatch(u64, u64), CoreError(bevy.curve.SampleError) }
+
+@derive(Copy, Eq)
+priv enum Interpolation { Linear, Stepped, Cubic }
+
+pub struct WideKeyframeCurve<T> {
+    priv core: bevy.curve.ChunkedUnevenCore<T>
+    priv mode: Interpolation
+}
+
+impl<T> CurveDomain for WideKeyframeCurve<T> {
+    fn domain(c: Self) -> bevy.curve.Interval { c.core.domain() }
+}
+
+pub fn WideKeyframeCurve.linear<T>(
+    move times: Vec<f32>, move values: Vec<T>
+) -> WideKeyframeCurve<T> fails { bevy.curve.SampleError } {
+    WideKeyframeCurve { mode: .Linear, core: bevy.curve.ChunkedUnevenCore.infer_width(move times, move values)? }
+}
+
+pub fn WideKeyframeCurve.stepped<T>(
+    move times: Vec<f32>, move values: Vec<T>
+) -> WideKeyframeCurve<T> fails { bevy.curve.SampleError } {
+    WideKeyframeCurve { mode: .Stepped, core: bevy.curve.ChunkedUnevenCore.infer_width(move times, move values)? }
+}
+
+pub fn WideKeyframeCurve.cubic<T>(
+    move times: Vec<f32>, move values: Vec<T>
+) -> WideKeyframeCurve<T> fails { WideKeyframeCurveError } {
+    let divisor = times.len() * 3
+    if divisor != 0 && values.len() % divisor != 0 { fail .LengthMismatch(values.len(), divisor) }
+    match (try bevy.curve.ChunkedUnevenCore.infer_width(move times, move values)) {
+        .Ok(core) => WideKeyframeCurve { mode: .Cubic, core: move core },
+        .Err(err) => { fail .CoreError(err) }
+    }
+}
+
+pub fn WideKeyframeCurve.width<T>(c: WideKeyframeCurve<T>) -> u64 {
+    if c.mode == .Cubic { c.core.width() / 3 } else { c.core.width() }
+}
+
+pub fn WideKeyframeCurve.sample_into<T: std.Copy + std.Clone + std.Storable + bevy.curve.VectorSpace>(
+    c: WideKeyframeCurve<T>, t: f32, mut out: Vec<T>
+) {
+    let n = c.width()
+    out.clear()
+    match c.core.sample_interp_timed(t) {
+        .Exact(key) | .LeftTail(key) | .RightTail(key) => {
+            let offset: u64 = if c.mode == .Cubic { n } else { 0 }
+            for i in 0..n { out.push(key.1[offset + i].clone()) }
+        },
+        .Between(a, b, s) => {
+            for i in 0..n {
+                match c.mode {
+                    .Cubic => out.push(cubic_channel(a.1, b.1, n, i, s, b.0 - a.0)),
+                    .Linear => out.push(linear(a.1[i], b.1[i], s)),
+                    .Stepped => if s >= 1.0 { out.push(b.1[i].clone()) } else { out.push(a.1[i].clone()) }
+                }
+            }
+        }
+    }
+}
+
+pub fn WideKeyframeCurve.sample_clamped<T: std.Copy + std.Clone + std.Storable + bevy.curve.VectorSpace>(c: WideKeyframeCurve<T>, t: f32) -> Vec<T> {
+    let result: Vec<T> = []
+    c.sample_into(t, mut result)
+    std.mem.take(mut result)
+}

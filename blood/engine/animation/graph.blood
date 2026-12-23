@@ -1,0 +1,148 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+pub enum BlendNodeType<A> { Clip(bevy.asset.AssetId<A>), Blend, Add }
+
+@derive(Copy)
+pub struct BlendGraphNode<A> {
+    pub node_type: BlendNodeType<A> = .Blend
+    pub mask: u64 = 0
+    pub weight: f32 = 1.0
+}
+
+pub fn BlendGraphNode.add_mask<A>(mut n: BlendGraphNode<A>, mask: u64) { n.mask |= mask }
+pub fn BlendGraphNode.remove_mask<A>(mut n: BlendGraphNode<A>, mask: u64) { n.mask &= ~mask }
+
+pub fn BlendGraphNode.add_mask_group<A>(mut n: BlendGraphNode<A>, group: u32) -> bool {
+    if group >= 64 { return false }
+    n.add_mask(1u64 << group.to_u64())
+    true
+}
+
+pub fn BlendGraphNode.remove_mask_group<A>(mut n: BlendGraphNode<A>, group: u32) -> bool {
+    if group >= 64 { return false }
+    n.remove_mask(1u64 << group.to_u64())
+    true
+}
+
+/// Node IDs are stable for the graph's lifetime. Clip IDs refer to a typed
+/// asset store, so the caller can retain the associated handles separately.
+pub struct BlendGraph<A> {
+    priv nodes: Vec<BlendGraphNode<A>>
+    priv edges: Vec<Vec<BlendNodeIndex>>
+    priv groups: Map<AnimationTargetId, u64>
+}
+
+pub fn BlendGraph.new<A>() -> BlendGraph<A> {
+    BlendGraph { nodes: [BlendGraphNode {}], edges: [[]], groups: Map.new() }
+}
+
+pub fn BlendGraph.root<A>(_: BlendGraph<A>) -> BlendNodeIndex { BlendNodeIndex { index: 0 } }
+pub fn BlendGraph.len<A>(g: BlendGraph<A>) -> u64 { g.nodes.len() }
+
+pub fn BlendGraph.get<A>(g: BlendGraph<A>, node: BlendNodeIndex) -> Option<BlendGraphNode<A>> {
+    let i = node.index.to_u64()
+    if i >= g.len() { return .None }
+    .Some(g.nodes[i])
+}
+
+pub fn BlendGraph.edit<A>(mut g: BlendGraph<A>, node: BlendNodeIndex, f: (mut BlendGraphNode<A>) -> () from {}) -> bool {
+    let i = node.index.to_u64()
+    if i >= g.len() { return false }
+    f(mut g.nodes[i])
+    true
+}
+
+pub fn BlendGraph.is_blend<A>(g: BlendGraph<A>, node: BlendNodeIndex) -> bool {
+    let .Some(n) = g.get(node) else { return false }
+    match n.node_type { .Blend | .Add => true, .Clip(_) => false }
+}
+
+pub fn BlendGraph.active_weight<A>(g: BlendGraph<A>, node: BlendNodeIndex, p: AnimationPlayer) -> Option<f32> {
+    let .Some(n) = g.get(node) else { return .None }
+    if p.animation(node) is .Some(a) { return .Some(n.weight * a.weight) }
+    .Some(n.weight)
+}
+
+pub fn BlendGraph.add_edge<A>(mut g: BlendGraph<A>, parent: BlendNodeIndex, child: BlendNodeIndex) -> bool {
+    if parent.index.to_u64() >= g.len() || child.index.to_u64() >= g.len() { return false }
+    g.edges[parent.index.to_u64()].push(child)
+    true
+}
+
+pub fn BlendGraph.remove_edge<A>(mut g: BlendGraph<A>, parent: BlendNodeIndex, child: BlendNodeIndex) -> bool {
+    let source = parent.index.to_u64()
+    if source >= g.len() { return false }
+    let i = g.edges[source].len()
+    while i > 0 {
+        i -= 1
+        if g.edges[source][i] == child {
+            let .Ok(_) = try g.edges[source].remove(i) else { return false }
+            return true
+        }
+    }
+    false
+}
+
+priv fn attach<A>(mut g: BlendGraph<A>, parent: BlendNodeIndex, node: BlendGraphNode<A>) -> BlendNodeIndex {
+    assert parent.index.to_u64() < g.len()
+    let id = BlendNodeIndex { index: g.len().to_u32() }
+    g.nodes.push(node)
+    g.edges.push([])
+    g.edges[parent.index.to_u64()].push(id)
+    id
+}
+
+pub fn BlendGraph.add_clip_with_mask<A>(
+    mut g: BlendGraph<A>, clip: bevy.asset.AssetId<A>, mask: u64, weight: f32, parent: BlendNodeIndex
+) -> BlendNodeIndex {
+    attach(mut g, parent, BlendGraphNode { node_type: .Clip(clip), mask, weight })
+}
+
+pub fn BlendGraph.add_clip<A>(
+    mut g: BlendGraph<A>, clip: bevy.asset.AssetId<A>, weight: f32, parent: BlendNodeIndex
+) -> BlendNodeIndex {
+    g.add_clip_with_mask(clip, 0, weight, parent)
+}
+
+pub fn BlendGraph.add_blend_with_mask<A>(
+    mut g: BlendGraph<A>, mask: u64, weight: f32, parent: BlendNodeIndex
+) -> BlendNodeIndex {
+    attach(mut g, parent, BlendGraphNode { node_type: .Blend, mask, weight })
+}
+
+pub fn BlendGraph.add_blend<A>(mut g: BlendGraph<A>, weight: f32, parent: BlendNodeIndex) -> BlendNodeIndex {
+    g.add_blend_with_mask(0, weight, parent)
+}
+
+pub fn BlendGraph.add_additive_blend_with_mask<A>(
+    mut g: BlendGraph<A>, mask: u64, weight: f32, parent: BlendNodeIndex
+) -> BlendNodeIndex {
+    attach(mut g, parent, BlendGraphNode { node_type: .Add, mask, weight })
+}
+
+pub fn BlendGraph.add_additive_blend<A>(mut g: BlendGraph<A>, weight: f32, parent: BlendNodeIndex) -> BlendNodeIndex {
+    g.add_additive_blend_with_mask(0, weight, parent)
+}
+
+pub fn BlendGraph.target_mask<A>(g: BlendGraph<A>, target: AnimationTargetId) -> u64 {
+    g.groups.lookup(target) ?? 0
+}
+
+pub fn BlendGraph.add_target_to_mask_group<A>(mut g: BlendGraph<A>, target: AnimationTargetId, group: u32) -> bool {
+    if group >= 64 { return false }
+    let mask = g.target_mask(target) | (1u64 << group.to_u64())
+    g.groups.insert(target, mask)
+    true
+}
+
+pub fn BlendGraph.advance<C, E>(
+    g: BlendGraph<AnimationClip<C, E>>, mut p: AnimationPlayer, clips: bevy.asset.Assets<AnimationClip<C, E>>, delta: f32
+) {
+    p.advance(delta, { id =>
+        let .Some(n) = g.get(id) else { return .None }
+        let .Clip(key) = n.node_type else { return .None }
+        let .Some(clip) = clips.get(key) else { return .None }
+        .Some(clip.duration)
+    })
+}

@@ -1,0 +1,80 @@
+namespace bevy.animation
+
+pub struct BlendableKeyframeCurve<T> { priv core: bevy.curve.UnevenCore<T> }
+pub struct SteppedKeyframeCurve<T> { priv core: bevy.curve.UnevenCore<T> }
+pub struct CubicKeyframeCurve<T> { priv core: bevy.curve.ChunkedUnevenCore<T> }
+pub struct CubicRotationCurve { priv curve: CubicKeyframeCurve<bevy.math.Vec4> }
+
+impl<T> CurveDomain for BlendableKeyframeCurve<T> {
+    fn domain(c: Self) -> bevy.curve.Interval { c.core.domain() }
+}
+impl<T> CurveDomain for SteppedKeyframeCurve<T> {
+    fn domain(c: Self) -> bevy.curve.Interval { c.core.domain() }
+}
+impl<T> CurveDomain for CubicKeyframeCurve<T> {
+    fn domain(c: Self) -> bevy.curve.Interval { c.core.domain() }
+}
+impl CurveDomain for CubicRotationCurve {
+    fn domain(c: Self) -> bevy.curve.Interval { c.curve.domain() }
+}
+
+pub fn BlendableKeyframeCurve.new<T>(
+    move frames: Vec<(f32, T)>
+) -> BlendableKeyframeCurve<T> fails { bevy.curve.SampleError } {
+    BlendableKeyframeCurve { core: bevy.curve.UnevenCore.new(move frames)? }
+}
+
+pub fn BlendableKeyframeCurve.sample_clamped<T: Blendable + std.Clone>(c: BlendableKeyframeCurve<T>, t: f32) -> T {
+    c.core.sample_with(t, { a, b, s => a.interpolate(b, s) })
+}
+
+pub fn SteppedKeyframeCurve.new<T>(
+    move frames: Vec<(f32, T)>
+) -> SteppedKeyframeCurve<T> fails { bevy.curve.SampleError } {
+    SteppedKeyframeCurve { core: bevy.curve.UnevenCore.new(move frames)? }
+}
+
+pub fn SteppedKeyframeCurve.sample_clamped<T: std.Clone + std.Storable>(c: SteppedKeyframeCurve<T>, t: f32) -> T {
+    c.core.sample_with(t, { a, b, s => if s >= 1.0 { b.clone() } else { a.clone() } })
+}
+
+pub fn CubicKeyframeCurve.new<T>(
+    move times: Vec<f32>, move values: Vec<T>
+) -> CubicKeyframeCurve<T> fails { bevy.curve.SampleError } {
+    CubicKeyframeCurve { core: bevy.curve.ChunkedUnevenCore.new(move times, move values, 3)? }
+}
+
+/// glTF stores in tangents, values and out tangents in three consecutive
+/// blocks. Tangents are derivatives in seconds, scaled by the key spacing.
+priv fn cubic_channel<T: bevy.curve.VectorSpace>(
+    a: [T], b: [T], width: u64, i: u64, s: f32, duration: f32
+) -> T {
+    let x = (2.0 * s - 3.0) * s
+    let y = (s - 2.0) * s
+    let z = (-2.0 * s + 3.0) * s
+    let w = (s - 1.0) * s
+    let start = a[i + width].times(x * s + 1.0)
+    let outgoing = a[i + 2 * width].times(duration).times(s).times(y + 1.0)
+    let end = b[i + width].times(s).times(z)
+    let incoming = b[i].times(duration).times(s).times(w)
+    start.plus(outgoing).plus(end).plus(incoming)
+}
+
+pub fn CubicKeyframeCurve.sample_clamped<T: bevy.curve.VectorSpace + std.Copy>(c: CubicKeyframeCurve<T>, t: f32) -> T {
+    match c.core.sample_interp_timed(t) {
+        .Exact(key) | .LeftTail(key) | .RightTail(key) => key.1[1],
+        .Between(a, b, s) => cubic_channel(a.1, b.1, 1, 0, s, b.0 - a.0)
+    }
+}
+
+pub fn CubicRotationCurve.new(
+    move times: Vec<f32>, move values: Vec<bevy.math.Vec4>
+) -> CubicRotationCurve fails { bevy.curve.SampleError } {
+    CubicRotationCurve { curve: CubicKeyframeCurve.new(move times, move values)? }
+}
+
+pub fn CubicRotationCurve.sample_clamped(c: CubicRotationCurve, t: f32) -> bevy.math.Quat {
+    let v = c.curve.sample_clamped(t)
+    let q = v.scale(1.0 / v.dot(v).sqrt())
+    bevy.math.Quat { xyz: q.xyz(), w: q.w }
+}

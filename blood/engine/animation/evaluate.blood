@@ -1,0 +1,63 @@
+namespace bevy.animation
+
+pub fn ThreadedBlendSubgraph.trigger_events<C, E>(
+    t: ThreadedBlendSubgraph, graph: BlendGraph<AnimationClip<C, E>>, clips: bevy.asset.Assets<AnimationClip<C, E>>,
+    player: AnimationPlayer, emit: (E, f32, f32) -> ()
+) {
+    for id in t.order {
+        let .Some(node) = graph.get(id) else { continue }
+        let .Clip(key) = node.node_type else { continue }
+        let .Some(a) = player.animation(id) else { continue }
+        let .Some(clip) = clips.get(key) else { continue }
+        clip.events.trigger(.Node(t.target), a, emit)
+    }
+}
+
+priv fn apply_curves<C, T: std.Copy + std.Storable>(
+    mut evaluator: CurveEvaluator<T>, curves: Vec<C>, id: BlendNodeIndex, weight: f32, time: f32,
+    sample: (C, f32, mut Option<T>) -> () from {}
+) {
+    for curve in curves {
+        let sampled: Option<T> = .None
+        sample(curve, time, mut sampled)
+        if sampled is .Some(value) { evaluator.apply(id, weight, value) }
+    }
+}
+
+/// Run one property evaluator. The sampler selects matching curves and
+/// leaves the output empty for tracks that animate another property.
+pub fn ThreadedBlendSubgraph.evaluate<C, E, T: Blendable + std.Copy + std.Storable>(
+    t: ThreadedBlendSubgraph, graph: BlendGraph<AnimationClip<C, E>>, clips: bevy.asset.Assets<AnimationClip<C, E>>,
+    player: AnimationPlayer, mut evaluator: CurveEvaluator<T>, sample: (C, f32, mut Option<T>) -> () from {}
+) -> Option<T> {
+    for i in 0..t.order.len() {
+        let id = t.order[i]
+        let .Some(node) = graph.get(id) else { continue }
+        let .Some(weight) = graph.active_weight(id, player) else { continue }
+        match node.node_type {
+            .Clip(key) => {
+                let .Some(active) = player.animation(id) else { continue }
+                if active.weight == 0.0 { continue }
+                let .Some(clip) = clips.get(key) else { continue }
+                let .Some(curves) = clip.curves_for_target(t.target) else { continue }
+                apply_curves(mut evaluator, curves, id, weight, active.seek_time(), sample)
+            },
+            .Add | .Blend => {
+                for child in t.children_at(i) {
+                    if node.node_type is .Add { evaluator.add(child) }
+                    else { evaluator.blend(child) }
+                }
+                evaluator.push_blend_register(weight, id)
+            }
+        }
+    }
+    evaluator.commit()
+}
+
+pub fn ThreadedBlendSubgraph.sample<T: Blendable + std.Copy + std.Storable + std.Clone, E>(
+    t: ThreadedBlendSubgraph, graph: BlendGraph<AnimationClip<ConstantCurve<T>, E>>,
+    clips: bevy.asset.Assets<AnimationClip<ConstantCurve<T>, E>>, player: AnimationPlayer
+) -> Option<T> {
+    let evaluator = CurveEvaluator.new<T>()
+    t.evaluate(graph, clips, player, mut evaluator, { curve, time, mut output => output = .Some(curve.sample_clamped(time)) })
+}

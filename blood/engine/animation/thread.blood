@@ -1,0 +1,107 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+pub enum GraphError { Cycle(BlendNodeIndex, BlendNodeIndex) }
+
+@derive(Copy)
+priv struct Visit { id: BlendNodeIndex, mask: u64, remaining: u64 }
+
+pub struct ThreadedBlendGraph {
+    priv order: Vec<BlendNodeIndex> = []
+    priv inherited: Vec<u64> = []
+    priv edges: Vec<Vec<BlendNodeIndex>>
+}
+
+pub fn ThreadedBlendGraph.nodes(t: ThreadedBlendGraph) -> [BlendNodeIndex] from { t } { t.order }
+pub fn ThreadedBlendGraph.masks(t: ThreadedBlendGraph) -> [u64] { t.inherited }
+pub fn ThreadedBlendGraph.children(t: ThreadedBlendGraph, id: BlendNodeIndex) -> [BlendNodeIndex] from { t } {
+    if id.index.to_u64() >= t.edges.len() { return t.order[0..0] }
+    t.edges[id.index.to_u64()]
+}
+
+/// Sort each adjacency list once. Visit larger child indices first so a
+/// stack evaluator can consume the smallest child first when combining.
+pub fn BlendGraph.thread<A>(g: BlendGraph<A>) -> ThreadedBlendGraph fails { GraphError } {
+    let result = ThreadedBlendGraph { edges: g.edges.clone() }
+    let active: Vec<bool> = []
+    for children in mut result.edges {
+        children.sort()
+        active.push(false)
+    }
+    active[0] = true
+    let stack: Vec<Visit> = [Visit { id: g.root(), mask: g.nodes[0].mask, remaining: g.edges[0].len() }]
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let parent = stack[top]
+        let i = parent.id.index.to_u64()
+        if parent.remaining == 0 {
+            result.order.push(parent.id)
+            result.inherited.push(parent.mask)
+            active[i] = false
+            stack.truncate(top)
+            continue
+        }
+        stack[top].remaining -= 1
+        let child = result.edges[i][parent.remaining - 1]
+        let j = child.index.to_u64()
+        if active[j] { fail .Cycle(parent.id, child) }
+        active[j] = true
+        stack.push(Visit { id: child, mask: parent.mask | g.nodes[j].mask, remaining: g.edges[j].len() })
+    }
+    move result
+}
+
+pub struct ThreadedBlendSubgraph {
+    pub target: AnimationTargetId
+    priv order: Vec<BlendNodeIndex> = []
+    priv offsets: Vec<u64> = [0]
+    priv edges: Vec<BlendNodeIndex> = []
+}
+
+pub fn ThreadedBlendSubgraph.nodes(t: ThreadedBlendSubgraph) -> [BlendNodeIndex] from { t } { t.order }
+
+pub fn ThreadedBlendSubgraph.children_at(t: ThreadedBlendSubgraph, i: u64) -> [BlendNodeIndex] from { t } {
+    if i >= t.order.len() { return t.order[0..0] }
+    t.edges[t.offsets[i]..t.offsets[i + 1]]
+}
+
+/// Prune the postorder traversal for one target, keeping shared clips
+/// separately for each path that survives the accumulated masks.
+pub fn ThreadedBlendGraph.for_target<C, E>(
+    t: ThreadedBlendGraph, graph: BlendGraph<AnimationClip<C, E>>, clips: bevy.asset.Assets<AnimationClip<C, E>>,
+    target: AnimationTargetId
+) -> ThreadedBlendSubgraph {
+    let groups = graph.target_mask(target)
+    let result = ThreadedBlendSubgraph { target }
+    let stack: Vec<bool> = []
+    for i in 0..t.order.len() {
+        let id = t.order[i]
+        let children = t.children(id)
+        let first = stack.len() - children.len()
+        let keep = false
+        if graph.get(id) is .Some(node) {
+            match node.node_type {
+                .Clip(key) => {
+                    if (groups & t.inherited[i]) == 0 && clips.get(key) is .Some(clip) {
+                        keep = clip.is_relevant_to_target(target)
+                    }
+                },
+                .Blend | .Add => {
+                    for j in first..stack.len() {
+                        if stack[j] { keep = true; break }
+                    }
+                }
+            }
+        }
+        if keep {
+            result.order.push(id)
+            for j in 0..children.len() {
+                if stack[stack.len() - 1 - j] { result.edges.push(children[j]) }
+            }
+            result.offsets.push(result.edges.len())
+        }
+        stack.truncate(first)
+        stack.push(keep)
+    }
+    move result
+}
