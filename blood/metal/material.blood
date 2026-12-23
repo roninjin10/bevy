@@ -1,9 +1,32 @@
 namespace bevy_metal
 
-priv fn color_fragment() -> str {
-    let texture = bevy.sprite_render.TEXTURE
+priv fn alpha_shader() -> str {
     let mask = bevy.sprite_render.ALPHA_MODE_MASK
     let reserved = mask | bevy.sprite_render.ALPHA_MODE_BLEND
+    std.text.join([
+        "  uint mode = m.flags & ${reserved}u;",
+        "  if (mode == 0u) result.a = 1.0f;",
+        "  if (mode == ${mask}u) {",
+        "    if (result.a >= m.cutoff) result.a = 1.0f;",
+        "    else discard_fragment();",
+        "  }"
+    ], "\n")
+}
+
+priv fn validate_source(d: Device, source: GpuImage) fails { MetalError } {
+    if source.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if !source.info.texture_descriptor.usage.texture_binding ||
+        source.info.texture_descriptor.array_layer_count() != 1 { fail .InvalidTarget }
+}
+
+priv fn bind_material(encoder: Object, words: [u32], source: GpuImage) needs { Metal } {
+    Metal.bind_fragment(encoder, words, words.len() * 4, 0)
+    Metal.bind_texture(encoder, source.color_view ?? source.handle, 0)
+    Metal.bind_sampler(encoder, source.sampler, 0)
+}
+
+priv fn color_fragment() -> str {
+    let texture = bevy.sprite_render.TEXTURE
     std.text.join([
         "struct Material { float4 color; float3x3 uv; uint flags; float cutoff; };",
         "fragment float4 fs(Vertex in [[stage_in]], constant Material &m [[buffer(0)]],",
@@ -11,12 +34,7 @@ priv fn color_fragment() -> str {
         "  float4 result = m.color * in.color;",
         "  float2 uv = (m.uv * float3(in.uv, 1)).xy;",
         "  if ((m.flags & ${texture}u) != 0u) result *= tex.sample(s, uv);",
-        "  uint mode = m.flags & ${reserved}u;",
-        "  if (mode == 0u) result.a = 1.0f;",
-        "  if (mode == ${mask}u) {",
-        "    if (result.a >= m.cutoff) result.a = 1.0f;",
-        "    else discard_fragment();",
-        "  }",
+        alpha_shader(),
         "  return result;",
         "}"
     ], "\n")
@@ -38,16 +56,12 @@ pub fn Device.draw_material(
     material: bevy.sprite_render.ColorMaterial, source: GpuImage
 ) needs { Metal, bevy.color.ColorMath } fails { MetalError } {
     validate_draw(d, target, pipeline, gpu, color_kind(material.alpha_mode))?
-    if source.owner.ptr != d.device.ptr { fail .WrongDevice }
-    if !source.info.texture_descriptor.usage.texture_binding ||
-        source.info.texture_descriptor.array_layer_count() != 1 { fail .InvalidTarget }
+    validate_source(d, source)?
     let .Ok(words) = try bevy.render.shader_words(material.uniform(), .Uniform) else { fail .InvalidLayout }
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
     let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
-    Metal.bind_fragment(encoder, words, words.len() * 4, 0)
-    Metal.bind_texture(encoder, source.color_view ?? source.handle, 0)
-    Metal.bind_sampler(encoder, source.sampler, 0)
+    bind_material(encoder, words, source)
     {
         errdefer { Metal.end(encoder) }
         encode_mesh(encoder, pipeline, gpu, params)?

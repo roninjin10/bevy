@@ -1,0 +1,83 @@
+namespace bevy_metal
+
+priv fn sprite_shader() -> str {
+    let flip_x = bevy.sprite_render.FLIP_X
+    let flip_y = bevy.sprite_render.FLIP_Y
+    let tile_x = bevy.sprite_render.TILE_X
+    let tile_y = bevy.sprite_render.TILE_Y
+    std.text.join([
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct Sprite {",
+        "  float4 color; uint flags; float cutoff; float2 size; float2 offset; float3x3 uv;",
+        "  float2 tile; float2 scale; float2 lo; float2 hi; float2 side; float2 center;",
+        "};",
+        "struct Vertex { float4 position [[position]]; float2 uv; };",
+        "vertex Vertex vs(uint id [[vertex_id]], constant float4x4 &clip [[buffer(0)]], constant Sprite &m [[buffer(1)]]) {",
+        "  float2 corner = float2(id & 1u, id >> 1);",
+        "  Vertex out;",
+        "  out.position = clip * float4((corner - 0.5f) * m.size + m.offset, 0, 1);",
+        "  out.uv = float2(corner.x, 1.0f - corner.y);",
+        "  return out;",
+        "}",
+        "float repeat_uv(float v, float span) { return (v - span * floor(v / span)) / span; }",
+        "float slice_axis(float p, float scale, float lo, float hi, float span) {",
+        "  float a = lo / scale, b = 1.0f - hi / scale;",
+        "  if (p < a) return p * scale;",
+        "  if (p > b) return 1.0f - (1.0f - p) * scale;",
+        "  float value = (p - a) / (b - a);",
+        "  if (span != 0) value = repeat_uv(value, span);",
+        "  return value * (1.0f - hi - lo) + lo;",
+        "}",
+        "fragment float4 fs(Vertex in [[stage_in]], constant Sprite &m [[buffer(0)]],",
+        "                   texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {",
+        "  float2 uv = in.uv;",
+        "  if (m.flags & ${flip_x}u) uv.x = 1.0f - uv.x;",
+        "  if (m.flags & ${flip_y}u) uv.y = 1.0f - uv.y;",
+        "  if (m.flags & ${tile_x}u) uv.x = repeat_uv(uv.x, m.tile.x);",
+        "  if (m.flags & ${tile_y}u) uv.y = repeat_uv(uv.y, m.tile.y);",
+        "  if (m.scale.x != 0) {",
+        "    bool2 edge = (uv < m.lo / m.scale) | (uv > 1.0f - m.hi / m.scale);",
+        "    float2 span = any(edge) ? m.side : m.center;",
+        "    uv.x = slice_axis(uv.x, m.scale.x, m.lo.x, m.hi.x, span.x);",
+        "    uv.y = slice_axis(uv.y, m.scale.y, m.lo.y, m.hi.y, span.y);",
+        "  }",
+        "  float4 result = tex.sample(s, (m.uv * float3(uv, 1)).xy) * m.color;",
+        alpha_shader(),
+        "  return result;",
+        "}"
+    ], "\n")
+}
+
+priv fn sprite_kind(mode: bevy.sprite_render.AlphaMode2d) -> PipelineKind {
+    if mode == .Blend { .SpriteBlend } else { .Sprite }
+}
+
+pub fn Device.sprite_pipeline(
+    d: Device, format: bevy.image.TextureFormat, mode: bevy.sprite_render.AlphaMode2d
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    make_pipeline(d, format, sprite_kind(mode))?
+}
+
+pub fn Device.draw_sprite(
+    d: Device, mut target: GpuImage, pipeline: MeshPipeline, clip_from_local: bevy.math.Mat4,
+    material: bevy.sprite_render.SpriteMeshMaterial, source: GpuImage
+) needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    if d.device.ptr != pipeline.owner.ptr { fail .WrongDevice }
+    if pipeline.kind != sprite_kind(material.alpha_mode) { fail .InvalidTarget }
+    if pipeline.format != target_format(target) { fail .InvalidTarget }
+    validate_source(d, source)?
+    let size = source.info.texture_descriptor.size
+    let uniform = material.uniform(.Some(bevy.math.UVec2.new(size.width, size.height)))
+    let .Ok(words) = try bevy.render.shader_words(uniform, .Uniform) else { fail .InvalidLayout }
+    let .Ok(clip) = try bevy.render.shader_words(clip_from_local, .Uniform) else { fail .InvalidLayout }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
+    Metal.bind_pipeline(encoder, pipeline.state)
+    Metal.bind_params(encoder, clip, clip.len() * 4, 0)
+    Metal.bind_params(encoder, words, words.len() * 4, 1)
+    bind_material(encoder, words, source)
+    Metal.draw(encoder, 4, 0, 4)
+    submit(encoder, commands)?
+}

@@ -1,0 +1,76 @@
+namespace bevy_metal
+
+priv fn sprite_projection(width: f32, height: f32) -> bevy.math.Mat4 {
+    let clip = bevy.math.Mat4.identity()
+    clip.x.x = 2.0 / width
+    clip.y.y = 2.0 / height
+    clip
+}
+
+@target(os: "macos")
+test "sprite shader applies flips before tiling and keeps the atlas selection inside every repeat" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(8, 2, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let swatch = bevy.image.Image.new(bevy.image.Extent3d.new(4, 1, 1), .D2,
+            [0, 0, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255, 0, 255, 0, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+        let source = d.create_image(swatch, plugin)?
+        defer { source.release() }
+        let sprite = bevy.sprite.Sprite.sized(bevy.math.Vec2.new(8.0, 2.0))
+        defer { sprite.release() }
+        sprite.flip_x = true
+        sprite.image_mode = .Tiled { tile_x: true, tile_y: false, stretch_value: 1.0 }
+        let material = bevy.sprite_render.SpriteMeshMaterial.from_sprite(sprite, bevy.sprite.CENTER)
+        let atlas = bevy.image.TextureAtlasLayout.from_grid(bevy.math.UVec2.new(2, 1), 2, 1, .None, .None)
+        material.set_atlas(atlas, 1)
+        let pipeline = d.sprite_pipeline(.Rgba8Unorm, .Blend)?
+        defer { pipeline.release() }
+        d.draw_sprite(mut target, pipeline, sprite_projection(8.0, 2.0), material, source)?
+        let pixels = target.read(0, 0)?
+        for i in 0..8 { assert pixels[i * 8..i * 8 + 8] == [0u8, 255, 0, 255, 255, 0, 0, 255] }
+    }
+}
+
+@target(os: "macos")
+test "nine slice preserves four distinct corners, stretches the center and offsets the anchor" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(6, 6, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let bytes = Vec.zeroed_u8(36)
+        for i in 0..9 {
+            bytes[i * 4] = (i + 1).to_u8()
+            bytes[i * 4 + 3] = 255
+        }
+        let swatch = bevy.image.Image.new(bevy.image.Extent3d.new(3, 3, 1), .D2, move bytes,
+            .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+        let source = d.create_image(swatch, plugin)?
+        defer { source.release() }
+        let sprite = bevy.sprite.Sprite.sized(bevy.math.Vec2.splat(6.0))
+        defer { sprite.release() }
+        sprite.alpha_mode = .Opaque
+        sprite.image_mode = .Sliced(bevy.sprite.TextureSlicer { border: bevy.sprite.BorderRect.all(1.0) })
+        let material = bevy.sprite_render.SpriteMeshMaterial.from_sprite(sprite, bevy.sprite.CENTER)
+        let pipeline = d.sprite_pipeline(.Rgba8Unorm, .Opaque)?
+        defer { pipeline.release() }
+        let projection = sprite_projection(6.0, 6.0)
+        d.draw_sprite(mut target, pipeline, projection, material, source)?
+        let pixels = target.read(0, 0)?
+        let texel = [0u64, 1, 1, 1, 1, 2]
+        for y in 0..6 {
+            for x in 0..6 { assert pixels[4 * (y * 6 + x)] == (1 + texel[y] * 3 + texel[x]).to_u8() }
+        }
+        material.anchor = bevy.sprite.TOP_LEFT.offset
+        d.clear_texture(mut target, 0, 0, ClearColor {})?
+        d.draw_sprite(mut target, pipeline, projection, material, source)?
+        let shifted = target.read(0, 0)?
+        assert shifted[0] == 0 && shifted[4 * 21] == 1 && shifted[4 * 35] == 5
+    }
+}

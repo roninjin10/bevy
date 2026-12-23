@@ -1,0 +1,80 @@
+namespace bevy.sprite_render
+
+test "sprite cache shares identical materials and evicts only after the final handle drops" {
+    provide { bevy.color.PortableMath } {
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let cache = SpriteMaterialCache.new()
+        defer { cache.deinit() }
+        let sprite = bevy.sprite.Sprite.default()
+        defer { sprite.release() }
+        let first = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        let same = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        assert first.id() == same.id() && cache.len() == 1
+        let id = first.id()
+        first.release()
+        cache.evict_unused()
+        assert cache.get(id).is_some()
+        sprite.flip_x = true
+        let flipped = cache.get_or_insert(sprite, bevy.sprite.BOTTOM_LEFT, layouts)
+        assert flipped.id() != id && cache.len() == 2
+        assert cache.get(flipped.id()) is .Some(entry) && entry.flip_x
+        same.release()
+        cache.evict_unused()
+        assert cache.len() == 1 && cache.get(id).is_none()
+        flipped.release()
+        cache.evict_unused()
+        assert cache.len() == 0
+    }
+}
+
+test "a dropped material is replaced before tracking and distinct modes in one bucket stay distinct" {
+    provide { bevy.color.PortableMath } {
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let cache = SpriteMaterialCache.new()
+        defer { cache.deinit() }
+        let sprite = bevy.sprite.Sprite.default()
+        defer { sprite.release() }
+        let old = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        let id = old.id()
+        old.release()
+        let fresh = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        defer { fresh.release() }
+        assert fresh.id() != id && cache.len() == 1
+        sprite.image_mode = .Scale(.FitEnd)
+        let fitted = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        defer { fitted.release() }
+        assert fitted.id() != fresh.id() && cache.len() == 2
+        sprite.image_mode = .Auto
+        let hit = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        defer { hit.release() }
+        assert hit.id() == fresh.id()
+    }
+}
+
+test "sprite cache retains source handles until eviction and captures the atlas rect on insertion" {
+    provide { bevy.color.PortableMath } {
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let cache = SpriteMaterialCache.new()
+        defer { cache.deinit() }
+        let size = bevy.math.UVec2.new(4, 3)
+        let layout = layouts.add(bevy.image.TextureAtlasLayout.from_grid(size, 2, 1, .None, .None))
+        let sprite = bevy.sprite.Sprite.from_atlas_image(images.add(bevy.image.Image.default()),
+            bevy.image.TextureAtlas.new(move layout).with_index(1))
+        let handle = cache.get_or_insert(sprite, bevy.sprite.CENTER, layouts)
+        sprite.release()
+        images.track()
+        layouts.track()
+        assert images.len() == 1 && layouts.len() == 1
+        assert cache.get(handle.id()) is .Some(entry) && entry.atlas_rect == .Some(bevy.math.Rect.new(4.0, 0.0, 8.0, 3.0))
+        handle.release()
+        cache.evict_unused()
+        images.track()
+        layouts.track()
+        assert images.is_empty() && layouts.is_empty()
+    }
+}

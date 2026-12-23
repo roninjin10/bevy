@@ -1,0 +1,156 @@
+namespace bevy.sprite_render
+
+pub const FLIP_X: u32 = 1
+pub const FLIP_Y: u32 = 2
+pub const TILE_X: u32 = 4
+pub const TILE_Y: u32 = 8
+
+/// The source sprite owns the handles. Extraction keeps a stable image ID
+/// and snapshots only the selected atlas rectangle.
+pub struct SpriteMeshMaterial {
+    pub image: bevy.asset.AssetId<bevy.image.Image>
+    pub color: bevy.color.Color
+    pub flip_x: bool
+    pub flip_y: bool
+    pub custom_size: Option<bevy.math.Vec2>
+    pub rect: Option<bevy.math.Rect>
+    pub image_mode: bevy.sprite.SpriteImageMode
+    pub alpha_mode: AlphaMode2d
+    pub anchor: bevy.math.Vec2
+    pub atlas_rect: Option<bevy.math.Rect> = .None
+}
+
+priv const ZERO2: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+
+@derive(bevy.render.ShaderType)
+pub struct SpriteMeshMaterialUniform {
+    pub color: bevy.math.Vec4 = bevy.math.Vec4.new(0.0, 0.0, 0.0, 0.0)
+    pub flags: u32 = 0
+    pub alpha_cutoff: f32 = 0.0
+    pub vertex_scale: bevy.math.Vec2 = ZERO2
+    pub vertex_offset: bevy.math.Vec2 = ZERO2
+    pub uv_transform: bevy.math.Mat3 = bevy.math.Mat3 { x: bevy.math.X, y: bevy.math.Y, z: bevy.math.Z }
+    pub tile_stretch_value: bevy.math.Vec2 = ZERO2
+    pub scale: bevy.math.Vec2 = ZERO2
+    pub min_inset: bevy.math.Vec2 = ZERO2
+    pub max_inset: bevy.math.Vec2 = ZERO2
+    pub side_stretch_value: bevy.math.Vec2 = ZERO2
+    pub center_stretch_value: bevy.math.Vec2 = ZERO2
+}
+
+pub fn SpriteMeshMaterial.from_sprite(s: bevy.sprite.Sprite, anchor: bevy.sprite.Anchor) -> SpriteMeshMaterial {
+    SpriteMeshMaterial {
+        image: s.as_asset_id(), color: s.color, flip_x: s.flip_x, flip_y: s.flip_y, custom_size: s.custom_size,
+        rect: s.rect, image_mode: s.image_mode, anchor: anchor.offset,
+        alpha_mode: match s.alpha_mode { .Opaque => .Opaque, .Blend => .Blend, .Mask(c) => .Mask(c) }
+    }
+}
+
+pub fn SpriteMeshMaterial.set_atlas(
+    mut m: SpriteMeshMaterial, atlas: bevy.image.TextureAtlasLayout, index: u64
+) {
+    m.atlas_rect = .None
+    if atlas.textures.is_empty() { return }
+    let rect = atlas.textures[std.num.min(index, atlas.textures.len() - 1)]
+    m.atlas_rect = .Some(bevy.math.Rect { min: rect.min.as_vec2(), max: rect.max.as_vec2() })
+}
+
+pub fn SpriteMeshMaterial.extract(
+    s: bevy.sprite.Sprite, anchor: bevy.sprite.Anchor, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> SpriteMeshMaterial {
+    let m = SpriteMeshMaterial.from_sprite(s, anchor)
+    if s.texture_atlas is .Some(atlas) && layouts.get(atlas.layout.id()) is .Some(layout) {
+        m.set_atlas(layout, atlas.index)
+    }
+    m
+}
+
+priv fn scale_uv(mut uv: bevy.math.Affine2, ratio: bevy.math.Vec2) {
+    uv.x = uv.x.scale(ratio.x)
+    uv.y = uv.y.scale(ratio.y)
+}
+
+priv fn fit_or_fill(
+    mut out: SpriteMeshMaterialUniform, mut uv: bevy.math.Affine2,
+    mode: bevy.sprite.SpriteScalingMode, custom: bevy.math.Vec2
+) {
+    let ratio = out.vertex_scale.x / out.vertex_scale.y
+    let wider = ratio > custom.x / custom.y
+    let fill = mode == .FillCenter || mode == .FillStart || mode == .FillEnd
+    let size = if wider == fill { bevy.math.Vec2.new(custom.y * ratio, custom.y) } else {
+        bevy.math.Vec2.new(custom.x, custom.x / ratio)
+    }
+    if fill {
+        scale_uv(mut uv, custom.div(size))
+        if mode != .FillStart {
+            let delta = size.sub(custom).scale(if mode == .FillCenter { 0.5 } else { 1.0 })
+            uv.translation = uv.transform_point(delta.div(custom))
+        }
+        out.vertex_scale = custom
+    } else {
+        out.vertex_scale = size
+        if mode != .FitCenter {
+            let sign = if mode == .FitStart { -0.5f32 } else { 0.5f32 }
+            out.vertex_offset = out.vertex_offset.add(custom.sub(size).mul(bevy.math.Vec2.new(sign, -sign)))
+        }
+    }
+}
+
+priv fn nine_slice(
+    mut out: SpriteMeshMaterialUniform, slicer: bevy.sprite.TextureSlicer, custom: bevy.math.Vec2
+) {
+    let size = out.vertex_scale
+    out.min_inset = slicer.border.min_inset.div(size)
+    out.max_inset = slicer.border.max_inset.div(size)
+    let coef = custom.div(size)
+    let corner = coef.x.min(coef.y).min(slicer.max_corner_scale).max(1.1920928955078125e-7)
+    out.scale = coef.div(bevy.math.Vec2.splat(corner))
+    let one = bevy.math.Vec2.splat(1.0)
+    let inner = size.mul(one.sub(out.max_inset).sub(out.min_inset))
+    let dest = custom.mul(one.sub(out.max_inset.div(out.scale)).sub(out.min_inset.div(out.scale)))
+    if slicer.sides_scale_mode is .Tile { stretch_value } {
+        out.side_stretch_value = inner.scale(stretch_value).div(dest)
+    }
+    if slicer.center_scale_mode is .Tile { stretch_value } {
+        out.center_stretch_value = inner.scale(stretch_value).div(dest)
+    }
+}
+
+pub fn SpriteMeshMaterial.uniform(
+    m: SpriteMeshMaterial, image: Option<bevy.math.UVec2>
+) -> SpriteMeshMaterialUniform needs { bevy.color.ColorMath } {
+    let .Some(size) = image else { return SpriteMeshMaterialUniform {} }
+    let out = SpriteMeshMaterialUniform {
+        color: linear_vec4(m.color), flags: alpha_bits(m.alpha_mode), alpha_cutoff: alpha_cutoff(m.alpha_mode),
+        vertex_scale: size.as_vec2()
+    }
+    if m.flip_x { out.flags |= FLIP_X }
+    if m.flip_y { out.flags |= FLIP_Y }
+    let uv = bevy.math.Affine2 {}
+    for crop in [m.atlas_rect, m.rect] {
+        if crop is .Some(rect) {
+            scale_uv(mut uv, rect.size().div(out.vertex_scale))
+            uv.translation = uv.transform_point(rect.min.div(rect.size()))
+            out.vertex_scale = rect.size()
+        }
+    }
+    if m.custom_size is .Some(custom) {
+        match m.image_mode {
+            .Auto => { out.vertex_scale = custom },
+            .Scale(mode) => { fit_or_fill(mut out, mut uv, mode, custom) },
+            .Tiled { tile_x, tile_y, stretch_value } => {
+                if tile_x { out.flags |= TILE_X }
+                if tile_y { out.flags |= TILE_Y }
+                out.tile_stretch_value = out.vertex_scale.scale(stretch_value).div(custom)
+                out.vertex_scale = custom
+            },
+            .Sliced(slicer) => {
+                if !m.image_mode.slice_border_out_of_bounds(out.vertex_scale) { nine_slice(mut out, slicer, custom) }
+                out.vertex_scale = custom
+            }
+        }
+    }
+    out.vertex_offset = out.vertex_offset.sub(out.vertex_scale.mul(m.anchor))
+    out.uv_transform = uv_matrix(uv)
+    out
+}

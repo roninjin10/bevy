@@ -1,0 +1,123 @@
+namespace bevy.sprite_render
+
+@derive(Eq, Hash)
+priv struct SpriteBucket {
+    image: bevy.asset.AssetId<bevy.image.Image>
+    atlas: Option<bevy.asset.AssetId<bevy.image.TextureAtlasLayout>> = .None
+    index: u64 = 0
+    anchor: [bevy.math.FloatOrd; 2]
+    flip_x: bool
+    flip_y: bool
+    color: [bevy.math.FloatOrd; 4]
+}
+
+priv fn bucket(s: bevy.sprite.Sprite, anchor: bevy.sprite.Anchor) -> SpriteBucket needs { bevy.color.ColorMath } {
+    let c = s.color.to_linear()
+    let key = SpriteBucket {
+        image: s.as_asset_id(), flip_x: s.flip_x, flip_y: s.flip_y,
+        anchor: [bevy.math.FloatOrd.new(anchor.offset.x), bevy.math.FloatOrd.new(anchor.offset.y)],
+        color: [bevy.math.FloatOrd.new(c.red), bevy.math.FloatOrd.new(c.green),
+            bevy.math.FloatOrd.new(c.blue), bevy.math.FloatOrd.new(c.alpha)]
+    }
+    if s.texture_atlas is .Some(atlas) {
+        key.atlas = .Some(atlas.layout.id())
+        key.index = atlas.index
+    }
+    key
+}
+
+priv fn same_sprite(a: bevy.sprite.Sprite, b: bevy.sprite.Sprite) -> bool {
+    a.color == b.color && a.custom_size == b.custom_size && a.rect == b.rect &&
+        a.image_mode == b.image_mode && a.alpha_mode == b.alpha_mode
+}
+
+priv linear struct CachedSprite {
+    key: SpriteBucket
+    sprite: bevy.sprite.Sprite
+    id: bevy.asset.AssetId<SpriteMeshMaterial>
+}
+
+/// Cached sprites keep the image and atlas alive, but only the callers
+/// own strong material handles. Check pending releases before every hit.
+pub linear struct SpriteMaterialCache {
+    priv materials: bevy.asset.Assets<SpriteMeshMaterial>
+    priv entries: Vec<CachedSprite>
+    priv buckets: Map<SpriteBucket, Vec<u64>>
+}
+
+pub fn SpriteMaterialCache.new() -> SpriteMaterialCache {
+    SpriteMaterialCache { materials: bevy.asset.Assets.new<SpriteMeshMaterial>(), entries: Vec.new_linear(), buckets: Map.new() }
+}
+
+pub fn SpriteMaterialCache.deinit(move cache: SpriteMaterialCache) {
+    let SpriteMaterialCache { materials, entries, .. } = move cache
+    for entry in move entries {
+        let CachedSprite { sprite, .. } = move entry
+        sprite.release()
+    }
+    materials.deinit()
+}
+
+pub fn SpriteMaterialCache.len(cache: SpriteMaterialCache) -> u64 { cache.entries.len_linear() }
+
+pub fn SpriteMaterialCache.get(
+    cache: SpriteMaterialCache, id: bevy.asset.AssetId<SpriteMeshMaterial>
+) -> Option<view SpriteMeshMaterial> from { cache } {
+    cache.materials.get(id)
+}
+
+priv fn index_entry(mut buckets: Map<SpriteBucket, Vec<u64>>, key: SpriteBucket, index: u64) {
+    let indices = buckets.remove(key) ?? []
+    indices.push(index)
+    buckets.insert(key.clone(), move indices)
+}
+
+pub fn SpriteMaterialCache.get_or_insert(
+    mut cache: SpriteMaterialCache, sprite: bevy.sprite.Sprite, anchor: bevy.sprite.Anchor,
+    layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> bevy.asset.Handle<SpriteMeshMaterial> from {} needs { bevy.color.ColorMath } {
+    let key = bucket(sprite, anchor)
+    let replace: Option<u64> = .None
+    if cache.buckets.get_view(key) is .Some(indices) {
+        for i in indices[..] {
+            let entry: view CachedSprite = cache.entries.view_linear()[i]
+            if !same_sprite(entry.sprite, sprite) { continue }
+            let id = entry.id
+            if cache.materials.has_live_handle(id) {
+                if cache.materials.strong_handle(id) is .Some(handle) { return move handle }
+            }
+            replace = .Some(i)
+            break
+        }
+    }
+    let value = SpriteMeshMaterial.extract(sprite, anchor, layouts)
+    let handle = cache.materials.add(move value)
+    if replace is .Some(i) {
+        cache.entries[i].id = handle.id()
+    } else {
+        let index = cache.len()
+        index_entry(mut cache.buckets, key, index)
+        cache.entries.push_linear(CachedSprite { key: move key, sprite: sprite.share(), id: handle.id() })
+    }
+    move handle
+}
+
+pub fn SpriteMaterialCache.evict_unused(mut cache: SpriteMaterialCache) {
+    cache.materials.track()
+    let _ = cache.materials.drain_events()
+    let before = cache.len()
+    let i = before
+    while i > 0 {
+        i -= 1
+        if cache.materials.contains(cache.entries.view_linear()[i].id) { continue }
+        let .Ok(entry) = try cache.entries.swap_remove(i) else { assert false; return }
+        let CachedSprite { sprite, .. } = move entry
+        sprite.release()
+    }
+    if before != cache.len() {
+        cache.buckets.clear()
+        for j in 0..cache.len() {
+            index_entry(mut cache.buckets, cache.entries.view_linear()[j].key, j)
+        }
+    }
+}
