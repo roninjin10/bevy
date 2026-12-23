@@ -19,6 +19,8 @@ pub linear struct GpuMesh {
     priv owner: Object
     priv vertex: Object
     priv index: Object
+    priv targets: Option<Object>
+    priv target_count: u32
     priv mesh: bevy.render.RenderMesh
     priv stride: u32
     priv position: u32
@@ -32,7 +34,8 @@ pub linear struct GpuMesh {
 }
 
 pub fn GpuMesh.release(move mesh: GpuMesh) needs { Metal } {
-    let GpuMesh { vertex, index, .. } = move mesh
+    let GpuMesh { vertex, index, targets, .. } = move mesh
+    if targets is .Some(t) { Metal.release(t) }
     Metal.release(vertex)
     if index.ptr != 0 { Metal.release(index) }
 }
@@ -90,6 +93,17 @@ pub fn Device.upload_mesh(
         }
     }
     if position == std.u32.MAX { fail .InvalidLayout }
+    let targets: Option<Object> = .None
+    let target_count = 0u32
+    let .Ok(attrs) = try mesh.morph_targets() else { fail .InvalidMesh }
+    if attrs is .Some(deltas) && !deltas.is_empty() {
+        let count = render.vertex_count.to_u64()
+        if count == 0 || deltas.len() % count != 0 || deltas.len() > std.u32.MAX_U64 { fail .InvalidMesh }
+        target_count = (deltas.len() / count).to_u32()
+        let bytes = bevy.mesh.MorphAttributes.encode(deltas[..])
+        targets = .Some(upload_data(d, bytes)?)
+    }
+    errdefer { if targets is .Some(t) { Metal.release(t) } }
     let .Ok(vertices) = try mesh.create_packed_vertex_buffer_data() else { fail .InvalidMesh }
     let vertex = upload_data(d, vertices)?
     errdefer { Metal.release(vertex) }
@@ -104,7 +118,8 @@ pub fn Device.upload_mesh(
         }
         index = upload_data(d, indices.bytes())?
     }
-    GpuMesh { owner: d.device, vertex, index, mesh: render, stride: (stride / 4).to_u32(), position, color, uv, uv1, normal, tangent, joints, weights }
+    GpuMesh { owner: d.device, vertex, index, targets, target_count, mesh: render,
+        stride: (stride / 4).to_u32(), position, color, uv, uv1, normal, tangent, joints, weights }
 }
 
 pub fn Device.draw_mesh(

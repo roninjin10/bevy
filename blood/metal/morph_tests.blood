@@ -1,0 +1,92 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "Metal morph targets move both visible geometry and its shadow with referenced or inline weights" {
+    provide { Metal, bevy.math.PortableTrig, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let s = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
+        defer { s.release() }
+        let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, blocker) = shadow_fixture(mut s, mut w)?
+        let material = bevy.pbr.StandardMaterial.from_color(.LinearRgba(bevy.color.LinearRgba { red: 1.0, green: 0.0, blue: 0.0 }))
+        material.properties.unlit = true
+        material.properties.alpha_mode = .Mask(0.5)
+        let _ = s.assignments.insert(mut w, blocker, s.materials.add(move material))?
+        let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(0.32, 0.32))?
+        let left = bevy.mesh.MorphAttributes.new(bevy.math.X.neg(), bevy.math.ZERO, bevy.math.ZERO)
+        let right = bevy.mesh.MorphAttributes.new(bevy.math.X.scale(2.0), bevy.math.ZERO, bevy.math.ZERO)
+        mesh.set_morph_targets([left,left,left,left, right,right,right,right])?
+        s.meshes.insert(mut w, blocker, .Mesh3d, s.geometry.add(move mesh))?
+        let actor = w.spawn_empty()?
+        s.meshes.insert_morph_weights(mut w, actor, [0.0, 0.0], .None)?
+        w.insert_mesh_morph_weights(blocker, .Reference(actor))?
+        let _ = s.frame(d, mut w, camera)?
+        let dark = s.read()?
+        assert dark[2176] < 5 && dark[2236..2240] == [255u8,0,0,255]
+        assert w.edit_morph_weights(actor, { mut weights => weights[0] = 0.5; weights[1] = -0.5 })
+        let _ = s.frame(d, mut w, camera)?
+        let lit = s.read()?
+        assert lit[2176] > 60 && lit[2116..2120] == [255u8,0,0,255]
+        w.insert_mesh_morph_weights(blocker, .Value { weights: [1.5,0.0,1.0] })?
+        let _ = s.frame(d, mut w, camera)?
+        assert s.read()? == lit
+        assert w.remove_mesh_morph_weights(blocker)
+        let _ = s.frame(d, mut w, camera)?
+        assert s.read()? == dark
+    }
+}
+
+@target(os: "macos")
+test "Metal morph targets reject fractional layers before allocating mesh storage" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+        let mesh = test_triangle()?
+        mesh.set_morph_targets([bevy.mesh.MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.ZERO)])?
+        let result = try d.upload_mesh(mesh, mut layouts)
+        match move result {
+            .Err(e) => { assert e is .InvalidMesh },
+            .Ok(gpu) => { gpu.release(); assert false }
+        }
+    }
+}
+
+@target(os: "macos")
+test "Metal morph targets affect direct lighting through both normals and tangents" {
+    provide { Metal, bevy.math.PortableTrig, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let s = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
+        defer { s.release() }
+        let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, blocker) = shadow_fixture(mut s, mut w)?
+        w.set_not_shadow_caster(blocker, true)?
+        let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(0.32, 0.32))?
+        let tangent = bevy.math.X.extend(1.0)
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_TANGENT, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>([tangent; 4]))?
+        let n = bevy.mesh.MorphAttributes.new(bevy.math.ZERO, bevy.math.Z.scale(-2.0), bevy.math.ZERO)
+        let t = bevy.mesh.MorphAttributes.new(bevy.math.ZERO, bevy.math.ZERO, bevy.math.X.scale(-2.0))
+        mesh.set_morph_targets([n,n,n,n,t,t,t,t])?
+        s.meshes.insert(mut w, blocker, .Mesh3d, s.geometry.add(move mesh))?
+        for i in 0..2 {
+            if i == 1 {
+                let normal = bevy.image.Image.new(bevy.image.Extent3d.new(1,1,1), .D2, [255,128,128,255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+                let m = bevy.pbr.StandardMaterial.default()
+                m.set_texture(.Normal, s.images.add(move normal))
+                let _ = s.assignments.insert(mut w, blocker, s.materials.add(move m))?
+            }
+            w.insert_mesh_morph_weights(blocker, .Value { weights: [0.0,0.0] })?
+            let _ = s.frame(d, mut w, camera)?
+            assert s.read()?[2236] > 50
+            let weights: Vec<f32> = [0.0,0.0]
+            weights[i] = 1.0
+            w.insert_mesh_morph_weights(blocker, .Value { weights: move weights })?
+            let _ = s.frame(d, mut w, camera)?
+            assert s.read()?[2236] < 5
+        }
+    }
+}

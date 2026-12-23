@@ -1,9 +1,22 @@
 namespace bevy_metal
 
-priv fn skin_shader() -> str {
+priv fn deform_shader() -> str {
     std.text.join([
-        "struct Skin { uint start, count, joints, weights; };",
-        "float4x4 skin_model(device const float *v, Skin s, device const float4x4 *bones) {",
+        "struct Deform { uint start, count, joints, weights, offset, layers, vertices, pad; };",
+        "struct Morph { float4 position, normal, tangent; };",
+        "Morph morph_vertex(uint id, Deform d, device const float *weights, device const Morph *targets) {",
+        "  Morph result = { float4(0), float4(0), float4(0) };",
+        "  for (uint layer = 0; layer < d.layers; ++layer) {",
+        "    float w = weights[d.offset+layer];",
+        "    if (w == 0.0f) continue;",
+        "    uint i = layer*d.vertices+id;",
+        "    result.position.xyz += w*targets[i].position.xyz;",
+        "    result.normal.xyz += w*targets[i].normal.xyz;",
+        "    result.tangent.xyz += w*targets[i].tangent.xyz;",
+        "  }",
+        "  return result;",
+        "}",
+        "float4x4 skin_model(device const float *v, Deform s, device const float4x4 *bones) {",
         "  ushort4 index = ushort4(as_type<ushort2>(v[s.joints]), as_type<ushort2>(v[s.joints+1]));",
         "  float4x4 model = float4x4(0.0f);",
         "  for (uint k = 0; k < 4; ++k) {",
@@ -21,45 +34,93 @@ priv fn skin_shader() -> str {
     ], "\n")
 }
 
+priv struct Deformations {
+    skins: bevy.pbr.SkinUniforms = bevy.pbr.SkinUniforms.new()
+    morphs: bevy.pbr.MorphBuffers = bevy.pbr.MorphBuffers.new(.Storage)
+}
+
+priv fn extract_deformations(
+    mut poses: Deformations, w: bevy.ecs.World<bevy.gltf.SceneComponent>, meshes: GpuMeshes,
+    bindposes: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+) fails { MetalError } {
+    if (try poses.skins.extract(w, bindposes)) is .Err(_) { fail .OutOfBounds }
+    poses.morphs.extract(w)
+    poses.morphs.prepare({ id =>
+        let .Some(key) = w.mesh_id(id, .Mesh3d) else { return .None }
+        let .Some(gpu) = meshes.get(key) else { return .None }
+        if gpu.target_count == 0 { return .None }
+        .Some(bevy.pbr.MorphTargetRange { start: 0, vertex_count: gpu.mesh.vertex_count })
+    })
+}
+
 @derive(Copy, bevy.render.ShaderType)
-priv struct SkinDraw {
+priv struct DeformDraw {
     start: u32 = 0
     count: u32 = 0
     joints: u32 = 0
     weights: u32 = 0
+    offset: u32 = 0
+    layers: u32 = 0
+    vertices: u32 = 0
+    pad: u32 = 0
 }
 
-priv fn skin_draw(gpu: GpuMesh, span: Option<bevy.pbr.SkinRange>) -> SkinDraw {
-    let .Some(r) = span else { return SkinDraw {} }
-    if gpu.joints == std.u32.MAX || gpu.weights == std.u32.MAX { return SkinDraw {} }
-    SkinDraw { start: r.start, count: r.count, joints: gpu.joints, weights: gpu.weights }
+priv fn deform_draw(gpu: GpuMesh, poses: Deformations, entity: bevy.ecs.Entity) -> DeformDraw {
+    let result = DeformDraw {}
+    if poses.skins.range(entity) is .Some(r) && gpu.joints != std.u32.MAX && gpu.weights != std.u32.MAX {
+        result.start = r.start
+        result.count = r.count
+        result.joints = gpu.joints
+        result.weights = gpu.weights
+    }
+    if gpu.target_count > 0 && poses.morphs.descriptor_index(entity) is .Some(i) {
+        let record = poses.morphs.descriptors()[i.to_u64()]
+        result.offset = record.current_weights_offset
+        result.layers = std.num.min(gpu.target_count, record.weight_count)
+        result.vertices = record.vertex_count
+    }
+    result
 }
 
-/// One upload per view shared by all shadow encoders and the forward pass.
-priv linear struct SkinBinding { buffer: Option<Buffer> }
+/// Matrices followed by weights, shared across all color and shadow draws.
+priv linear struct PoseBuffer { buffer: Option<Buffer>, weights_offset: u64 = 0 }
 
-priv fn upload_skins(d: Device, skins: bevy.pbr.SkinUniforms) -> SkinBinding from {} needs { Metal } fails { MetalError } {
-    if skins.current().is_empty() { return SkinBinding { buffer: .None } }
+priv fn upload_poses(d: Device, poses: Deformations) -> PoseBuffer from {} needs { Metal } fails { MetalError } {
     let data = bevy.render.BufferVec.new<bevy.math.Mat4>()
-    for matrix in skins.current() { let _ = data.push(matrix) }
-    SkinBinding { buffer: .Some(d.upload(data.words())?) }
+    for matrix in poses.skins.current() { let _ = data.push(matrix) }
+    let weights = poses.morphs.current()
+    if weights.is_empty() {
+        if data.is_empty() { return PoseBuffer { buffer: .None } }
+        return PoseBuffer { buffer: .Some(d.upload(data.words())?) }
+    }
+    let words = data.into_words()
+    let offset = words.len() * 4
+    for w in weights { words.push(w.to_bits()) }
+    PoseBuffer { buffer: .Some(d.upload(words)?), weights_offset: offset }
 }
 
-priv fn release_skins(move skin: SkinBinding) needs { Metal } {
-    let SkinBinding { buffer } = move skin
+priv fn release_poses(move p: PoseBuffer) needs { Metal } {
+    let PoseBuffer { buffer, .. } = move p
     match move buffer { .Some(b) => b.release(), .None => {} }
 }
 
-priv fn skin_handle(skin: SkinBinding) -> Option<Object> {
-    let .Some(b) = skin.buffer else { return .None }
-    .Some(b.handle)
+priv fn bind_empty_poses(encoder: Object) needs { Metal } {
+    let zero: [u32; 16] = [0; 16]
+    Metal.bind_params(encoder, zero, 64, 2)
+    Metal.bind_params(encoder, zero, 64, 3)
 }
 
-priv fn bind_skins(encoder: Object, buffer: Option<Object>) needs { Metal } {
-    if buffer is .Some(handle) {
-        Metal.bind_vertex(encoder, handle, 0, 2)
+priv fn bind_poses(encoder: Object, p: PoseBuffer) needs { Metal } {
+    let .Some(buffer) = p.buffer else { bind_empty_poses(encoder); return }
+    Metal.bind_vertex(encoder, buffer.handle, 0, 2)
+    Metal.bind_vertex(encoder, buffer.handle, p.weights_offset, 3)
+}
+
+priv fn bind_targets(encoder: Object, gpu: GpuMesh) needs { Metal } {
+    if gpu.targets is .Some(t) {
+        Metal.bind_vertex(encoder, t, 0, 4)
     } else {
-        let zero: [u32; 16] = [0; 16]
-        Metal.bind_params(encoder, zero, 64, 2)
+        let zero: [u32; 12] = [0; 12]
+        Metal.bind_params(encoder, zero, 48, 4)
     }
 }

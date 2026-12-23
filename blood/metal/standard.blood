@@ -35,7 +35,7 @@ priv struct StandardDraw {
     uv1: u32
     tangent: u32
     flags: u32
-    skin: SkinDraw
+    deform: DeformDraw
 }
 
 @derive(bevy.render.ShaderType)
@@ -137,10 +137,10 @@ pub fn Device.draw_standard(
     )?
     {
         errdefer { Metal.end(encoder) }
-        bind_skins(encoder, .None)
+        bind_empty_poses(encoder)
         bind_view_lights(d, encoder, scene)?
         encode_standard(d, target, depth, pipeline, gpu, transform, scene, material, images, encoder,
-            clip_from_world, bevy.pbr.MeshFlags.from_transform(transform, .None), SkinDraw {})?
+            clip_from_world, bevy.pbr.MeshFlags.from_transform(transform, .None), DeformDraw {})?
     }
     submit(encoder, commands)?
     true
@@ -149,7 +149,7 @@ pub fn Device.draw_standard(
 priv fn encode_standard(
     d: Device, target: GpuImage, depth: ViewDepthTexture, pipeline: MeshPipeline, gpu: GpuMesh,
     transform: bevy.transform.GlobalTransform, scene: PbrView, material: bevy.pbr.StandardMaterial,
-    images: GpuImages, encoder: Object, clip_from_world: bevy.math.Mat4, flags: bevy.pbr.MeshFlags, skin: SkinDraw
+    images: GpuImages, encoder: Object, clip_from_world: bevy.math.Mat4, flags: bevy.pbr.MeshFlags, deform: DeformDraw
 ) needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails { MetalError } {
     let camera: view bevy.camera.Camera = scene.scene.camera
     let view_transform = scene.scene.world_from_view
@@ -176,18 +176,19 @@ priv fn encode_standard(
     let .Ok(lights) = try bevy.render.shader_words(lighting, .Uniform) else { fail .InvalidLayout }
     let model = transform.to_matrix()
     let params = StandardDraw {
-        clip_from_local: if skin.count == 0 { clip_from_world.mul(model) } else { clip_from_world }, world_from_local: model,
+        clip_from_local: if deform.count == 0 { clip_from_world.mul(model) } else { clip_from_world }, world_from_local: model,
         normal_from_local: transform.inverse().to_matrix().transpose(),
         eye: if camera.clip_from_view().w.w == 0.0 { view_transform.translation.extend(1.0) } else { view_transform.z.extend(0.0) },
         stride: gpu.stride, position: gpu.position, normal: gpu.normal, color: gpu.color,
         // Bevy uses the other UV set if only one is present.
         uv: if gpu.uv == std.u32.MAX { gpu.uv1 } else { gpu.uv },
         uv1: if gpu.uv1 == std.u32.MAX { gpu.uv } else { gpu.uv1 },
-        tangent: gpu.tangent, flags: flags.bits, skin
+        tangent: gpu.tangent, flags: flags.bits, deform
     }
     let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { fail .InvalidLayout }
     bind_alpha(encoder, pipeline, depth, p.alpha_mode)?
     bind_raster_state(encoder, material)
+    bind_targets(encoder, gpu)
     Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
     Metal.bind_params(encoder, words, words.len() * 4, 1)
     Metal.bind_fragment(encoder, m, m.len() * 4, 0)
