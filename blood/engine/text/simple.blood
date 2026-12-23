@@ -1,14 +1,90 @@
 namespace bevy.text
 
-@derive(Copy)
 pub struct SimpleText {
     pub font: FontAtlasKey
+    pub bounds: TextBounds = TextBounds {}
+    pub layout: TextLayout = TextLayout {}
     pub line_height: LineHeight = .RelativeToFont(1.2)
     pub letter_spacing: f32 = 0.0
     pub section_index: u32 = 0
 }
 
-/// One left-to-right face with explicit line breaks, using nominal advances.
+@derive(Copy)
+priv struct NominalGlyph { id: u32, advance: f32, code: u32 }
+
+@derive(Copy)
+priv struct TextRow {
+    start: u64
+    end: u64
+    width: f32
+    visible_end: u64
+    hanging: f32
+    soft: bool
+}
+
+// Preserve whitespace on the previous line. A line narrower than its first
+// character must still consume that character to make forward progress.
+priv fn next_row(glyphs: [NominalGlyph], start: u64, limit: f32, mode: LineBreak) -> TextRow {
+    let end = start
+    let x = 0.0f32
+    let word = start
+    let allowed = start
+    while end < glyphs.len() && glyphs[end].code != 10 {
+        let g = glyphs[end]
+        if end > start && g.code != 32 {
+            if glyphs[end - 1].code == 32 || glyphs[end - 1].code == 45 { word = end }
+            if g.code != 33 && g.code != 63 && g.code != 44 && g.code != 46 { allowed = end }
+            if mode != .NoWrap && x + g.advance > limit {
+                if mode == .AnyCharacter {
+                    if allowed > start { end = allowed; break }
+                } else if word > start {
+                    end = word
+                    break
+                } else if mode == .WordOrCharacter { break }
+            }
+        }
+        x += g.advance
+        end += 1
+    }
+    let soft = end < glyphs.len() && glyphs[end].code != 10
+    let visible_end = end
+    let hanging = 0.0f32
+    if soft {
+        while visible_end > start && glyphs[visible_end - 1].code == 32 {
+            visible_end -= 1
+            hanging += glyphs[visible_end].advance
+        }
+    }
+    let width = 0.0f32
+    for j in start..end { width += glyphs[j].advance }
+    TextRow { start, end, width, visible_end, hanging, soft }
+}
+
+priv fn position_row(
+    row: TextRow, glyphs: [NominalGlyph], justify: Justify, width: f32, baseline: f32
+) -> (Vec<RunGlyph>, f32, f32) from {} {
+    let free = (width - row.width + row.hanging).max(0.0)
+    let offset = match justify { .Center => 0.5 * free, .Right | .End => free, _ => 0.0f32 }
+    let extra = 0.0f32
+    if row.soft && justify == .Justified && free > 0.0 {
+        let gaps = 0u64
+        for j in row.start..row.visible_end { if glyphs[j].code == 32 { gaps += 1 } }
+        if gaps != 0 { extra = free / gaps.to_f32() }
+    }
+    let positioned = Vec.with_capacity<RunGlyph>(row.end - row.start)
+    let x = offset
+    let advance = 0.0f32
+    for j in row.start..row.end {
+        let g = glyphs[j]
+        positioned.push(RunGlyph { id: g.id, position: bevy.math.Vec2.new(x, baseline) })
+        let delta = if j < row.visible_end && g.code == 32 { g.advance + extra } else { g.advance }
+        x += delta
+        advance += delta
+    }
+    (move positioned, offset, offset + advance)
+}
+
+/// A left-to-right face with nominal advances and basic Latin line breaks.
 /// For text requiring shaping, supply the positioned runs to append_run.
 pub fn FontFace.layout_simple(
     face: FontFace, text: str, settings: SimpleText
@@ -23,34 +99,44 @@ pub fn FontFace.layout_simple(
     let above = ascent + ((height - (ascent + descent)) * 0.5).floor()
     let below = height - above
     let block = ShapedText { size: bevy.math.Vec2.splat(0.0) }
+    let limit = settings.bounds.width ?? std.f32.INFINITY
+    if limit.is_nan() || limit < 0.0 { fail .InvalidSize }
+    let nominal: Vec<NominalGlyph> = []
+    for code in text.chars() {
+        if code == 13 { continue }
+        let id = face.glyph_id(code)
+        let .Some(metric) = face.horizontal(id) else { continue }
+        let advance = metric.advance.to_f32() * scale + settings.letter_spacing
+        nominal.push(NominalGlyph { id: id.to_u32(), advance, code })
+    }
+    let rows: Vec<TextRow> = []
+    let start = 0u64
+    let measured = 0.0f32
+    while start <= nominal.len() {
+        let row = next_row(nominal, start, limit, settings.layout.linebreak)
+        rows.push(row)
+        block.size.x = block.size.x.max(row.width)
+        measured = measured.max(row.width - row.hanging)
+        start = if row.soft { row.end } else { row.end + 1 }
+    }
+    let width = if limit.is_finite() { limit } else { measured }
     let y = 0.0f64
-    let index = 0u32
-    for line in text.split("\n") {
+    for index in 0..rows.len() {
         let top = y.round().to_f32()
         let baseline = top + above
-        let x = 0.0f32
-        let glyphs: Vec<RunGlyph> = []
-        for code in line.chars() {
-            if code == 13 { continue }
-            let id = face.glyph_id(code)
-            let .Some(metric) = face.horizontal(id) else { continue }
-            glyphs.push(RunGlyph { id: id.to_u32(), position: bevy.math.Vec2.new(x, baseline) })
-            x += metric.advance.to_f32() * scale + settings.letter_spacing
-        }
+        let (glyphs, left, right) = position_row(rows[index], nominal, settings.layout.justify, width, baseline)
         if !glyphs.is_empty() {
             let geometry = RunGeometry {
                 section_index: settings.section_index,
-                bounds: bevy.math.Rect.new(0.0, top, x, (baseline + below).round()),
+                bounds: bevy.math.Rect.new(left, top, right, (baseline + below).round()),
                 strikethrough_y: baseline - face.strikeout_position.to_f32() * scale,
                 strikethrough_thickness: face.strikeout_size.to_f32() * scale,
                 underline_y: baseline - face.underline_position.to_f32() * scale,
                 underline_thickness: face.underline_thickness.to_f32() * scale
             }
-            block.runs.push(GlyphRun { font: settings.font, line_index: index, geometry, glyphs: move glyphs })
+            block.runs.push(GlyphRun { font: settings.font, line_index: index.to_u32(), geometry, glyphs: move glyphs })
         }
-        block.size.x = block.size.x.max(x)
         y += height.to_f64()
-        index += 1
     }
     block.size = bevy.math.Vec2.new(block.size.x.ceil(), y.to_f32().ceil())
     move block

@@ -1,0 +1,198 @@
+namespace text2d
+
+@derive(Copy)
+priv enum System { Animate }
+
+@derive(Copy)
+priv enum Value { Exit(bevy.app.AppExit) }
+
+priv struct Frame { draws: u64, pixels: Vec<u8> }
+
+// The translation, rotation and scale systems from Bevy's examples/2d/text2d.rs.
+priv fn animate(
+    mut world: bevy.ecs.World<Value>, labels: [bevy.ecs.Entity], time: f32
+) fails { bevy.ecs.ComponentError } {
+    let (sin, cos) = time.sin_cos()
+    let scale = (sin + 1.1) * 2.0
+    world.insert_spatial(labels[0], [.Transform(bevy.transform.Transform {
+        translation: bevy.math.Vec3.new(100.0 * sin - 400.0, 100.0 * cos, 0.0)
+    })])?
+    world.insert_spatial(labels[1], [.Transform(bevy.transform.Transform {
+        rotation: bevy.math.Quat.axis_angle(bevy.math.Z, cos)
+    })])?
+    world.insert_spatial(labels[2], [.Transform(bevy.transform.Transform {
+        translation: bevy.math.X.scale(400.0), scale: bevy.math.Vec3.new(scale, scale, 1.0)
+    })])?
+}
+
+priv fn rgb(r: f32, g: f32, b: f32) -> bevy.color.Color {
+    bevy.color.Color.from_components(.Srgba, [r, g, b, 1.0])
+}
+
+priv fn place(mut w: bevy.ecs.World<Value>, id: bevy.ecs.Entity, x: f32, y: f32, z: f32) fails { bevy.ecs.ComponentError } {
+    w.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(x, y, z) })])?
+}
+
+priv fn static_labels(
+    mut w: bevy.ecs.World<Value>, mut scene: bevy_metal.Offscreen2d, mut atlases: bevy.text.FontAtlasSet,
+    face: bevy.text.FontFace
+) needs { bevy.color.ColorMath, bevy.math.Trigonometry } fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.image.TextureAccessError,
+    bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError,
+    bevy.sprite_render.Text2dError
+} {
+    let layout = bevy.text.TextLayoutInfo {}
+    let settings = bevy.text.SimpleText { font: bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 35.0 }) }
+    let blue = rgb(0.25, 0.25, 0.55)
+    let style = bevy.sprite_render.Text2dStyle {
+        bounds: bevy.text.TextBounds.new(300.0, 200.0),
+        shadow: .Some(bevy.sprite_render.Text2dShadow { color: blue.darker(0.05) })
+    }
+    let captions = ["this text wraps in the box\n(Unicode linebreaks)", "this text wraps in the box\n(AnyCharacter linebreaks)"]
+    for i in 0..2 {
+        let panel = w.spawn_empty()?
+        scene.sprites.insert(mut w, panel, bevy.sprite.Sprite.from_color(blue, bevy.math.Vec2.new(300.0, 200.0)))?
+        place(mut w, panel, i.to_f32() * 320.0, -250.0, 0.0)?
+        settings.bounds = style.bounds
+        settings.layout.linebreak = if i == 0 { .WordBoundary } else { .AnyCharacter }
+        let block = face.layout_simple(captions[i], settings)?
+        layout.update(mut atlases, mut scene.images, face, block)?
+        let section = bevy.sprite_render.TextSection { underline: i == 0 }
+        let text = bevy.sprite_render.spawn_text2d(mut w, mut scene.sprites, mut scene.images, layout, style, [section])?
+        place(mut w, text, 0.0, 0.0, 1.0)?
+        w.add_child(panel, text)?
+    }
+    settings.bounds = bevy.text.TextBounds {}
+    settings.layout.justify = .Center
+    settings.font.font_smoothing = .None
+    let sharp = face.layout_simple("This text has\nFontSmoothing::None\nAnd Justify::Center", settings)?
+    layout.update(mut atlases, mut scene.images, face, sharp)?
+    let shadow = bevy.sprite_render.Text2dStyle { shadow: .Some(bevy.sprite_render.Text2dShadow {}) }
+    let label = bevy.sprite_render.spawn_text2d(mut w, mut scene.sprites, mut scene.images, layout, shadow, [])?
+    place(mut w, label, -400.0, -250.0, 0.0)?
+
+    let marker = w.spawn_empty()?
+    scene.sprites.insert(mut w, marker, bevy.sprite.Sprite.from_color(rgb(0.88, 1.0, 1.0), bevy.math.Vec2.splat(10.0)))?
+    place(mut w, marker, 0.0, 250.0, 0.0)?
+    let anchors = [bevy.sprite.TOP_LEFT, bevy.sprite.TOP_RIGHT, bevy.sprite.BOTTOM_RIGHT, bevy.sprite.BOTTOM_LEFT]
+    let names = ["TOP_LEFT ", "TOP_RIGHT ", "BOTTOM_RIGHT ", "BOTTOM_LEFT "]
+    let colors = [rgb(1.0, 0.627, 0.478), rgb(0.565, 0.933, 0.565), rgb(0.678, 0.847, 0.902), rgb(1.0, 1.0, 0.878)]
+    settings.font.font_smoothing = .AntiAliased
+    for i in 0..4 {
+        let color = colors[i]
+        let sections = [
+            bevy.sprite_render.TextSection { background: .Some(rgb(1.0, 1.0, 1.0).darker(0.8)) },
+            bevy.sprite_render.TextSection { color: rgb(0.827, 0.827, 0.827), background: .Some(rgb(0.0, 0.0, 0.545)) },
+            bevy.sprite_render.TextSection { color, background: .Some(color.darker(0.3)) }
+        ]
+        let parts = [" Anchor", "::", names[i].clone()]
+        let x = 0.0f32
+        layout.clear()
+        for j in 0..3 {
+            settings.section_index = j.to_u32()
+            let block = face.layout_simple(parts[j], settings)?
+            let shift = bevy.math.Vec2.new(x, 0.0)
+            let run = block.runs.pop() catch { NotFound { .. } => fail bevy.text.RasterError.InvalidSize }
+            for glyph in mut run.glyphs { glyph.position = glyph.position.add(shift) }
+            run.geometry.bounds = run.geometry.bounds.translate(shift)
+            x = run.geometry.bounds.max.x
+            layout.append_run(mut atlases, mut scene.images, face, run)?
+            layout.size = bevy.math.Vec2.new(x.ceil(), block.size.y)
+        }
+        let corner = bevy.sprite_render.Text2dStyle { anchor: anchors[i] }
+        let child = bevy.sprite_render.spawn_text2d(mut w, mut scene.sprites, mut scene.images, layout, corner, sections)?
+        place(mut w, child, 0.0, 0.0, -1.0)?
+        w.add_child(marker, child)?
+    }
+}
+
+priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
+    std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath, bevy.math.Trigonometry
+} fails {
+    bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.HierarchyError,
+    bevy.image.TextureAccessError, bevy_metal.MetalError, std.sys.IoError, bevy.sprite_render.SpriteMeshError,
+    bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError,
+    bevy.sprite_render.Text2dError
+} {
+    if mode == .Window { bevy_metal.launch_application()? }
+    let app = bevy.app.App.new<bevy_metal.DesktopSystem<System>>()
+    app.add_time()?
+    let w = bevy.ecs.World.new<Value>()?
+    let plugin = mode.plugin("Bevy • 2D Text", 1440, 800)
+    let desktop = bevy_metal.Desktop.build(mut app, mut w, move plugin)?
+    defer { desktop.release() }
+    let window = w.primary_window()
+    app.add_system(.Update, .User(.Animate))
+    let device = bevy_metal.Device.open()?
+    defer { device.release() }
+    let scene = device.offscreen_2d(mut app, 1440, 800, bevy.image.ImagePlugin.default_linear())?
+    defer { scene.release() }
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+    let face = bevy.text.FontFace.parse(bytes)?
+    let atlases = bevy.text.FontAtlasSet.new()
+    defer { atlases.deinit() }
+    let settings = bevy.text.SimpleText { font: bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 50.0 }) }
+    let style = bevy.sprite_render.Text2dStyle { shadow: .Some(bevy.sprite_render.Text2dShadow {}) }
+    let background = bevy.color.Color.from_components(.Srgba, [0.0, 0.0, 0.0, 0.5])
+    let labels: Vec<bevy.ecs.Entity> = []
+    let layout = bevy.text.TextLayoutInfo {}
+    for label in [" translation ", " rotation ", " scale "] {
+        let block = face.layout_simple(label, settings)?
+        layout.update(mut atlases, mut scene.images, face, block)?
+        let section = bevy.sprite_render.TextSection { background: .Some(background) }
+        labels.push(bevy.sprite_render.spawn_text2d(mut w, mut scene.sprites, mut scene.images, layout, style, [section])?)
+    }
+    static_labels(mut w, mut scene, mut atlases, face)?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let samples: Vec<Frame> = []
+    let step = 0u64
+    while mode == .Window || step < 5 {
+        desktop.update(device, mut game, mode.step(250000000), { status => .Exit(status) }, { _, _ => .Ok(true) },
+            { call, input, mut world, mut _ =>
+                if input.keyboard.codes.just_pressed(.Escape) {
+                    let _ = world.write_message(bevy.app.APP_EXIT, .Exit(bevy.app.AppExit.success()))
+                }
+                if (try animate(mut world, labels, call.time.elapsed.seconds())) is .Err(_) {
+                    return .Err(.DispatchFailed(call.node))
+                }
+                .Ok(())
+            })?
+        if game.should_exit({ value =>
+            if value is .Exit(status) { return status }
+            bevy.app.AppExit.error()
+        }) is .Some(status) {
+            if status.is_error() { fail bevy.app.AppError.SystemFailed }
+            break
+        }
+        let report = if window is .Some(target) {
+            desktop.draw_2d(device, mut scene, mut game.world, target)?
+        } else { scene.frame(device, mut game.world)? }
+        if mode != .Window {
+            if step == 0 || step == 4 {
+                samples.push(Frame { draws: report.draws, pixels: scene.read()? })
+            }
+        }
+        step += 1
+    }
+    samples
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let .Some(mode) = bevy_example.Mode.parse(std.os.args()) else { return 64 }
+        let result: Option<Vec<Frame>> = try simulate(mode)
+        let .Some(frames) = result else { return 1 }
+        let i = 0u64
+        for frame in move frames {
+            let path = ".blood/text2d-$i.png"
+            let image = bevy.image.DynamicImage {
+                size: bevy.math.UVec2.new(1440, 800), format: .Rgba8, data: move frame.pixels
+            }
+            let .Ok(bytes) = try image.encode_png() else { return 2 }
+            std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => { return 3 } }
+            std.sys.Stdio.write_out("$path\n") catch { std.sys.IoError { .. } => { return 4 } }
+            i += 1
+        }
+        0
+    }
+}

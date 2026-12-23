@@ -1,3 +1,5 @@
+use parley::style::{OverflowWrap, TextWrapMode, WordBreak};
+use parley::{Alignment, AlignmentOptions};
 use parley::{
     FontContext, FontFamily, LayoutContext, LineHeight, PositionedLayoutItem, StyleProperty,
 };
@@ -10,32 +12,81 @@ fn main() -> io::Result<()> {
     assert_eq!(families.len(), 1);
     let mut cx = LayoutContext::<()>::new();
     let mut out = io::BufWriter::new(io::stdout().lock());
-    for i in 0..2048 {
-        let text = [
-            "a",
-            "A B\n\nA\n",
-            "Hello world!",
-            "a\nb",
-            "A ",
-            "a\n",
-            "",
-            "1234\nx\nyz",
-        ][i % 8];
-        let px = 8.0 + (i / 8) as f32 / 8.0;
-        let spacing = (i / 16 % 4) as f32 * 0.25;
+    for case in 0..4352 {
+        let wrapping = case >= 2048;
+        let i = if wrapping { case - 2048 } else { case };
+        let text = if wrapping {
+            [
+                "abc def",
+                "A B C D",
+                "Hello world!",
+                "one two\nx",
+                "12 34 5",
+                "abc  de",
+                "abcde",
+                "a b longword c",
+            ][i % 8]
+        } else {
+            [
+                "a",
+                "A B\n\nA\n",
+                "Hello world!",
+                "a\nb",
+                "A ",
+                "a\n",
+                "",
+                "1234\nx\nyz",
+            ][i % 8]
+        };
+        let px = if !wrapping {
+            8.0 + (i / 8) as f32 / 8.0
+        } else if i < 1152 {
+            20.0
+        } else {
+            16.0
+        };
+        let spacing = if wrapping {
+            0.0
+        } else {
+            (i / 16 % 4) as f32 * 0.25
+        };
+        let width = if wrapping {
+            [None, Some(0.), Some(31.), Some(60.), Some(84.), Some(102.5)][i / 192 % 6]
+        } else {
+            None
+        };
+        let align = if wrapping {
+            [
+                Alignment::Left,
+                Alignment::Center,
+                Alignment::Right,
+                Alignment::Start,
+                Alignment::End,
+                Alignment::Justify,
+            ][i / 32 % 6]
+        } else {
+            Alignment::Left
+        };
         let mut b = cx.ranged_builder(&mut fonts, text, 1.0, true);
         b.push_default(StyleProperty::FontFamily(FontFamily::Source(
             "Fira Mono".into(),
         )));
         b.push_default(StyleProperty::FontSize(px));
         b.push_default(StyleProperty::LetterSpacing(spacing));
-        b.push_default(StyleProperty::LineHeight(if i & 64 == 0 {
+        b.push_default(StyleProperty::LineHeight(if wrapping || i & 64 == 0 {
             LineHeight::FontSizeRelative(1.2)
         } else {
             LineHeight::Absolute(38.5)
         }));
+        b.push_default(match if wrapping { i / 8 % 4 } else { 0 } {
+            0 => StyleProperty::WordBreak(WordBreak::Normal),
+            1 => StyleProperty::WordBreak(WordBreak::BreakAll),
+            2 => StyleProperty::OverflowWrap(OverflowWrap::Anywhere),
+            _ => StyleProperty::TextWrapMode(TextWrapMode::NoWrap),
+        });
         let mut layout = b.build(text);
-        layout.break_all_lines(None);
+        layout.set_alignment(align, AlignmentOptions::default());
+        layout.break_all_lines(width);
         for v in [layout.full_width().ceil(), layout.height().ceil()] {
             out.write_all(&v.to_le_bytes())?;
         }
