@@ -1,0 +1,86 @@
+namespace parity
+
+priv fn spatial_keys() -> Vec<bevy.ecs.ComponentId> {
+    [bevy.ecs.TRANSFORM, bevy.ecs.GLOBAL_TRANSFORM, bevy.ecs.VISIBILITY, bevy.ecs.INHERITED_VISIBILITY, bevy.ecs.VIEW_VISIBILITY]
+}
+
+priv fn spatial_trace(mut trace: str, event: bevy.ecs.LifecycleEvent, keys: [bevy.ecs.ComponentId]) {
+    trace.push(match event.kind { .Add => "A", .Insert => "I", .Discard => "D", .Remove => "R", .Despawn => "X" })
+    for key in keys {
+        if key == bevy.ecs.TRANSFORM { trace.push("t") }
+        if key == bevy.ecs.GLOBAL_TRANSFORM { trace.push("g") }
+        if key == bevy.ecs.VISIBILITY { trace.push("v") }
+        if key == bevy.ecs.INHERITED_VISIBILITY { trace.push("h") }
+        if key == bevy.ecs.VIEW_VISIBILITY { trace.push("z") }
+    }
+}
+
+priv fn spatial_snapshot(mut out: Vec<str>, mut w: bevy.ecs.World<WorldObject>, id: bevy.ecs.Entity, mut trace: str) {
+    let local = if w.transform(id) is .Some(v) { v.translation.x.to_bits() } else { std.u32.MAX }
+    let global = if w.global_transform(id) is .Some(v) { v.translation.x.to_bits() } else { std.u32.MAX }
+    let visibility = match w.visibility(id) {
+        .None => "-", .Some(.Inherited) => "i", .Some(.Visible) => "v", .Some(.Hidden) => "h"
+    }
+    let inherited = if w.inherited_visibility(id) is .Some(v) { if v.get() { "1" } else { "0" } } else { "-1" }
+    let visible = if w.view_visibility(id) is .Some(v) { if v.get() { "1" } else { "0" } } else { "-1" }
+    let ticks = ""
+    for key in spatial_keys() {
+        ticks.push(if !w.has_component(id, key) { "-" } else if w.is_added(id, key) { "a" } else if w.is_changed(id, key) { "c" } else { "." })
+    }
+    out.push("$local $global $visibility $inherited $visible $ticks|$trace")
+    trace = ""
+    w.clear_trackers()
+}
+
+priv fn spatial_cases(mut out: Vec<str>, mut assets: bevy.world_serialization.WorldAssets<WorldObject>) fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError
+} {
+    let keys = spatial_keys()
+    for i in 0..256 {
+        let w = bevy.ecs.World.new<WorldObject>()?
+        let id = w.spawn_empty()?
+        let trace = ""
+        let kinds: Vec<bevy.ecs.Lifecycle> = [.Add, .Insert, .Discard, .Remove]
+        for kind in kinds { let _ = w.observe_lifecycle(kind, [], keys)? }
+        let components: Vec<bevy.ecs.SpatialComponent> = [
+            .Transform(bevy.transform.Transform { translation: bevy.math.X.scale(2.0) }),
+            .GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.X.scale(3.0) }),
+            .Visibility(.Hidden), .InheritedVisibility(bevy.camera.InheritedVisibility { visible: true }),
+            .ViewVisibility(bevy.camera.ViewVisibility.visible())
+        ]
+        let mask: u64 = 1
+        for c in components {
+            if i & mask != 0 { w.insert_spatial_observed(id, [c], { e, changed, _ => spatial_trace(mut trace, e, changed) })? }
+            mask *= 2
+        }
+        spatial_snapshot(mut out, mut w, id, mut trace)
+        for step in 0..2 {
+            if step == 1 {
+                if i & 64 != 0 { assert w.remove_spatial_observed(id, bevy.ecs.GLOBAL_TRANSFORM, { e, changed, _ => spatial_trace(mut trace, e, changed) }) }
+                if i & 128 != 0 { assert w.remove_spatial_observed(id, bevy.ecs.VIEW_VISIBILITY, { e, changed, _ => spatial_trace(mut trace, e, changed) }) }
+            }
+            if i & 32 == 0 {
+                assets.set_dynamic_root_observed(mut w, id, bevy.asset.Handle.uuid(bevy.asset.DEFAULT_UUID), { e, changed, _ => spatial_trace(mut trace, e, changed) })?
+            } else {
+                assets.set_world_asset_root_observed(mut w, id, bevy.asset.Handle.uuid(bevy.asset.DEFAULT_UUID), { e, changed, _ => spatial_trace(mut trace, e, changed) })?
+            }
+            spatial_snapshot(mut out, mut w, id, mut trace)
+        }
+        let _ = assets.remove_dynamic_root(id)
+        let _ = assets.remove_world_asset_root(id)
+        let local = bevy.transform.Transform { translation: bevy.math.X.scale(5.0) }
+        w.insert_spatial_observed(id, [.Transform(local), .Visibility(.Visible)], { e, changed, _ => spatial_trace(mut trace, e, changed) })?
+        spatial_snapshot(mut out, mut w, id, mut trace)
+    }
+}
+
+priv fn spatial(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let app = bevy.app.App.new<WorldStage>()
+    let .Ok(assets) = try bevy.world_serialization.WorldSerializationPlugin.build<WorldObject, WorldStage>(
+        mut app, .Load, .Spawn, bevy.asset.MemorySource.new()
+    ) else { fail .SpatialMismatch }
+    let out: Vec<str> = []
+    let ok: Option<()> = try spatial_cases(mut out, mut assets)
+    assets.deinit()
+    compare_ecs_snapshots(data, "spatial components", 1024, .SpatialMismatch, out, ok)?
+}

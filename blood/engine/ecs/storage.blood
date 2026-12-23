@@ -14,7 +14,7 @@ priv const BUNDLE: ComponentId = ComponentId { index: 0 }
 priv const DISABLED: ComponentId = ComponentId { index: 1 }
 priv const FILTERS: ComponentId = ComponentId { index: 2 }
 pub const IS_RESOURCE: ComponentId = ComponentId { index: 3 }
-priv const RESERVED_KEYS: u64 = 4
+priv const RESERVED_KEYS: u64 = 10
 
 @derive(Copy, Eq)
 pub struct EntityLocation {
@@ -61,6 +61,7 @@ priv struct Archetype {
 priv struct Storage<B> {
     names: Map<str, ComponentId>
     typed: Map<bevy.reflect.TypeId, ComponentBinding>
+    spatial: SpatialColumns
     resource_markers: Map<Entity, Stored<ComponentId>>
     fully_registered: bool = false
     registry: Vec<Registration<B>>
@@ -73,7 +74,7 @@ priv struct Storage<B> {
 
 priv fn new_storage<B>() -> Storage<B> {
     let s = Storage<B> {
-        names: Map.new(), typed: Map.new(), resource_markers: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
+        spatial: new_spatial_columns(), names: Map.new(), typed: Map.new(), resource_markers: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
         tables: [], by_dense: Map.new(), locations: []
     }
     for _ in 0..RESERVED_KEYS { s.registry.push(Registration { kind: .Table, sparse: Map.new(), removed: Messages.new() }) }
@@ -119,7 +120,7 @@ priv fn intern_archetype<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u
     if table == s.tables.len() {
         let columns: Vec<Column<B>> = []
         for key in dense {
-            if key != DISABLED && key != FILTERS && key != IS_RESOURCE {
+            if key == BUNDLE || key.index >= RESERVED_KEYS {
                 columns.push(Column { key, cells: [] })
             }
         }
@@ -279,6 +280,7 @@ priv fn drop_row<B>(mut s: Storage<B>, id: Entity) -> bool {
     s.unlink_table(loc)
     for col in mut s.tables[loc.table].columns { let _ = pop_row(mut col.cells, loc.table_row) }
     for key in s.archetypes[loc.archetype].keys {
+        if is_spatial(key) { clear_spatial(mut s.spatial, id, key) }
         let _ = s.registry[key.index].removed.write(id)
         if s.registry[key.index].kind == .SparseSet { let _ = s.registry[key.index].sparse.remove(id) }
     }
@@ -349,7 +351,7 @@ priv struct BundlePlan {
 
 // Resolve the destination first so discard observers can inspect both
 // archetypes while all values still occupy their original row.
-priv fn plan_bundle<B>(mut w: World<B>, id: Entity, prepared: [(ComponentId, B)]) -> BundlePlan {
+priv fn plan_bundle<B, T>(mut w: World<B>, id: Entity, prepared: [(ComponentId, T)]) -> BundlePlan {
     let old = w.storage.locations[id.index.to_u64()].archetype
     let keys = w.storage.archetypes[old].keys.clone()
     let marker: Option<ComponentId> = .None

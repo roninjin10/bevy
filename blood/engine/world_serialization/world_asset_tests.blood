@@ -73,3 +73,28 @@ test "world asset missing type information fails after destination allocation" {
     assert (try asset.write_to_world_with(mut dst, mut table, r)) is .Err(.UnregisteredType(_))
     assert table.len() == 2 && table.contains(a) && table.contains(b)
 }
+
+test "world asset copies spatial values with application components and patches live rows" {
+    let src = bevy.ecs.World.new<Objects>()?
+    let dest = bevy.ecs.World.new<Objects>()?
+    let registry = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = src.spawn_empty()?
+    let b = src.spawn_typed([.LinkValue(Link { target: a })])?
+    let t = bevy.transform.Transform { translation: bevy.math.Y }
+    let g = bevy.transform.GlobalTransform { translation: bevy.math.X }
+    src.insert_spatial(b, [.Transform(t), .GlobalTransform(g), .Visibility(.Hidden), .NoCpuCulling])?
+    let asset = WorldAsset.new(move src)
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let _ = dest.observe_lifecycle(.Insert, [], [bevy.ecs.TRANSFORM, bevy.ecs.GLOBAL_TRANSFORM])?
+    let seen: u64 = 0
+    asset.write_to_world_observed(mut dest, mut table, registry, { _, _, _ => seen += 1 })?
+    let .Some(copy) = table.lookup(b) else { assert false; return }
+    assert seen == 1 && dest.transform(copy) == .Some(t) && dest.global_transform(copy) == .Some(g)
+    assert dest.visibility(copy) == .Some(.Hidden) && dest.has_component(copy, bevy.ecs.NO_CPU_CULLING)
+    assert dest.get_typed(copy, bevy.reflect.TypeId.of<Link>()) is .Some(.LinkValue(l)) && table.lookup(a) == .Some(l.target)
+    dest.insert_spatial(copy, [.Visibility(.Visible)])?
+    dest.clear_trackers()
+    asset.write_to_world_observed(mut dest, mut table, registry, { _, _, _ => seen += 1 })?
+    assert dest.visibility(copy) == .Some(.Hidden) && seen == 1
+    assert dest.is_changed(copy, bevy.ecs.GLOBAL_TRANSFORM) && !dest.is_added(copy, bevy.ecs.GLOBAL_TRANSFORM)
+}

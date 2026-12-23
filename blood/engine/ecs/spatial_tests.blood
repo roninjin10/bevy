@@ -1,0 +1,79 @@
+namespace bevy.ecs
+
+test "spatial components insert requirements together and preserve existing values and ticks" {
+    let w = World.new<u32>()?
+    let e = w.spawn(17)?
+    let x = bevy.transform.Transform { translation: bevy.math.X }
+    let y = bevy.transform.GlobalTransform { translation: bevy.math.Y }
+    w.insert_spatial(e, [.GlobalTransform(y), .Visibility(.Hidden)])?
+    assert w.global_transform(e) == .Some(y) && w.transform(e).is_none()
+    assert w.visibility(e) == .Some(.Hidden)
+    assert w.inherited_visibility(e) is .Some(a) && !a.get()
+    assert w.view_visibility(e) is .Some(b) && !b.get()
+    w.clear_trackers()
+    w.insert_spatial(e, [.Transform(x)])?
+    assert w.get(e)? == 17 && w.transform(e) == .Some(x) && w.global_transform(e) == .Some(y)
+    assert w.is_added(e, TRANSFORM) && !w.is_changed(e, GLOBAL_TRANSFORM)
+    assert !w.is_changed(e, VISIBILITY)
+    let selected = w.query(Query { filter: .All([.With(INHERITED_VISIBILITY), .Added(TRANSFORM)]) })
+    assert selected.len() == 1 && selected[0] == e
+    w.clear_trackers()
+    w.insert_spatial(e, [.Visibility(.Visible), .Transform(bevy.transform.Transform {})])?
+    assert w.is_changed(e, VISIBILITY) && !w.is_added(e, VISIBILITY)
+    assert !w.is_changed(e, VIEW_VISIBILITY) && !w.is_changed(e, GLOBAL_TRANSFORM)
+    assert w.is_changed(e, TRANSFORM) && w.global_transform(e) == .Some(y)
+}
+
+test "spatial components reject duplicate writes and restore only missing requirements" {
+    let w = World.new<u32>()?
+    let e = w.spawn_empty()?
+    assert (try w.insert_spatial(e, [.Visibility(.Inherited), .Visibility(.Hidden)])) is .Err(.DuplicateType)
+    assert w.visibility(e).is_none() && w.view_visibility(e).is_none()
+    w.insert_spatial(e, [.Visibility(.Visible), .Transform(bevy.transform.Transform {})])?
+    assert w.remove_spatial(e, GLOBAL_TRANSFORM)
+    assert w.remove_spatial(e, VIEW_VISIBILITY)
+    assert !w.remove_spatial(e, VIEW_VISIBILITY)
+    assert w.transform(e).is_some() && w.visibility(e).is_some()
+    w.clear_trackers()
+    w.insert_spatial(e, [.Transform(bevy.transform.Transform {}), .Visibility(.Hidden)])?
+    assert w.is_added(e, GLOBAL_TRANSFORM) && w.is_added(e, VIEW_VISIBILITY)
+    assert !w.is_changed(e, INHERITED_VISIBILITY)
+    assert w.remove_spatial(e, VISIBILITY)
+    assert w.inherited_visibility(e).is_some() && w.view_visibility(e).is_some()
+    let cursor = w.removal_cursor(TRANSFORM)
+    assert w.despawn(e)
+    assert cursor.read_next(w) == .Some(e)
+    let next = w.spawn_empty()?
+    assert next != e && w.transform(next).is_none() && w.global_transform(e).is_none()
+    assert (try w.insert_spatial(e, [.Visibility(.Visible)])) is .Err(.NotSpawned)
+}
+
+test "spatial components expose the complete row to lifecycle listeners" {
+    let w = World.new<u32>()?
+    let e = w.spawn_empty()?
+    let _ = w.observe_lifecycle(.Add, [], [TRANSFORM, GLOBAL_TRANSFORM, VIEW_VISIBILITY])?
+    let _ = w.observe_lifecycle(.Remove, [], [TRANSFORM])?
+    let count: u64 = 0
+    w.insert_spatial_observed(e, [.Transform(bevy.transform.Transform {}), .Visibility(.Visible)], { ev, keys, world =>
+        count += 1
+        assert ev.kind == .Add && keys.len() == 5 && world.global_transform(e).is_some()
+        assert world.visibility(e) == .Some(.Visible) && world.view_visibility(e).is_some()
+    })?
+    assert count == 1
+    assert w.remove_spatial_observed(e, TRANSFORM, { ev, keys, world =>
+        count += 1
+        assert ev.kind == .Remove && keys.len() == 1 && world.transform(ev.entity).is_some()
+    })
+    assert count == 2 && w.transform(e).is_none() && w.global_transform(e).is_some()
+}
+
+test "spatial components prefer explicit defaults over transitive defaults independent of order" {
+    let w = World.new<u32>()?
+    let id = w.spawn_empty()?
+    let g = bevy.transform.GlobalTransform { translation: bevy.math.Z }
+    w.require_spatial(id, [.Transform(bevy.transform.Transform {}), .GlobalTransform(g)], { _, _, _ => })?
+    assert w.global_transform(id) == .Some(g)
+    let next = w.spawn_empty()?
+    w.require_spatial(next, [.GlobalTransform(g), .Transform(bevy.transform.Transform {})], { _, _, _ => })?
+    assert w.global_transform(next) == .Some(g)
+}

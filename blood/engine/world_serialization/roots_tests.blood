@@ -11,7 +11,7 @@ test "world roots replace old children on the next spawn pass and unregister on 
         let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
         let first = assets.dynamic.server.add(DynamicWorld { entities: [DynamicEntity { entity: a }] })
         let second = assets.dynamic.server.add(DynamicWorld { entities: [DynamicEntity { entity: a }, DynamicEntity { entity: b }] })
-        assets.set_dynamic_root(parent, move first)
+        assert (try assets.set_dynamic_root(mut w, parent, move first)) is .Ok(())
         assets.update_assets(w.advance_tick(), r.types)
         let ready = try assets.spawn_scene(mut w, r)
         assert ready is .Ok(events) && events.len() == 1 && events[0].entity == parent
@@ -19,7 +19,7 @@ test "world roots replace old children on the next spawn pass and unregister on 
         assert old is .Some(id) && assets.spawner.instance_is_ready(id)
         assert w.children(parent).len() == 1
         let child = w.children(parent)[0]
-        assets.set_dynamic_root(parent, move second)
+        assert (try assets.set_dynamic_root(mut w, parent, move second)) is .Ok(())
         assert w.contains(child) && assets.world_instance(parent) == old
         assert (try assets.spawn_scene(mut w, r)) is .Ok(next) && next.len() == 1
         assert !w.contains(child) && w.children(parent).len() == 2
@@ -48,14 +48,14 @@ test "world roots ignore conflicting types until a fresh change and release stro
         let dynamic = assets.dynamic.server.add(DynamicWorld {})
         let concrete = assets.concrete.add(WorldAsset.new(move src))
         let key = concrete.id()
-        assets.set_dynamic_root(parent, move dynamic)
-        assets.set_world_asset_root(parent, concrete.share())
+        assert (try assets.set_dynamic_root(mut w, parent, move dynamic)) is .Ok(())
+        assert (try assets.set_world_asset_root(mut w, parent, concrete.share())) is .Ok(())
         assets.update_assets(w.advance_tick(), r.types)
         assert (try assets.spawn_scene(mut w, r)) is .Ok(none) && none.is_empty()
         assert assets.world_instance(parent).is_none()
         assert assets.remove_dynamic_root(parent)
         assert (try assets.spawn_scene(mut w, r)) is .Ok(skip) && skip.is_empty()
-        assets.set_world_asset_root(parent, move concrete)
+        assert (try assets.set_world_asset_root(mut w, parent, move concrete)) is .Ok(())
         assert (try assets.spawn_scene(mut w, r)) is .Ok(one) && one.len() == 1
         assets.update_assets(w.advance_tick(), r.types)
         assert assets.concrete.assets().contains(key) && w.children(parent).len() == 1
@@ -91,9 +91,9 @@ test "world roots retry only unprocessed changes and keep shared handles alive" 
     let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
     let handle = assets.dynamic.server.add(DynamicWorld { entities: [DynamicEntity { entity: a }] })
     let key = handle.id()
-    assets.set_dynamic_root(a, handle.share())
-    assets.set_dynamic_root(b, handle.share())
-    assets.set_dynamic_root(c, move handle)
+    assert (try assets.set_dynamic_root(mut w, a, handle.share())) is .Ok(())
+    assert (try assets.set_dynamic_root(mut w, b, handle.share())) is .Ok(())
+    assert (try assets.set_dynamic_root(mut w, c, move handle)) is .Ok(())
     assets.update_assets(w.advance_tick(), r.types)
     provide { FailSecondRoot } {
         assert (try assets.spawn_scene(mut w, r)) is .Err(.Random(_))
@@ -111,5 +111,28 @@ test "world roots retry only unprocessed changes and keep shared handles alive" 
         assets.update_assets(w.advance_tick(), r.types)
         assert !assets.dynamic.server.assets().contains(key)
     }
+    assets.deinit()
+}
+
+test "world roots install required components immediately and preserve existing overrides" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let local = bevy.transform.Transform { translation: bevy.math.X }
+    w.insert_spatial(parent, [.Transform(local), .Visibility(.Hidden)])?
+    w.clear_trackers()
+    let app = bevy.app.App.new<SceneSystem>()
+    let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+    let scene = assets.dynamic.server.add(DynamicWorld {})
+    assert (try assets.set_dynamic_root(mut w, parent, scene.share())) is .Ok(())
+    assert w.transform(parent) == .Some(local) && w.visibility(parent) == .Some(.Hidden)
+    assert !w.is_changed(parent, bevy.ecs.TRANSFORM) && !w.is_changed(parent, bevy.ecs.VISIBILITY)
+    assert w.remove_spatial(parent, bevy.ecs.GLOBAL_TRANSFORM)
+    assert w.remove_spatial(parent, bevy.ecs.VIEW_VISIBILITY)
+    assert (try assets.set_dynamic_root(mut w, parent, scene.share())) is .Ok(())
+    assert w.is_added(parent, bevy.ecs.GLOBAL_TRANSFORM) && w.is_added(parent, bevy.ecs.VIEW_VISIBILITY)
+    assert assets.remove_dynamic_root(parent)
+    assert w.transform(parent) == .Some(local) && w.visibility(parent) == .Some(.Hidden)
+    assert w.despawn(parent)
+    assert (try assets.set_dynamic_root(mut w, parent, move scene)) is .Err(.NotSpawned)
     assets.deinit()
 }
