@@ -178,6 +178,10 @@ priv fn draw_border(mut meta: UiMeta, node: bevy.ui.UiNode, quad: Quad) {
 }
 
 pub fn UiMeta.push_node(mut meta: UiMeta, node: bevy.ui.UiNode) {
+    push_layers(mut meta, node, node.paint.image)
+}
+
+priv fn push_layers(mut meta: UiMeta, node: bevy.ui.UiNode, resolved: Option<bevy.ui.UiImage>) {
     if node.ghost || node.display_none() || node.clip.is_fully_clipped() || node.computed.is_empty() { return }
     let quad = Quad {
         transform: node.global.affine, size: node.computed.size, radius: node.computed.border_radius
@@ -195,7 +199,7 @@ pub fn UiMeta.push_node(mut meta: UiMeta, node: bevy.ui.UiNode) {
         }
         push_quad(mut meta, node.clip, outline, node.paint.outline_color, BORDER_ALL)
     }
-    if node.paint.image is .Some(image) { push_image(mut meta, node, image, quad) }
+    if resolved is .Some(image) { push_image(mut meta, node, image, quad) }
 }
 
 priv fn push_image(mut meta: UiMeta, node: bevy.ui.UiNode, image: bevy.ui.UiImage, quad: Quad) {
@@ -237,6 +241,16 @@ priv fn push_image(mut meta: UiMeta, node: bevy.ui.UiNode, image: bevy.ui.UiImag
 pub fn UiMeta.prepare(
     mut meta: UiMeta, world: bevy.ecs.World<bevy.ui.UiNode>, stack: bevy.ui.UiStack, camera: Option<bevy.ecs.Entity>
 ) {
+    let _ = meta.prepare_images(world, stack, camera, { image => .Some(image.texture_size) })
+}
+
+/// Resolve live texture sizes after uploads. An unavailable texture only
+/// suppresses the image layer of that node, preserving its other layers.
+pub fn UiMeta.prepare_images(
+    mut meta: UiMeta, world: bevy.ecs.World<bevy.ui.UiNode>, stack: bevy.ui.UiStack, camera: Option<bevy.ecs.Entity>,
+    resolve: (bevy.ui.UiImage) -> Option<bevy.math.Vec2> from {}
+) -> u64 {
+    let missing = 0u64
     meta.vertices.clear()
     meta.indices.clear()
     meta.batches.clear()
@@ -247,6 +261,15 @@ pub fn UiMeta.prepare(
             let .Some(target) = node.computed_target else { continue }
             if target.camera != camera { continue }
         }
-        meta.push_node(node)
+        let resolved: Option<bevy.ui.UiImage> = .None
+        if node.paint.image is .Some(image) && image.id != .Uuid(bevy.image.TRANSPARENT_IMAGE_UUID) && image.color.alpha > 0.0 {
+            if resolve(image) is .Some(size) {
+                let copy = image.clone()
+                copy.texture_size = size
+                resolved = .Some(move copy)
+            } else { missing += 1 }
+        }
+        push_layers(mut meta, node, resolved)
     }
+    missing
 }

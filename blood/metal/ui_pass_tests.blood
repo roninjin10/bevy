@@ -1,0 +1,198 @@
+namespace bevy_metal
+
+priv fn overlay_panel() -> bevy.ui.UiNode {
+    bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle {
+            position_type: .Absolute, inset: bevy.ui.UiRect.new(.Px(2.0), .Auto, .Px(3.0), .Auto),
+            width: bevy.ui.AxisStyle { preferred: .Px(5.0) }, height: bevy.ui.AxisStyle { preferred: .Px(4.0) }
+        }),
+        paint: bevy.ui.UiPaint { background_color: bevy.color.LinearRgba { green: 0.0, blue: 0.0 } }
+    }
+}
+
+@target(os: "macos")
+test "UI pass resizes with the target, respects inactive cameras and drops removed nodes" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let w = bevy.ecs.World.new<u8>()?
+        let id = ui.world.spawn(overlay_panel())?
+        let _ = scene.frame(d, mut w)?
+        let report = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        assert report.draws == 1 && report.triangles == 2 && report.nodes == 1
+        let pixels = scene.read()?
+        assert ui_pixel(pixels, 2, 3) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 6, 6) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 7, 6) == [43u8, 44, 47, 255]
+        let _ = scene.resize(d, bevy.camera.RenderTargetInfo {
+            physical_size: bevy.math.UVec2.new(32, 32), scale_factor: 2.0
+        })?
+        let _ = scene.frame(d, mut w)?
+        let _ = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        let scaled = scene.read()?
+        assert scaled[784..788] == [255u8, 0, 0, 255]
+        assert scaled[780..784] == [43u8, 44, 47, 255]
+        assert ui.world.get(id)?.computed.size == bevy.math.Vec2.new(10.0, 8.0)
+        scene.view.camera.camera.is_active = false
+        assert scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?.draws == 0
+        scene.view.camera.camera.is_active = true
+        assert ui.world.despawn(id)
+        let _ = scene.frame(d, mut w)?
+        assert scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?.draws == 0
+        assert scene.read()?[784..788] == [43u8, 44, 47, 255]
+    }
+}
+
+@target(os: "macos")
+test "UI pass uses the camera viewport for layout, raster offset and clipping" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let w = bevy.ecs.World.new<u8>()?
+        let _ = ui.world.spawn(overlay_panel())?
+        scene.view.camera.camera.viewport = .Some(bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2.new(5, 4), physical_size: bevy.math.UVec2.new(6, 8)
+        })
+        let _ = scene.frame(d, mut w)?
+        let _ = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        let pixels = scene.read()?
+        assert ui_pixel(pixels, 7, 7) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 10, 10) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 11, 10) != [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 6, 7) != [255u8, 0, 0, 255]
+    }
+}
+
+@target(os: "macos")
+test "UI pass overlays the tone mapped 3d output and evaluates application length calculations" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let node = overlay_panel()
+        let .Some(style) = node.layout_style.take() else { assert false; return }
+        style.width.preferred = bevy.ui.Val.calc(7)
+        node.layout_style = .Some(move style)
+        let _ = ui.world.spawn(move node)?
+        let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let id = w.spawn_empty()?
+        let color = bevy.color.Color.from_components(.LinearRgba, [4.0, 1.0, 0.25, 1.0])
+        w.insert_lighting(id, .Camera(bevy.camera.Camera { clear_color: .Custom(color) }))?
+        w.insert_lighting(id, .Camera3d(bevy.camera.Camera3d {}))?
+        w.insert_lighting(id, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        for method in [bevy.render.Tonemapping.None, bevy.render.Tonemapping.Reinhard] {
+            scene.set_tonemapping(d, bevy.render.TonemappingSettings { method, dither: .Disabled }, .None)?
+            let _ = scene.frame(d, mut w, id)?
+            let before = scene.read()?
+            let report = scene.composite_ui(d, mut ui, w, id, { key, mut _ => key.to_f32() })?
+            assert report.draws == 1
+            let pixels = scene.read()?
+            assert ui_pixel(pixels, 8, 4) == [255u8, 0, 0, 255]
+            assert ui_pixel(pixels, 9, 4) == ui_pixel(before, 9, 4)
+        }
+    }
+}
+
+@target(os: "macos")
+test "UI pass skips missing images without losing the fill then uses resident dimensions after upload" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let w = bevy.ecs.World.new<u8>()?
+        let _ = scene.frame(d, mut w)?
+        let handle = scene.images.add(bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [0, 255, 0, 255, 0, 0, 255, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?)
+        defer { handle.release() }
+        let node = overlay_panel()
+        node.paint.image = .Some(bevy.ui.UiImage {
+            id: handle.id(), auto_sized: false, rect: .Some(bevy.math.Rect.new(1.0, 0.0, 2.0, 1.0))
+        })
+        let _ = ui.world.spawn(move node)?
+        scene.limiter.max_bytes = .Some(0)
+        let _ = scene.frame(d, mut w)?
+        let first = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        assert first.missing_images == 1 && first.draws == 1
+        assert ui_pixel(scene.read()?, 3, 4) == [255u8, 0, 0, 255]
+        scene.limiter.max_bytes = .Some(8)
+        let _ = scene.frame(d, mut w)?
+        let next = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        assert next.missing_images == 0 && next.draws == 1
+        assert ui_pixel(scene.read()?, 3, 4) == [0u8, 0, 255, 255]
+    }
+}
+
+@target(os: "macos")
+test "UI pass presents the 3d camera and its overlay together at native display scale" {
+    provide { AppKit, Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<DesktopSystem<u8>>()
+        let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let window = bevy.window.Window {
+            visible: false, focused: false,
+            resolution: bevy.window.WindowResolution.new(320, 200).with_scale_factor_override(2.0)
+        }
+        let desktop = Desktop.build(mut app, mut w, bevy.window.WindowPlugin { primary_window: .Some(move window) })?
+        defer { desktop.release() }
+        let .Some(id) = w.primary_window() else { assert false; return }
+        let scene = d.offscreen_3d(mut app, 16, 16, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let (camera, _, _) = shadow_fixture(mut scene, mut w)?
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let entity = ui.world.spawn(overlay_panel())?
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        desktop.update(d, mut game, .FixedTimesteps(0), { status => .AppExit(status) },
+            { _, _ => .Ok(true) }, { _, _, mut _, mut _ => .Ok(()) })?
+        let (report, overlay) = desktop.draw_3d_with_ui(d, mut scene, mut game.world, id, camera, mut ui, { _, mut _ => 0.0 })?
+        assert report.draws == 2 && report.shadow_draws == 1 && overlay.draws == 1
+        assert ui.world.get(entity)?.computed.size == bevy.math.Vec2.new(10.0, 8.0)
+        let pixels = scene.read()?
+        assert pixels.len() == 320 * 200 * 4
+        let start = 4 * (320 * 6 + 4)
+        assert pixels[start..start + 4] == [255u8, 0, 0, 255]
+    }
+}
+
+@target(os: "macos")
+test "UI pass defers fills when the white fallback is still queued and recovers next frame" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let w = bevy.ecs.World.new<u8>()?
+        let _ = ui.world.spawn(overlay_panel())?
+        scene.limiter.max_bytes = .Some(0)
+        let _ = scene.frame(d, mut w)?
+        let waiting = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        assert waiting.missing_images == 1 && waiting.draws == 0 && waiting.triangles == 0
+        scene.limiter.max_bytes = .None
+        let _ = scene.frame(d, mut w)?
+        let ready = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        assert ready.missing_images == 0 && ready.draws == 1
+        assert ui_pixel(scene.read()?, 3, 4) == [255u8, 0, 0, 255]
+    }
+}

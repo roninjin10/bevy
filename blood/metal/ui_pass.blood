@@ -1,0 +1,112 @@
+namespace bevy_metal
+
+@derive(Copy, Eq)
+pub struct UiReport {
+    pub missing_images: u64 = 0
+    pub nodes: u64 = 0
+    pub triangles: u64 = 0
+    pub draws: u64 = 0
+}
+
+/// One retained UI tree per view. Images share the host scene's asset
+/// store, including upload throttling and the default white image.
+pub linear struct UiPass {
+    pub world: bevy.ecs.World<bevy.ui.UiNode>
+    pub stack: bevy.ui.UiStack
+    pub antialias: bool = true
+    pub scale: f32 = 1.0
+    priv pipeline: MeshPipeline
+    priv meta: bevy.ui_render.UiMeta = bevy.ui_render.UiMeta {}
+}
+
+pub fn Device.ui_pass(d: Device) -> UiPass from {} needs { Metal } fails { MetalError, bevy.ecs.EntityError } {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    UiPass { world: move world, stack: bevy.ui.UiStack.new(), pipeline: d.ui_pipeline(.Rgba8UnormSrgb)? }
+}
+
+pub fn UiPass.release(move ui: UiPass) needs { Metal } {
+    let UiPass { pipeline, .. } = move ui
+    pipeline.release()
+}
+
+priv fn composite(
+    d: Device, mut target: GpuImage, textures: GpuImages, mut ui: UiPass, camera: bevy.camera.Camera, scale: f32,
+    calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> UiReport needs { Metal } fails { MetalError } {
+    if !camera.is_active { return UiReport {} }
+    let size = target.info.texture_descriptor.size
+    let viewport = camera.viewport ?? bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(size.width, size.height) }
+    let ctx = bevy.ui.ValContext { scale_factor: scale * ui.scale, physical_size: viewport.physical_size.as_vec2() }
+    if !ctx.scale_factor.is_finite() || ctx.scale_factor <= 0.0 { fail .InvalidExtent }
+    let _ = bevy.ui.compute_ui_layout(mut ui.world, ctx, calculate)
+    let _ = bevy.ui.update_computed_nodes(mut ui.world, ctx, calculate)
+    ui.stack.update(mut ui.world)
+    let missing = ui.meta.prepare_images(ui.world, ui.stack, .None, { image =>
+        let .Some(gpu) = textures.get(image.id) else { return .None }
+        let size = gpu.info.texture_descriptor.size
+        .Some(bevy.math.Vec2.new(size.width.to_f32(), size.height.to_f32()))
+    })
+    // A fill-only batch still needs a bound texture. A zero upload
+    // budget can defer even the built-in white pixel on the first frame.
+    let nodes = ui.stack.entities().len()
+    if !ui.meta.batches.is_empty() && ui.meta.batches[0].image.is_none() &&
+        textures.get(bevy.asset.AssetId.default_id<bevy.image.Image>()).is_none() {
+        return UiReport { missing_images: missing + 1, nodes }
+    }
+    draw_ui_view(d, mut target, ui.pipeline, ui.meta, textures, ui.antialias, viewport)?
+    UiReport { missing_images: missing, nodes, triangles: ui.meta.indices.len() / 3, draws: ui.meta.batches.len() }
+}
+
+/// Run after frame, before presentation or readback.
+pub fn Offscreen2d.composite_ui(
+    mut scene: Offscreen2d, d: Device, mut ui: UiPass, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> UiReport
+    needs { Metal } fails { MetalError } {
+    composite(d, mut scene.target, scene.textures, mut ui, scene.view.camera.camera, scene.scale, calculate)?
+}
+
+/// Compose on the display image after tone mapping and post-processing.
+pub fn Offscreen3d.composite_ui(
+    mut scene: Offscreen3d, d: Device, mut ui: UiPass, world: bevy.ecs.World<bevy.gltf.SceneComponent>,
+    camera: bevy.ecs.Entity, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> UiReport needs { Metal } fails { MetalError } {
+    let .Some(.Camera(view)) = world.get_typed(camera, bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { fail .InvalidTarget }
+    let pending = std.mem.replace(mut scene.post, .None)
+    if move pending is .Some(p) {
+        defer { install_display(mut scene, move p) }
+        return composite(d, mut p.output, scene.textures, mut ui, view, scene.scale, calculate)?
+    }
+    composite(d, mut scene.target, scene.textures, mut ui, view, scene.scale, calculate)?
+}
+
+/// Draw the scene, place UI over the display image, then present once.
+pub fn Desktop.draw_2d_with_ui<B>(
+    desktop: Desktop, d: Device, mut scene: Offscreen2d, mut world: bevy.ecs.World<B>, id: bevy.ecs.Entity,
+    mut ui: UiPass, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> (SpriteReport, UiReport) needs { Metal, bevy.color.ColorMath } fails {
+    MetalError, bevy.ecs.ComponentError, bevy.sprite_render.SpriteMeshError
+} {
+    let .Some(native) = desktop.windows.get(id) else { fail .InvalidTarget }
+    let _ = scene.resize(d, display_info(world, id)?)?
+    let report = scene.frame(d, mut world)?
+    let overlay = scene.composite_ui(d, mut ui, calculate)?
+    if scene.view.camera.camera.is_active { scene.present(d, native.surface)? }
+    (report, overlay)
+}
+
+pub fn Desktop.draw_3d_with_ui(
+    desktop: Desktop, d: Device, mut scene: Offscreen3d, mut world: bevy.ecs.World<bevy.gltf.SceneComponent>,
+    id: bevy.ecs.Entity, camera: bevy.ecs.Entity, mut ui: UiPass, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> (ForwardReport, UiReport) needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails {
+    MetalError, bevy.ecs.ComponentError, bevy.light.CascadeError, bevy.light.ClusterError,
+    bevy.pbr.LightBufferError, bevy.pbr.SunError
+} {
+    let .Some(native) = desktop.windows.get(id) else { fail .InvalidTarget }
+    let _ = scene.resize(d, display_info(world, id)?)?
+    let report = scene.frame(d, mut world, camera)?
+    let overlay = scene.composite_ui(d, mut ui, world, camera, calculate)?
+    if world.get_typed(camera, bevy.reflect.TypeId.of<bevy.camera.Camera>()) is .Some(.Camera(view)) && view.is_active {
+        scene.present(d, native.surface)?
+    }
+    (report, overlay)
+}
