@@ -1,0 +1,63 @@
+namespace parity
+
+priv fn world_load_step(
+    mut app: bevy.asset.MemoryAssetServer<bevy.world_serialization.DynamicWorld, bevy.world_serialization.WorldAssetLoader, ()>,
+    r: bevy.reflect.TypeRegistry, id: bevy.asset.AssetId<bevy.world_serialization.DynamicWorld>, path: bevy.asset.AssetPath, i: u32
+) -> str from {} {
+    if i != 0 {
+        let bytes: Vec<u8> = []
+        match i % 8 {
+            1 => bytes.push(255),
+            3 => bytes.push_str("(entities:{},resources:{\"Unknown\":()})"),
+            5 => {},
+            7 => bytes.push_str("(entities:"),
+            _ => bytes.push_str("(entities:{\"${i}v1\":(components:{})},resources:{\"u32\":$i})"),
+        }
+        if i % 8 == 5 { assert (try app.source.remove(path.path, .Asset)) is .Ok(()) }
+        else { assert (try app.source.insert(path.path, .Asset, move bytes)) is .Ok(()) }
+        app.reload(path)
+    }
+    bevy.world_serialization.WorldAssetLoader.update(mut app, bevy.ecs.Tick { value: i }, r)
+    let errors = std.text.Builder.new()
+    for failure in app.server.failures.drain() {
+        assert failure.id == id
+        errors.push_str(match failure.error {
+            .AssetLoaderError(_) => "D",
+            .AssetReaderError(_) => "R",
+            _ => "?",
+        })
+    }
+    let events = std.text.Builder.new()
+    for event in app.server.events.drain() {
+        events.push_str(match event {
+            .Added(x) => if x == id { "A" } else { "?" },
+            .Modified(x) => if x == id { "M" } else { "?" },
+            .LoadedWithDependencies(x) => if x == id { "L" } else { "?" },
+            _ => "?",
+        })
+    }
+    let .Some(scene) = app.server.get(id) else { return "absent" }
+    let entity: u64 = if scene.entities.is_empty() { 0 } else { scene.entities[0].entity.to_bits() }
+    let n: u32 = if scene.resources.is_empty() { 0 } else { bevy.reflect.from_reflect<u32>(scene.resources[0]) ?? std.u32.MAX }
+    "${path.display()} $i ${app.server.is_loaded(id)} $entity $n ${errors.finish()} ${events.finish()}"
+}
+
+priv fn world_loader(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let r = bevy.reflect.TypeRegistry.new()
+    check_ecs_snapshots(data, "world asset loader", 128, .WorldLoaderMismatch, { mut out =>
+        for name in ["room.scn", "level.v2.scn.ron"] {
+            let .Ok(path) = try bevy.asset.AssetPath.parse(name) else { return .None }
+            let source = bevy.asset.MemorySource.new()
+            let bytes: Vec<u8> = []
+            bytes.push_str("(entities:{},resources:{})")
+            if (try source.insert(path.path, .Asset, move bytes)) is .Err(_) { return .None }
+            let app = bevy.asset.MemoryAssetServer.new<bevy.world_serialization.DynamicWorld, bevy.world_serialization.WorldAssetLoader>(move source)
+            let _ = bevy.world_serialization.WorldAssetLoader.register(mut app.loaders)
+            let h = app.load(path)
+            for i: u32 in 0..64 { out.push(world_load_step(mut app, r, h.id(), path, i)) }
+            h.release()
+            app.deinit()
+        }
+        .Some(())
+    })?
+}

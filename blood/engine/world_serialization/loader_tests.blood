@@ -1,0 +1,45 @@
+namespace bevy.world_serialization
+
+priv fn world_bytes(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    move bytes
+}
+
+test "world asset loader recognizes compound extensions and rejects malformed bytes" {
+    let r = bevy.reflect.TypeRegistry.new()
+    let loaders = bevy.asset.AssetLoaders.new<WorldAssetLoader>()
+    let id = WorldAssetLoader.register(mut loaders)
+    assert loaders.by_path(bevy.asset.AssetPath.parse("maps/room.scn")?) == .Some(id)
+    assert loaders.by_path(bevy.asset.AssetPath.parse("a.b.scn.ron")?) == .Some(id)
+    assert loaders.by_path(bevy.asset.AssetPath.parse("a.ron")?).is_none()
+    let .Some(loader) = loaders.get(id) else { assert false; return }
+    assert (try loader.load([255u8], r)) is .Err(.InvalidUtf8)
+    assert (try loader.load(world_bytes("(entities:"), r)) is .Err(.Ron(.Syntax(_)))
+    assert (try loader.load(world_bytes("(entities:{},resources:{\"Missing\":()})"), r)) is .Err(.Ron(.Unregistered("Missing")))
+}
+
+test "world asset loader publishes through the memory server and reloads after a decoding error" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let path = bevy.asset.AssetPath.parse("data/test.scn.ron")?
+    let source = bevy.asset.MemorySource.new()
+    source.insert(path.path, .Asset, world_bytes("(entities: {}, resources:{})"))?
+    let app = bevy.asset.MemoryAssetServer.new<DynamicWorld, WorldAssetLoader>(move source)
+    let _ = WorldAssetLoader.register(mut app.loaders)
+    let h = app.load(path)
+    WorldAssetLoader.update(mut app, bevy.ecs.Tick { value: 1 }, r.types)
+    assert app.server.get(h.id()) is .Some(empty) && empty.entities.is_empty()
+    assert (try app.source.insert(path.path, .Asset, [255])) is .Ok(())
+    app.reload(path)
+    WorldAssetLoader.update(mut app, bevy.ecs.Tick { value: 2 }, r.types)
+    assert app.server.failures.len() == 2 && app.server.load_state(h.id()) is .Failed(_)
+    assert app.server.get(h.id()) is .Some(prior) && prior.entities.is_empty()
+    let text = "(entities:{\"1v0\":(components:{})},resources:{\"bevy::world_serialization::Focus\":(target:\"1v0\")})"
+    assert (try app.source.insert(path.path, .Asset, world_bytes(text))) is .Ok(())
+    app.reload(path)
+    WorldAssetLoader.update(mut app, bevy.ecs.Tick { value: 3 }, r.types)
+    assert app.server.get(h.id()) is .Some(scene) && scene.entities.len() == 1 && scene.resources.len() == 1
+    h.release()
+    app.deinit()
+}
+

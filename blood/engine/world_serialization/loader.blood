@@ -1,0 +1,56 @@
+namespace bevy.world_serialization
+
+@derive(Copy)
+pub struct WorldAssetLoader {}
+
+pub enum WorldAssetLoaderError {
+    InvalidUtf8
+    Ron(bevy.reflect.DeserializeError)
+}
+
+pub fn WorldAssetLoaderError.describe(e: WorldAssetLoaderError) -> str from {} {
+    match e {
+        .InvalidUtf8 => "world asset is not UTF-8",
+        .Ron(reason) => match reason {
+            .Syntax(.Syntax(at)) => "invalid RON at byte $at",
+            .Syntax(.DuplicateField(at)) => "duplicate RON field at byte $at",
+            .Syntax(.DepthLimit(at)) => "RON nesting limit reached at byte $at",
+            .DepthLimit => "reflection nesting limit reached",
+            .Unregistered(name) => "unregistered type $name",
+            .TypeMismatch(name) => "expected $name",
+            .OutOfRange(name) => "value outside $name range",
+            .UnknownField(name) => "unknown field $name",
+            .MissingField(name) => "missing field $name",
+            .UnknownVariant(name) => "unknown variant $name",
+            .InvalidEntity(_) => "invalid entity ID",
+            .DuplicateType(name) => "duplicate reflected type $name",
+        },
+    }
+}
+
+pub fn WorldAssetLoader.register(mut loaders: bevy.asset.AssetLoaders<WorldAssetLoader>) -> bevy.asset.LoaderId {
+    loaders.register("bevy_world_serialization::world_asset_loader::WorldAssetLoader", ["scn", "scn.ron"], WorldAssetLoader {})
+}
+
+pub fn WorldAssetLoader.load(
+    _: WorldAssetLoader, bytes: [u8], registry: bevy.reflect.TypeRegistry
+) -> DynamicWorld from {} fails { WorldAssetLoaderError } {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail .InvalidUtf8 }
+    match (try DynamicWorld.deserialize(move text, registry)) {
+        .Ok(scene) => move scene,
+        .Err(e) => fail .Ron(move e),
+    }
+}
+
+/// Resolve against the current registry on each update, including reloads.
+pub fn WorldAssetLoader.update(
+    mut app: bevy.asset.MemoryAssetServer<DynamicWorld, WorldAssetLoader, ()>,
+    tick: bevy.ecs.Tick, registry: bevy.reflect.TypeRegistry
+) {
+    app.update(tick, { loader, _, bytes =>
+        match (try loader.load(bytes, registry)) {
+            .Ok(scene) => .Ok(bevy.asset.LoadedAsset { value: move scene }),
+            .Err(e) => .Err(e.describe()),
+        }
+    })
+}
