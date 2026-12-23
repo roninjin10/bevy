@@ -1,6 +1,6 @@
 namespace parity
 
-priv const STORAGE_BYTES: u64 = 8192 * 129
+priv const STORAGE_BYTES: u64 = 16384 * 129
 
 priv fn probe_storage(
     w: bevy.ecs.World<i32>, id: bevy.ecs.Entity, keys: [bevy.ecs.ComponentId],
@@ -51,7 +51,7 @@ priv fn storage(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, b
     ]
     let slots: Vec<bevy.ecs.Entity> = []
     for _ in 0..64 { slots.push(w.spawn_empty()?) }
-    for step in 0..8192 {
+    for step in 0..16384 {
         let at = step * 129
         let op = data[at]
         let index = data[at + 1].to_u64()
@@ -64,7 +64,24 @@ priv fn storage(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, b
             8 | 9 | 10 | 11 => { let _ = w.modify_component(id, key, { mut n, _ => n += value }) },
             12 => { let disabled = w.is_disabled(id); assert w.set_disabled(id, !disabled) },
             13 => { assert w.despawn(id); slots[index] = w.spawn_empty()? },
-            _ => { let _ = w.insert_component(id, key, value)? },
+            _ => {
+                if op < 20 {
+                    let _ = w.insert_component(id, key, value)?
+                } else {
+                    let _ = w.edit_component(id, key, { mut cell, now =>
+                        match op / 4 {
+                            5 => {
+                                let input = if value > 0 { value } else { cell.value }
+                                let _ = cell.set_if_neq(input, now)
+                            },
+                            6 => { let _ = cell.replace_if_neq(value, now) },
+                            7 => cell.bypass_change_detection { mut n => n = value },
+                            8 => cell.set_changed(now),
+                            _ => cell.set_added(now),
+                        }
+                    })
+                }
+            },
         }
         probe_storage(w, slots[index], keys, data, at + 7, step)?
         probe_storage(w, slots[other], keys, data, at + 68, step)?

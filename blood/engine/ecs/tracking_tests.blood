@@ -1,0 +1,56 @@
+namespace bevy.ecs
+
+test "explicit component editing marks only real changes and respects bypass" {
+    let w = World.new<str>()?
+    let id = w.spawn_empty()?
+    let a = w.register_component("a", .Table)?
+    let b = w.register_component("b", .SparseSet)?
+    for k in [a, b] { assert w.insert_component(id, k, "initial")? }
+    w.clear_trackers()
+    for k in [a, b] {
+        assert w.edit_component(id, k, { mut cell, now =>
+            assert !cell.set_if_neq("initial", now)
+            assert cell.replace_if_neq("initial", now).is_none()
+            cell.bypass_change_detection { mut value => value = "silent" }
+        })
+        assert w.component(id, k)?.value == "silent"
+        assert !w.is_changed(id, k)
+        assert w.edit_component(id, k, { mut cell, now =>
+            assert cell.replace_if_neq("next", now) == .Some("silent")
+            assert cell.set_if_neq("changed", now)
+        })
+        assert w.is_changed(id, k)
+        assert !w.is_added(id, k)
+        assert w.component(id, k)?.value == "changed"
+    }
+    w.clear_trackers()
+    assert w.edit_component(id, a, { mut cell, now => cell.set_changed(now) })
+    assert w.is_changed(id, a)
+    assert !w.is_added(id, a)
+    assert w.edit_component(id, b, { mut cell, now => cell.set_added(now) })
+    assert w.is_changed(id, b) && w.is_added(id, b)
+}
+
+test "world scans clamp old ticks in dense and sparse storage only after the threshold" {
+    let w = World.new<i32>()?
+    let id = w.spawn_empty()?
+    let a = w.register_component("a", .Table)?
+    let b = w.register_component("b", .SparseSet)?
+    for k in [a, b] { assert w.insert_component(id, k, 10)? }
+    w.tick = Tick { value: CHECK_THRESHOLD - 1 }
+    assert w.check_change_ticks().is_none()
+    w.tick = Tick { value: CHECK_THRESHOLD }
+    assert w.check_change_ticks() == .Some(w.tick)
+    assert w.check_change_ticks().is_none()
+    w.tick = Tick { value: MAX_AGE + 1000 }
+    assert w.modify_component(id, a, { mut v, _ => v += 1 })
+    let now = w.tick
+    assert w.check_change_ticks() == .Some(now)
+    assert w.component(id, a)?.added.value == 1000
+    assert w.component(id, a)?.changed == now
+    assert w.component(id, b)?.added.value == 1000
+    assert w.component(id, b)?.changed.value == 1000
+    w.tick = Tick { value: 20 }
+    assert w.check_change_ticks() == .Some(w.tick)
+    assert w.check_change_ticks().is_none()
+}

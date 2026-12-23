@@ -1,14 +1,14 @@
 use bevy_ecs::{entity_disabling::Disabled, prelude::*};
 use std::io::{self, Write};
 
-#[derive(Component)]
+#[derive(Component, PartialEq)]
 struct X(i32);
-#[derive(Component)]
+#[derive(Component, PartialEq)]
 struct Y(i32);
-#[derive(Component)]
+#[derive(Component, PartialEq)]
 #[component(storage = "SparseSet")]
 struct A(i32);
-#[derive(Component)]
+#[derive(Component, PartialEq)]
 #[component(storage = "SparseSet")]
 struct B(i32);
 
@@ -47,12 +47,13 @@ fn main() -> io::Result<()> {
     let mut w = World::new();
     let mut slots: [Entity; 64] = std::array::from_fn(|_| w.spawn_empty().id());
     let mut seed = 0x985823acu32;
-    for _ in 0..8192 {
+    for step in 0..16384 {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         let slot = (seed >> 26) as usize;
         let witness = ((seed >> 20) & 63) as usize;
         let value = (seed as i16) as i32;
-        let op = ((seed >> 12) % 18) as u8;
+        let choices = if step < 8192 { 18 } else { 40 };
+        let op = ((seed >> 12) % choices) as u8;
         let id = slots[slot];
         macro_rules! update {
             ($ty:ident) => {{
@@ -63,6 +64,24 @@ fn main() -> io::Result<()> {
                     8..=11 => {
                         if let Some(mut x) = w.get_mut::<$ty>(id) {
                             x.0 += value;
+                        }
+                    }
+                    20..=39 => {
+                        if let Some(mut x) = w.get_mut::<$ty>(id) {
+                            match op / 4 {
+                                5 => {
+                                    let input = if value > 0 { value } else { x.0 };
+                                    x.set_if_neq($ty(input));
+                                }
+                                6 => {
+                                    let _ = x.replace_if_neq($ty(value));
+                                }
+                                7 => {
+                                    x.bypass_change_detection().0 = value;
+                                }
+                                8 => x.set_changed(),
+                                _ => x.set_added(),
+                            }
                         }
                     }
                     _ => {

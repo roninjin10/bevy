@@ -40,3 +40,49 @@ pub fn RemovalCursor.missed<B>(c: RemovalCursor, w: World<B>) -> u64 {
     let .Some(registration) = w.storage.registry.get_view(c.key.index) else { return 0 }
     c.reader.missed(registration.removed)
 }
+
+pub fn Stored.set_changed<B>(mut cell: Stored<B>, now: Tick) {
+    cell.changed = now
+}
+
+pub fn Stored.set_added<B>(mut cell: Stored<B>, now: Tick) {
+    cell.added = now
+    cell.changed = now
+}
+
+pub fn Stored.bypass_change_detection<B>(mut cell: Stored<B>, f: (mut B) -> () from {} fails E) fails E {
+    f(mut cell.value)?
+}
+
+pub fn Stored.replace_if_neq<B: Eq + std.Storable>(mut cell: Stored<B>, move value: B, now: Tick) -> Option<B> {
+    if cell.value == value { return .None }
+    cell.set_changed(now)
+    .Some(std.mem.replace(mut cell.value, move value))
+}
+
+pub fn Stored.set_if_neq<B: Eq + std.Storable>(mut cell: Stored<B>, move value: B, now: Tick) -> bool {
+    cell.replace_if_neq(move value, now).is_some()
+}
+
+priv fn Stored.check_ticks<B>(mut cell: Stored<B>, now: Tick) {
+    let _ = cell.added.clamp_age(now)
+    let _ = cell.changed.clamp_age(now)
+}
+
+pub fn World.check_change_ticks<B>(mut w: World<B>) -> Option<Tick> {
+    let now = w.tick
+    if now.value.wrapping_sub(w.last_check_tick.value) < CHECK_THRESHOLD { return .None }
+    for table in mut w.storage.tables {
+        for column in mut table.columns {
+            for cell in mut column.cells { cell.check_ticks(now) }
+        }
+    }
+    for registration in mut w.storage.registry {
+        if registration.kind == .SparseSet {
+            let cells = registration.sparse.values_view_mut()
+            for cell in mut cells { cell.check_ticks(now) }
+        }
+    }
+    w.last_check_tick = now
+    .Some(now)
+}
