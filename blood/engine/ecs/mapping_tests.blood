@@ -1,0 +1,108 @@
+namespace bevy.ecs
+
+test "entity mapper keeps identity and pair mappings fixed and exact across generations" {
+    let a = Entity.new(9, 1)?
+    let b = Entity.new(9, 2)?
+    let c = Entity.new(12, 1)?
+    let identity = EntityMapper.identity()
+    identity.set_mapped(a, c)
+    assert identity.get_mapped(a) == a
+    let pair = EntityMapper.pair(a, b)
+    pair.set_mapped(a, c)
+    assert pair.get_mapped(a) == b && pair.get_mapped(b) == b && pair.get_mapped(c) == c
+    let table = EntityMapper.new()
+    assert table.get_mapped(a) == a && table.lookup(a).is_none()
+    table.set_mapped(a, b)
+    table.set_mapped(b, c)
+    assert table.get_mapped(a) == b && table.get_mapped(b) == c
+    table.set_mapped(a, PLACEHOLDER)
+    assert table.get_mapped(a) == PLACEHOLDER && table.get_mapped(c) == c
+}
+
+test "scene mapping memoizes unknown references and keeps the base unspawned" {
+    let w = World.new<u32>()?
+    let known = Entity.new(10, 4)?
+    let unseen = Entity.new(10, 3)?
+    let live = w.spawn(5)?
+    let entries = Map.new<Entity, Entity>()
+    entries.insert(known, live)
+    let first = w.map_scene(mut entries, { mut world, mut mapper =>
+        assert mapper.get_mapped(known) == live
+        let a = mapper.get_mapped(unseen)
+        assert mapper.get_mapped(unseen) == a
+        let b = mapper.get_mapped(PLACEHOLDER)
+        assert a.index == b.index && b.generation == a.generation + 1
+        assert !world.contains(a) && !world.contains(b)
+        let .Ok(e) = try world.spawn(6) else { assert false; return PLACEHOLDER }
+        assert e.index != a.index
+        mapper.set_mapped(known, e)
+        a
+    })?
+    assert entries.len() == 3 && entries.lookup(unseen) == .Some(first)
+    assert entries.lookup(known) is .Some(e) && e != live && w.contains(e)
+    assert !w.contains(first) && w.entities.count == 3
+    let again = w.map_scene(mut entries, { mut _, mut mapper => mapper.get_mapped(unseen) })?
+    assert again == first
+}
+
+test "scene mapping reserves exactly the allocated generations through batched reuse" {
+    for count in [0u32, 1, 2, 37] {
+        let w = World.new<u32>()?
+        for _ in 0..127 {
+            let temp = w.spawn_empty()?
+            assert w.despawn(temp)
+        }
+        let entries = Map.new<Entity, Entity>()
+        let base = w.entities.slots.len().to_u32()
+        let n = w.map_scene(mut entries, { mut _, mut mapper =>
+            for i: u32 in 0..count {
+                let key = Entity { index: 10, generation: i }
+                let dst = mapper.get_mapped(key)
+                assert dst.index == base && dst.generation == i
+                assert mapper.get_mapped(key) == dst
+            }
+            count
+        })?
+        assert n == count
+        let flush = w.spawn_empty()?
+        assert w.despawn(flush)
+        let reused = w.spawn_empty()?
+        assert reused.index == base && reused.generation == count
+        for dead in entries.values_view() { assert !w.contains(dead) }
+    }
+}
+
+@derive(MapEntities)
+priv struct Targets {
+    @MapEntities(entities) first: Entity
+    @MapEntities(entities) others: Vec<Option<Entity>>
+    external: Entity
+}
+
+test "entity mapper derive updates only selected fields in nested containers" {
+    let a = Entity.new(3, 4)?
+    let b = Entity.new(3, 5)?
+    let pair = EntityMapper.pair(a, b)
+    let links = Targets { first: a, others: [.Some(a), .None, .Some(b)], external: a }
+    map_entities(mut links, mut pair)
+    assert links.first == b && links.external == a
+    assert links.others[0] == .Some(b) && links.others[1].is_none() && links.others[2] == .Some(b)
+}
+
+test "entity mapper rebuilds hash collections and collapses duplicate targets" {
+    let a = Entity.new(5, 0)?
+    let b = Entity.new(6, 0)?
+    let c = Entity.new(7, 0)?
+    let pair = EntityMapper.pair(a, b)
+    let table = Map.new<Entity, Entity>()
+    table.insert(a, c)
+    table.insert(c, a)
+    map_entities(mut table, mut pair)
+    assert table.lookup(b) == .Some(c) && table.lookup(c) == .Some(b) && table.lookup(a).is_none()
+    let keys = Set.new<Entity>()
+    assert keys.insert(a) && keys.insert(b)
+    map_entities(mut keys, mut pair)
+    assert keys.len() == 1 && keys.contains(b)
+    let empty = ()
+    map_entities(mut empty, mut pair)
+}

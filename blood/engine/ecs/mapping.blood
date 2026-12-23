@@ -1,0 +1,68 @@
+namespace bevy.ecs
+
+@derive(Copy)
+priv enum Mapping {
+    Identity
+    Pair(Entity, Entity)
+    Table
+    Scene(view Entity)
+}
+
+pub struct EntityMapper {
+    priv mode: Mapping
+    priv entries: Map<Entity, Entity>
+    priv generations: u32 = 0
+}
+
+pub fn EntityMapper.identity() -> EntityMapper {
+    EntityMapper { mode: .Identity, entries: Map.new() }
+}
+
+pub fn EntityMapper.pair(source: Entity, target: Entity) -> EntityMapper {
+    EntityMapper { mode: .Pair(source, target), entries: Map.new() }
+}
+
+pub fn EntityMapper.new() -> EntityMapper {
+    EntityMapper { mode: .Table, entries: Map.new() }
+}
+
+pub fn EntityMapper.lookup(mapper: EntityMapper, source: Entity) -> Option<Entity> {
+    match mapper.mode {
+        .Identity => .None,
+        .Pair(a, b) => if source == a { .Some(b) } else { .None },
+        .Table | .Scene(_) => mapper.entries.lookup(source),
+    }
+}
+
+pub fn EntityMapper.set_mapped(mut mapper: EntityMapper, source: Entity, target: Entity) {
+    match mapper.mode {
+        .Identity | .Pair(_, _) => {},
+        .Table | .Scene(_) => mapper.entries.insert(source, target),
+    }
+}
+
+pub fn EntityMapper.get_mapped(mut mapper: EntityMapper, source: Entity) -> Entity {
+    if mapper.lookup(source) is .Some(target) { return target }
+    let .Scene(base) = mapper.mode else { return source }
+    let id = Entity { index: base.index, generation: base.generation.wrapping_add(mapper.generations) }
+    mapper.generations = mapper.generations.wrapping_add(1)
+    mapper.entries.insert(source, id)
+    id
+}
+
+/// Reserve one unspawned slot. Unknown sources share its index but get
+/// separate generations. Release the slot past all issued generations when
+/// the callback returns, even when its result carries an error.
+pub fn World.map_scene<B: std.Storable, R: std.Storable>(
+    mut w: World<B>, mut entries: Map<Entity, Entity>,
+    f: (mut World<B>, mut EntityMapper) -> R from {}
+) -> R from {} fails { EntityError } {
+    let base = reserve_id(mut w.entities)?
+    let mapper = EntityMapper { mode: .Scene(base), entries: std.mem.replace(mut entries, Map.new()) }
+    let result = f(mut w, mut mapper)
+    assert mapper.mode is .Scene(reserved_id) && reserved_id == base
+    assert reserved(w.entities, base)
+    recycle_versions(mut w.entities, base, mapper.generations)
+    entries = move mapper.entries
+    move result
+}

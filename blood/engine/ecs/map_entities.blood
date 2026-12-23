@@ -1,0 +1,81 @@
+namespace bevy.ecs
+
+@derive(Copy)
+pub struct MapEntitiesAttrs { pub entities: bool = false }
+
+@deriver(bevy.ecs.derive_map_entities, attrs: bevy.ecs.MapEntitiesAttrs, uses: [bevy.ecs.map_entities])
+pub trait MapEntities {
+    fn map_entities(mut value: Self, mut mapper: EntityMapper)
+}
+
+pub fn map_entities<T: MapEntities>(mut value: T, mut mapper: EntityMapper) {
+    MapEntities.map_entities<T>(mut value, mut mapper)
+}
+
+pub fn derive_map_entities(s: std.meta.Schema) -> std.meta.DerivePlan {
+    if !(std.meta.def_info(s, s.target).shape is .Struct { .. }) {
+        return .Refuse { field: "", reason: "expected a struct" }
+    }
+    let b = std.meta.builder(s)
+    let dest = std.meta.param(mut b, 0)
+    let mapper = std.meta.param(mut b, 1)
+    let calls: Vec<std.meta.Expr> = []
+    for field in s.fields() {
+        let selected = std.meta.attr_bool(field.attrs, "entities") catch {
+            std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+        }
+        if !selected { continue }
+        let target = std.meta.field_expr(mut b, dest, field.name)
+        calls.push(std.meta.fn_call(mut b, s.uses[0], [std.meta.inout_arg(target), std.meta.inout_arg(mapper)]))
+    }
+    let body = std.meta.block_stmts(mut b, calls)
+    std.meta.emit_one(b, "map_entities", .Default, body)
+}
+
+impl MapEntities for Entity {
+    fn map_entities(mut value: Entity, mut mapper: EntityMapper) {
+        value = mapper.get_mapped(value)
+    }
+}
+
+impl MapEntities for () {
+    fn map_entities(mut value: (), mut mapper: EntityMapper) {}
+}
+
+impl<T: MapEntities> MapEntities for Vec<T> {
+    fn map_entities(mut value: Self, mut mapper: EntityMapper) {
+        for item in mut value { map_entities(mut item, mut mapper) }
+    }
+}
+
+impl<T: MapEntities + std.Storable> MapEntities for Option<T> {
+    fn map_entities(mut value: Self, mut mapper: EntityMapper) {
+        if value.take() is .Some(item) {
+            map_entities(mut item, mut mapper)
+            value = .Some(move item)
+        }
+    }
+}
+
+impl<K: MapEntities + std.Eq + std.Hash + std.Storable, V: MapEntities + std.Storable> MapEntities for Map<K, V> {
+    fn map_entities(mut value: Self, mut mapper: EntityMapper) {
+        let old = std.mem.replace(mut value, Map.new())
+        for pair in move old.into_entries() {
+            let (key, item) = move pair
+            map_entities(mut key, mut mapper)
+            map_entities(mut item, mut mapper)
+            value.insert(move key, move item)
+        }
+    }
+}
+
+impl<T: MapEntities + std.Eq + std.Hash + std.Clone> MapEntities for Set<T> {
+    fn map_entities(mut value: Self, mut mapper: EntityMapper) {
+        let items = value.items()
+        value.clear()
+        for item in move items {
+            map_entities(mut item, mut mapper)
+            let _ = value.insert(move item)
+        }
+    }
+}
