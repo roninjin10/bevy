@@ -6,6 +6,12 @@ priv enum Direction { Left, Right }
 @derive(Copy)
 priv enum System { Movement }
 
+@derive(Copy, Eq)
+priv enum Mode { Headless, Hidden, Window }
+
+@derive(Copy)
+priv enum Value { Direction(Direction), Exit(bevy.app.AppExit) }
+
 priv struct Frame { step: u64, x: f32, pixels: Vec<u8> }
 
 priv fn encode_frame(move frame: Frame) -> Vec<u8> fails { bevy.image.PngEncodeError } {
@@ -16,27 +22,42 @@ priv fn encode_frame(move frame: Frame) -> Vec<u8> fails { bevy.image.PngEncodeE
 }
 
 priv fn sprite_movement(
-    mut w: bevy.ecs.World<Direction>, key: bevy.ecs.ComponentId, dt: f32
+    mut w: bevy.ecs.World<Value>, key: bevy.ecs.ComponentId, dt: f32
 ) fails { bevy.ecs.ComponentError } {
     for id in w.query(bevy.ecs.Query { filter: .With(key) }) {
         let .Some(t) = w.transform(id) else { continue }
-        let direction = w.component(id, key)?.value
+        let .Direction(direction) = w.component(id, key)?.value else { continue }
         t.translation.x += if direction == .Right { 150.0 * dt } else { -150.0 * dt }
-        if t.translation.x > 200.0 { let _ = w.insert_component(id, key, .Left)? }
-        else if t.translation.x < -200.0 { let _ = w.insert_component(id, key, .Right)? }
+        if t.translation.x > 200.0 { let _ = w.insert_component(id, key, .Direction(.Left))? }
+        else if t.translation.x < -200.0 { let _ = w.insert_component(id, key, .Direction(.Right))? }
         w.insert_spatial(id, [.Transform(t)])?
     }
 }
 
-/// Headless version of examples/2d/move_sprite.rs with deterministic steps.
-priv fn simulate() -> Vec<Frame> needs { std.sys.Fs, bevy_metal.Metal, bevy.color.ColorMath } fails {
+/// Use the monotonic clock in the interactive version of examples/2d/move_sprite.rs.
+priv fn simulate(mode: Mode) -> Vec<Frame> needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath } fails {
     bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.image.ImageLoaderError,
     bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.asset.ParseAssetPathError, std.sys.IoError,
     bevy.sprite_render.SpriteMeshError, NotFound
 } {
-    let app = bevy.app.App.new<System>()
+    if mode == .Window { bevy_metal.launch_application()? }
+    let app = bevy.app.App.new<bevy_metal.DesktopSystem<System>>()
     app.add_time()?
-    app.add_system(.Update, .Movement)
+    let w = bevy.ecs.World.new<Value>()?
+    let plugin = bevy.window.WindowPlugin { primary_window: .None, exit_condition: .DontExit }
+    if mode != .Headless {
+        let visible = mode == .Window
+        let resolution = bevy.window.WindowResolution.new(768, 256)
+        if !visible { resolution.set_scale_factor_override(.Some(1.0)) }
+        plugin.primary_window = .Some(bevy.window.Window {
+            title: "Bevy • Moving Sprite", resolution, visible, focused: visible
+        })
+        plugin.exit_condition = .OnPrimaryClosed
+    }
+    let desktop = bevy_metal.Desktop.build(mut app, mut w, move plugin)?
+    defer { desktop.release() }
+    let window = w.primary_window()
+    app.add_system(.Update, .User(.Movement))
     let device = bevy_metal.Device.open()?
     defer { device.release() }
     let scene = device.offscreen_2d(mut app, 768, 256, bevy.image.ImagePlugin.default_linear())?
@@ -46,35 +67,60 @@ priv fn simulate() -> Vec<Frame> needs { std.sys.Fs, bevy_metal.Metal, bevy.colo
     let slot = scene.loaders.by_path(path).get()?
     let .Some(loader) = scene.loaders.get(slot) else { fail NotFound {} }
     let icon = loader.load(path, bytes, bevy.image.ImageLoaderSettings {})?
-    let w = bevy.ecs.World.new<Direction>()?
     let key = w.register_component("Direction", .Table)?
     let id = w.spawn_empty()?
     scene.sprites.insert(mut w, id, bevy.sprite.Sprite.from_image(scene.images.add(move icon)))?
-    let _ = w.insert_component(id, key, .Right)?
+    let _ = w.insert_component(id, key, .Direction(.Right))?
     let game = bevy.app.RunningApp.new(move app, move w)?
     let samples: Vec<Frame> = []
-    for step in 0..43 {
-        game.update(.Duration(bevy.time.Duration.from_nanos(100000000)), { _, _ => .Ok(true) },
-            { call, mut world, mut _ =>
+    let step = 0u64
+    while mode == .Window || step < 43 {
+        let clock = if mode == .Window {
+            bevy.app.Step.Instant(bevy.time.Duration.from_nanos(std.sys.Clock.now()))
+        } else { bevy.app.Step.Duration(bevy.time.Duration.from_nanos(100000000)) }
+        desktop.update(device, mut game, clock, { status => .Exit(status) }, { _, _ => .Ok(true) },
+            { call, input, mut world, mut _ =>
+                if input.keyboard.codes.just_pressed(.Escape) {
+                    let _ = world.write_message(bevy.app.APP_EXIT, .Exit(bevy.app.AppExit.success()))
+                }
                 if (try sprite_movement(mut world, key, call.time.delta.seconds())) is .Err(_) {
                     return .Err(.DispatchFailed(call.node))
                 }
                 .Ok(())
             })?
-        let report = scene.frame(device, mut game.world)?
-        if report.draws != 1 { fail bevy_metal.MetalError.InvalidMesh }
-        if step == 0 || step == 14 || step == 15 || step == 42 {
-            let x = game.world.transform(id).get()?.translation.x
-            samples.push(Frame { step, x, pixels: scene.read()? })
+        if game.should_exit({ value =>
+            if value is .Exit(status) { return status }
+            bevy.app.AppExit.error()
+        }) is .Some(status) {
+            if status.is_error() { fail bevy.app.AppError.SystemFailed }
+            break
         }
+        let report = if window is .Some(target) {
+            desktop.draw_2d(device, mut scene, mut game.world, target)?
+        } else { scene.frame(device, mut game.world)? }
+        if mode != .Window {
+            if report.draws != 1 { fail bevy_metal.MetalError.InvalidMesh }
+            if step == 0 || step == 14 || step == 15 || step == 42 {
+                let x = game.world.transform(id).get()?.translation.x
+                samples.push(Frame { step, x, pixels: scene.read()? })
+            }
+        }
+        step += 1
     }
     samples
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, bevy_metal.Metal, bevy.color.PortableMath } {
-        let result: Option<Vec<Frame>> = try simulate()
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let args = std.os.args()
+        let mode = Mode.Headless
+        if args.len() > 1 { return 64 }
+        if args.len() == 1 {
+            mode = match args[0] { "--window" => .Window, "--hidden" => .Hidden, _ => { return 64 } }
+        }
+        let result: Option<Vec<Frame>> = try simulate(mode)
         let .Some(frames) = result else { return 1 }
+        if mode == .Window { return 0 }
         std.sys.Fs.make_dir_all(".blood/move_sprite") catch { std.sys.IoError { .. } => { return 2 } }
         for frame in move frames {
             let path = ".blood/move_sprite/frame-${frame.step}.png"

@@ -1,0 +1,99 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "AppKit desktop schedule receives native input before Update, presents a resized frame and exits after closing" {
+    provide { AppKit, Metal, TestEvents, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<DesktopSystem<u8>>()
+        app.add_time()?
+        let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+        let window = bevy.window.Window {
+            visible: false, focused: false, resolution: bevy.window.WindowResolution.new(320, 200).with_scale_factor_override(1.0)
+        }
+        let desktop = Desktop.build(mut app, mut w, bevy.window.WindowPlugin { primary_window: .Some(move window) })?
+        defer { desktop.release() }
+        let .Some(id) = w.primary_window() else { assert false; return }
+        app.add_system(.Update, .User(7))
+        let scene = d.offscreen_2d(mut app, 64, 64, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let sprite = w.spawn_empty()?
+        scene.sprites.insert(mut w, sprite, bevy.sprite.Sprite.from_color(.LinearRgba(bevy.color.LinearRgba {
+            red: 1.0, green: 0.0, blue: 0.0
+        }), bevy.math.Vec2.splat(10.0)))?
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        let reader = desktop.runtime.messages.closing.cursor()
+        let closing = 0u64
+        let steps: Vec<u8> = []
+        for i in 0..4 {
+            if i == 1 {
+                let pool = Metal.push_pool()
+                defer { Metal.pop_pool(pool) }
+                let .Some(host) = desktop.windows.get(id) else { assert false; return }
+                let pos = WindowPoint { x: 0.0, y: 0.0 }
+                let .Some(key) = TestEvents.key(TestEvents.event_class(), 10, pos, 0, 1.0, AppKit.number(host.handle), .None,
+                    ns_string("a"), ns_string("a"), false, 0) else { assert false; return }
+                TestEvents.post(AppKit.application(AppKit.app_class()), key, false)
+            }
+            if i == 2 {
+                let _ = desktop.runtime.messages.raw.write(.WindowCloseRequested(bevy.window.WindowCloseRequested { window: id }))
+            }
+            desktop.update(d, mut game, .Duration(bevy.time.Duration.from_nanos(20000000)), { status => status },
+                { _, _ => .Ok(true) }, { call, input, mut world, mut _ =>
+                    assert call.system == 7 && call.stage == .Update
+                    let keys = input.keyboard.codes
+                    steps.push(if keys.just_pressed(.KeyA) { 2 } else if keys.pressed(.KeyA) { 1 } else { 0 })
+                    if keys.just_pressed(.KeyA) {
+                        assert world.modify_window(id, { mut win => win.resolution.set(480.0, 240.0) })
+                    }
+                    .Ok(())
+                })?
+            while reader.read_next(desktop.runtime.messages.closing) is .Some(request) {
+                assert request.window == id
+                closing += 1
+            }
+            assert game.should_exit({ status => status }).is_some() == (i == 3)
+            if i < 3 {
+                assert desktop.draw_2d(d, mut scene, mut game.world, id)?.draws == 1
+                let size = if i == 0 { bevy.math.UVec2.new(320, 200) } else { bevy.math.UVec2.new(480, 240) }
+                assert scene.depth.size == size
+                assert desktop.windows.get(id) is .Some(host) && host.surface.size() == size && !host.visible()
+                assert game.world.has_component(id, bevy.ecs.CLOSING_WINDOW) == (i == 2)
+            }
+        }
+        assert closing == 1
+        assert steps == [0u8, 2, 1, 1]
+        assert desktop.windows.len() == 0 && !game.world.contains(id)
+        assert desktop.runtime.messages.closed.len() == 1
+        assert game.should_exit({ status => status }) == .Some(bevy.app.AppExit.success())
+    }
+}
+
+@target(os: "macos")
+test "AppKit desktop AppExit retires native handles but leaves ECS windows intact and honors run conditions" {
+    provide { AppKit, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<DesktopSystem<u8>>()
+        let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+        let window = bevy.window.Window { visible: false, focused: false }
+        let desktop = Desktop.build(mut app, mut w, bevy.window.WindowPlugin { primary_window: .Some(move window) })?
+        defer { desktop.release() }
+        let .Some(id) = w.primary_window() else { assert false; return }
+        app.add_system_if(.Update, .User(1), .User(2))?
+        app.add_system_if(.Update, .User(3), .User(4))?
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        desktop.update(d, mut game, .FixedTimesteps(0), { status => status },
+            { call, _ => .Ok(call.system == 2) }, { call, _, mut world, mut _ =>
+                assert call.system == 1
+                let _ = world.write_message(bevy.app.APP_EXIT, bevy.app.AppExit.error())
+                .Ok(())
+            })?
+        assert game.should_exit({ status => status }) == .Some(bevy.app.AppExit.error())
+        assert game.world.window(id).is_some()
+        assert desktop.runtime.messages.created.len() == 1
+        assert desktop.runtime.messages.closing.len() == 1
+        assert desktop.runtime.messages.closed.len() == 0
+        assert desktop.windows.len() == 0
+    }
+}

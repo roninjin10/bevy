@@ -1,0 +1,88 @@
+namespace bevy_metal
+
+/// Wrap the application's system identifiers so input and window systems can
+/// share its schedule, including the usual set ordering and deferred flushes.
+@derive(Copy)
+pub enum DesktopSystem<S> { First, Events, Input, Close, Exit, User(S) }
+
+pub linear struct Desktop {
+    pub windows: NativeWindows
+    pub runtime: bevy.window.WindowRuntime
+    pub input: bevy.input.InputState
+}
+
+pub fn Desktop.build<S: std.Copy, B>(
+    mut app: bevy.app.App<DesktopSystem<S>>, mut w: bevy.ecs.World<B>, move plugin: bevy.window.WindowPlugin
+) -> Desktop from {} fails { bevy.app.AppError, bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let runtime = plugin.build(mut app, mut w, bevy.window.WindowSystems<DesktopSystem<S>> {
+        first: .First, events: .Events, close: .Close, exit: .Exit
+    })?
+    bevy.input.InputPlugin.build(mut app, .Input)?
+    let input = bevy.input.InputState.new(runtime.messages)
+    Desktop { windows: NativeWindows.new(), runtime: move runtime, input: move input }
+}
+
+pub fn Desktop.release(move desktop: Desktop) needs { Metal, AppKit } {
+    let Desktop { windows, .. } = move desktop
+    windows.release()
+}
+
+priv fn user_invocation<S: std.Copy>(call: bevy.app.Invocation<DesktopSystem<S>>, system: S) -> bevy.app.Invocation<S> {
+    bevy.app.Invocation<S> { stage: call.stage, node: call.node, time: call.time, system }
+}
+
+/// Pump before First, translate in PreUpdate and reconcile changes from the
+/// app after Last. The caller chooses the clock and decides when to present.
+pub fn Desktop.update<S: std.Copy, B: std.Storable>(
+    mut desktop: Desktop, d: Device, mut game: bevy.app.RunningApp<DesktopSystem<S>, B>,
+    step: bevy.app.Step, encode: bevy.app.AppExit -> B from {},
+    check: (bevy.app.Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (bevy.app.Invocation<S>, bevy.input.InputState, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) needs { Metal, AppKit } fails { MetalError, bevy.ecs.ComponentError, bevy.app.AppError, bevy.time.TimeError } {
+    // Bind the initial windows before the first event pump. Subsequent
+    // synchronizations run once after Last so ClosingWindow is reported once.
+    if !desktop.windows.initialized {
+        desktop.windows.sync(d, mut game.world, mut desktop.runtime.messages)?
+    }
+    if desktop.windows.len() > 0 {
+        desktop.windows.poll(mut game.world, mut desktop.runtime.messages)?
+    }
+    game.update(step, { call, world =>
+        if call.system is .User(system) { return check(user_invocation(call, system), world) }
+        .Ok(true)
+    }, { call, mut world, mut commands =>
+        match call.system {
+            .First => world.update_message_group(mut desktop.runtime.messages),
+            .Events => desktop.runtime.messages.send_typed_window_events(mut world),
+            .Input => desktop.input.update(desktop.runtime.messages),
+            .Close => if (try desktop.runtime.close_when_requested(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) },
+            .Exit => desktop.runtime.exit_on_close(mut world, encode),
+            .User(system) => { return execute(user_invocation(call, system), desktop.input, mut world, mut commands) },
+        }
+        .Ok(())
+    })?
+    desktop.windows.sync(d, mut game.world, mut desktop.runtime.messages)?
+    if game.world.messages(bevy.app.APP_EXIT) is .Some(exits) && exits.len() != 0 {
+        for row in desktop.windows.rows.view_linear() {
+            let _ = desktop.runtime.messages.closing.write(bevy.window.WindowClosing { window: row.id })
+        }
+        std.mem.replace(mut desktop.windows, NativeWindows.new()).release()
+    }
+}
+
+priv fn display_info<B>(world: bevy.ecs.World<B>, id: bevy.ecs.Entity) -> bevy.camera.RenderTargetInfo fails { MetalError } {
+    let .Some(w) = world.window(id) else { fail .InvalidTarget }
+    bevy.camera.RenderTargetInfo { physical_size: w.physical_size(), scale_factor: w.scale_factor() }
+}
+
+pub fn Desktop.draw_2d<B>(
+    desktop: Desktop, d: Device, mut scene: Offscreen2d, mut world: bevy.ecs.World<B>, id: bevy.ecs.Entity
+) -> SpriteReport needs { Metal, bevy.color.ColorMath } fails {
+    MetalError, bevy.ecs.ComponentError, bevy.sprite_render.SpriteMeshError
+} {
+    let .Some(native) = desktop.windows.get(id) else { fail .InvalidTarget }
+    let _ = scene.resize(d, display_info(world, id)?)?
+    let report = scene.frame(d, mut world)?
+    if scene.view.camera.camera.is_active { scene.present(d, native.surface)? }
+    report
+}
