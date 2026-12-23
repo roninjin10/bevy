@@ -17,6 +17,7 @@ priv struct StandardDraw {
     normal: u32
     color: u32
     uv: u32
+    uv1: u32
 }
 
 @derive(bevy.render.ShaderType)
@@ -25,6 +26,7 @@ priv struct DirectLights {
     directions: [bevy.math.Vec4; 10]
     count: u32
     exposure: f32
+    uv_selectors: u32 = 0
 }
 
 pub fn Device.standard_pipeline(
@@ -47,30 +49,57 @@ priv fn direct_lights(scene: PbrView) -> DirectLights fails { MetalError } {
     result
 }
 
-/// One forward opaque or alpha-masked pass. Resolve the base color texture
-/// before drawing and supply the default white image if it is absent.
+@derive(Copy)
+priv struct TextureBinding { texture: Object, sampler: Object }
+
+priv fn resolve_textures(
+    d: Device, images: GpuImages, material: bevy.pbr.StandardMaterial, gpu: GpuMesh, mut lighting: DirectLights
+) -> Vec<TextureBinding> from {} fails { MetalError } {
+    let slots: Vec<bevy.pbr.MaterialSlot> = [
+        .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint
+    ]
+    let bindings: Vec<TextureBinding> = []
+    let bound = 0u64
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        let id = material.texture(slot)
+        if id.is_some() {
+            bound += 1
+            let secondary = material.channel(slot) == .Uv1
+            if secondary { lighting.uv_selectors |= 1u32 << i.to_u32() }
+            if gpu.uv == std.u32.MAX && gpu.uv1 == std.u32.MAX { fail .InvalidLayout }
+        }
+        let .Some(source) = images.get(id ?? bevy.asset.AssetId.default_id<bevy.image.Image>()) else { fail .MissingImage }
+        validate_source(d, source)?
+        bindings.push(TextureBinding { texture: source.color_view ?? source.handle, sampler: source.sampler })
+    }
+    if bound != material.texture_count() { fail .UnsupportedMaterial }
+    bindings
+}
+
+/// One forward opaque or alpha-masked pass. Unbound slots use ImagePlugin's
+/// default image. A referenced image must be resident before encoding.
 pub fn Device.draw_standard(
     d: Device, mut target: GpuImage, mut depth: ViewDepthTexture,
     pipeline: MeshPipeline, gpu: GpuMesh, transform: bevy.transform.GlobalTransform,
-    scene: PbrView, material: bevy.pbr.StandardMaterial, base: GpuImage
+    scene: PbrView, material: bevy.pbr.StandardMaterial, images: GpuImages
 ) -> bool needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails { MetalError } {
     let camera: view bevy.camera.Camera = scene.scene.camera
     if !camera.is_active { return false }
     validate_draw(d, target, pipeline, gpu, .Standard)?
-    validate_source(d, base)?
     if (scene.scene.camera_3d.depth_texture_usages & 16) == 0 { fail .InvalidTarget }
     let p: view bevy.pbr.MaterialProperties = material.properties
     if p.alpha_mode != .Opaque && !(p.alpha_mode is .Mask(_)) { fail .UnsupportedMaterial }
     if p.anisotropy_strength > 0.0 || p.specular_transmission > 0.0 || p.diffuse_transmission > 0.0 ||
         material.render_method() == .Deferred { fail .UnsupportedMaterial }
-    let textured = material.texture(.BaseColor).is_some()
-    if material.texture_count() > (if textured { 1u64 } else { 0u64 }) { fail .UnsupportedMaterial }
-    let uv = if material.channel(.BaseColor) == .Uv1 { gpu.uv1 } else { gpu.uv }
-    if textured && uv == std.u32.MAX { fail .InvalidLayout }
     if !p.unlit && gpu.normal == std.u32.MAX { fail .InvalidLayout }
-    let uniform = material.uniform({ _ => .None })
+    let uniform = material.uniform({ id =>
+        let .Some(source) = images.get(id) else { return .None }
+        .Some(source.info.texture_descriptor.format)
+    })
     let .Ok(m) = try bevy.render.shader_words(uniform, .Uniform) else { fail .InvalidLayout }
     let lighting = direct_lights(scene)?
+    let bindings = resolve_textures(d, images, material, gpu, mut lighting)?
     let .Ok(lights) = try bevy.render.shader_words(lighting, .Uniform) else { fail .InvalidLayout }
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
@@ -83,7 +112,10 @@ pub fn Device.draw_standard(
         clip_from_local: clip_from_world.mul(model), world_from_local: model,
         normal_from_local: transform.inverse().to_matrix().transpose(),
         eye: if camera.clip_from_view().w.w == 0.0 { view_transform.translation.extend(1.0) } else { view_transform.z.extend(0.0) },
-        stride: gpu.stride, position: gpu.position, normal: gpu.normal, color: gpu.color, uv
+        stride: gpu.stride, position: gpu.position, normal: gpu.normal, color: gpu.color,
+        // Bevy uses the other UV set if only one is present.
+        uv: if gpu.uv == std.u32.MAX { gpu.uv1 } else { gpu.uv },
+        uv1: if gpu.uv1 == std.u32.MAX { gpu.uv } else { gpu.uv1 }
     }
     let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { Metal.end(encoder); fail .InvalidLayout }
     Metal.bind_pipeline(encoder, pipeline.state)
@@ -93,7 +125,11 @@ pub fn Device.draw_standard(
     Metal.depth_bias(encoder, material.depth_bias().to_f32(), 0.0, 0.0)
     Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
     Metal.bind_params(encoder, words, words.len() * 4, 1)
-    bind_material(encoder, m, base)
+    Metal.bind_fragment(encoder, m, m.len() * 4, 0)
+    for i in 0..bindings.len() {
+        Metal.bind_texture(encoder, bindings[i].texture, i)
+        Metal.bind_sampler(encoder, bindings[i].sampler, i)
+    }
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
     issue_mesh(encoder, gpu)
     submit(encoder, commands)?

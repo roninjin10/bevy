@@ -21,8 +21,13 @@ test "Metal PBR direct lighting matches the Blood BRDF across materials and ligh
         let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
         let target = d.create_image(image, plugin)?
         defer { target.release() }
-        let source = d.create_image(bevy.image.Image.default(), plugin)?
+        let source = GpuImages.new()
         defer { source.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        source.sync(d, plugin, mut images, events)?
         let depth = d.create_depth(17, 17)?
         defer { depth.release() }
         let pipeline = d.standard_pipeline(.Rgba8Unorm)?
@@ -65,8 +70,13 @@ test "Metal PBR applies texture alpha cutoff, flipped UVs, culling, emission and
         defer { target.release() }
         let sample = bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
             [255, 0, 0, 0, 0, 255, 0, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
-        let source = d.create_image(sample, plugin)?
+        let source = GpuImages.new()
         defer { source.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), sample)?
+        let events = images.drain_events()
+        source.sync(d, plugin, mut images, events)?
         let depth = d.create_depth(17, 17)?
         defer { depth.release() }
         let pipeline = d.standard_pipeline(.Rgba8Unorm)?
@@ -103,7 +113,8 @@ test "Metal PBR applies texture alpha cutoff, flipped UVs, culling, emission and
         assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.UnsupportedMaterial)
         m.properties.alpha_mode = .Opaque
         assert m.set_channel(.BaseColor, .Uv1)
-        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.InvalidLayout)
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+        assert target.read(0, 0)? == lit
         assert m.set_channel(.BaseColor, .Uv0)
         m.set_texture(.SpecularTransmission, bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
         assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.UnsupportedMaterial)
@@ -113,5 +124,90 @@ test "Metal PBR applies texture alpha cutoff, flipped UVs, culling, emission and
         }
         assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.OutOfBounds)
         assert target.read(0, 0)? == lit
+    }
+}
+
+@target(os: "macos")
+test "Metal PBR resolves material images, separates RG and glTF channels and waits for missing maps" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let pipeline = d.standard_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let quad = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(2.0, 2.0))?
+        let coord = bevy.math.Vec2.new(0.25, 0.5)
+        quad.insert_attribute(bevy.mesh.ATTRIBUTE_UV_1, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>([coord, coord, coord, coord]))?
+        let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+        let mesh = d.upload_mesh(quad, mut layouts)?
+        defer { mesh.release() }
+        let scene = pbr_view(image.size())
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        let t = bevy.transform.GlobalTransform {}
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let size = bevy.image.Extent3d.new(1, 1, 1)
+        let usage = bevy.asset.RenderAssetUsages {}
+        let rgba = images.add(bevy.image.Image.new(size, .D2, [64, 192, 128, 204], .Rgba8Unorm, usage)?)
+        defer { rgba.release() }
+        let rg = images.add(bevy.image.Image.new(size, .D2, [192, 128], .Rg8Unorm, usage)?)
+        defer { rg.release() }
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        m.properties.metallic = 0.7
+        m.properties.perceptual_roughness = 0.8
+        m.properties.clearcoat = 0.5
+        m.properties.clearcoat_perceptual_roughness = 0.9
+        m.properties.emissive = bevy.color.LinearRgba { red: 0.4, green: 0.2, blue: 0.6 }
+        let slots: Vec<bevy.pbr.MaterialSlot> = [
+            .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint
+        ]
+        let ref = m.uniform({ _ => .None })
+        let rgb = bevy.math.Vec3.new(64.0, 192.0, 128.0).scale(1.0 / 255.0)
+        ref.base_color = rgb.extend(1.0)
+        ref.roughness *= rgb.y
+        ref.metallic *= rgb.z
+        ref.clearcoat *= rgb.x
+        ref.clearcoat_perceptual_roughness *= rgb.y
+        ref.reflectance = ref.reflectance.mul(rgb).scale(0.4)
+        let surface = bevy.pbr.DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let shaded = surface.evaluate(ref, bevy.math.Z, bevy.math.ONE)
+        let color = shaded.add(ref.emissive.xyz().mul(rgb).scale(1.0 - ref.clearcoat * 0.04))
+        let expected = bevy.color.LinearRgba { red: color.x, green: color.y, blue: color.z }.to_u8_array()
+        for slot in slots { m.set_texture(slot, rgba.share()) }
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
+        let first = target.read(0, 0)?
+        for i in 0..4 { assert (first[576 + i].to_i64() - expected[i].to_i64()).abs() <= 1 }
+        m.set_texture(.MetallicRoughness, rg.share())
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
+        assert target.read(0, 0)? == first
+        m.set_texture(.Emissive, images.add(bevy.image.Image.default()))
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)) is .Err(.MissingImage)
+        assert target.read(0, 0)? == first
+        let added = images.drain_events()
+        textures.sync(d, plugin, mut images, added)?
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
+        assert target.read(0, 0)? != first
+        let colors = images.add(bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [255, 0, 0, 255, 0, 255, 0, 255], .Rgba8Unorm, usage)?)
+        m.set_texture(.Emissive, move colors)
+        let update = images.drain_events()
+        textures.sync(d, plugin, mut images, update)?
+        scene.lights.clear()
+        m.properties.clearcoat = 0.0
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
+        assert target.read(0, 0)?[592..596] == [0u8, 51, 0, 255]
+        assert m.set_channel(.Emissive, .Uv1)
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
+        assert target.read(0, 0)?[592..596] == [102u8, 0, 0, 255]
     }
 }
