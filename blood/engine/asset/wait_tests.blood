@@ -80,3 +80,86 @@ test "a loaded folder captures the cause when its member has already failed recu
     folder.release()
     app.deinit()
 }
+
+test "asset waiters wake together after the last dependency finishes" {
+    let server = AssetServer.new<u8>()
+    let parent = server.reserve_load()
+    let child = server.reserve_load()
+    let first = server.wait_for_asset(parent.id())
+    let second = server.wait_for_asset(parent.id())
+    let cancelled = server.wait_for_asset(parent.id())
+    cancelled.cancel()
+    assert server.complete(parent.id(), 1, [child.id()])
+    server.update(bevy.ecs.Tick { value: 1 })
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert !first.is_ready() && !second.is_ready()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let inbox = std.sync.Channel.new<AssetWait>(1)
+            match move inbox.send(move first) {
+                .Ok(_) => {},
+                .Err(.Closed { item }) => item.cancel(),
+                .Err(.Full { item }) => item.cancel(),
+            }
+            inbox.close()
+            let task = fork { inbox.recv()?.wait() }
+            assert server.complete(child.id(), 2, [])
+            server.update(bevy.ecs.Tick { value: 3 })
+            assert second.is_ready()
+            let result = std.tasks.Task.join(move task)
+            assert result is .Ok(.Ok(_))
+            inbox.close_drain { move item => item.cancel() }
+        }
+    }
+    assert second.wait() is .Ok(_)
+    let immediate = server.wait_for_asset(parent.id())
+    assert immediate.is_ready()
+    assert immediate.wait() is .Ok(_)
+    parent.release()
+    child.release()
+    server.deinit()
+}
+
+test "asset waiters receive errors from their own load and failed descendants" {
+    let server = AssetServer.new<u8>()
+    let root = server.reserve_load()
+    let leaf = server.reserve_load()
+    let parent = server.wait_for_asset(root.id())
+    let child = server.wait_for_asset(leaf.id())
+    assert server.complete(root.id(), 1, [leaf.id()])
+    assert server.fail_load(leaf.id(), "bad header")
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert parent.is_ready() && child.is_ready()
+    assert server.complete(leaf.id(), 2, [])
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.is_loaded(leaf.id())
+    if child.wait() is .Err(.Failed(.AddAsyncError(reason))) {
+        assert reason == "bad header"
+    } else { assert false }
+    if parent.wait() is .Err(.DependencyFailed(.AddAsyncError(reason))) {
+        assert reason == "bad header"
+    } else { assert false }
+    root.release()
+    leaf.release()
+    server.deinit()
+}
+
+test "asset waiters release on retirement and server shutdown without owning a handle" {
+    let server = AssetServer.new<u8>()
+    let unknown = server.wait_for_asset(AssetId.default_id<u8>())
+    assert unknown.is_ready()
+    assert unknown.wait() is .Err(.NotLoaded)
+    let asset = server.reserve_load()
+    let old = server.wait_for_asset(asset.id())
+    asset.release()
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert old.is_ready()
+    let replacement = server.reserve_load()
+    let next = server.wait_for_asset(replacement.id())
+    assert old.wait() is .Err(.NotLoaded)
+    assert !next.is_ready()
+    server.deinit()
+    assert next.is_ready()
+    assert next.wait() is .Err(.NotLoaded)
+    replacement.release()
+}

@@ -28,3 +28,67 @@ pub fn AssetServer.are_direct_dependencies_loaded<A>(server: AssetServer<A>, ids
     }
     true
 }
+
+/// One subscription to a load. Waiting consumes the receiver and releases
+/// the task slot while blocked. Cancelling doesn't cancel the shared load.
+pub linear struct AssetWait {
+    priv result: std.sync.Channel<Result<(), WaitForAssetError>>
+}
+
+priv linear struct WaitingTask {
+    key: AssetIndex
+    sink: std.sync.Sink<Result<(), WaitForAssetError>>
+}
+
+pub fn AssetWait.is_ready(waiter: AssetWait) -> bool {
+    waiter.result.len() > 0 || waiter.result.is_closed()
+}
+
+pub fn AssetWait.cancel(move waiter: AssetWait) {
+    let AssetWait { result } = move waiter
+    result.release()
+}
+
+pub fn AssetWait.wait(move waiter: AssetWait) -> Result<(), WaitForAssetError> {
+    let AssetWait { result } = move waiter
+    let received = try result.recv()
+    result.release()
+    match move received {
+        .Ok(outcome) => move outcome,
+        .Err(_) => .Err(.NotLoaded)
+    }
+}
+
+pub fn AssetServer.wait_for_asset<A>(mut server: AssetServer<A>, id: AssetId<A>) -> AssetWait {
+    let result = std.sync.Channel.new<Result<(), WaitForAssetError>>(1)
+    if server.poll_asset(id) is .Some(outcome) {
+        let _ = result.try_send(move outcome)
+    } else if id is .Index(key) {
+        server.waiters.push_linear(WaitingTask { key, sink: result.sink() })
+    }
+    AssetWait { result: move result }
+}
+
+priv fn notify_waiters<A>(mut server: AssetServer<A>) {
+    // Idle frames have no new outcomes, even when loaders are suspended.
+    if !server.loads.changed { return }
+    server.loads.changed = false
+    if server.waiters.is_empty_linear() { return }
+    let waiting = std.mem.replace(mut server.waiters, Vec.new_linear<WaitingTask>())
+    for entry in move waiting {
+        if server.poll_asset(.Index(entry.key)) is .Some(outcome) {
+            let WaitingTask { sink, .. } = move entry
+            let _ = sink.try_send(move outcome)
+            sink.release()
+        } else {
+            server.waiters.push_linear(move entry)
+        }
+    }
+}
+
+priv fn close_waiters(move waiters: Vec<WaitingTask>) {
+    Vec.drain_with(move waiters, { move entry =>
+        let WaitingTask { sink, .. } = move entry
+        sink.release()
+    })
+}

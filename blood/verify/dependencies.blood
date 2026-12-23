@@ -4,21 +4,29 @@ priv fn state_byte(state: bevy.asset.LoadState) -> u8 {
     match state { .NotLoaded => 0, .Loading => 1, .Loaded => 2, .Failed(_) => 3 }
 }
 
+priv fn wait_status(result: Option<Result<(), bevy.asset.WaitForAssetError>>) -> u8 {
+    match result {
+        .None => 0,
+        .Some(.Ok(_)) => 1,
+        .Some(.Err(.NotLoaded)) => 2,
+        .Some(.Err(.Failed(_))) => 3,
+        .Some(.Err(.DependencyFailed(_))) => 4,
+    }
+}
+
 priv fn load_snapshot(
-    mut server: bevy.asset.AssetServer<u32>, ids: [bevy.asset.AssetId<u32>], mut out: Vec<u8>
+    mut server: bevy.asset.AssetServer<u32>, ids: [bevy.asset.AssetId<u32>],
+    waiters: [bevy.asset.AssetWait], mut out: Vec<u8>
 ) {
-    for id in ids {
+    for i in 0..ids.len() {
+        let id = ids[i]
         let .Some(states) = server.states(id) else { assert false; return }
         out.push(state_byte(states.asset))
         out.push(state_byte(states.direct))
         out.push(state_byte(states.recursive))
-        out.push(match server.poll_asset(id) {
-            .None => 0,
-            .Some(.Ok(_)) => 1,
-            .Some(.Err(.NotLoaded)) => 2,
-            .Some(.Err(.Failed(_))) => 3,
-            .Some(.Err(.DependencyFailed(_))) => 4,
-        })
+        let result = server.poll_asset(id)
+        assert waiters[i].is_ready() == result.is_some()
+        out.push(wait_status(result))
         out.push(if server.are_direct_dependencies_loaded([id]) { 1 } else { 0 })
         out.push(if server.are_dependencies_loaded([id]) { 1 } else { 0 })
     }
@@ -34,14 +42,16 @@ priv fn load_snapshot(
 
 priv fn dependency_trial(round: u64, mut out: Vec<u8>) {
     let server = bevy.asset.AssetServer.new<u32>()
+    let waiters = Vec.new_linear<bevy.asset.AssetWait>()
     let held = Vec.new_linear<bevy.asset.Handle<u32>>()
     let ids: Vec<bevy.asset.AssetId<u32>> = []
     for _ in 0..8 {
         let h = server.reserve_load()
         ids.push(h.id())
+        waiters.push_linear(server.wait_for_asset(h.id()))
         held.push_linear(move h)
     }
-    load_snapshot(mut server, ids, mut out)
+    load_snapshot(mut server, ids, waiters.view_linear(), mut out)
     for step in 0..8 {
         let i = (round / 4 + (2 * round + 1) * step) % 8
         if round % 4 != 0 && i == (round / 2) % 8 {
@@ -54,10 +64,24 @@ priv fn dependency_trial(round: u64, mut out: Vec<u8>) {
             let _ = server.complete(ids[i], i.to_u32(), children)
         }
         server.update(bevy.ecs.Tick { value: step.to_u32() })
-        load_snapshot(mut server, ids, mut out)
+        load_snapshot(mut server, ids, waiters.view_linear(), mut out)
+    }
+    let matches = true
+    let index: u64 = 0
+    for waiter in move waiters {
+        let expected = wait_status(server.poll_asset(ids[index]))
+        index += 1
+        if waiter.is_ready() {
+            let status = wait_status(.Some(waiter.wait()))
+            matches = matches && status == expected
+        } else {
+            waiter.cancel()
+            matches = false
+        }
     }
     Vec.drain_with(move held, { move handle => handle.release() })
     server.deinit()
+    assert matches
 }
 
 priv fn asset_dependencies(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
