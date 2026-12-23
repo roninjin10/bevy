@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn tab_slot(ids: [bevy.ecs.Entity], id: bevy.ecs.Entity) -> u8 fails { VerificationError } {
+    for i in 0..ids.len() { if ids[i] == id { return i.to_u8() } }
+    fail .TabMismatch
+}
+
+priv fn tab_navigation(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError
+} {
+    if data.len() != 21504 { fail .TabMismatch }
+    let actions = [bevy.input_focus.NavAction.Next, .Previous, .First, .Last]
+    let at = 0u64
+    for sample in 0..256 {
+        let w = bevy.ecs.World.new<u8>()?
+        let focus = bevy.input_focus.InputFocus.new()
+        let ids: Vec<bevy.ecs.Entity> = []
+        for _ in 0..10 { ids.push(w.spawn_empty()?) }
+        let orders = [0i32, if (sample & 2) == 0 { -1 } else { 1 }, 2]
+        let flags = [1u64, 4, 8]
+        for i in 0..3 {
+            let group = bevy.input_focus.TabGroup { order: orders[i], modal: (sample & flags[i]) != 0 }
+            w.insert_focus(ids[i], [.TabGroup(group)], mut focus)?
+        }
+        let parents = [0u64, 3, 0, 1, 2, 2]
+        for i in 0..6 { w.add_child(ids[parents[i]], ids[3 + i])? }
+        w.add_child(ids[if (sample & 16) != 0 { 3u64 } else { 0 }], ids[2])?
+        w.insert_focus(ids[3], [.Focusable], mut focus)?
+        if (sample & 32) != 0 { w.insert_spatial(ids[3], [.InheritedVisibility(bevy.camera.InheritedVisibility {})])? }
+        let indices = [if (sample & 64) == 0 { 0i32 } else { -1 }, 1, 3, 2, 1]
+        for i in 0..5 { w.insert_focus(ids[4 + i], [.TabIndex(indices[i])], mut focus)? }
+        if (sample & 128) != 0 { let _ = w.remove_focus(ids[5], bevy.ecs.FOCUSABLE) }
+        w.insert_focus(ids[9], [.Focusable], mut focus)?
+        for index in 0..21 {
+            if index > 0 && index <= 10 { focus.set(ids[index - 1], .Navigated) }
+            for action in actions {
+                let result = if index <= 10 {
+                    try bevy.input_focus.TabNavigation.navigate(w, focus, action)
+                } else {
+                    try bevy.input_focus.TabNavigation.initialize(w, ids[index - 11], action)
+                }
+                let actual: u8 = match result {
+                    .Ok(id) => tab_slot(ids, id)?,
+                    .Err(.NoTabGroups) => 10,
+                    .Err(.NoFocusableEntities) => 11,
+                    .Err(.FailedToNavigateToNextFocusableEntity) => 12,
+                    .Err(.NoTabGroupForCurrentFocus(old, next)) => {
+                        if focus.get() != .Some(old) { fail .TabMismatch }
+                        20 + tab_slot(ids, next)?
+                    }
+                }
+                if actual != data[at] {
+                    std.sys.Stdio.write_out("Tab sample $sample query $index action ${at % 4} expected ${data[at]} got $actual\n")?
+                    fail .TabMismatch
+                }
+                at += 1
+            }
+        }
+    }
+}

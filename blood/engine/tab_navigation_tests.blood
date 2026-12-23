@@ -1,0 +1,106 @@
+namespace bevy.input_focus
+
+test "tab navigation requires populated groups and restores focus outside a group" {
+    let w = bevy.ecs.World.new<u8>()?
+    let focus = InputFocus.new()
+    let group = w.spawn_empty()?
+    let item = w.spawn_empty()?
+    w.insert_focus(group, [.TabGroup(TabGroup.new(0)), .AutoFocus], mut focus)?
+    assert focus.process_recorded_changes() == [.Gained(group, .Auto)]
+    focus.clear()
+    w.insert_focus(group, [.AutoFocus], mut focus)?
+    assert focus.get().is_none()
+    assert w.remove_focus(group, bevy.ecs.AUTO_FOCUS)
+    w.insert_focus(group, [.AutoFocus], mut focus)?
+    assert focus.get() == .Some(group)
+    assert (try TabNavigation.navigate(w, focus, .Next)) is .Err(.NoTabGroups)
+    w.add_child(group, item)?
+    assert (try TabNavigation.navigate(w, focus, .Next)) is .Err(.NoFocusableEntities)
+    w.insert_focus(item, [.TabIndex(-1)], mut focus)?
+    assert w.has_component(item, bevy.ecs.FOCUSABLE)
+    assert (try TabNavigation.navigate(w, focus, .Next)) is .Err(.NoFocusableEntities)
+    assert w.remove_focus(item, bevy.ecs.TAB_INDEX)
+    assert w.has_component(item, bevy.ecs.FOCUSABLE)
+    assert (try TabNavigation.navigate(w, focus, .Next)) is .Err(.NoTabGroupForCurrentFocus(old, next)) && old == group && next == item
+    assert (try TabNavigation.initialize(w, item, .First)) is .Err(.NoTabGroups)
+    assert TabNavigation.initialize(w, group, .Previous)? == item
+    assert w.despawn(group) && w.tab_group(group).is_none()
+    assert !w.has_component(item, bevy.ecs.FOCUSABLE)
+}
+
+test "tab navigation keeps tree order within ties, prunes hidden subtrees and cycles modal groups" {
+    let w = bevy.ecs.World.new<u8>()?
+    let focus = InputFocus.new()
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let modal = w.spawn_empty()?
+    w.insert_focus(a, [.TabGroup(TabGroup.new(5))], mut focus)?
+    w.insert_focus(b, [.TabGroup(TabGroup.new(-5))], mut focus)?
+    w.insert_focus(modal, [.TabGroup(TabGroup.modal())], mut focus)?
+    let ids: Vec<bevy.ecs.Entity> = []
+    for parent in [a, a, a, b, modal, modal] {
+        let id = w.spawn_empty()?
+        w.add_child(parent, id)?
+        w.insert_focus(id, [.Focusable], mut focus)?
+        ids.push(id)
+    }
+    w.insert_focus(ids[0], [.TabIndex(2)], mut focus)?
+    w.add_child(ids[1], ids[2])?
+    w.add_child(ids[2], modal)?
+    assert TabNavigation.initialize(w, a, .First)? == ids[3]
+    assert TabNavigation.initialize(w, modal, .Last)? == ids[5]
+    for i in [3u64, 1, 2, 0, 3] {
+        let next = TabNavigation.navigate(w, focus, .Next)?
+        assert next == ids[i]
+        focus.set(next, .Navigated)
+    }
+    assert TabNavigation.navigate(w, focus, .Previous)? == ids[0]
+    w.insert_spatial(ids[1], [.InheritedVisibility(bevy.camera.InheritedVisibility {})])?
+    assert TabNavigation.navigate(w, focus, .Next)? == ids[0]
+    assert w.set_disabled(ids[0], true)
+    assert TabNavigation.navigate(w, focus, .Next)? == ids[3]
+    focus.set(ids[5], .Pressed)
+    assert TabNavigation.navigate(w, focus, .Next)? == ids[4]
+    assert TabNavigation.navigate(w, focus, .Last)? == ids[5]
+    focus.clear()
+    assert TabNavigation.navigate(w, focus, .Previous)? == ids[3]
+}
+
+test "tab navigation consumes fresh physical Tab presses and reports recovered targets" {
+    let w = bevy.ecs.World.new<u8>()?
+    let focus = InputFocus.new()
+    let visible = InputFocusVisible {}
+    let group = w.spawn_empty()?
+    let left = w.spawn_empty()?
+    let right = w.spawn_empty()?
+    let keys = bevy.input.ButtonInput.new<bevy.input.KeyCode>()
+    let event = bevy.input.KeyboardInput {
+        key_code: .Tab, logical_key: .Tab, state: .Pressed, repeat: false, text: .None, window: bevy.ecs.PLACEHOLDER
+    }
+    let response = handle_tab_navigation(w, mut focus, mut visible, event, keys)
+    assert !response.consumed && response.warning == .Some(.NoTabGroups) && !visible.value
+    w.insert_focus(group, [.TabGroup(TabGroup.new(0)), .AutoFocus], mut focus)?
+    for id in [left, right] {
+        w.add_child(group, id)?
+        w.insert_focus(id, [.TabIndex(0)], mut focus)?
+    }
+    event.repeat = true
+    assert !handle_tab_navigation(w, mut focus, mut visible, event, keys).consumed
+    event.repeat = false
+    event.state = .Released
+    assert !handle_tab_navigation(w, mut focus, mut visible, event, keys).consumed
+    event.state = .Pressed
+    event.key_code = .KeyT
+    assert !handle_tab_navigation(w, mut focus, mut visible, event, keys).consumed
+    assert !visible.value && focus.get() == .Some(group)
+    event.key_code = .Tab
+    response = handle_tab_navigation(w, mut focus, mut visible, event, keys)
+    assert response.consumed && response.warning == .Some(.NoTabGroupForCurrentFocus(group, left))
+    assert focus.get() == .Some(left) && visible.value
+    keys.press(.ShiftRight)
+    response = handle_tab_navigation(w, mut focus, mut visible, event, keys)
+    assert response.consumed && response.warning.is_none() && focus.get() == .Some(right)
+    assert w.remove_focus(left, bevy.ecs.FOCUSABLE)
+    assert w.tab_index(left) == .Some(0)
+    assert TabNavigation.navigate(w, focus, .First)? == right
+}

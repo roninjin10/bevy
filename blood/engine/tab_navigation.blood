@@ -1,0 +1,157 @@
+namespace bevy.input_focus
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TabGroup {
+    pub order: i32 = 0
+    pub modal: bool = false
+}
+
+pub fn TabGroup.new(order: i32) -> TabGroup { TabGroup { order } }
+pub fn TabGroup.modal() -> TabGroup { TabGroup { modal: true } }
+
+@derive(Copy, Eq)
+pub enum NavAction { Next, Previous, First, Last }
+
+@derive(Copy, Eq)
+pub enum TabNavigationError {
+    NoTabGroups
+    NoFocusableEntities
+    FailedToNavigateToNextFocusableEntity
+    NoTabGroupForCurrentFocus(bevy.ecs.Entity, bevy.ecs.Entity)
+}
+
+pub struct TabNavigation {}
+
+priv struct OrderedTarget { entity: bevy.ecs.Entity, order: i32, position: u64 }
+
+priv fn sort_targets(mut targets: Vec<OrderedTarget>) {
+    targets.sort_by { a, b =>
+        if a.order != b.order { return a.order.cmp(b.order) }
+        a.position.cmp(b.position)
+    }
+}
+
+// An explicit stack keeps deep hierarchies independent of the call stack.
+// An ordinary child's nested tab groups are visited by the group query.
+priv fn gather_group<B>(world: bevy.ecs.World<B>, group: bevy.ecs.Entity, mut out: Vec<bevy.ecs.Entity>) {
+    let stack = world.children(group)
+    stack.reverse()
+    let targets: Vec<OrderedTarget> = []
+    while (try stack.pop()) is .Ok(id) {
+        if !world.matches_default_filters(id) { continue }
+        let nested = world.tab_group(id)
+        if nested is .Some(g) {
+            if g.modal { continue }
+        } else {
+            if world.inherited_visibility(id) is .Some(visible) && !visible.get() { continue }
+            let index = world.tab_index(id) ?? 0
+            if index >= 0 && world.has_component(id, bevy.ecs.FOCUSABLE) {
+                let position = targets.len()
+                targets.push(OrderedTarget { entity: id, order: index, position })
+            }
+        }
+        if world.children_view(id) is .Some(children) {
+            for i in 0..children.len() {
+                let child = children[children.len() - 1 - i]
+                if nested.is_some() || world.tab_group(child).is_none() { stack.push(child) }
+            }
+        }
+    }
+    sort_targets(mut targets)
+    for item in targets { out.push(item.entity) }
+}
+
+priv fn populated<B>(world: bevy.ecs.World<B>, id: bevy.ecs.Entity) -> bool {
+    world.matches_default_filters(id) && world.tab_group(id).is_some() && world.children_view(id).is_some()
+}
+
+priv fn navigate_in<B>(
+    world: bevy.ecs.World<B>, current: Option<bevy.ecs.Entity>, action: NavAction, parent: Option<bevy.ecs.Entity>
+) -> bevy.ecs.Entity fails { TabNavigationError } {
+    let targets: Vec<bevy.ecs.Entity> = []
+    if parent is .Some(group) && world.tab_group(group) is .Some(g) && g.modal {
+        gather_group(world, group, mut targets)
+    } else {
+        let groups: Vec<OrderedTarget> = []
+        let any = false
+        for id in world.query(bevy.ecs.Query { filter: .With(bevy.ecs.TAB_GROUP) }) {
+            if world.children_view(id).is_none() { continue }
+            any = true
+            let .Some(g) = world.tab_group(id) else { continue }
+            if !g.modal {
+                let position = groups.len()
+                groups.push(OrderedTarget { entity: id, order: g.order, position })
+            }
+        }
+        if !any { fail .NoTabGroups }
+        sort_targets(mut groups)
+        for item in groups { gather_group(world, item.entity, mut targets) }
+    }
+    let count = targets.len()
+    if count == 0 { fail .NoFocusableEntities }
+    let next = if action == .Previous || action == .Last { count - 1 } else { 0u64 }
+    if current is .Some(old) {
+        if parent.is_none() { fail .NoTabGroupForCurrentFocus(old, targets[next]) }
+        if action == .Next || action == .Previous {
+            for i in 0..count {
+                if targets[i] == old {
+                    next = if action == .Next { (i + 1) % count } else { (i + count - 1) % count }
+                    break
+                }
+            }
+        }
+    }
+    targets[next]
+}
+
+pub fn TabNavigation.navigate<B>(
+    world: bevy.ecs.World<B>, focus: InputFocus, action: NavAction
+) -> bevy.ecs.Entity fails { TabNavigationError } {
+    let current = focus.get()
+    let ancestor = current
+    while ancestor is .Some(id) && world.matches_default_filters(id) {
+        ancestor = world.parent(id)
+        if ancestor is .Some(parent) && populated(world, parent) { return navigate_in(world, current, action, ancestor)? }
+    }
+    navigate_in(world, current, action, .None)?
+}
+
+pub fn TabNavigation.initialize<B>(
+    world: bevy.ecs.World<B>, parent: bevy.ecs.Entity, action: NavAction
+) -> bevy.ecs.Entity fails { TabNavigationError } {
+    if !populated(world, parent) { fail .NoTabGroups }
+    navigate_in(world, .None, action, .Some(parent))?
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct InputFocusVisible { pub value: bool = false }
+
+@derive(Copy, Eq)
+pub struct TabResponse {
+    pub consumed: bool = false
+    pub warning: Option<TabNavigationError> = .None
+}
+
+/// Receive a keyboard event that propagated to the primary window.
+/// Keep the warning available to the caller even when navigation recovered.
+pub fn handle_tab_navigation<B>(
+    world: bevy.ecs.World<B>, mut focus: InputFocus, mut visible: InputFocusVisible,
+    event: bevy.input.KeyboardInput, keys: bevy.input.ButtonInput<bevy.input.KeyCode>
+) -> TabResponse {
+    if event.key_code != .Tab || !event.state.is_pressed() || event.repeat { return TabResponse {} }
+    let backwards = keys.pressed(.ShiftLeft) || keys.pressed(.ShiftRight)
+    let response = TabResponse {}
+    let result = try TabNavigation.navigate(world, focus, if backwards { .Previous } else { .Next })
+    let target = match result {
+        .Ok(id) => id,
+        .Err(err) => {
+            response.warning = .Some(err)
+            let .NoTabGroupForCurrentFocus(_, id) = err else { return response }
+            id
+        }
+    }
+    focus.set(target, .Navigated)
+    visible.value = true
+    response.consumed = true
+    response
+}

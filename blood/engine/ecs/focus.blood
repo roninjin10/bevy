@@ -1,0 +1,90 @@
+namespace bevy.ecs
+
+pub const FOCUSABLE: ComponentId = ComponentId { index: 68 }
+pub const AUTO_FOCUS: ComponentId = ComponentId { index: 69 }
+pub const TAB_INDEX: ComponentId = ComponentId { index: 70 }
+pub const TAB_GROUP: ComponentId = ComponentId { index: 71 }
+
+@derive(Copy, Eq)
+pub enum FocusComponent {
+    Focusable
+    AutoFocus
+    TabIndex(i32)
+    TabGroup(bevy.input_focus.TabGroup)
+}
+
+priv struct FocusColumns {
+    focusable: Map<Entity, Stored<()>>
+    auto: Map<Entity, Stored<()>>
+    indices: Map<Entity, Stored<i32>>
+    groups: Map<Entity, Stored<bevy.input_focus.TabGroup>>
+}
+
+priv fn new_focus_columns() -> FocusColumns {
+    FocusColumns { focusable: Map.new(), auto: Map.new(), indices: Map.new(), groups: Map.new() }
+}
+
+priv fn is_focus_key(key: ComponentId) -> bool { key.index >= FOCUSABLE.index && key.index <= TAB_GROUP.index }
+
+impl BuiltinComponent for FocusComponent {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v {
+            .Focusable => FOCUSABLE, .AutoFocus => AUTO_FOCUS, .TabIndex(_) => TAB_INDEX, .TabGroup(_) => TAB_GROUP
+        }
+    }
+
+    fn required_columns(v: Self) -> Vec<Self> {
+        if v is .TabIndex(_) { return [.Focusable] }
+        []
+    }
+
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match v {
+            .Focusable => put_builtin_value(mut columns.focus.focusable, id, (), now),
+            .AutoFocus => put_builtin_value(mut columns.focus.auto, id, (), now),
+            .TabIndex(index) => put_builtin_value(mut columns.focus.indices, id, index, now),
+            .TabGroup(group) => put_builtin_value(mut columns.focus.groups, id, group, now)
+        }
+    }
+}
+
+priv fn focus_tick(s: FocusColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if key == FOCUSABLE { return column_tick(s.focusable, id, added) }
+    if key == AUTO_FOCUS { return column_tick(s.auto, id, added) }
+    if key == TAB_INDEX { return column_tick(s.indices, id, added) }
+    column_tick(s.groups, id, added)
+}
+
+priv fn clamp_focus(mut s: FocusColumns, now: Tick) {
+    clamp_column(mut s.focusable, now)
+    clamp_column(mut s.auto, now)
+    clamp_column(mut s.indices, now)
+    clamp_column(mut s.groups, now)
+}
+
+priv fn clear_focus(mut s: FocusColumns, id: Entity, key: ComponentId) {
+    if key == FOCUSABLE { let _ = s.focusable.remove(id) }
+    else if key == AUTO_FOCUS { let _ = s.auto.remove(id) }
+    else if key == TAB_INDEX { let _ = s.indices.remove(id) }
+    else { let _ = s.groups.remove(id) }
+}
+
+pub fn World.insert_focus<B>(
+    mut w: World<B>, id: Entity, values: [FocusComponent], mut focus: bevy.input_focus.InputFocus
+) fails { ComponentError } {
+    let was_auto = w.has_component(id, AUTO_FOCUS)
+    insert_builtin(mut w, id, values, { _, _, _ => })?
+    if !was_auto && w.has_component(id, AUTO_FOCUS) { focus.set(id, .Auto) }
+}
+
+pub fn World.remove_focus<B>(mut w: World<B>, id: Entity, key: ComponentId) -> bool {
+    is_focus_key(key) && remove_builtin(mut w, id, key, { _, _, _ => })
+}
+
+pub fn World.tab_group<B>(w: World<B>, id: Entity) -> Option<bevy.input_focus.TabGroup> {
+    column_value(w.storage.builtins.focus.groups, id)
+}
+
+pub fn World.tab_index<B>(w: World<B>, id: Entity) -> Option<i32> {
+    column_value(w.storage.builtins.focus.indices, id)
+}
