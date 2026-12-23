@@ -13,9 +13,35 @@ priv fn instance_scene(n: u64, external: bool) -> bevy.world_serialization.Dynam
     move scene
 }
 
+priv fn instance_asset(n: u64) -> bevy.world_serialization.WorldAsset<WorldObject> fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError
+} {
+    let src = bevy.ecs.World.new<WorldObject>()?
+    for _ in 0..n {
+        let e = src.spawn_empty()?
+        let _ = src.insert_typed(e, .Link(WorldLink { target: e }))?
+    }
+    bevy.world_serialization.WorldAsset.new(move src)
+}
+
+priv fn watch_instances(mut w: bevy.ecs.World<WorldObject>) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    w.register_components()?
+    let .Some(link) = w.typed_id(bevy.reflect.TypeId.of<WorldLink>()) else { assert false; return }
+    let kinds: Vec<bevy.ecs.Lifecycle> = [.Add, .Insert, .Despawn, .Discard, .Remove]
+    for kind in kinds { let _ = w.observe_lifecycle(kind, [], [link])? }
+}
+
+priv fn record_instance(
+    mut trace: str, e: bevy.ecs.LifecycleEvent, world: bevy.ecs.World<WorldObject>
+) {
+    assert world.get_typed(e.entity, bevy.reflect.TypeId.of<WorldLink>()) is .Some(.Link(link)) && (link.target == e.entity || !world.contains(link.target))
+    let kind = match e.kind { .Add => "A", .Insert => "I", .Despawn => "X", .Discard => "D", .Remove => "R" }
+    trace = "$trace$kind"
+}
+
 priv fn instance_snapshot(
     mut out: Vec<str>, w: bevy.ecs.World<WorldObject>, s: bevy.world_serialization.WorldInstanceSpawner<WorldObject>,
-    ids: [bevy.world_serialization.InstanceId], old: [bevy.ecs.Entity]
+    ids: [bevy.world_serialization.InstanceId], old: [bevy.ecs.Entity], trace: str
 ) {
     let row: str = ""
     for id in ids {
@@ -34,7 +60,7 @@ priv fn instance_snapshot(
     }
     let kept: u64 = 0
     for e in old { if w.contains(e) { kept += 1 } }
-    out.push("$row$kept")
+    out.push("$row$kept $trace")
 }
 
 priv fn instance_case(
@@ -47,32 +73,29 @@ priv fn instance_case(
 } {
     let r = bevy.ecs.ComponentRegistry.new<WorldObject>()?
     let w = bevy.ecs.World.new<WorldObject>()?
+    let trace = ""
+    watch_instances(mut w)?
     let key = bevy.asset.AssetId.default_id<bevy.world_serialization.DynamicWorld>()
     let other = bevy.asset.AssetId.default_id<bevy.world_serialization.WorldAsset<WorldObject>>()
     scenes.insert(key, instance_scene(i % 4, i & 4 != 0)?)?
-    let src = bevy.ecs.World.new<WorldObject>()?
-    for _ in 0..(1 + i % 3) {
-        let e = src.spawn_empty()?
-        let _ = src.insert_typed(e, .Link(WorldLink { target: e }))?
-    }
-    worlds.insert(other, bevy.world_serialization.WorldAsset.new(move src))?
-    let a = s.spawn_dynamic_sync(mut w, scenes, key, r)?
-    let b = s.spawn_dynamic_sync(mut w, scenes, key, r)?
-    let z = s.spawn_sync(mut w, worlds, other, r)?
+    worlds.insert(other, instance_asset(1 + i % 3)?)?
+    let a = s.spawn_dynamic_sync_observed(mut w, scenes, key, r, { e, _, world => record_instance(mut trace, e, world) })?
+    let b = s.spawn_dynamic_sync_observed(mut w, scenes, key, r, { e, _, world => record_instance(mut trace, e, world) })?
+    let z = s.spawn_sync_observed(mut w, worlds, other, r, { e, _, world => record_instance(mut trace, e, world) })?
     let ids = [a, b, z]
     let old: Vec<bevy.ecs.Entity> = []
     for id in ids { for e in s.iter_instance_entities(id) { old.push(e) } }
-    instance_snapshot(mut out, w, s, ids, old)
-    if i & 8 != 0 { s.unregister_instance(a) } else { s.despawn_instance_sync(mut w, a) }
-    if i & 16 != 0 { s.despawn_instance_sync(mut w, z) }
-    instance_snapshot(mut out, w, s, ids, old)
+    instance_snapshot(mut out, w, s, ids, old, trace)
+    if i & 8 != 0 { s.unregister_instance(a) } else { s.despawn_instance_sync_observed(mut w, a, { e, _, world => record_instance(mut trace, e, world) }) }
+    if i & 16 != 0 { s.despawn_instance_sync_observed(mut w, z, { e, _, world => record_instance(mut trace, e, world) }) }
+    instance_snapshot(mut out, w, s, ids, old, trace)
     scenes.insert(key, instance_scene(3 - i % 4, i & 4 == 0)?)?
-    if i & 32 != 0 { s.update_spawned_dynamic_worlds(mut w, scenes, [key], r)? }
-    if i & 64 != 0 { s.update_spawned_instances(mut w, worlds, [other], r)? }
-    instance_snapshot(mut out, w, s, ids, old)
-    s.despawn_dynamic_sync(mut w, key)
-    s.despawn_sync(mut w, other)
-    instance_snapshot(mut out, w, s, ids, old)
+    if i & 32 != 0 { s.update_spawned_dynamic_worlds_observed(mut w, scenes, [key], r, { e, _, world => record_instance(mut trace, e, world) })? }
+    if i & 64 != 0 { s.update_spawned_instances_observed(mut w, worlds, [other], r, { e, _, world => record_instance(mut trace, e, world) })? }
+    instance_snapshot(mut out, w, s, ids, old, trace)
+    s.despawn_dynamic_sync_observed(mut w, key, { e, _, world => record_instance(mut trace, e, world) })
+    s.despawn_sync_observed(mut w, other, { e, _, world => record_instance(mut trace, e, world) })
+    instance_snapshot(mut out, w, s, ids, old, trace)
 }
 
 priv fn instance_samples(mut out: Vec<str>) -> Option<()> needs { std.sys.Random } {

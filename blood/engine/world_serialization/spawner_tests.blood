@@ -245,3 +245,40 @@ test "world instances expire debounce entries after three idle frames and cancel
         assert ok.is_some()
     }
 }
+
+test "instance lifecycle retains teardown callbacks when a missing reload fails" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let a = bevy.ecs.Entity.new(54, 1)?
+    let ty = bevy.reflect.TypeId.of<Link>()
+    let .Some(c) = r.get(ty) else { assert false; return }
+    let key = c.register_component(mut w)?
+    let _ = w.observe_lifecycle(.Insert, [], [key])?
+    let _ = w.observe_lifecycle(.Remove, [], [key])?
+    let scene = DynamicWorld {
+        entities: [DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(Link { target: a })?] }]
+    }
+    let asset = bevy.asset.AssetId.default_id<DynamicWorld>()
+    provide { std.sys.Random.Live } {
+        let s = WorldInstanceSpawner.new<Objects>()
+        let scenes = bevy.asset.Assets.new<DynamicWorld>()
+        assert (try scenes.insert(asset, move scene)) is .Ok(())
+        let old = bevy.ecs.PLACEHOLDER
+        let result = try s.spawn_dynamic_sync_observed(mut w, scenes, asset, r, { event, _, world =>
+            old = event.entity
+            assert event.kind == .Insert && world.contains(old)
+        })
+        assert w.contains(old) && result is .Ok(_)
+        let _ = s.drain_ready()
+        let _ = scenes.remove(asset)
+        let removed: Vec<bevy.ecs.Entity> = []
+        let reload = try s.update_spawned_dynamic_worlds_observed(mut w, scenes, [asset], r, { event, _, world =>
+            assert event.kind == .Remove && world.get_typed(event.entity, ty) is .Some(.LinkValue(l)) && l.target == old
+            removed.push(event.entity)
+        })
+        assert reload is .Err(.NonExistentDynamicWorld(_))
+        assert removed.len() == 1 && removed[0] == old && !w.contains(old) && s.drain_ready().is_empty()
+        s.deinit()
+        scenes.deinit()
+    }
+}

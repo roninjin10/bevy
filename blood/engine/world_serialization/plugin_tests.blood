@@ -184,3 +184,46 @@ test "world ready observer conditions can query the completed hierarchy before d
         assets.deinit()
     }
 }
+
+test "instance lifecycle runs before parent attachment and observes queued teardown once" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let src = bevy.ecs.World.new<Objects>()?
+    let e = src.spawn_empty()?
+    let ty = bevy.reflect.TypeId.of<Link>()
+    let .Some(c) = r.get(ty) else { assert false; return }
+    let key = c.register_component(mut w)?
+    let kinds: Vec<bevy.ecs.Lifecycle> = [.Add, .Insert, .Despawn, .Discard, .Remove]
+    for kind in kinds { let _ = w.observe_lifecycle(kind, [], [key])? }
+    assert src.insert_typed(e, .LinkValue(Link { target: e }))?
+    let app = bevy.app.App.new<SceneSystem>()
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+        let handle = assets.concrete.add(WorldAsset.new(move src))
+        let asset_id = handle.id()
+        let requested = try assets.spawner.spawn_as_child(move handle, parent)
+        let seen: Vec<bevy.ecs.Lifecycle> = []
+        let child = bevy.ecs.PLACEHOLDER
+        for frame in 0..3 {
+            assets.update_assets(w.advance_tick(), r.types)
+            let result = try assets.spawn_scene_with_lifecycle(mut w, r, { event, _, world =>
+                seen.push(event.kind)
+                assert world.get_typed(event.entity, ty) is .Some(.LinkValue(l)) && l.target == event.entity
+                if frame == 0 { assert world.parent(event.entity).is_none() }
+                else { assert frame == 1 && event.entity == child }
+            })
+            let .Ok(events) = move result else { assert false; continue }
+            if frame == 0 {
+                assert events.len() == 1 && requested is .Ok(id) && id == events[0].instance_id
+                child = assets.spawner.iter_instance_entities(events[0].instance_id)[0]
+                assert seen.len() == 2 && w.parent(child) == .Some(parent)
+                assets.spawner.despawn_instance(events[0].instance_id)
+                assets.spawner.despawn(asset_id)
+            } else { assert events.is_empty() && !w.contains(child) && w.children(parent).is_empty() }
+        }
+        assert seen.len() == kinds.len()
+        for i in 0..seen.len() { assert seen[i] == kinds[i] }
+        assets.deinit()
+    }
+}

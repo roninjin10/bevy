@@ -32,6 +32,9 @@ fn scene(n: u32, external: bool) -> DynamicWorld {
     }
 }
 
+#[derive(Default, Resource)]
+struct Trace(String);
+
 fn sample(w: &World, s: &WorldInstanceSpawner, ids: [InstanceId; 3], old: &[Entity]) {
     let mut fields = Vec::new();
     for id in ids {
@@ -59,9 +62,10 @@ fn sample(w: &World, s: &WorldInstanceSpawner, ids: [InstanceId; 3], old: &[Enti
         ));
     }
     println!(
-        "{} {}",
+        "{} {} {}",
         fields.join(" "),
-        old.iter().filter(|&&e| w.entities().contains(e)).count()
+        old.iter().filter(|&&e| w.entities().contains(e)).count(),
+        w.resource::<Trace>().0
     );
 }
 
@@ -72,6 +76,20 @@ fn main() {
         let mut w = World::new();
         let mut s = WorldInstanceSpawner::default();
         w.insert_resource(reg.clone());
+        w.init_resource::<Trace>();
+        macro_rules! watch {
+            ($event:ty,$kind:literal) => {
+                w.add_observer(|e: On<$event>, q: Query<&Link>, mut t: ResMut<Trace>| {
+                    assert!(q.get(e.entity).is_ok());
+                    t.0.push($kind);
+                });
+            };
+        }
+        watch!(Add<Link>, 'A');
+        watch!(Insert<Link>, 'I');
+        watch!(Despawn<Link>, 'X');
+        watch!(Discard<Link>, 'D');
+        watch!(Remove<Link>, 'R');
         let mut d = Assets::<DynamicWorld>::default();
         let mut c = Assets::<WorldAsset>::default();
         let h = d.add(scene(i % 4, i & 4 != 0));

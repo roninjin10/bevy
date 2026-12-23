@@ -5,6 +5,16 @@ use bevy_world_serialization::{
     WorldInstanceSpawner,
 };
 
+#[derive(Component, bevy_reflect::Reflect)]
+#[reflect(Component)]
+struct Link {
+    #[entities]
+    target: Entity,
+}
+
+#[derive(Resource, Default)]
+struct Trace(String);
+
 #[derive(Resource, Default)]
 struct Ready(Vec<WorldInstanceReady>);
 
@@ -13,7 +23,9 @@ fn scene(n: u32) -> DynamicWorld {
         entities: (0..n)
             .map(|i| DynamicEntity {
                 entity: Entity::from_raw_u32(20 + i).unwrap(),
-                components: vec![],
+                components: vec![Box::new(Link {
+                    target: Entity::from_raw_u32(20 + i).unwrap(),
+                })],
             })
             .collect(),
         resources: vec![],
@@ -22,7 +34,8 @@ fn scene(n: u32) -> DynamicWorld {
 fn asset(n: u32) -> WorldAsset {
     let mut w = World::new();
     for _ in 0..n {
-        w.spawn_empty();
+        let id = w.spawn_empty().id();
+        w.entity_mut(id).insert(Link { target: id });
     }
     WorldAsset::new(w)
 }
@@ -50,7 +63,23 @@ fn main() {
         } else {
             s.spawn_dynamic(h)
         };
-        w.insert_resource(AppTypeRegistry::default());
+        let registry = AppTypeRegistry::default();
+        registry.write().register::<Link>();
+        w.insert_resource(registry);
+        w.init_resource::<Trace>();
+        macro_rules! watch {
+            ($event:ty,$kind:literal) => {
+                w.add_observer(|e: On<$event>, q: Query<&Link>, mut t: ResMut<Trace>| {
+                    assert_eq!(q.get(e.entity).unwrap().target, e.entity);
+                    t.0.push($kind);
+                });
+            };
+        }
+        watch!(Add<Link>, 'A');
+        watch!(Insert<Link>, 'I');
+        watch!(Despawn<Link>, 'X');
+        watch!(Discard<Link>, 'D');
+        watch!(Remove<Link>, 'R');
         w.insert_resource(d);
         w.insert_resource(c);
         w.insert_resource(s);
@@ -58,9 +87,13 @@ fn main() {
         w.init_resource::<Messages<AssetEvent<DynamicWorld>>>();
         w.init_resource::<Messages<AssetEvent<WorldAsset>>>();
         w.add_observer(
-            |ev: On<WorldInstanceReady>, mut q: ResMut<Ready>, s: Res<WorldInstanceSpawner>| {
+            |ev: On<WorldInstanceReady>,
+             mut q: ResMut<Ready>,
+             s: Res<WorldInstanceSpawner>,
+             mut t: ResMut<Trace>| {
                 assert!(s.instance_is_ready(ev.event().instance_id));
                 q.0.push(*ev.event());
+                t.0.push('Q');
             },
         );
         w.flush();
@@ -125,7 +158,7 @@ fn main() {
                     .count();
                 print!(" {} {count} {live}", s.instance_is_ready(id));
             }
-            println!();
+            println!("|{}", std::mem::take(&mut w.resource_mut::<Trace>().0));
             w.resource_mut::<Ready>().0.clear();
         }
     }
