@@ -1,0 +1,177 @@
+namespace bevy.reflect
+
+@derive(Eq, Hash)
+pub enum Access {
+    Field(str)
+    FieldIndex(u64)
+    TupleIndex(u64)
+    ListIndex(u64)
+    Key(str)
+}
+
+@derive(Eq, Hash)
+pub struct OffsetAccess {
+    pub access: Access
+    pub offset: Option<u64> = .None
+}
+
+@derive(Eq, Hash)
+pub struct ParsedPath { pub parts: Vec<OffsetAccess> = [] }
+
+@derive(Eq)
+pub enum ParseIssue {
+    NoIdent, ExpectedIdent(str), InvalidIndex, IndexOverflow, Unclosed,
+    BadClose(str), CloseBeforeOpen, UnclosedQuote, InvalidEscape
+}
+
+@derive(Eq)
+pub struct PathParseError { pub offset: u64, pub reason: ParseIssue }
+
+priv fn symbol(byte: u8) -> bool {
+    byte == '.' || byte == '#' || byte == '[' || byte == ']'
+}
+
+// Only ASCII delimiters split identifiers. Positions are UTF-8 byte offsets.
+priv fn token(input: str, mut at: u64) -> view str from { input } {
+    let start = at
+    if at < input.len() && symbol(input.byte(at)) { at += 1 }
+    else {
+        while at < input.len() && !symbol(input.byte(at)) { at += 1 }
+    }
+    input[start..at]
+}
+
+priv fn ident(input: str, mut at: u64) -> view str from { input } fails { ParseIssue } {
+    let text = token(input, mut at)
+    if text.is_empty() { fail .NoIdent }
+    if symbol(text.byte(0)) { fail .ExpectedIdent(text.to_owned()) }
+    text
+}
+
+priv fn parse_index(text: str) -> u64 fails { ParseIssue } {
+    std.num.parse_u64(text) catch {
+        std.Malformed { .. } => { fail .InvalidIndex },
+        std.Overflow { .. } => { fail .IndexOverflow },
+    }
+}
+
+priv fn named_or_tuple(move text: str) -> Access from {} {
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    if parsed is .Some(i) { return .TupleIndex(i) }
+    .Field(move text)
+}
+
+// Locate the closing quote before reporting an invalid escape. A missing
+// quote takes precedence even when the unfinished key has a bad escape.
+priv fn quoted_key(input: str, mut at: u64) -> str fails { ParseIssue } {
+    at += 1
+    let start = at
+    let escaped = false
+    let has_escape = false
+    while at < input.len() {
+        let byte = input.byte(at)
+        if byte == 34 && !escaped { break }
+        escaped = !escaped && byte == 92
+        has_escape = has_escape || escaped
+        at += 1
+    }
+    if at == input.len() { fail .UnclosedQuote }
+    let end = at
+    at += 1
+    if !has_escape { return input[start..end].clone() }
+    let out = std.text.Builder.new()
+    let segment = start
+    let i = start
+    while i < end {
+        if input.byte(i) == 92 {
+            out.push_str(input[segment..i])
+            i += 1
+            if i == end || (input.byte(i) != 34 && input.byte(i) != 92) { fail .InvalidEscape }
+            segment = i
+        }
+        i += 1
+    }
+    out.push_str(input[segment..end])
+    out.finish()
+}
+
+priv fn access_after(input: str, mut at: u64, first: str) -> Access from {} fails { ParseIssue } {
+    if first == "." { return named_or_tuple(ident(input, mut at)?.to_owned()) }
+    if first == "#" { return .FieldIndex(parse_index(ident(input, mut at)?)?) }
+    if first == "]" { fail .CloseBeforeOpen }
+    if first != "[" { return named_or_tuple(first.clone()) }
+    let access: Access = if at < input.len() && input.byte(at) == 34 {
+        .Key(quoted_key(input, mut at)?)
+    } else {
+        .ListIndex(parse_index(ident(input, mut at)?)?)
+    }
+    let close = token(input, mut at)
+    if close.is_empty() { fail .Unclosed }
+    if close != "]" { fail .BadClose(close.to_owned()) }
+    move access
+}
+
+pub fn ParsedPath.parse(input: str) -> ParsedPath fails { PathParseError } {
+    let path = ParsedPath {}
+    let at: u64 = 0
+    while at < input.len() {
+        let first = token(input, mut at)
+        let offset = at
+        match (try access_after(input, mut at, first)) {
+            .Ok(access) => path.parts.push(OffsetAccess { access: move access, offset: .Some(offset) }),
+            .Err(reason) => fail PathParseError { offset, reason: move reason },
+        }
+    }
+    move path
+}
+
+pub fn ParsedPath.push(mut path: ParsedPath, move access: Access) {
+    path.parts.push(OffsetAccess { access: move access })
+}
+
+pub fn ParsedPath.join(path: ParsedPath, other: ParsedPath) -> ParsedPath {
+    let result = path.clone()
+    result.parts.append_cloned(other.parts)
+    move result
+}
+
+priv fn format_access(access: Access, mut out: std.text.Builder) {
+    match access {
+        .Field(name) => { out.push_str("."); out.push_str(name) },
+        .FieldIndex(i) => { out.push_str("#"); out.push_u64(i) },
+        .TupleIndex(i) => { out.push_str("."); out.push_u64(i) },
+        .ListIndex(i) => { out.push_str("["); out.push_u64(i); out.push_str("]") },
+        .Key(key) => {
+            out.push_str("[\"")
+            let start: u64 = 0
+            for i in 0..key.len() {
+                if key.byte(i) != 34 && key.byte(i) != 92 { continue }
+                out.push_str(key[start..i])
+                out.push_str("\\")
+                start = i
+            }
+            out.push_str(key[start..key.len()])
+            out.push_str("\"]")
+        },
+    }
+}
+
+pub fn ParsedPath.display(path: ParsedPath) -> str {
+    let out = std.text.Builder.new()
+    for part in path.parts { format_access(part.access, mut out) }
+    out.finish()
+}
+
+pub fn ParseIssue.describe(issue: ParseIssue) -> str {
+    match issue {
+        .NoIdent => "expected an identifier, but reached end of path string",
+        .ExpectedIdent(got) => "expected an identifier, got '$got' instead",
+        .InvalidIndex => "failed to parse index as integer: invalid digit found in string",
+        .IndexOverflow => "failed to parse index as integer: number too large to fit in target type",
+        .Unclosed => "a '[' wasn't closed, reached end of path string before finding a ']'",
+        .BadClose(got) => "a '[' wasn't closed properly, got '$got' instead",
+        .CloseBeforeOpen => "a ']' was found before an opening '['",
+        .UnclosedQuote => "a '\"' wasn't closed, reached end of path string before finding a closing '\"'",
+        .InvalidEscape => "invalid escape in key, only '\\\"' and '\\\\' are supported",
+    }
+}

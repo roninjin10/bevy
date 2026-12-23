@@ -1,0 +1,62 @@
+namespace bevy.reflect
+
+test "reflection paths preserve original byte offsets and normalize numeric access" {
+    let path = ParsedPath.parse("x.łørđ.mосква#01[+2].003")?
+    assert path.parts.len() == 6
+    assert path.parts[0].offset == .Some(1)
+    assert path.parts[1].offset == .Some(2)
+    assert path.parts[2].offset == .Some(10)
+    assert path.parts[3].access == .FieldIndex(1)
+    assert path.parts[4].access == .ListIndex(2)
+    assert path.parts[5].access == .TupleIndex(3)
+    assert path.display() == ".x.łørđ.mосква#1[2].3"
+    let large = ParsedPath.parse("18446744073709551616.18446744073709551615")?
+    assert large.parts[0].access == .Field("18446744073709551616")
+    assert large.parts[1].access == .TupleIndex(std.u64.MAX)
+    let empty = ParsedPath.parse("")?
+    assert empty.parts.is_empty()
+}
+
+test "reflection paths quote keys, dots, brackets, Unicode and backslashes" {
+    let path = ParsedPath.parse("set[\"x.☃[1]#\\\"\\\\\"][\"\"]next")?
+    assert path.parts[1].access == .Key("x.☃[1]#\"\\")
+    assert path.parts[2].access == .Key("")
+    assert path.parts[3].access == .Field("next")
+    assert path.display() == ".set[\"x.☃[1]#\\\"\\\\\"][\"\"].next"
+    let first = ParsedPath.parse("a[0]")?
+    let second = ParsedPath.parse(".component")?
+    let joined = first.join(second)
+    joined.push(.Key("κ"))
+    assert first.parts.len() == 2 && second.parts.len() == 1
+    assert joined.parts[2].offset == .Some(1)
+    assert joined.parts[3].offset.is_none()
+    assert joined.display() == ".a[0].component[\"κ\"]"
+}
+
+priv fn check_parse_error(input: str, offset: u64, reason: ParseIssue) needs { std.test.Asserts } {
+    match (try ParsedPath.parse(input)) {
+        .Ok(_) => { assert false },
+        .Err(problem) => { assert problem.offset == offset; assert problem.reason == reason },
+    }
+}
+
+test "reflection paths report the token offset and the first parse failure" {
+    check_parse_error("x..", 2, .ExpectedIdent("."))
+    check_parse_error("é#", 3, .NoIdent)
+    check_parse_error("a[", 2, .NoIdent)
+    check_parse_error("a[5", 2, .Unclosed)
+    check_parse_error("a[x]", 2, .InvalidIndex)
+    check_parse_error("#18446744073709551616", 1, .IndexOverflow)
+    check_parse_error("a[1.2]", 2, .BadClose("."))
+    check_parse_error("a]", 2, .CloseBeforeOpen)
+    check_parse_error("a[\"no\\n\"]", 2, .InvalidEscape)
+    check_parse_error("a[\"no\\n]", 2, .UnclosedQuote)
+    check_parse_error("[\"a\"xx]", 1, .BadClose("xx"))
+}
+
+test "reflection path diagnostics distinguish invalid integers from overflow" {
+    let overflow: ParseIssue = .IndexOverflow
+    let invalid: ParseIssue = .InvalidIndex
+    assert overflow.describe() == "failed to parse index as integer: number too large to fit in target type"
+    assert invalid.describe() == "failed to parse index as integer: invalid digit found in string"
+}
