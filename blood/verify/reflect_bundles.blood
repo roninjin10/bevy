@@ -1,0 +1,111 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Energy { value: u32 }
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Count {
+    value: u32
+    @bevy.reflect.GetTypeRegistration(ignore)
+    @bevy.reflect.FromReflect(ignore)
+    @bevy.reflect.Apply(ignore)
+    cache: u32
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Lock { value: u32 }
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct Core { count: Count, lock: Lock }
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct Unit { energy: Energy, core: Core }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum BundleData {
+    EnergyValue(Energy)
+    @bevy.ecs.ComponentSet(sparse)
+    CountValue(Count)
+    @bevy.ecs.ReflectComponents(immutable)
+    LockValue(Lock)
+}
+
+priv fn sample_unit(n: u32) -> Unit {
+    Unit { energy: Energy { value: n }, core: Core { count: Count { value: n + 1, cache: n + 2 }, lock: Lock { value: n + 3 } } }
+}
+
+priv fn bundle_item(d: BundleData) -> str {
+    match d {
+        .EnergyValue(v) => { let x = v.value; "$x" },
+        .CountValue(v) => { let x = v.value; let c = v.cache; "$x $c" },
+        .LockValue(v) => { let x = v.value; "$x" },
+    }
+}
+
+priv fn bundle_cell(w: bevy.ecs.World<BundleData>, id: bevy.ecs.Entity, ty: bevy.reflect.TypeId) -> str {
+    let .Some(k) = w.typed_id(ty) else { return "-" }
+    let .Some(cell) = w.find_component(id, k) else { return "-" }
+    let a = cell.added.value
+    let c = cell.changed.value
+    let value = bundle_item(cell.value)
+    "$value $a $c"
+}
+
+priv fn bundle_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.ReflectComponentError, bevy.reflect.ReflectCloneError
+} {
+    let r = bevy.ecs.ComponentRegistry.new<BundleData>()?
+    bevy.ecs.ComponentRegistry.register_bundle<BundleData, Core>(mut r)?
+    bevy.ecs.ComponentRegistry.register_bundle<BundleData, Unit>(mut r)?
+    let .Some(pack) = r.bundle_by_path("parity.Unit") else { fail .ReflectBundleMismatch }
+    for i: u32 in 0..64 {
+        let w = bevy.ecs.World.new<BundleData>()?
+        let id = w.spawn_empty()?
+        let initial = sample_unit(i + 1)
+        if i & 1 != 0 { let _ = w.insert_typed(id, .EnergyValue(initial.energy))? }
+        if i & 2 != 0 { let _ = w.insert_typed(id, .CountValue(initial.core.count))? }
+        if i & 4 != 0 { let _ = w.insert_typed(id, .LockValue(initial.core.lock))? }
+        let data = bevy.reflect.to_dynamic(sample_unit(i + 100))?
+        for stage in 0..6 {
+            w.clear_trackers()
+            let tag = "ok"
+            match stage {
+                0 => { tag = patch_tag(try pack.apply(mut w, id, data, r)) },
+                1 => pack.apply_or_insert(mut w, id, data, r)?,
+                2 => {
+                    if i & 8 != 0 { let _ = w.take_typed(id, pack.types[0]) }
+                    if i & 16 != 0 { let _ = w.take_typed(id, pack.types[2]) }
+                    if pack.take(mut w, id)? is .Some(values) {
+                        let a = bundle_item(values[0])
+                        let b = bundle_item(values[1])
+                        let c = bundle_item(values[2])
+                        tag = "$a $b $c"
+                    } else { tag = "none" }
+                },
+                3 => pack.remove(mut w, id)?,
+                4 => pack.insert(mut w, id, bevy.reflect.to_dynamic(sample_unit(i + 200))?)?,
+                5 => {
+                    if i & 32 == 0 { pack.remove(mut w, id)? }
+                    else {
+                        let .Some(values) = pack.take(mut w, id)? else { fail .ReflectBundleMismatch }
+                        let .CountValue(v) = values[1] else { fail .ReflectBundleMismatch }
+                        let cache = v.cache
+                        tag = "taken $cache"
+                    }
+                },
+                _ => fail .ReflectBundleMismatch,
+            }
+            let a = bundle_cell(w, id, pack.types[0])
+            let b = bundle_cell(w, id, pack.types[1])
+            let c = bundle_cell(w, id, pack.types[2])
+            out.push("$tag|$a|$b|$c")
+        }
+    }
+}
+
+priv fn reflect_bundles(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "reflected bundle", 384, .ReflectBundleMismatch, { mut out =>
+        let result: Option<()> = try bundle_samples(mut out)
+        result
+    })?
+}

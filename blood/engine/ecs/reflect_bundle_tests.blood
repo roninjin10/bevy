@@ -1,0 +1,155 @@
+namespace bevy.ecs
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct TeamMember { player: Player, rank: Rank }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct NamedMember { label: str, member: TeamMember }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct RepeatedPlayer { member: TeamMember, again: Player }
+
+test "reflected bundle registration flattens nested component identities and rejects duplicates" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let named = bevy.reflect.TypeId.of<NamedMember>()
+    assert (try ComponentRegistry.register_bundle<SceneData, NamedMember>(mut r)) is .Err(.UnknownComponent)
+    assert r.bundle(named).is_none()
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    ComponentRegistry.register_bundle<SceneData, NamedMember>(mut r)?
+    ComponentRegistry.register_bundle<SceneData, NamedMember>(mut r)?
+    let .Some(b) = r.bundle_by_path("bevy.ecs.NamedMember") else { assert false; return }
+    assert b.id == named && b.types.len() == 3 && b.types[0] == bevy.reflect.TypeId.of<str>()
+    assert b.types[1] == bevy.reflect.TypeId.of<Player>() && b.types[2] == bevy.reflect.TypeId.of<Rank>()
+    assert (try ComponentRegistry.register_bundle<SceneData, RepeatedPlayer>(mut r)) is .Err(.DuplicateType)
+    assert r.bundle(bevy.reflect.TypeId.of<RepeatedPlayer>()).is_none()
+    assert r.get(named).is_none()
+}
+
+test "reflected bundle registration handles tuple pairs and components as bundles" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, (Rank, str)>(mut r)?
+    let .Some(pair) = r.bundle(bevy.reflect.TypeId.of<(Rank, str)>()) else { assert false; return }
+    assert pair.types.len() == 2 && pair.types[0] == bevy.reflect.TypeId.of<Rank>()
+    ComponentRegistry.register_bundle<SceneData, Player>(mut r)?
+    let .Some(single) = r.bundle_by_path("scene.Player") else { assert false; return }
+    assert single.types.len() == 1 && single.types[0] == single.id
+}
+
+priv fn sample_member() -> NamedMember {
+    NamedMember {
+        label: "guest"
+        member: TeamMember { player: Player { name: "Ada", scores: [4, 5], cache: 23 }, rank: Rank { level: 6 } }
+    }
+}
+
+test "reflected bundle reconstructs nested records before touching the destination" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    ComponentRegistry.register_bundle<SceneData, NamedMember>(mut r)?
+    let .Some(b) = r.bundle_by_path("bevy.ecs.NamedMember") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let invalid = bevy.reflect.to_dynamic(sample_member())?
+    invalid.modify_path("member.rank.level", { mut v => v = bevy.reflect.DynamicValue.scalar(.Bool(false)) })?
+    assert (try b.insert(mut w, id, invalid)) is .Err(.Construction(.WrongScalar))
+    assert w.location(id).get()?.archetype == 0 && w.storage.archetypes.len() == 2
+    b.insert(mut w, id, bevy.reflect.to_dynamic(sample_member())?)?
+    assert w.location(id).get()?.archetype == 2
+    assert w.get_typed(id, b.types[1]) is .Some(.Actor(p)) && p.cache == 0 && p.name == "Ada"
+    let _ = w.insert_typed(id, .Actor(Player { name: "Jo", scores: [8], cache: 101 }))?
+    let .Some(taken) = b.take(mut w, id)? else { assert false; return }
+    assert taken.len() == 3 && taken[0] is .Label("guest")
+    assert taken[1] is .Actor(actor) && actor.cache == 101 && actor.name == "Jo"
+    assert taken[2] is .Level(rank) && rank.level == 6
+    assert w.location(id).get()?.archetype == 0
+    w.insert_bundle(id, move taken)?
+    let _ = w.take_typed(id, b.types[2])
+    assert b.take(mut w, id)?.is_none() && w.get_typed(id, b.types[0]).is_some()
+    b.remove(mut w, id)?
+    assert w.location(id).get()?.archetype == 0
+}
+
+test "reflected bundle tuple construction reports the missing position" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, (Rank, str)>(mut r)?
+    let .Some(pair) = r.bundle(bevy.reflect.TypeId.of<(Rank, str)>()) else { assert false; return }
+    let w = World.new<SceneData>()?
+    let e = w.spawn_empty()?
+    let partial = bevy.reflect.DynamicValue.tuple([bevy.reflect.to_dynamic(Rank { level: 4 })?])
+    assert (try pair.insert(mut w, e, partial)) is .Err(.Construction(.MissingIndex(1)))
+    assert (try pair.insert(mut w, e, bevy.reflect.DynamicValue.structure())) is .Err(.Construction(.WrongKind { .. }))
+    let data = bevy.reflect.to_dynamic((Rank { level: 5 }, "tag"))?
+    pair.insert(mut w, e, data)?
+    assert w.get_typed(e, pair.types[1]) is .Some(.Label("tag"))
+    assert w.despawn(e)
+    assert (try pair.insert(mut w, e, data)) is .Err(.Storage(.NotSpawned))
+}
+
+test "reflected bundle apply keeps writes up to a missing nested field and then resumes by insertion" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    ComponentRegistry.register_bundle<SceneData, NamedMember>(mut r)?
+    let .Some(b) = r.bundle_by_path("bevy.ecs.NamedMember") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let id = w.spawn_typed([.Label("old"), .Actor(Player { name: "P", scores: [1, 2, 3], cache: 13 })])?
+    let data = bevy.reflect.to_dynamic(sample_member())?
+    w.clear_trackers()
+    assert (try b.apply(mut w, id, data, r)) is .Err(.MissingComponent)
+    assert w.get_typed(id, b.types[0]) is .Some(.Label("guest"))
+    assert w.get_typed(id, b.types[1]) is .Some(.Actor(p)) && p.cache == 13 && p.scores == [4, 5, 3]
+    assert w.get_typed(id, b.types[2]).is_none()
+    w.clear_trackers()
+    b.apply_or_insert(mut w, id, data, r)?
+    assert w.get_typed(id, b.types[1]) is .Some(.Actor(q)) && q.cache == 13
+    assert w.is_added(id, w.typed_id(b.types[2]).get()?)
+    assert !w.is_added(id, w.typed_id(b.types[0]).get()?)
+}
+
+test "reflected bundle patch dispatches by incoming type and position independent of field names" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    let .Some(b) = r.bundle_by_path("bevy.ecs.TeamMember") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let id = w.spawn_typed([.Level(Rank { level: 1 })])?
+    let patch = bevy.reflect.DynamicValue.structure()
+    patch.insert_field("player", bevy.reflect.to_dynamic(Rank { level: 7 })?)
+    patch.insert_field("other", bevy.reflect.DynamicValue.structure())
+    assert (try b.apply(mut w, id, patch, r)) is .Err(.UnknownType)
+    assert w.get_typed(id, b.types[1]) is .Some(.Level(rank)) && rank.level == 7
+    let tuple = bevy.reflect.to_dynamic(("hello", Rank { level: 8 }))?
+    b.apply_or_insert(mut w, id, tuple, r)?
+    assert w.get_typed(id, bevy.reflect.TypeId.of<str>()) is .Some(.Label("hello"))
+    assert w.get_typed(id, b.types[1]) is .Some(.Level(next)) && next.level == 8
+}
+
+test "reflected bundle with component identity directly applies a partial record" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, Player>(mut r)?
+    let .Some(b) = r.bundle_by_path("scene.Player") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let id = w.spawn_typed([.Actor(Player { name: "old", scores: [1], cache: 71 })])?
+    let data = bevy.reflect.DynamicValue.structure()
+    data.insert_field("name", bevy.reflect.DynamicValue.scalar(.Text("new")))
+    b.apply(mut w, id, data, r)?
+    assert w.get_typed(id, b.id) is .Some(.Actor(p)) && p.cache == 71 && p.name == "new" && p.scores == [1]
+}
+
+test "reflected bundle registers only the payloads it inserts in each world" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    let .Some(b) = r.bundle_by_path("bevy.ecs.TeamMember") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let .Some(rank) = r.get(b.types[1]) else { assert false; return }
+    let key = rank.register_component(mut w)?
+    let id = w.spawn_empty()?
+    let data = bevy.reflect.DynamicValue.structure()
+    data.insert_field("rank", bevy.reflect.to_dynamic(Rank { level: 8 })?)
+    let .Err(.Construction(.MissingField(missing))) = try b.insert(mut w, id, data) else { assert false; return }
+    assert missing == "player" && w.typed_id(b.types[0]).is_none()
+    data.insert_field("player", bevy.reflect.to_dynamic(sample_member().member.player)?)
+    b.insert(mut w, id, data)?
+    assert w.typed_id(bevy.reflect.TypeId.of<str>()).is_none()
+    assert w.component(id, key)?.value is .Level(v) && v.level == 8
+    let .Some(values) = b.take(mut w, id)? else { assert false; return }
+    assert values[0] is .Actor(_) && values[1] is .Level(_)
+}

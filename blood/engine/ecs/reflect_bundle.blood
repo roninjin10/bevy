@@ -1,0 +1,163 @@
+namespace bevy.ecs
+
+priv struct BundleField {
+    name: Option<str>
+    layout: BundleLayout
+}
+
+priv enum BundleLayout {
+    Component(u64)
+    Record { kind: bevy.reflect.ReflectKind, fields: Vec<BundleField> }
+}
+
+/// The layout holds schema slots. World-local component IDs are resolved
+/// only when the bundle is used, so a registration works in multiple worlds.
+pub struct ReflectBundle<B> {
+    pub id: bevy.reflect.TypeId
+    pub types: Vec<bevy.reflect.TypeId>
+    priv layout: BundleLayout
+}
+
+pub fn ComponentRegistry.bundle<B>(
+    r: ComponentRegistry<B>, id: bevy.reflect.TypeId
+) -> Option<view ReflectBundle<B>> from { r } {
+    r.bundles.get_view(id)
+}
+
+pub fn ComponentRegistry.bundle_by_path<B>(
+    r: ComponentRegistry<B>, path: str
+) -> Option<view ReflectBundle<B>> from { r } {
+    let .Some(entry) = r.types.get_with_type_path(path) else { return .None }
+    r.bundle(entry.id)
+}
+
+priv fn member_layout<B>(
+    r: ComponentRegistry<B>, id: bevy.reflect.TypeId, mut types: Vec<bevy.reflect.TypeId>
+) -> BundleLayout from {} fails { ComponentError } {
+    if r.get(id) is .Some(c) {
+        types.push(c.id.clone())
+        return .Component(c.slot)
+    }
+    let .Some(nested) = r.bundle(id) else { fail .UnknownComponent }
+    for ty in nested.types { types.push(ty.clone()) }
+    nested.layout.clone()
+}
+
+priv fn record_layout<B>(
+    r: ComponentRegistry<B>, info: bevy.reflect.TypeInfo, mut types: Vec<bevy.reflect.TypeId>
+) -> BundleLayout from {} fails { ComponentError } {
+    let fields: Vec<BundleField> = []
+    match info {
+        .Struct(items) | .Tuple(items) | .TupleStruct(items) => {
+            for i in 0..items.len() {
+                let .Some(item) = items.field_at(i) else { fail .UnknownComponent }
+                let layout = member_layout(r, item.ty.id, mut types)?
+                fields.push(BundleField { name: item.name.clone(), layout: move layout })
+            }
+        },
+        _ => fail .UnknownComponent,
+    }
+    .Record { kind: info.kind(), fields: move fields }
+}
+
+pub fn ComponentRegistry.register_bundle<B, T: bevy.reflect.TypePath + bevy.reflect.GetTypeRegistration>(
+    mut r: ComponentRegistry<B>
+) fails { ComponentError } {
+    let id = bevy.reflect.TypeId.of<T>()
+    if r.bundles.contains(id) { return }
+    let types: Vec<bevy.reflect.TypeId> = []
+    let layout = if r.get(id).is_some() { member_layout(r, id, mut types)? }
+        else { record_layout(r, bevy.reflect.GetTypeRegistration.type_info<T>(), mut types)? }
+    let seen = Set.new<bevy.reflect.TypeId>()
+    for ty in types { if !seen.insert(ty.clone()) { fail .DuplicateType } }
+    bevy.reflect.TypeRegistry.register<T>(mut r.types)
+    r.bundles.insert(id.clone(), ReflectBundle { id: move id, types: move types, layout: move layout })
+}
+
+priv fn reconstruct_bundle<B: ReflectComponents>(
+    layout: BundleLayout, source: bevy.reflect.DynamicValue, mut values: Vec<B>
+) fails { ReflectComponentError } {
+    match layout {
+        .Component(slot) => values.push(ReflectComponents.build<B>(slot, source)?),
+        .Record { kind, fields } => {
+            if source.kind() != kind {
+                fail .Construction(.WrongKind { expected: kind, actual: source.kind() })
+            }
+            for i in 0..fields.len() {
+                let child = fields[i]
+                if child.name is .Some(name) {
+                    let .Some(field) = source.field(name) else { fail .Construction(.MissingField(name.clone())) }
+                    reconstruct_bundle(child.layout, field, mut values)?
+                } else {
+                    let .Some(field) = source.field_at(i) else { fail .Construction(.MissingIndex(i)) }
+                    reconstruct_bundle(child.layout, field, mut values)?
+                }
+            }
+        },
+    }
+}
+
+pub fn ReflectBundle.insert<B: ComponentSet + ReflectComponents>(
+    bundle: ReflectBundle<B>, mut w: World<B>, id: Entity, source: bevy.reflect.DynamicValue
+) fails { ReflectComponentError } {
+    if !w.contains(id) { fail .Storage(.NotSpawned) }
+    let values: Vec<B> = []
+    reconstruct_bundle(bundle.layout, source, mut values)?
+    let keys = match (try bundle_keys(mut w, bundle.types)) {
+        .Ok(ids) => move ids,
+        .Err(err) => fail .Storage(err),
+    }
+    let prepared: Vec<(ComponentId, B)> = []
+    for value in move values {
+        let key = keys[prepared.len()]
+        prepared.push((key, move value))
+    }
+    put_bundle(mut w, id, move prepared)
+}
+
+pub fn ReflectBundle.take<B: ComponentSet>(
+    bundle: ReflectBundle<B>, mut w: World<B>, id: Entity
+) -> Option<Vec<B>> fails { ComponentError } {
+    w.take_bundle(id, bundle.types)?
+}
+
+pub fn ReflectBundle.remove<B: ComponentSet>(
+    bundle: ReflectBundle<B>, mut w: World<B>, id: Entity
+) fails { ComponentError } {
+    w.remove_bundle(id, bundle.types)?
+}
+
+@derive(Copy, Eq)
+priv enum BundleWrite { Apply, ApplyOrInsert }
+
+// Bevy dispatches each incoming field by its runtime type. Apply stops at
+// the first error, keeping every successful write, even in a nested bundle.
+priv fn patch_bundle<B: ComponentSet + ReflectComponents + std.Storable>(
+    ty: bevy.reflect.TypeId, mut w: World<B>, id: Entity,
+    patch: bevy.reflect.DynamicValue, r: ComponentRegistry<B>, mode: BundleWrite
+) fails { ReflectComponentError } {
+    if r.get(ty) is .Some(component) {
+        if mode == .Apply { component.apply(mut w, id, patch)? }
+        else { let _ = component.apply_or_insert(mut w, id, patch)? }
+        return
+    }
+    if r.bundle(ty).is_none() { fail .UnknownType }
+    if patch.kind() != .Struct && patch.kind() != .Tuple { fail .UnknownType }
+    for i in 0..patch.len() {
+        let .Some(field) = patch.field_at(i) else { fail .UnknownType }
+        let .Some(child) = field.represented_type() else { fail .UnknownType }
+        patch_bundle(child.id, mut w, id, field, r, mode)?
+    }
+}
+
+pub fn ReflectBundle.apply<B: ComponentSet + ReflectComponents + std.Storable>(
+    bundle: ReflectBundle<B>, mut w: World<B>, id: Entity, patch: bevy.reflect.DynamicValue, r: ComponentRegistry<B>
+) fails { ReflectComponentError } {
+    patch_bundle(bundle.id, mut w, id, patch, r, .Apply)?
+}
+
+pub fn ReflectBundle.apply_or_insert<B: ComponentSet + ReflectComponents + std.Storable>(
+    bundle: ReflectBundle<B>, mut w: World<B>, id: Entity, patch: bevy.reflect.DynamicValue, r: ComponentRegistry<B>
+) fails { ReflectComponentError } {
+    patch_bundle(bundle.id, mut w, id, patch, r, .ApplyOrInsert)?
+}
