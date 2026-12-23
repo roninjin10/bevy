@@ -1,0 +1,147 @@
+namespace bevy.asset
+
+/// Failed carries the original failing asset, even in a recursive dependency.
+@derive(Copy, Eq)
+pub enum LoadState { NotLoaded, Loading, Loaded, Failed(AssetIndex) }
+
+@derive(Copy, Eq)
+pub struct LoadStates {
+    pub asset: LoadState
+    pub direct: LoadState
+    pub recursive: LoadState
+}
+
+pub fn LoadStates.uniform(state: LoadState) -> LoadStates {
+    LoadStates { asset: state, direct: state, recursive: state }
+}
+
+priv struct LoadInfo {
+    states: LoadStates
+    direct: Set<AssetIndex>
+    recursive: Set<AssetIndex>
+    waiting_direct: Set<AssetIndex>
+    waiting_recursive: Set<AssetIndex>
+}
+
+pub struct LoadGraph {
+    priv nodes: Map<AssetIndex, LoadInfo>
+    priv ready: Vec<AssetIndex> = []
+}
+
+pub fn LoadGraph.new() -> LoadGraph { LoadGraph { nodes: Map.new() } }
+
+// Unlink reverse edges before overwriting a load. A child can stay pending
+// indefinitely, so waiting for it to finish would retain stale parents.
+priv fn LoadGraph.detach(mut graph: LoadGraph, key: AssetIndex, i: u64) {
+    let nodes = graph.nodes.values_view_mut()
+    let direct = std.mem.take(mut nodes[i].direct)
+    let recursive = std.mem.take(mut nodes[i].recursive)
+    for child in direct.items_view() {
+        let .Some(j) = graph.nodes.index_of_opt(child) else { continue }
+        let rows = graph.nodes.values_view_mut()
+        let _ = rows[j].waiting_direct.remove(key)
+    }
+    for child in recursive.items_view() {
+        let .Some(j) = graph.nodes.index_of_opt(child) else { continue }
+        let rows = graph.nodes.values_view_mut()
+        let _ = rows[j].waiting_recursive.remove(key)
+    }
+}
+
+pub fn LoadGraph.start(mut graph: LoadGraph, key: AssetIndex, state: LoadState) {
+    if graph.nodes.index_of_opt(key) is .Some(i) {
+        graph.detach(key, i)
+        let nodes = graph.nodes.values_view_mut()
+        nodes[i].states = LoadStates.uniform(state)
+        return
+    }
+    graph.nodes.insert(key, LoadInfo {
+        states: LoadStates.uniform(state), direct: Set.new(), recursive: Set.new(),
+        waiting_direct: Set.new(), waiting_recursive: Set.new()
+    })
+}
+
+pub fn LoadGraph.states(graph: LoadGraph, key: AssetIndex) -> Option<LoadStates> {
+    let .Some(info) = graph.nodes.get_view(key) else { return .None }
+    .Some(info.states)
+}
+
+pub fn LoadGraph.forget(mut graph: LoadGraph, key: AssetIndex) {
+    let .Some(i) = graph.nodes.index_of_opt(key) else { return }
+    graph.detach(key, i)
+    let _ = graph.nodes.remove(key)
+}
+
+pub fn LoadGraph.drain_ready(mut graph: LoadGraph) -> Vec<AssetIndex> { std.mem.take(mut graph.ready) }
+
+priv fn pending(state: LoadState) -> bool { state == .Loading || state == .NotLoaded }
+
+priv fn dependency_state(state: LoadState, mut result: LoadState) {
+    if result is .Failed(_) { return }
+    if state is .Failed(_) { result = state }
+    else if pending(state) { result = .Loading }
+}
+
+pub fn LoadGraph.loaded(mut graph: LoadGraph, key: AssetIndex, dependencies: [AssetIndex]) {
+    let .Some(i) = graph.nodes.index_of_opt(key) else { return }
+    graph.detach(key, i)
+    let states = LoadStates.uniform(.Loaded)
+    let direct = Set.new<AssetIndex>()
+    let recursive = Set.new<AssetIndex>()
+    for dep in dependencies {
+        let child = graph.states(dep) ?? LoadStates.uniform(.NotLoaded)
+        dependency_state(child.asset, mut states.direct)
+        dependency_state(child.recursive, mut states.recursive)
+        let wait_direct = pending(child.asset) && direct.insert(dep)
+        let wait_recursive = pending(child.recursive) && recursive.insert(dep)
+        let .Some(j) = graph.nodes.index_of_opt(dep) else { continue }
+        let nodes = graph.nodes.values_view_mut()
+        if wait_direct { let _ = nodes[j].waiting_direct.insert(key) }
+        if wait_recursive { let _ = nodes[j].waiting_recursive.insert(key) }
+    }
+    let nodes = graph.nodes.values_view_mut()
+    nodes[i].states = states
+    nodes[i].direct = move direct
+    nodes[i].recursive = move recursive
+    graph.publish(key, i, states)
+}
+
+pub fn LoadGraph.failed(mut graph: LoadGraph, key: AssetIndex) {
+    let .Some(i) = graph.nodes.index_of_opt(key) else { return }
+    graph.detach(key, i)
+    let states = LoadStates.uniform(.Failed(key))
+    let nodes = graph.nodes.values_view_mut()
+    nodes[i].states = states
+    graph.publish(key, i, states)
+}
+
+// Only immediate parents depend on this load's own state. Recursive
+// completion propagates along waiting edges without using the call stack.
+priv fn LoadGraph.publish(mut graph: LoadGraph, key: AssetIndex, i: u64, states: LoadStates) {
+    let nodes = graph.nodes.values_view_mut()
+    let parents = std.mem.take(mut nodes[i].waiting_direct)
+    for parent in parents.items_view() {
+        let .Some(j) = graph.nodes.index_of_opt(parent) else { continue }
+        let rows = graph.nodes.values_view_mut()
+        if !rows[j].direct.remove(key) || rows[j].states.direct is .Failed(_) { continue }
+        if states.asset is .Failed(_) { rows[j].states.direct = states.asset }
+        else if rows[j].direct.is_empty() { rows[j].states.direct = .Loaded }
+    }
+    if pending(states.recursive) { return }
+    let stack: Vec<AssetIndex> = [key]
+    while stack.try_pop() is .Some(child) {
+        let .Some(k) = graph.nodes.index_of_opt(child) else { continue }
+        let children = graph.nodes.values_view_mut()
+        let outcome = children[k].states.recursive
+        let waiting = std.mem.take(mut children[k].waiting_recursive)
+        if outcome == .Loaded { graph.ready.push(child) }
+        for parent in waiting.items_view() {
+            let .Some(j) = graph.nodes.index_of_opt(parent) else { continue }
+            let rows = graph.nodes.values_view_mut()
+            if !rows[j].recursive.remove(child) { continue }
+            if outcome == .Loaded && (!rows[j].recursive.is_empty() || rows[j].states.recursive is .Failed(_)) { continue }
+            rows[j].states.recursive = outcome
+            stack.push(parent)
+        }
+    }
+}

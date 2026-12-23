@@ -1,0 +1,86 @@
+namespace bevy.asset
+
+test "recursive load completion walks the dependency chain once even with repeated edges" {
+    let graph = LoadGraph.new()
+    let root = AssetIndex.from_bits(0)
+    let branch = AssetIndex.from_bits(1)
+    let leaf = AssetIndex.from_bits(2)
+    for key in [root, branch, leaf] { graph.start(key, .Loading) }
+    graph.loaded(root, [branch, branch])
+    assert graph.states(root) == .Some(LoadStates { asset: .Loaded, direct: .Loading, recursive: .Loading })
+    graph.loaded(branch, [leaf])
+    assert graph.states(root) == .Some(LoadStates { asset: .Loaded, direct: .Loaded, recursive: .Loading })
+    assert graph.ready.is_empty()
+    graph.loaded(leaf, [])
+    assert graph.ready == [leaf, branch, root]
+    assert graph.states(root) == .Some(LoadStates.uniform(.Loaded))
+}
+
+test "a failed leaf preserves its loaded ancestors and the failing asset identity" {
+    let graph = LoadGraph.new()
+    let root = AssetIndex.from_bits(0)
+    let branch = AssetIndex.from_bits(1)
+    let leaf = AssetIndex.from_bits(2)
+    for key in [root, branch, leaf] { graph.start(key, .Loading) }
+    graph.loaded(root, [branch])
+    graph.loaded(branch, [leaf])
+    graph.failed(leaf)
+    assert graph.states(leaf) == .Some(LoadStates.uniform(.Failed(leaf)))
+    assert graph.states(branch) == .Some(LoadStates { asset: .Loaded, direct: .Failed(leaf), recursive: .Failed(leaf) })
+    assert graph.states(root) == .Some(LoadStates { asset: .Loaded, direct: .Loaded, recursive: .Failed(leaf) })
+    assert graph.ready.is_empty()
+}
+
+test "cycles remain pending and dropped loads cannot wake replacement generations" {
+    let graph = LoadGraph.new()
+    let a = AssetIndex.from_bits(0)
+    let b = AssetIndex.from_bits(1)
+    let c = AssetIndex.from_bits(0x100000001)
+    graph.start(a, .Loading)
+    graph.start(b, .Loading)
+    graph.loaded(a, [b])
+    graph.loaded(b, [a])
+    assert graph.states(a) == .Some(LoadStates { asset: .Loaded, direct: .Loaded, recursive: .Loading })
+    graph.forget(b)
+    graph.start(c, .Loading)
+    graph.loaded(b, [])
+    graph.failed(b)
+    assert graph.states(b).is_none()
+    assert graph.states(c) == .Some(LoadStates.uniform(.Loading))
+    assert graph.ready.is_empty()
+}
+
+test "replacing or dropping a load detaches old waiters even if the dependency never completes" {
+    let graph = LoadGraph.new()
+    let child = AssetIndex.from_bits(0)
+    let parent = AssetIndex.from_bits(1)
+    graph.start(child, .Loading)
+    graph.start(parent, .Loading)
+    graph.loaded(parent, [child])
+    graph.start(parent, .Loading)
+    if graph.nodes.get_view(child) is .Some(info) {
+        assert info.waiting_direct.is_empty() && info.waiting_recursive.is_empty()
+    } else { assert false }
+    graph.loaded(parent, [child])
+    graph.loaded(parent, [])
+    assert graph.drain_ready() == [parent]
+    if graph.nodes.get_view(child) is .Some(info) {
+        assert info.waiting_direct.is_empty() && info.waiting_recursive.is_empty()
+    } else { assert false }
+    graph.loaded(parent, [child])
+    graph.forget(parent)
+    if graph.nodes.get_view(child) is .Some(info) {
+        assert info.waiting_direct.is_empty() && info.waiting_recursive.is_empty()
+    } else { assert false }
+}
+
+test "deep dependency chains complete from the leaves up without recursion" {
+    let graph = LoadGraph.new()
+    for i in 0..2048 { graph.start(AssetIndex.from_bits(i), .Loading) }
+    for i in 0..2047 { graph.loaded(AssetIndex.from_bits(i), [AssetIndex.from_bits(i + 1)]) }
+    assert graph.ready.is_empty()
+    graph.loaded(AssetIndex.from_bits(2047), [])
+    let ready = graph.drain_ready()
+    assert ready.len() == 2048
+    for i in 0..2048 { assert ready[i] == AssetIndex.from_bits(2047 - i) }
+}

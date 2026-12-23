@@ -28,6 +28,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Loader registration](engine/asset/loaders.blood) uses stable IDs. A lookup can distinguish missing names, pending reservations and ready loaders. Recheck the same ID after registration. The verifier compares 2,400 lookups by name, extension and path across six registry states. This covers loader selection. Async execution, file watching and hot reload are still outstanding.
 
+- [Asset dependencies](engine/asset/dependencies.blood) track the asset, its direct dependencies and its recursive dependencies separately. Completion propagates iteratively through reverse edges. Failure identifies the original failing index. A Rust app gates asynchronous loads across 64 scenarios and compares 4,608 state snapshots and 576 sets of completion events. Sibling event order is unspecified. The graph currently handles one typed index space.
+
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
