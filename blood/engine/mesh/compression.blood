@@ -1,0 +1,154 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq)
+pub enum AttributeQuantization { Unorm8, Snorm8, Unorm16, Snorm16, Float16 }
+
+@derive(Copy, Eq)
+pub enum MeshAttributeCompressionError {
+    MissingAttribute(u64), EmptyAttribute(u64), UnsupportedCompression(u64, VertexFormat),
+    UnsupportedQuantization(u64), ExtractedToRenderWorld
+}
+
+pub const COMPRESS_POSITION: u8 = 1
+pub const COMPRESS_NORMAL: u8 = 2
+pub const COMPRESS_TANGENT: u8 = 4
+pub const COMPRESS_UV0: u8 = 8
+pub const COMPRESS_UV1: u8 = 16
+
+pub struct MeshCompressionArgs {
+    pub compress_indices: bool = false
+    pub quantize_attributes: Vec<(u64, AttributeQuantization)> = []
+    pub compress_attributes: u8 = 0
+}
+
+pub fn MeshCompressionArgs.none() -> MeshCompressionArgs { MeshCompressionArgs {} }
+
+pub fn MeshCompressionArgs.regular() -> MeshCompressionArgs {
+    MeshCompressionArgs {
+        compress_indices: true,
+        quantize_attributes: [(ATTRIBUTE_COLOR.id, .Unorm8), (ATTRIBUTE_JOINT_WEIGHT.id, .Unorm16)],
+        compress_attributes: COMPRESS_POSITION | COMPRESS_NORMAL | COMPRESS_TANGENT | COMPRESS_UV0 | COMPRESS_UV1
+    }
+}
+
+pub fn Mesh.normalize_joint_weights(mut mesh: Mesh) fails { MeshAccessError } {
+    check_access(mesh)?
+    edit_column<bevy.math.Vec4>(mut mesh, ATTRIBUTE_JOINT_WEIGHT.id, { v =>
+        let w = bevy.math.Vec4.new(v.x.max(0.0), v.y.max(0.0), v.z.max(0.0), v.w.max(0.0))
+        let sum = w.x + w.y + w.z + w.w
+        if sum == 0.0 { w.x = 1.0; return w }
+        w.scale(1.0 / sum)
+    })
+}
+
+priv fn replace_builtin(
+    mut mesh: Mesh, index: u64, attr: MeshVertexAttribute, flag: u8, layout: VertexFormat, move bytes: Vec<u8>
+) {
+    mesh.columns[index].attribute = attr.clone()
+    replace_data(mut mesh.columns[index], layout, move bytes)
+    mesh.attribute_compression |= flag
+}
+
+priv fn compress_direction(
+    mut mesh: Mesh, attr: MeshVertexAttribute, flag: u8
+) fails { MeshAttributeCompressionError } {
+    let i = compression_index(mesh, attr.id)?
+    let source = mesh.columns[i].values
+    if source.layout != attr.format { fail .UnsupportedCompression(attr.id, .Snorm16x2) }
+    let bytes = Vec.zeroed_u8(source.len() * 4)
+    for j in 0..source.len() {
+        let offset = j * source.layout.size()
+        let v = VertexElement.read_vertex<bevy.math.Vec3>(source.data[offset..offset + 12])
+        let n = v.scale(1.0 / v.length())
+        let xy = if flag == COMPRESS_NORMAL { octahedral_encode_signed(n) }
+            else { octahedral_encode_tangent(n, read_float(source.data, offset + 12)) }
+        pack_component(.Snorm16, mut bytes, j * 4, xy.x)
+        pack_component(.Snorm16, mut bytes, j * 4 + 2, xy.y)
+    }
+    replace_builtin(mut mesh, i, attr, flag, .Snorm16x2, move bytes)
+}
+
+pub fn Mesh.compress_normals(mut mesh: Mesh) fails { MeshAttributeCompressionError } {
+    compress_direction(mut mesh, ATTRIBUTE_NORMAL, COMPRESS_NORMAL)?
+}
+
+pub fn Mesh.compress_tangents(mut mesh: Mesh) fails { MeshAttributeCompressionError } {
+    compress_direction(mut mesh, ATTRIBUTE_TANGENT, COMPRESS_TANGENT)?
+}
+
+pub fn Mesh.compress_positions(mut mesh: Mesh) fails { MeshAttributeCompressionError } {
+    let id = ATTRIBUTE_POSITION.id
+    let i = compression_index(mesh, id)?
+    let source = mesh.columns[i].values
+    if source.is_empty() { fail .EmptyAttribute(id) }
+    if source.layout != .Float32x3 { fail .UnsupportedCompression(id, .Snorm16x4) }
+    let .Some(box) = position_bounds(source) else { fail .UnsupportedCompression(id, .Snorm16x4) }
+    let h = box.half_extents
+    let scale = bevy.math.Vec3.new(1.0 / h.x, 1.0 / h.y, 1.0 / h.z)
+    let bytes = Vec.zeroed_u8(source.len() * 8)
+    for j in 0..source.len() {
+        let .Some(p) = source.get<bevy.math.Vec3>(j) else { fail .UnsupportedCompression(id, .Snorm16x4) }
+        let v = p.sub(box.center).mul(scale)
+        pack_component(.Snorm16, mut bytes, j * 8, v.x)
+        pack_component(.Snorm16, mut bytes, j * 8 + 2, v.y)
+        pack_component(.Snorm16, mut bytes, j * 8 + 4, v.z)
+    }
+    replace_builtin(mut mesh, i, ATTRIBUTE_POSITION, COMPRESS_POSITION, .Snorm16x4, move bytes)
+    mesh.final_aabb = .Some(box)
+}
+
+priv fn compress_uvs(
+    mut mesh: Mesh, attr: MeshVertexAttribute, slot: u64, flag: u8
+) fails { MeshAttributeCompressionError } {
+    let id = attr.id
+    let i = compression_index(mesh, id)?
+    let source = mesh.columns[i].values
+    if source.is_empty() { fail .EmptyAttribute(id) }
+    let .Some(first) = source.get<bevy.math.Vec2>(0) else { fail .UnsupportedCompression(id, .Unorm16x2) }
+    let range = bevy.math.Rect { min: first, max: first }
+    for j in 1..source.len() {
+        let .Some(p) = source.get<bevy.math.Vec2>(j) else { fail .UnsupportedCompression(id, .Unorm16x2) }
+        range.min = p.min(range.min)
+        range.max = p.max(range.max)
+    }
+    let scale = bevy.math.Vec2.splat(1.0).div(range.max.sub(range.min))
+    let bytes = Vec.zeroed_u8(source.len() * 4)
+    for j in 0..source.len() {
+        let .Some(p) = source.get<bevy.math.Vec2>(j) else { fail .UnsupportedCompression(id, .Unorm16x2) }
+        let v = p.sub(range.min).mul(scale)
+        pack_component(.Unorm16, mut bytes, j * 4, v.x)
+        pack_component(.Unorm16, mut bytes, j * 4 + 2, v.y)
+    }
+    replace_builtin(mut mesh, i, attr, flag, .Unorm16x2, move bytes)
+    mesh.final_uv_ranges[slot] = .Some(range)
+}
+
+pub fn Mesh.compress_uv0(mut mesh: Mesh) fails { MeshAttributeCompressionError } {
+    compress_uvs(mut mesh, ATTRIBUTE_UV_0, 0, COMPRESS_UV0)?
+}
+
+pub fn Mesh.compress_uv1(mut mesh: Mesh) fails { MeshAttributeCompressionError } {
+    compress_uvs(mut mesh, ATTRIBUTE_UV_1, 1, COMPRESS_UV1)?
+}
+
+priv fn collect_error(mut errors: Vec<MeshAttributeCompressionError>, result: Result<(), MeshAttributeCompressionError>) {
+    if result is .Err(e) && !(e is .MissingAttribute(_)) { errors.push(e) }
+}
+
+/// Apply all requested passes in Bevy order. Missing columns are optional,
+/// while failed conversions leave their source data available for inspection.
+pub fn Mesh.compress_mesh(mut mesh: Mesh, args: MeshCompressionArgs) -> Vec<MeshAttributeCompressionError> from {} {
+    if mesh.extracted { return [.ExtractedToRenderWorld] }
+    let errors: Vec<MeshAttributeCompressionError> = []
+    let flags = args.compress_attributes
+    if flags & COMPRESS_POSITION != 0 { collect_error(mut errors, try mesh.compress_positions()) }
+    if flags & COMPRESS_NORMAL != 0 { collect_error(mut errors, try mesh.compress_normals()) }
+    if flags & COMPRESS_TANGENT != 0 { collect_error(mut errors, try mesh.compress_tangents()) }
+    if flags & COMPRESS_UV0 != 0 { collect_error(mut errors, try mesh.compress_uv0()) }
+    if flags & COMPRESS_UV1 != 0 { collect_error(mut errors, try mesh.compress_uv1()) }
+    for entry in args.quantize_attributes {
+        collect_error(mut errors, try mesh.quantize_float32_attribute(entry.0, entry.1))
+    }
+    if args.compress_indices && (try mesh.compress_indices()) is .Err(_) { errors.push(.ExtractedToRenderWorld) }
+    move errors
+}

@@ -1,0 +1,112 @@
+namespace bevy.mesh
+
+test "mesh compression normalizes negative and zero weights before optional quantization" {
+    let mesh = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    mesh.normalize_joint_weights()?
+    mesh.insert_attribute(ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues.encode<bevy.math.Vec4>([
+        bevy.math.Vec4.new(-1.0, 3.0, 1.0, 0.0), bevy.math.Vec4.new(0.0, -1.0, std.f32.from_bits(0x7fc00001), 0.0)
+    ]))?
+    mesh.normalize_joint_weights()?
+    let weights = mesh.try_attribute(ATTRIBUTE_JOINT_WEIGHT.id)?
+    assert weights.get<bevy.math.Vec4>(0) == .Some(bevy.math.Vec4.new(0.0, 0.75, 0.25, 0.0))
+    assert weights.get<bevy.math.Vec4>(1) == .Some(bevy.math.X.extend(0.0))
+    mesh.quantize_joint_weights(.Unorm8)?
+    let bytes: Vec<u8> = [0, 191, 64, 0, 255, 0, 0, 0]
+    assert mesh.try_attribute(ATTRIBUTE_JOINT_WEIGHT.id)?.bytes() == bytes[..]
+    assert (try mesh.quantize_joint_weights(.Unorm16)) is .Err(.UnsupportedQuantization(6))
+    mesh.normalize_joint_weights()?
+    let _ = mesh.take_gpu_data()?
+    assert (try mesh.normalize_joint_weights()) is .Err(.ExtractedToRenderWorld)
+}
+
+test "mesh compression quantizes scalar and pair components with saturation, half ties and signed storage" {
+    let mesh = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    let custom = MeshVertexAttribute { name: "Distance", id: 12, format: .Float32 }
+    mesh.insert_attribute(custom, VertexAttributeValues.encode<f32>([-2.0, -0.5, 0.0, 0.5, 2.0]))?
+    mesh.quantize_float32_attribute(12, .Snorm8)?
+    let expected: Vec<u8> = [129, 192, 0, 64, 127]
+    assert mesh.try_attribute(12)?.bytes() == expected[..]
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([bevy.math.Vec2.new(1.0, -2.0)]))?
+    mesh.quantize_float32_attribute(2, .Float16)?
+    let half: Vec<u8> = [0, 60, 0, 192]
+    assert mesh.try_attribute(2)?.bytes() == half[..]
+    assert mesh.try_attribute(2)?.format() == .Float16x2
+    assert (try mesh.quantize_colors(.Unorm8)) is .Err(.MissingAttribute(5))
+}
+
+test "mesh compression folds both hemispheres and preserves tangent handedness at the seam" {
+    for normal in [bevy.math.X, bevy.math.Y.neg(), bevy.math.Z.neg(), bevy.math.ONE.try_normalize().get()?] {
+        let result = octahedral_decode_signed(octahedral_encode_signed(normal))
+        assert result.sub(normal).length() < 0.000001
+        for sign in [-1.0f32, 1.0f32] {
+            let encoded = octahedral_encode_tangent(normal, sign)
+            assert encoded.y.abs() >= 1.0 / 32767.0
+            let (dir, handedness) = octahedral_decode_tangent(encoded)
+            assert handedness == sign && dir.sub(normal).length() < 0.0001
+        }
+    }
+}
+
+test "mesh compression caches ranges, encodes flat axes and accumulates independent failures" {
+    let mesh = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.X.neg(), bevy.math.X]))?
+    mesh.insert_indices(.U32([0, 1, 0]))?
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([
+        bevy.math.Vec2.new(-1.0, 2.0), bevy.math.Vec2.new(4.0, 2.0)
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_UV_1, VertexAttributeValues.encode<bevy.math.Vec2>([]))?
+    let before = mesh.get_aabb()
+    assert mesh.compress_mesh(MeshCompressionArgs.none()).is_empty()
+    assert mesh.try_indices()?.format() == .Uint32
+    let errors = mesh.compress_mesh(MeshCompressionArgs.regular())
+    assert errors == [.EmptyAttribute(3)]
+    assert mesh.try_indices()?.format() == .Uint16
+    assert mesh.attribute_compression == 9
+    assert mesh.get_aabb() == before
+    let positions: Vec<u8> = [1, 128, 0, 0, 0, 0, 0, 0, 255, 127, 0, 0, 0, 0, 0, 0]
+    let uv: Vec<u8> = [0, 0, 0, 0, 255, 255, 0, 0]
+    assert mesh.try_attribute(0)?.bytes() == positions[..] && mesh.try_attribute(2)?.bytes() == uv[..]
+    let again = mesh.compress_mesh(MeshCompressionArgs.regular())
+    assert again == [.UnsupportedCompression(0, .Snorm16x4), .UnsupportedCompression(2, .Unorm16x2), .EmptyAttribute(3)]
+}
+
+test "mesh compression flags distinguish layouts with the same raw vertex format" {
+    let a = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    a.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.X]))?
+    a.compress_normals()?
+    let b = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    let attr = MeshVertexAttribute { name: "raw", id: ATTRIBUTE_NORMAL.id, format: .Snorm16x2 }
+    b.insert_attribute(attr, VertexAttributeValues.from_bytes(.Snorm16x2, [255, 127, 0, 0])?)?
+    let store = MeshVertexBufferLayouts.new()
+    assert a.create_packed_vertex_buffer_data()? == b.create_packed_vertex_buffer_data()?
+    let encoded = a.get_mesh_vertex_buffer_layout(mut store)?
+    let raw = b.get_mesh_vertex_buffer_layout(mut store)?
+    assert encoded != raw && store.len() == 2
+    assert store.get(encoded) is .Some(layout) && layout.attribute_compression == 2
+}
+
+test "mesh compression extraction recomputes position bounds and retains UV ranges and decoding flags" {
+    let mesh = geometry_mesh(.TriangleList)?
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([bevy.math.Vec2.new(2.0, 3.0)]))?
+    mesh.compress_positions()?
+    mesh.compress_uv0()?
+    assert mesh.get_aabb().is_some()
+    let gpu = mesh.take_gpu_data()?
+    assert mesh.get_aabb().is_none() && gpu.get_aabb().is_none()
+    assert gpu.attribute_compression == 9 && mesh.final_uv_ranges[0] == gpu.final_uv_ranges[0]
+    assert gpu.final_uv_ranges[0] is .Some(range) && range.min == bevy.math.Vec2.new(2.0, 3.0)
+    assert mesh.compress_mesh(MeshCompressionArgs.regular()) == [.ExtractedToRenderWorld]
+    assert (try mesh.compress_uv0()) is .Err(.ExtractedToRenderWorld)
+}
+
+test "mesh compression restores builtin descriptors on conversion and retains custom quantized names" {
+    let mesh = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    let normal = MeshVertexAttribute { name: "custom", id: ATTRIBUTE_NORMAL.id, format: .Float32x3 }
+    mesh.insert_attribute(normal, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.Y]))?
+    mesh.compress_normals()?
+    assert mesh.attributes()?[0].attribute.name == ATTRIBUTE_NORMAL.name
+    let custom = MeshVertexAttribute { name: "heat", id: 22, format: .Float32 }
+    mesh.insert_attribute(custom, VertexAttributeValues.encode<f32>([0.75]))?
+    mesh.quantize_float32_attribute(22, .Unorm16)?
+    assert mesh.attributes()?[1].attribute.name == "heat"
+}

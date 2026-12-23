@@ -1,0 +1,77 @@
+namespace parity
+
+priv fn compressed(i: u64) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError, bevy.mesh.MeshAttributeCompressionError } {
+    let mesh = bevy.mesh.Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    let p: Vec<bevy.math.Vec3> = []
+    let uv: Vec<bevy.math.Vec2> = []
+    let tangent: Vec<bevy.math.Vec4> = []
+    let weights: Vec<bevy.math.Vec4> = []
+    let scalar: Vec<f32> = []
+    for j in 0..(i % 19 + 1) {
+        let x = (j * 7 % 13).to_f32() - 6.0
+        let y = (j * i % 31).to_f32() * 0.25 - 3.0
+        let z = (i % 23).to_f32() - 11.0
+        p.push(bevy.math.Vec3.new(x, y, z))
+        uv.push(bevy.math.Vec2.new(x * 0.5, y))
+        tangent.push(bevy.math.Vec4.new(z, x, y, if j % 2 == 0 { -1.0 } else { 1.0 }))
+        weights.push(bevy.math.Vec4.new(x * 0.25, y, z * 0.125, 0.5))
+        scalar.push(y)
+    }
+    for attr in [bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.ATTRIBUTE_NORMAL] {
+        mesh.insert_attribute(attr, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>(p))?
+    }
+    for attr in [bevy.mesh.ATTRIBUTE_UV_0, bevy.mesh.ATTRIBUTE_UV_1] {
+        mesh.insert_attribute(attr, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>(uv))?
+    }
+    for attr in [bevy.mesh.ATTRIBUTE_COLOR, bevy.mesh.ATTRIBUTE_JOINT_WEIGHT] {
+        mesh.insert_attribute(attr, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>(weights))?
+    }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_TANGENT, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>(tangent))?
+    mesh.normalize_joint_weights()?
+    if !mesh.compress_mesh(bevy.mesh.MeshCompressionArgs.regular()).is_empty() { fail bevy.mesh.MeshAccessError.InvalidFormat }
+    let a = bevy.mesh.MeshVertexAttribute { name: "Test1", id: 9, format: .Float32 }
+    let b = bevy.mesh.MeshVertexAttribute { name: "Test2", id: 10, format: .Float32x2 }
+    let c = bevy.mesh.MeshVertexAttribute { name: "Test4", id: 11, format: .Float32x4 }
+    mesh.insert_attribute(a, bevy.mesh.VertexAttributeValues.encode<f32>(scalar))?
+    mesh.insert_attribute(b, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>(uv))?
+    mesh.insert_attribute(c, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>(weights))?
+    let options: Vec<bevy.mesh.AttributeQuantization> = [.Unorm8, .Snorm8, .Unorm16, .Snorm16, .Float16]
+    for id in 9..12 { mesh.quantize_float32_attribute(id, options[i % 5])? }
+    move mesh
+}
+
+priv fn compression_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..2048 {
+        let result: Option<bevy.mesh.Mesh> = try compressed(i)
+        let .Some(mesh) = move result else { fail .CompressionMismatch }
+        let .Ok(layout) = try mesh.vertex_buffer_layout() else { fail .CompressionMismatch }
+        if at + 18 > data.len() || layout.attribute_compression != data[at] ||
+            layout.layout.array_stride != data[at + 1].to_u64() { fail .CompressionMismatch }
+        at += 2
+        let .Some(range) = mesh.final_uv_ranges[0] else { fail .CompressionMismatch }
+        for f in [range.min.x, range.min.y, range.max.x, range.max.y] {
+            if std.bytes.load_u32_le(data, at) != f.to_bits() { fail .CompressionMismatch }
+            at += 4
+        }
+        let .Ok(bytes) = try mesh.create_packed_vertex_buffer_data() else { fail .CompressionMismatch }
+        if at + bytes.len() > data.len() { fail .CompressionMismatch }
+        for j in 0..bytes.len() {
+            if data[at + j] != bytes[j] {
+                std.sys.Stdio.write_out("Compressed mesh $i byte $j expected ${data[at + j]} and read ${bytes[j]}\n")?
+                fail .CompressionMismatch
+            }
+        }
+        at += bytes.len()
+        let cached = mesh.final_aabb.is_some()
+        let .Ok(gpu) = try mesh.take_gpu_data() else { fail .CompressionMismatch }
+        for flag in [cached, mesh.final_aabb.is_some(), gpu.final_aabb.is_some()] {
+            if at >= data.len() || flag != (data[at] != 0) {
+                std.sys.Stdio.write_out("Compressed mesh $i differs at extraction flag byte $at\n")?
+                fail .CompressionMismatch
+            }
+            at += 1
+        }
+    }
+    if at != data.len() { fail .CompressionMismatch }
+}

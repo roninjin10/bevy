@@ -1,0 +1,68 @@
+namespace bevy.mesh
+
+priv fn quantized_format(q: AttributeQuantization, components: u64) -> VertexFormat {
+    let formats: [VertexFormat; 3] = match q {
+        .Unorm8 => [.Unorm8, .Unorm8x2, .Unorm8x4],
+        .Snorm8 => [.Snorm8, .Snorm8x2, .Snorm8x4],
+        .Unorm16 => [.Unorm16, .Unorm16x2, .Unorm16x4],
+        .Snorm16 => [.Snorm16, .Snorm16x2, .Snorm16x4],
+        .Float16 => [.Float16, .Float16x2, .Float16x4]
+    }
+    formats[components / 2]
+}
+
+/// Saturate before rounding. Rust's float-to-integer conversion maps NaN
+/// to zero, including the undefined ratio along a flat bounding box axis.
+priv fn normalized_bits(value: f32, signed: bool, maximum: f32) -> u16 {
+    if value.is_nan() { return 0 }
+    let low: f32 = if signed { -1.0 } else { 0.0 }
+    let n = (value.clamp(low, 1.0) * maximum).round()
+    if n < 0.0 { (65536.0 + n).to_u16() } else { n.to_u16() }
+}
+
+priv fn pack_component(q: AttributeQuantization, mut bytes: [u8], offset: u64, value: f32) {
+    match q {
+        .Unorm8 => { bytes[offset] = normalized_bits(value, false, 255.0).to_u8() },
+        .Snorm8 => { bytes[offset] = (normalized_bits(value, true, 127.0) & 255).to_u8() },
+        .Unorm16 => std.bytes.store_u16_le_slice(mut bytes, offset, normalized_bits(value, false, 65535.0)),
+        .Snorm16 => std.bytes.store_u16_le_slice(mut bytes, offset, normalized_bits(value, true, 32767.0)),
+        .Float16 => std.bytes.store_u16_le_slice(mut bytes, offset, value.to_f16().to_bits())
+    }
+}
+
+priv fn compression_index(mesh: Mesh, id: u64) -> u64 fails { MeshAttributeCompressionError } {
+    if mesh.extracted { fail .ExtractedToRenderWorld }
+    let .Some(i) = column_index(mesh, id) else { fail .MissingAttribute(id) }
+    i
+}
+
+priv fn replace_data(mut column: MeshAttributeData, layout: VertexFormat, move bytes: Vec<u8>) {
+    column.attribute.format = layout
+    column.values = VertexAttributeValues { layout, data: move bytes }
+}
+
+pub fn Mesh.quantize_float32_attribute(
+    mut mesh: Mesh, id: u64, q: AttributeQuantization
+) fails { MeshAttributeCompressionError } {
+    let i = compression_index(mesh, id)?
+    let source = mesh.columns[i].values
+    let components: u64 = match source.layout {
+        .Float32 => 1, .Float32x2 => 2, .Float32x4 => 4, _ => { fail .UnsupportedQuantization(id) }
+    }
+    let layout = quantized_format(q, components)
+    let size = layout.size() / components
+    let count = source.len() * components
+    let bytes = Vec.zeroed_u8(count * size)
+    for j in 0..count {
+        pack_component(q, mut bytes, j * size, read_float(source.data, j * 4))
+    }
+    replace_data(mut mesh.columns[i], layout, move bytes)
+}
+
+pub fn Mesh.quantize_colors(mut mesh: Mesh, q: AttributeQuantization) fails { MeshAttributeCompressionError } {
+    mesh.quantize_float32_attribute(ATTRIBUTE_COLOR.id, q)?
+}
+
+pub fn Mesh.quantize_joint_weights(mut mesh: Mesh, q: AttributeQuantization) fails { MeshAttributeCompressionError } {
+    mesh.quantize_float32_attribute(ATTRIBUTE_JOINT_WEIGHT.id, q)?
+}
