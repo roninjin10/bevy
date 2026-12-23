@@ -1,0 +1,64 @@
+namespace bevy_metal
+
+priv fn needs_resize(
+    d: Device, depth: ViewDepthTexture, scale: f32, next: bevy.camera.RenderTargetInfo
+) -> bool fails { MetalError } {
+    if depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if !next.scale_factor.is_finite() || next.scale_factor <= 0.0 { fail .InvalidExtent }
+    validate_extent(next.physical_size.x, next.physical_size.y)?
+    depth.size != next.physical_size || scale != next.scale_factor
+}
+
+priv fn color_target(
+    d: Device, plugin: bevy.image.ImagePlugin, size: bevy.math.UVec2, format: bevy.image.TextureFormat
+) -> GpuImage needs { Metal } fails { MetalError } {
+    let .Ok(image) = try bevy.image.Image.new_target_texture(size.x, size.y, format, .None) else { fail .InvalidExtent }
+    d.create_image(image, plugin)?
+}
+
+/// Resize before drawing. The next frame computes the logical viewport from the new scale.
+pub fn Offscreen2d.resize(
+    mut s: Offscreen2d, d: Device, next: bevy.camera.RenderTargetInfo
+) -> bool needs { Metal } fails { MetalError } {
+    if !needs_resize(d, s.depth, s.scale, next)? { return false }
+    let size = next.physical_size
+    if size != s.depth.size {
+        let depth = d.create_depth(size.x, size.y)?
+        errdefer { depth.release() }
+        let color = color_target(d, s.plugin, size, .Rgba8UnormSrgb)?
+        std.mem.replace(mut s.depth, move depth).release()
+        std.mem.replace(mut s.target, move color).release()
+        release_fxaa(std.mem.replace(mut s.fxaa, .None))
+    }
+    s.scale = next.scale_factor
+    true
+}
+
+/// Keep all old attachments until the last allocation succeeds. Retain
+/// pipelines, LUTs, geometry and resident textures across window resizes.
+pub fn Offscreen3d.resize(
+    mut s: Offscreen3d, d: Device, next: bevy.camera.RenderTargetInfo
+) -> bool needs { Metal } fails { MetalError } {
+    if !needs_resize(d, s.depth, s.scale, next)? { return false }
+    let size = next.physical_size
+    if size != s.depth.size {
+        let depth = d.create_depth(size.x, size.y)?
+        errdefer { depth.release() }
+        let color = color_target(d, s.plugin, size, .Rgba8UnormSrgb)?
+        errdefer { color.release() }
+        if s.post.is_some() {
+            let hdr = color_target(d, s.plugin, size, .Rgba16Float)?
+            let old = std.mem.replace(mut s.post, .None)
+            let .Some(p) = move old else { hdr.release(); fail .InvalidTarget }
+            std.mem.replace(mut p.output, move color).release()
+            install_display(mut s, move p)
+            std.mem.replace(mut s.target, move hdr).release()
+        } else {
+            std.mem.replace(mut s.target, move color).release()
+        }
+        std.mem.replace(mut s.depth, move depth).release()
+        release_fxaa(std.mem.replace(mut s.fxaa, .None))
+    }
+    s.scale = next.scale_factor
+    true
+}

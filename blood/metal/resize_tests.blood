@@ -1,0 +1,88 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "resize 2d preserves assets and uses logical units even when only display scale changes" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 8, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let id = world.spawn_empty()?
+        let red = bevy.color.Color.from_components(.LinearRgba, [1.0, 0.0, 0.0, 1.0])
+        scene.sprites.insert(mut world, id, bevy.sprite.Sprite.from_color(red, bevy.math.Vec2.splat(4.0)))?
+        scene.view.fxaa = .Some(bevy.anti_alias.Fxaa {})
+        assert scene.frame(d, mut world)?.draws == 1
+        let first = scene.read()?
+        // Count by coverage so the antialiased boundary may blend with the clear color.
+        assert covered_red(first, 16, 4) == 4
+        let same = bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(16, 8) }
+        assert !scene.resize(d, same)?
+        let handle = scene.depth.handle.ptr
+        same.scale_factor = 2.0
+        assert scene.resize(d, same)?
+        assert scene.depth.handle.ptr == handle
+        assert scene.frame(d, mut world)?.draws == 1
+        assert covered_red(scene.read()?, 16, 4) == 8
+        assert scene.view.camera.camera.logical_target_size() == .Some(bevy.math.Vec2.new(8.0, 4.0))
+        let next = bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(32, 16), scale_factor: 2.0 }
+        assert scene.resize(d, next)?
+        assert scene.frame(d, mut world)?.draws == 1
+        let pixels = scene.read()?
+        assert pixels.len() == 2048 && pixels[1088..1092] == [255u8, 0, 0, 255]
+        assert scene.view.camera.camera.logical_target_size() == .Some(bevy.math.Vec2.new(16.0, 8.0))
+        for invalid in [0.0f32, -1.0, std.f32.INFINITY] {
+            next.scale_factor = invalid
+            let bad: Option<bool> = try scene.resize(d, next)
+            assert bad.is_none()
+        }
+        assert scene.frame(d, mut world)?.draws == 1 && scene.read()? == pixels
+        scene.view.camera.camera.viewport = .Some(bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2.new(4, 2), physical_size: bevy.math.UVec2.new(20, 12)
+        })
+        next.scale_factor = 1.0
+        assert scene.resize(d, next)?
+        let _ = scene.frame(d, mut world)?
+        let .Some(v) = scene.view.camera.camera.viewport else { assert false; return }
+        assert v.physical_position == bevy.math.UVec2.new(2, 1) && v.physical_size == bevy.math.UVec2.new(10, 6)
+        let _ = scene.frame(d, mut world)?
+        assert scene.view.camera.camera.viewport == .Some(v)
+    }
+}
+
+@target(os: "macos")
+test "resize 3d replaces depth, HDR, tone and FXAA images together and leaves the previous frame usable on error" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, _) = shadow_fixture(mut scene, mut world)?
+        let tone = bevy.render.TonemappingSettings { method: .Reinhard, dither: .Disabled }
+        scene.set_tonemapping(d, tone, .None)?
+        let _ = world.insert_typed(camera, .Fxaa(bevy.anti_alias.Fxaa {}))?
+        assert scene.frame(d, mut world, camera)?.draws == 2
+        let first = scene.read()?
+        let invalid: Option<bool> = try scene.resize(d, bevy.camera.RenderTargetInfo {})
+        assert invalid.is_none() && scene.read()? == first
+        let next = bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(64, 48), scale_factor: 2.0 }
+        assert scene.resize(d, next)?
+        assert !scene.resize(d, next)?
+        assert scene.frame(d, mut world, camera)?.draws == 2
+        assert scene.read()?.len() == 64 * 48 * 4
+        assert world.get_typed(camera, bevy.reflect.TypeId.of<bevy.camera.Camera>()) is .Some(.Camera(c)) &&
+            c.logical_target_size() == .Some(bevy.math.Vec2.new(32.0, 24.0))
+        assert scene.resize(d, bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(33, 33) })?
+        assert scene.frame(d, mut world, camera)?.draws == 2
+        assert scene.read()? == first
+    }
+}
+
+priv fn covered_red(pixels: [u8], width: u64, y: u64) -> u64 {
+    let count = 0u64
+    for x in 0..width { if pixels[(y * width + x) * 4] > 180 { count += 1 } }
+    count
+}
