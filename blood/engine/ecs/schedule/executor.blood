@@ -35,10 +35,12 @@ pub fn Executor.pending_count<S, B>(e: Executor<S, B>) -> u64 {
     count
 }
 
-priv fn apply_buffers<B>(mut buffers: Buffers<B>, mut w: World<B>) -> Result<bool, ScheduleError> from {} {
+priv fn apply_buffers<B: std.Storable>(
+    mut buffers: Buffers<B>, mut w: World<B>, flush: (mut Commands<B>, mut World<B>) -> Result<(), CommandError> from {}
+) -> Result<bool, ScheduleError> from {} {
     for q in mut buffers.queues {
         if q.commands.is_empty() { continue }
-        if (try q.commands.apply(mut w)) is .Err(reason) { return .Err(.CommandFailed(q.node, reason)) }
+        if flush(mut q.commands, mut w) is .Err(reason) { return .Err(.CommandFailed(q.node, reason)) }
     }
     .Ok(true)
 }
@@ -48,14 +50,44 @@ pub fn Executor.discard<S, B>(mut e: Executor<S, B>, mut w: World<B>) {
     e.schedule.pending = false
 }
 
-pub fn Executor.apply_deferred<S, B>(mut e: Executor<S, B>, mut w: World<B>) fails { ScheduleError } {
+pub fn Executor.apply_deferred<S, B: std.Storable>(mut e: Executor<S, B>, mut w: World<B>) fails { ScheduleError } {
+    e.flush_pending(mut w, { mut queue, mut world => try queue.apply(mut world) })?
+}
+
+pub fn Executor.apply_deferred_with_registry<S, B: std.Storable + ComponentSet + ReflectComponents>(
+    mut e: Executor<S, B>, mut w: World<B>, registry: ComponentRegistry<B>
+) fails { ScheduleError } {
+    e.flush_pending(mut w, { mut queue, mut world => try queue.apply_with_registry(mut world, registry) })?
+}
+
+priv fn Executor.flush_pending<S, B: std.Storable>(
+    mut e: Executor<S, B>, mut w: World<B>,
+    flush: (mut Commands<B>, mut World<B>) -> Result<(), CommandError> from {}
+) fails { ScheduleError } {
     if !e.schedule.pending { return }
-    let _ = apply_buffers(mut e.buffers, mut w)?
+    let _ = apply_buffers(mut e.buffers, mut w, flush)?
     e.schedule.pending = false
 }
 
 pub fn Executor.run<S: std.Copy, B: std.Storable>(
     mut e: Executor<S, B>, mut w: World<B>,
+    check: (NodeId, S, World<B>) -> Result<bool, ScheduleError> from {},
+    execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
+) fails { ScheduleError } {
+    e.run_with_flush(mut w, { mut queue, mut world => try queue.apply(mut world) }, check, execute)?
+}
+
+pub fn Executor.run_with_registry<S: std.Copy, B: std.Storable + ComponentSet + ReflectComponents>(
+    mut e: Executor<S, B>, mut w: World<B>, registry: ComponentRegistry<B>,
+    check: (NodeId, S, World<B>) -> Result<bool, ScheduleError> from {},
+    execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
+) fails { ScheduleError } {
+    e.run_with_flush(mut w, { mut queue, mut world => try queue.apply_with_registry(mut world, registry) }, check, execute)?
+}
+
+pub fn Executor.run_with_flush<S: std.Copy, B: std.Storable>(
+    mut e: Executor<S, B>, mut w: World<B>,
+    flush: (mut Commands<B>, mut World<B>) -> Result<(), CommandError> from {},
     check: (NodeId, S, World<B>) -> Result<bool, ScheduleError> from {},
     execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
 ) fails { ScheduleError } {
@@ -73,18 +105,19 @@ pub fn Executor.run<S: std.Copy, B: std.Storable>(
                 e.ticks.last[i] = w.advance_tick()
             }
         }
-        answer = dispatch_world(event, mut e.buffers, mut w, check, execute)?
+        answer = dispatch_world(event, mut e.buffers, mut w, flush, check, execute)?
     }
 }
 
 priv fn dispatch_world<S: std.Copy, B: std.Storable>(
     event: ScheduleEvent<S>, mut buffers: Buffers<B>, mut w: World<B>,
+    flush: (mut Commands<B>, mut World<B>) -> Result<(), CommandError> from {},
     check: (NodeId, S, World<B>) -> Result<bool, ScheduleError> from {},
     execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
 ) -> Result<bool, ScheduleError> from {} {
     match event {
         .Check(node, predicate) => check(node, predicate, w),
-        .ApplyDeferred => apply_buffers(mut buffers, mut w),
+        .ApplyDeferred => apply_buffers(mut buffers, mut w, flush),
         .Run(node, system) => {
             let result = if buffers.slots[node.index] is .Some(slot) {
                 execute(node, system, mut w, mut buffers.queues[slot].commands)

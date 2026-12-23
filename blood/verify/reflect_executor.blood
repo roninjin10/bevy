@@ -1,0 +1,65 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Counter { value: u32 }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum ScheduledValue {
+    @bevy.ecs.ComponentSet(sparse)
+    CounterValue(Counter)
+}
+
+priv fn read_counter(
+    w: bevy.ecs.World<ScheduledValue>, id: bevy.ecs.Entity, key: bevy.ecs.ComponentId
+) -> u32 {
+    let .Some(cell) = w.find_component(id, key) else { return 0 }
+    let .CounterValue(v) = cell.value
+    v.value
+}
+
+priv fn schedule_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.ScheduleError
+} {
+    let registry = bevy.ecs.ComponentRegistry.new<ScheduledValue>()?
+    let .Some(counter) = registry.by_path("parity.Counter") else { fail .ReflectExecutorMismatch }
+    for mode in 0..8 {
+        let w = bevy.ecs.World.new<ScheduledValue>()?
+        let key = counter.register_component(mut w)?
+        let id = w.spawn_empty()?
+        let executor = make_executor<ScheduledValue>(mode)?
+        for frame: u32 in 0..128 {
+            let trace = [std.u32.MAX, std.u32.MAX, std.u32.MAX]
+            executor.run_with_registry(mut w, registry, { _, bit, _ => .Ok(frame & bit.to_u32() == 0) },
+                { node, code, mut world, mut q =>
+                    let value = read_counter(world, id, key)
+                    let added: u32 = if world.is_added(id, key) { 1 } else { 0 }
+                    let changed: u32 = if world.is_changed(id, key) { 2 } else { 0 }
+                    trace[code.to_u64()] = value * 4 + added + changed
+                    if code < 2 {
+                        if frame & (4u32 << code) != 0 { q.remove_reflect(id, "parity.Counter") }
+                        else {
+                            let next = Counter { value: frame * 10 + code.to_u32() + 1 }
+                            let .Ok(data) = try bevy.reflect.to_dynamic(next) else { return .Err(.DispatchFailed(node)) }
+                            q.insert_reflect(id, move data)
+                        }
+                    }
+                    .Ok(())
+                })?
+            let after = read_counter(w, id, key)
+            if frame % 5 == 4 || frame == 127 { executor.apply_deferred_with_registry(mut w, registry)? }
+            let final_value = read_counter(w, id, key)
+            let a = trace[0]
+            let b = trace[1]
+            let seen = trace[2]
+            out.push("$a $b $seen $after $final_value")
+        }
+        assert executor.pending_count() == 0
+    }
+}
+
+priv fn reflect_executor(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "reflected executor", 1024, .ReflectExecutorMismatch, { mut out =>
+        let result: Option<()> = try schedule_samples(mut out)
+        result
+    })?
+}

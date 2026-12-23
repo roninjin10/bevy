@@ -1,0 +1,86 @@
+namespace bevy.ecs
+
+test "reflected executor flushes mixed writes before a dependent run condition" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let ty = bevy.reflect.TypeId.of<Rank>()
+    let schedule = Schedule.new<u8>()
+    let writer = schedule.add_deferred_system(1)
+    let reader = schedule.add_system(2)
+    schedule.before(writer, reader)?
+    schedule.run_if(reader, 3)?
+    let e = Executor.new<u8, SceneData>(move schedule)?
+    let calls: Vec<u8> = []
+    let checks: Vec<u8> = []
+    e.run_with_registry(mut w, r, { node, condition, world =>
+        assert node == reader && condition == 3
+        checks.push(condition)
+        .Ok(world.get_typed(id, ty).is_some())
+    }, { node, code, mut world, mut q =>
+        calls.push(code)
+        if node == writer {
+            let .Ok(value) = try bevy.reflect.to_dynamic(Rank { level: 7 }) else { return .Err(.DispatchFailed(node)) }
+            q.insert_resource("label", .Label("first"))
+            q.insert_reflect(id, move value)
+            q.insert_resource("label", .Label("last"))
+            assert world.get_typed(id, ty).is_none()
+        } else {
+            assert world.get_typed(id, ty) is .Some(.Level(rank)) && rank.level == 7
+            assert (try world.resource("label")) is .Ok(.Label("last"))
+        }
+        .Ok(())
+    })?
+    assert calls == [1, 2] && checks == [3] && e.pending_count() == 0
+}
+
+test "reflected executor uses the registry at manual flush and resolves nested bundles" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let schedule = Schedule.new<u8>()
+    let _ = schedule.add_deferred_system(1)
+    schedule.set_apply_final_deferred(false)
+    let e = Executor.new<u8, SceneData>(move schedule)?
+    e.run_with_registry(mut w, r, { _, _, _ => .Ok(true) }, { node, _, mut _, mut q =>
+        let .Ok(value) = try bevy.reflect.to_dynamic(sample_member()) else { return .Err(.DispatchFailed(node)) }
+        q.insert_reflect(id, move value)
+        q.remove_reflect(id, "scene.Player")
+        .Ok(())
+    })?
+    assert e.pending_count() == 2 && w.typed_id(bevy.reflect.TypeId.of<Rank>()).is_none()
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    ComponentRegistry.register_bundle<SceneData, NamedMember>(mut r)?
+    e.apply_deferred_with_registry(mut w, r)?
+    assert e.pending_count() == 0 && w.get_typed(id, bevy.reflect.TypeId.of<Player>()).is_none()
+    assert w.get_typed(id, bevy.reflect.TypeId.of<Rank>()) is .Some(.Level(v)) && v.level == 6
+    assert w.get_typed(id, bevy.reflect.TypeId.of<str>()) is .Some(.Label("guest"))
+    e.apply_deferred_with_registry(mut w, r)?
+}
+
+test "reflected executor reports the failing node and resumes remaining writes once" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let schedule = Schedule.new<u8>()
+    let writer = schedule.add_deferred_system(1)
+    let second = schedule.add_deferred_system(2)
+    schedule.before_ignore_deferred(writer, second)?
+    let e = Executor.new<u8, SceneData>(move schedule)?
+    let result = try e.run_with_registry(mut w, r, { _, _, _ => .Ok(true) }, { node, code, mut _, mut q =>
+        if node == writer {
+            q.insert_resource("phase", .Label("first"))
+            q.insert_reflect(id, bevy.reflect.DynamicValue.structure())
+        }
+        let .Ok(value) = try bevy.reflect.to_dynamic(Rank { level: code.to_u32() }) else { return .Err(.DispatchFailed(node)) }
+        q.insert_reflect(id, move value)
+        .Ok(())
+    })
+    let .Err(failure) = result else { assert false; return }
+    assert failure == .CommandFailed(writer, .Reflection(id, .UnknownType))
+    assert w.resource("phase")? is .Label("first") && e.pending_count() == 2
+    let _ = w.remove_resource("phase")
+    e.apply_deferred_with_registry(mut w, r)?
+    assert e.pending_count() == 0 && (try w.resource("phase")) is .Err(.NotSpawned)
+    assert w.get_typed(id, bevy.reflect.TypeId.of<Rank>()) is .Some(.Level(v)) && v.level == 2
+}
