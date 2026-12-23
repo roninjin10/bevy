@@ -1,0 +1,79 @@
+namespace bevy.ui
+
+test "UI stack flattens transparent ghosts and partitions global layers in stable depth-first order" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let root = world.spawn(UiNode {})?
+    let overlay = world.spawn(UiNode { global_z_index: .Some(4) })?
+    let ghost = world.spawn(UiNode { ghost: true })?
+    let front = world.spawn(UiNode { z_index: .Some(3) })?
+    let back = world.spawn(UiNode { z_index: .Some(-3) })?
+    let peer = world.spawn(UiNode {})?
+    let popup = world.spawn(UiNode { global_z_index: .Some(-1) })?
+    world.add_child(root, overlay)?
+    world.add_child(root, ghost)?
+    world.add_child(ghost, front)?
+    world.add_child(ghost, back)?
+    world.add_child(root, peer)?
+    world.add_child(front, popup)?
+    let stack = UiStack.new()
+    stack.update(mut world)
+    assert stack.entities() == [popup, root, back, peer, front, overlay]
+    // The globally layered popup interrupts its parent's traversal.
+    assert stack.partitions().len() == 4
+    assert stack.partition(1) == [root, back]
+    assert stack.partition(2) == [peer, front]
+    assert world.get(ghost)?.stack_index.is_none()
+    assert world.get(front)?.stack_index == .Some(4)
+    assert world.modify(ghost, { mut n, _ => n.z_index = .Some(2) })
+    stack.update(mut world)
+    assert stack.entities() == [popup, root, peer, back, front, overlay]
+    assert world.despawn(ghost)
+    stack.update(mut world)
+    assert stack.entities() == [root, peer, overlay]
+}
+
+test "UI stack changed or new roots rise above equal siblings and retain order on simultaneous changes" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let a = world.spawn(UiNode { z_index: .Some(-1) })?
+    let b = world.spawn(UiNode {})?
+    let stack = UiStack.new()
+    stack.update(mut world)
+    assert stack.entities() == [a, b]
+    assert world.modify(a, { mut n, _ => n.z_index = .None })
+    stack.update(mut world)
+    assert stack.entities() == [b, a]
+    assert world.modify(a, { mut n, _ => n.global_z_index = .Some(0) })
+    assert world.modify(b, { mut n, _ => n.global_z_index = .Some(0) })
+    stack.update(mut world)
+    assert stack.entities() == [b, a]
+    let c = world.spawn(UiNode {})?
+    stack.update(mut world)
+    assert stack.entities() == [b, a, c]
+    let nested = world.spawn(UiNode { global_z_index: .Some(0) })?
+    world.add_child(b, nested)?
+    stack.update(mut world)
+    assert stack.entities() == [a, c, b, nested]
+    assert world.modify(nested, { mut n, _ => n.z_index = .Some(2) })
+    stack.update(mut world)
+    assert stack.entities() == [a, c, b, nested]
+}
+
+test "UI stack promotes root ghost children by local layer while excluding non-UI subtrees" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ghost = world.spawn(UiNode { ghost: true })?
+    let low = world.spawn(UiNode { z_index: .Some(-1) })?
+    let high = world.spawn(UiNode { z_index: .Some(1) })?
+    let root = world.spawn(UiNode {})?
+    let other = world.spawn_empty()?
+    let excluded = world.spawn(UiNode { global_z_index: .Some(10) })?
+    world.add_child(ghost, high)?
+    world.add_child(ghost, low)?
+    world.add_child(other, excluded)?
+    let stack = UiStack.new()
+    stack.update(mut world)
+    assert stack.entities() == [low, root, high]
+    assert stack.partitions().len() == 3
+    assert world.modify(ghost, { mut n, _ => n.z_index = .Some(-2) })
+    stack.update(mut world)
+    assert stack.entities() == [low, high, root]
+}

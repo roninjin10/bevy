@@ -1,0 +1,66 @@
+namespace bevy.ui
+
+priv fn laid_out(x: f32, y: f32, width: f32, height: f32) -> UiNode {
+    let size = bevy.math.Vec2.new(width, height)
+    let layout = LayoutBox { size, unrounded_size: size, location: bevy.math.Vec2.new(x, y) }
+    UiNode { layout: .Some(move layout) }
+}
+
+test "UI clip ECS propagation through ghost, fixed and regular nodes only changes affected rows" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(600.0, 400.0), scale_factor: 2.0 }
+    let panel = laid_out(20.0, 10.0, 80.0, 60.0)
+    panel.style.overflow = Overflow { x: .Clip, y: .Hidden }
+    let root = world.spawn(move panel)?
+    let holder = world.spawn(UiNode {
+        ghost: true, fixed: true, style: NodeGeometry { transform: UiTransform.from_xy(.Px(2.0), .Percent(50.0)) }
+    })?
+    let child = world.spawn(laid_out(60.0, 10.0, 60.0, 20.0))?
+    let pinned = laid_out(120.0, 40.0, 20.0, 20.0)
+    pinned.fixed = true
+    let fixed = world.spawn(move pinned)?
+    world.add_child(root, holder)?
+    world.add_child(holder, child)?
+    world.add_child(holder, fixed)?
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 4
+    assert world.get(root)?.global.affine.translation == bevy.math.Vec2.new(60.0, 40.0)
+    assert world.get(holder)?.global.affine.translation == bevy.math.Vec2.new(64.0, 70.0)
+    assert world.get(holder)?.computed.is_empty()
+    assert world.get(child)?.global.affine.translation == bevy.math.Vec2.new(114.0, 60.0)
+    assert world.get(child)?.contains_point(bevy.math.Vec2.new(94.0, 60.0))
+    assert !world.get(child)?.contains_point(bevy.math.Vec2.new(114.0, 60.0))
+    assert world.get(fixed)?.contains_point(bevy.math.Vec2.new(130.0, 50.0))
+    assert world.get(fixed)?.clip.rects().is_empty()
+    world.clear_trackers()
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 0
+    assert world.modify(root, { mut value, _ => value.style.display_none = true })
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 3
+    assert world.get(child)?.clip.is_fully_clipped()
+    assert !world.get(fixed)?.clip.is_fully_clipped()
+    assert world.modify(holder, { mut value, _ => value.override_clip = true })
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 2
+    assert world.get(child)?.contains_point(bevy.math.Vec2.new(114.0, 60.0))
+}
+
+test "UI clip ECS respects missing layouts, disabled parents and per-node rounding overrides" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let root = world.spawn(UiNode {})?
+    let panel = laid_out(0.0, 0.0, 12.0, 16.0)
+    panel.unrounded = .Some(LayoutBox { size: bevy.math.Vec2.new(12.25, 15.5) })
+    panel.em_size = .Some(12.0)
+    let child = world.spawn(move panel)?
+    world.add_child(root, child)?
+    let ctx = ValContext {}
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 0
+    assert world.modify(root, { mut n, _ => n.ghost = true })
+    assert world.set_disabled(root, true)
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 0
+    assert world.set_disabled(root, false)
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(child)?.computed.size == bevy.math.Vec2.new(12.0, 16.0)
+    assert world.get(child)?.computed.unrounded_size == bevy.math.Vec2.new(12.25, 15.5)
+    assert world.get(child)?.computed.em_size.px == 12.0
+    assert world.modify(child, { mut n, _ => n.use_rounding = .Some(false) })
+    assert update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 }) == 1
+    assert world.get(child)?.computed.size == bevy.math.Vec2.new(12.25, 15.5)
+}

@@ -1,0 +1,228 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, Hash)
+priv struct RootKey {
+    root: bevy.ecs.Entity
+    promoted: Option<i32> = .None
+}
+
+@derive(Copy)
+priv struct StackGroup {
+    key: RootKey
+    local: i32
+    changed: bool
+    previous: u64
+}
+
+@derive(Copy)
+priv struct StackLayer {
+    local: Option<i32>
+    global: Option<i32>
+    parent: Option<bevy.ecs.Entity>
+    ghost: bool
+}
+
+@derive(Copy)
+priv struct StackVisit {
+    id: bevy.ecs.Entity
+    group: u64
+    global: i32
+    partition: Option<bevy.ecs.Entity> = .None
+}
+
+@derive(Copy)
+priv struct StackItem {
+    id: bevy.ecs.Entity
+    group: u64
+    global: i32
+    partition: bevy.ecs.Entity
+    batch: u64
+}
+
+@derive(Copy, Eq)
+pub struct StackRange { pub start: u64, pub end: u64 }
+
+pub struct UiStack {
+    priv nodes: Vec<bevy.ecs.Entity> = []
+    priv ranges: Vec<StackRange> = []
+    priv previous: Map<RootKey, u64>
+    priv layers: Map<bevy.ecs.Entity, StackLayer>
+}
+
+pub fn UiStack.new() -> UiStack { UiStack { previous: Map.new(), layers: Map.new() } }
+pub fn UiStack.entities(stack: UiStack) -> [bevy.ecs.Entity] from { stack } { stack.nodes[..] }
+pub fn UiStack.partitions(stack: UiStack) -> [StackRange] from { stack } { stack.ranges[..] }
+pub fn UiStack.partition(stack: UiStack, i: u64) -> [bevy.ecs.Entity] from { stack }
+    requires i < stack.ranges.len() {
+    let r = stack.ranges[i]
+    stack.nodes[r.start..r.end]
+}
+
+priv struct Stacking {
+    layers: Map<bevy.ecs.Entity, StackLayer>
+    groups: Vec<StackGroup> = []
+    pending: Vec<StackVisit> = []
+    items: Vec<StackItem> = []
+}
+
+priv fn StackLayer.transparent(layer: StackLayer) -> bool {
+    layer.ghost && layer.global.is_none() && layer.local.is_none()
+}
+
+priv fn StackLayer.changed(layer: StackLayer, previous: Option<StackLayer>, root_level: bool) -> bool {
+    let .Some(old) = previous else { return root_level || layer.global.is_some() }
+    layer.global != old.global || (root_level && (layer.local != old.local || layer.parent != old.parent))
+}
+
+priv fn Stacking.group(
+    mut state: Stacking, stack: UiStack, key: RootKey, local: i32, changed: bool
+) -> u64 {
+    let index = state.groups.len()
+    if index > 0 && state.groups[index - 1].key == key {
+        if changed { state.groups[index - 1].changed = true }
+        return index - 1
+    }
+    let old = stack.previous.lookup(key)
+    state.groups.push(StackGroup { key, local, changed: changed || old.is_none(), previous: old ?? std.u64.MAX })
+    index
+}
+
+@derive(Copy)
+priv struct StackChild { id: bevy.ecs.Entity, layer: StackLayer, position: u64 }
+
+/// Promote children of ghosts with no z-index into the sibling sort.
+priv fn Stacking.children(
+    state: Stacking, world: bevy.ecs.World<UiNode>, parent: bevy.ecs.Entity
+) -> Vec<StackChild> from {} {
+    let children: Vec<StackChild> = []
+    let pending = world.children(parent)
+    pending.reverse()
+    while pending.try_pop() is .Some(id) {
+        let .Some(layer) = state.layers.lookup(id) else { continue }
+        if layer.transparent() {
+            if world.children_view(id) is .Some(list) {
+                for i in 0..list.len() { pending.push(list[list.len() - 1 - i]) }
+            }
+        } else {
+            let position = children.len()
+            children.push(StackChild { id, layer, position })
+        }
+    }
+    children.sort_by { a, b =>
+        let x = a.layer.local ?? 0
+        let y = b.layer.local ?? 0
+        if x != y { return x.cmp(y) }
+        a.position.cmp(b.position)
+    }
+    children
+}
+
+priv fn Stacking.append(mut state: Stacking, visit: StackVisit, partition: bevy.ecs.Entity) {
+    let batch = state.items.len()
+    if batch > 0 {
+        let last = state.items[batch - 1]
+        if last.group == visit.group && last.global == visit.global && last.partition == partition {
+            batch = last.batch
+        }
+    }
+    state.items.push(StackItem { id: visit.id, group: visit.group, global: visit.global, partition, batch })
+}
+
+priv fn Stacking.walk(
+    mut state: Stacking, stack: UiStack, world: bevy.ecs.World<UiNode>, root: bevy.ecs.Entity
+) {
+    let .Some(layer) = state.layers.lookup(root) else { return }
+    let changed = layer.changed(stack.layers.lookup(root), true)
+    if layer.transparent() {
+        let children = state.children(world, root)
+        for i in 0..children.len() {
+            let child = children[children.len() - 1 - i]
+            let local = child.layer.local ?? 0
+            let dirty = changed || child.layer.changed(stack.layers.lookup(child.id), true)
+            let group = state.group(stack, RootKey { root, promoted: .Some(local) }, local, dirty)
+            state.pending.push(StackVisit { id: child.id, group, global: child.layer.global ?? 0 })
+        }
+    } else {
+        let group = state.group(stack, RootKey { root }, layer.local ?? 0, changed)
+        state.pending.push(StackVisit { id: root, group, global: layer.global ?? 0 })
+    }
+    while state.pending.try_pop() is .Some(visit) {
+        let .Some(current) = state.layers.lookup(visit.id) else { continue }
+        let partition = visit.partition
+        if !current.ghost {
+            let owner = partition ?? visit.id
+            state.append(visit, owner)
+            partition = .Some(owner)
+        }
+        let children = state.children(world, visit.id)
+        for i in 0..children.len() {
+            let child = children[children.len() - 1 - i]
+            if child.layer.changed(stack.layers.lookup(child.id), visit.id == root && layer.ghost) {
+                state.groups[visit.group].changed = true
+            }
+            state.pending.push(StackVisit {
+                id: child.id, group: visit.group, global: child.layer.global ?? visit.global,
+                partition: if child.layer.global.is_some() { .None } else { partition }
+            })
+        }
+    }
+}
+
+priv fn UiStack.order(mut stack: UiStack, mut state: Stacking) {
+    let order: Vec<u64> = []
+    for i in 0..state.groups.len() { order.push(i) }
+    order.sort_by { left, right =>
+        let a = state.groups[left]
+        let b = state.groups[right]
+        if a.local != b.local { return a.local.cmp(b.local) }
+        if a.changed != b.changed { return if a.changed { .Greater } else { .Less } }
+        if a.previous != b.previous { return a.previous.cmp(b.previous) }
+        left.cmp(right)
+    }
+    stack.previous.clear()
+    let ranks = order.clone()
+    for i in 0..order.len() {
+        stack.previous.insert(state.groups[order[i]].key, i)
+        ranks[order[i]] = i
+    }
+    state.items.sort_by { a, b =>
+        if a.global != b.global { return a.global.cmp(b.global) }
+        ranks[a.group].cmp(ranks[b.group])
+    }
+    stack.nodes.clear()
+    stack.ranges.clear()
+    let last: Option<u64> = .None
+    for item in state.items {
+        let start = stack.nodes.len()
+        stack.nodes.push(item.id)
+        if last == .Some(item.batch) {
+            stack.ranges[stack.ranges.len() - 1].end += 1
+        } else {
+            stack.ranges.push(StackRange { start, end: start + 1 })
+            last = .Some(item.batch)
+        }
+    }
+}
+
+pub fn UiStack.update(mut stack: UiStack, mut world: bevy.ecs.World<UiNode>) {
+    let state = Stacking { layers: Map.new() }
+    let roots: Vec<bevy.ecs.Entity> = []
+    world.inspect(.Default, { move id, node =>
+        let parent = world.parent(id)
+        if parent.is_none() { roots.push(id) }
+        state.layers.insert(id, StackLayer {
+            local: node.z_index, global: node.global_z_index, ghost: node.ghost, parent
+        })
+    })
+    for root in roots { state.walk(stack, world, root) }
+    stack.order(mut state)
+    stack.layers = move state.layers
+    let indices = Map.new<bevy.ecs.Entity, u32>()
+    for i in 0..stack.nodes.len() { indices.insert(stack.nodes[i], i.to_u32()) }
+    for id in stack.layers.keys_view() {
+        let index = indices.lookup(id)
+        if (try world.get(id)) is .Ok(node) && node.stack_index != index {
+            let _ = world.modify(id, { mut n, _ => n.stack_index = index })
+        }
+    }
+}

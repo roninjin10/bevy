@@ -1,0 +1,101 @@
+namespace bevy.ui
+
+/// UI bundle for a layout tree. A single layout stores both dimensions
+/// when rounding makes no change. An explicit unrounded box overrides it.
+pub struct UiNode {
+    pub style: NodeGeometry = NodeGeometry {}
+    pub layout: Option<LayoutBox> = .None
+    pub unrounded: Option<LayoutBox> = .None
+    pub use_rounding: Option<bool> = .None
+    pub em_size: Option<f32> = .None
+    pub ghost: bool = false
+    pub fixed: bool = false
+    pub override_clip: bool = false
+    pub z_index: Option<i32> = .None
+    pub global_z_index: Option<i32> = .None
+    pub stack_index: Option<u32> = .None
+    pub computed: ComputedNode = ComputedNode {}
+    pub global: UiGlobalTransform = UiGlobalTransform {}
+    pub clip: CalculatedClip = CalculatedClip {}
+}
+
+pub fn UiNode.contains_point(node: UiNode, point: bevy.math.Vec2) -> bool {
+    !node.ghost && node.clip.contains_point(point) && node.computed.contains_point(node.global.affine, point)
+}
+
+priv struct LayoutVisit {
+    id: bevy.ecs.Entity
+    frame: LayoutFrame
+    clip: CalculatedClip = CalculatedClip {}
+    rounding: bool = true
+}
+
+priv fn UiNode.resolve_layout(
+    node: UiNode, mut computed: ComputedNode, parent: LayoutFrame, context: ValContext, rounding: bool,
+    calculate: (u64, mut CalcContext) -> f32
+) -> Option<LayoutFrame> {
+    let ctx = context
+    ctx.em_size = node.em_size ?? context.em_size
+    if node.ghost {
+        computed.border_radius = node.computed.border_radius
+        return .Some(parent.ghost(mut computed, ctx, node.style.transform, calculate))
+    }
+    if !rounding && node.unrounded is .Some(raw) {
+        let frame = parent.place(mut computed, ctx, raw, node.style, calculate)
+        computed.unrounded_size = raw.size
+        return .Some(frame)
+    }
+    let .Some(box) = node.layout else { return .None }
+    let frame = parent.place(mut computed, ctx, box, node.style, calculate)
+    if node.unrounded is .Some(raw) { computed.unrounded_size = raw.size }
+    .Some(frame)
+}
+
+/// Traverse without recursion. Fixed nodes are independent transform
+/// roots, except when a ghost passes its parent's layout through.
+pub fn update_computed_nodes(
+    mut world: bevy.ecs.World<UiNode>, ctx: ValContext, calculate: (u64, mut CalcContext) -> f32
+) -> u64 {
+    let pending: Vec<LayoutVisit> = []
+    let root = LayoutFrame.root(ctx)
+    world.inspect(.Default, { move id, node =>
+        if (node.fixed && !node.ghost) || world.parent(id).is_none() {
+            pending.push(LayoutVisit { id, frame: root })
+        }
+    })
+    let changed = 0u64
+    while pending.try_pop() is .Some(visit) {
+        if place_visit(mut world, mut pending, visit, ctx, calculate) { changed += 1 }
+    }
+    changed
+}
+
+priv fn place_visit(
+    mut world: bevy.ecs.World<UiNode>, mut pending: Vec<LayoutVisit>, visit: LayoutVisit,
+    ctx: ValContext, calculate: (u64, mut CalcContext) -> f32
+) -> bool {
+    let .Ok(node) = try world.get(visit.id) else { return false }
+    let rounding = if node.ghost { visit.rounding } else { node.use_rounding ?? visit.rounding }
+    let computed = ComputedNode {}
+    let .Some(frame) = node.resolve_layout(mut computed, visit.frame, ctx, rounding, calculate) else { return false }
+    let clip = visit.clip.inherit(node)
+    if world.children_view(visit.id) is .Some(children) {
+        let next = clip.children_clip(computed, frame.global, node.style, node.ghost)
+        for i in 0..children.len() {
+            let id = children[children.len() - 1 - i]
+            if !world.matches_default_filters(id) { continue }
+            let .Ok(child) = try world.get(id) else { continue }
+            if child.fixed && !child.ghost { continue }
+            pending.push(LayoutVisit { id, frame, rounding, clip: next.clone() })
+        }
+    }
+    if node.computed != computed || node.global != frame.global || node.clip != clip {
+        let _ = world.modify(visit.id, { mut item, _ =>
+            item.computed = computed.clone()
+            item.global = frame.global
+            item.clip = clip.clone()
+        })
+        return true
+    }
+    false
+}
