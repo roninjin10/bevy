@@ -92,3 +92,156 @@ test "world instances retain registration across a failed reload and recover wit
         assert ok.is_some()
     }
 }
+
+priv fn queued_instances(
+    mut s: WorldInstanceSpawner<Objects>, mut w: bevy.ecs.World<Objects>, r: bevy.ecs.ComponentRegistry<Objects>,
+    mut scenes: bevy.asset.Assets<DynamicWorld>, mut worlds: bevy.asset.Assets<WorldAsset<Objects>>,
+    e: bevy.ecs.Entity, parent: bevy.ecs.Entity, move asset: WorldAsset<Objects>
+) needs { std.sys.Random } fails { WorldInstanceSpawnError, bevy.asset.InvalidGenerationError } {
+    let loading = scenes.reserve_handle()
+    let key = loading.id()
+    let delayed = s.spawn_dynamic_as_child(move loading, parent)?
+    let h = worlds.add(move asset)
+    let other = h.id()
+    let child = s.spawn_as_child(move h, parent)?
+    assert !s.instance_is_ready(child) && !s.instance_is_ready(delayed)
+    s.spawn_queued_instances(mut w, scenes, worlds, r)?
+    let ready = s.drain_ready()
+    assert ready.len() == 1 && ready[0].entity == parent && ready[0].instance_id == child
+    assert !s.instance_is_ready(delayed)
+    assert w.children(parent).len() == 1 && w.parent(s.iter_instance_entities(child)[0]) == .Some(parent)
+    scenes.track()
+    scenes.insert(key, DynamicWorld { entities: [DynamicEntity { entity: e }] })?
+    s.spawn_queued_instances(mut w, scenes, worlds, r)?
+    assert s.instance_is_ready(delayed) && w.children(parent).len() == 2
+    let late = s.drain_ready()
+    assert late.len() == 1 && late[0].instance_id == delayed && late[0].entity == parent
+    s.update_spawned_dynamic_worlds(mut w, scenes, [key], r)?
+    assert w.children(parent).len() == 2 && s.drain_ready()[0].entity == parent
+    assert w.despawn(parent)
+    s.update_spawned_dynamic_worlds(mut w, scenes, [key], r)?
+    s.update_spawned_instances(mut w, worlds, [other], r)?
+    assert !s.instance_is_ready(delayed) && !s.instance_is_ready(child) && s.drain_ready().is_empty()
+    scenes.track()
+    worlds.track()
+    assert !scenes.contains(key) && !worlds.contains(other)
+}
+
+test "world instances keep loading handles alive and attach roots on spawn and refresh" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let src = bevy.ecs.World.new<Objects>()?
+    let e = src.spawn_empty()?
+    provide { std.sys.Random.Live } {
+        let s = WorldInstanceSpawner.new<Objects>()
+        let scenes = bevy.asset.Assets.new<DynamicWorld>()
+        let worlds = bevy.asset.Assets.new<WorldAsset<Objects>>()
+        let ok: Option<()> = try queued_instances(mut s, mut w, r, mut scenes, mut worlds, e, parent, WorldAsset.new(move src))
+        s.deinit()
+        scenes.deinit()
+        worlds.deinit()
+        assert ok.is_some()
+    }
+}
+
+test "world instances drop only the failing batch and defer removals by asset and instance" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let src = bevy.ecs.World.new<Objects>()?
+    let e = src.spawn_empty()?
+    let bad = DynamicWorld { entities: [DynamicEntity { entity: e, components: [bevy.reflect.DynamicValue.structure()] }] }
+    provide { std.sys.Random.Live } {
+        let s = WorldInstanceSpawner.new<Objects>()
+        let scenes = bevy.asset.Assets.new<DynamicWorld>()
+        let worlds = bevy.asset.Assets.new<WorldAsset<Objects>>()
+        let h = scenes.add(DynamicWorld { entities: [DynamicEntity { entity: e }] })
+        let key = h.id()
+        let k = worlds.add(WorldAsset.new(move src))
+        let other = k.id()
+        let first = try s.spawn_dynamic(h.share())
+        assert (try s.spawn_dynamic(scenes.add(move bad))) is .Ok(_)
+        let skipped = try s.spawn_dynamic(h.share())
+        let second = try s.spawn(k.share())
+        assert (try s.spawn_queued_instances(mut w, scenes, worlds, r)) is .Err(.NoRepresentedType(.Struct))
+        assert first is .Ok(a) && s.instance_is_ready(a)
+        assert skipped is .Ok(b) && !s.instance_is_ready(b)
+        assert second is .Ok(c) && !s.instance_is_ready(c)
+        scenes.track()
+        assert scenes.len() == 1
+        assert (try s.spawn_queued_instances(mut w, scenes, worlds, r)) is .Ok(())
+        assert second is .Ok(d) && s.instance_is_ready(d)
+        assert skipped is .Ok(f) && !s.instance_is_ready(f)
+        if first is .Ok(id) { s.despawn_instance(id) }
+        s.despawn(other)
+        assert s.drain_ready().len() == 2
+        s.despawn_queued_world_asset_instances(mut w)
+        assert first is .Ok(g) && s.instance_is_ready(g)
+        assert second is .Ok(j) && !s.instance_is_ready(j)
+        s.despawn_queued_dynamic_world_instances(mut w)
+        assert first is .Ok(l) && !s.instance_is_ready(l)
+        assert (try s.spawn_dynamic(h.share())) is .Ok(_)
+        assert (try s.spawn_queued_instances(mut w, scenes, worlds, r)) is .Ok(())
+        let last = s.drain_ready()[0].instance_id
+        s.despawn_dynamic(key)
+        s.despawn_queued_world_asset_instances(mut w)
+        assert !s.instance_is_ready(last)
+        assert (try s.spawn_dynamic(move h)) is .Ok(_)
+        k.release()
+        s.deinit()
+        scenes.track()
+        worlds.track()
+        assert scenes.is_empty() && worlds.is_empty()
+        scenes.deinit()
+        worlds.deinit()
+    }
+}
+
+priv fn run_spawner_frames(
+    mut s: WorldInstanceSpawner<Objects>, mut w: bevy.ecs.World<Objects>, r: bevy.ecs.ComponentRegistry<Objects>,
+    mut scenes: bevy.asset.Assets<DynamicWorld>, worlds: bevy.asset.Assets<WorldAsset<Objects>>,
+    parent: bevy.ecs.Entity, e: bevy.ecs.Entity
+) needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    let signals = bevy.ecs.Messages.new<bevy.asset.AssetEvent<DynamicWorld>>()
+    let other = bevy.ecs.Messages.new<bevy.asset.AssetEvent<WorldAsset<Objects>>>()
+    let canceled = s.spawn_dynamic_as_child(scenes.reserve_handle(), parent)?
+    assert w.despawn(parent)
+    let h = scenes.add(DynamicWorld { entities: [DynamicEntity { entity: e }] })
+    let key = h.id()
+    let id = s.spawn_dynamic(move h)?
+    let _ = signals.write(.Added(key))
+    for i in 0..10 {
+        if i == 3 || i == 6 || i == 7 {
+            let _ = signals.write(.Modified(key))
+        }
+        let events = world_instance_spawner_system(mut s, mut w, scenes, worlds, signals, other, r)?
+        assert !s.instance_is_ready(canceled) && s.instance_is_ready(id)
+        if i == 0 { assert events.len() == 1 && events[0].instance_id == id }
+        else { assert events.is_empty() }
+    }
+    let old = s.iter_instance_entities(id)[0]
+    let _ = world_instance_spawner_system(mut s, mut w, scenes, worlds, signals, other, r)?
+    let _ = signals.write(.Modified(key))
+    let _ = signals.write(.Modified(key))
+    let ready = world_instance_spawner_system(mut s, mut w, scenes, worlds, signals, other, r)?
+    assert ready.len() == 1 && ready[0].instance_id == id
+    assert !w.contains(old) && s.iter_instance_entities(id)[0] != old
+    assert s.dynamic.pending.is_empty()
+}
+
+test "world instances expire debounce entries after three idle frames and cancel orphaned requests" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let e = bevy.ecs.Entity.new(48, 0)?
+    provide { std.sys.Random.Live } {
+        let s = WorldInstanceSpawner.new<Objects>()
+        let scenes = bevy.asset.Assets.new<DynamicWorld>()
+        let worlds = bevy.asset.Assets.new<WorldAsset<Objects>>()
+        let ok: Option<()> = try run_spawner_frames(mut s, mut w, r, mut scenes, worlds, parent, e)
+        s.deinit()
+        scenes.deinit()
+        worlds.deinit()
+        assert ok.is_some()
+    }
+}

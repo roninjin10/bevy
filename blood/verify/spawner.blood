@@ -1,0 +1,92 @@
+namespace parity
+
+priv fn queued_scene(n: u64) -> bevy.world_serialization.DynamicWorld fails { bevy.ecs.EntityError } {
+    let scene = bevy.world_serialization.DynamicWorld {}
+    for i in 0..n {
+        scene.entities.push(bevy.world_serialization.DynamicEntity { entity: bevy.ecs.Entity.new(20 + i.to_u32(), 0)? })
+    }
+    move scene
+}
+
+priv fn queued_asset(n: u64) -> bevy.world_serialization.WorldAsset<WorldObject> fails { bevy.ecs.EntityError } {
+    let src = bevy.ecs.World.new<WorldObject>()?
+    for _ in 0..n { let _ = src.spawn_empty()? }
+    bevy.world_serialization.WorldAsset.new(move src)
+}
+
+priv fn spawner_case(
+    mut out: Vec<str>, i: u64, mut s: bevy.world_serialization.WorldInstanceSpawner<WorldObject>,
+    mut scenes: bevy.asset.Assets<bevy.world_serialization.DynamicWorld>,
+    mut worlds: bevy.asset.Assets<bevy.world_serialization.WorldAsset<WorldObject>>
+) needs { std.sys.Random } fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.asset.InvalidGenerationError,
+    bevy.world_serialization.WorldInstanceSpawnError, VerificationError
+} {
+    let w = bevy.ecs.World.new<WorldObject>()?
+    let r = bevy.ecs.ComponentRegistry.new<WorldObject>()?
+    let parent = w.spawn_empty()?
+    let signals = bevy.ecs.Messages.new<bevy.asset.AssetEvent<bevy.world_serialization.DynamicWorld>>()
+    let events = bevy.ecs.Messages.new<bevy.asset.AssetEvent<bevy.world_serialization.WorldAsset<WorldObject>>>()
+    let k = worlds.add(queued_asset(1)?)
+    let other = k.id()
+    let b = if i & 2 != 0 { s.spawn_as_child(move k, parent)? } else { s.spawn(move k)? }
+    let h = scenes.reserve_handle()
+    let key = h.id()
+    let a = if i & 1 != 0 { s.spawn_dynamic_as_child(move h, parent)? } else { s.spawn_dynamic(move h)? }
+    if i & 4 == 0 { scenes.insert(key, queued_scene(2)?)? }
+    for frame in 0..12 {
+        if frame == 0 {
+            let _ = events.write(.Added(other))
+            let _ = signals.write(.Added(key))
+        }
+        if frame == 1 && i & 8 != 0 { let _ = w.despawn(parent) }
+        if frame == 2 && i & 4 != 0 { scenes.insert(key, queued_scene(2)?)? }
+        if frame == 3 && i & 16 != 0 { let _ = signals.write(.Modified(key)) }
+        if frame == 4 || frame == 5 || frame == 9 {
+            scenes.insert(key, queued_scene(if frame == 4 { 3 } else { 1 })?)?
+            worlds.insert(other, queued_asset(if frame == 4 { 2 } else { 3 })?)?
+            let _ = signals.write(.Modified(key))
+            let _ = events.write(.Modified(other))
+            let _ = signals.write(.Modified(key))
+        }
+        if frame == 9 && i & 32 != 0 {
+            s.despawn_dynamic(key)
+            s.despawn_instance(b)
+        }
+        if frame == 11 {
+            s.despawn(other)
+            s.despawn_instance(a)
+        }
+        let ready = bevy.world_serialization.world_instance_spawner_system(mut s, mut w, scenes, worlds, signals, events, r)?
+        let code: u64 = 0
+        for event in ready {
+            if !s.instance_is_ready(event.instance_id) { fail .SpawnerMismatch }
+            let kind: u64 = if event.instance_id == a { 1 } else if event.instance_id == b { 3 } else { fail .SpawnerMismatch }
+            if event.entity != parent && event.entity != bevy.ecs.PLACEHOLDER { fail .SpawnerMismatch }
+            code = code * 10 + kind + if event.entity == parent { 1 } else { 0 }
+        }
+        let row = "$code ${w.children(parent).len()}"
+        for id in [a, b] {
+            let entities = s.iter_instance_entities(id)
+            let live: u64 = 0
+            for e in entities { if w.contains(e) { live += 1 } }
+            row = "$row ${s.instance_is_ready(id)} ${entities.len()} $live"
+        }
+        out.push(move row)
+    }
+}
+
+priv fn spawner(data: [u8]) needs { std.sys.Stdio, std.sys.Random } fails { VerificationError } {
+    let out: Vec<str> = []
+    for i in 0..64 {
+        let s = bevy.world_serialization.WorldInstanceSpawner.new<WorldObject>()
+        let scenes = bevy.asset.Assets.new<bevy.world_serialization.DynamicWorld>()
+        let worlds = bevy.asset.Assets.new<bevy.world_serialization.WorldAsset<WorldObject>>()
+        let ok: Option<()> = try spawner_case(mut out, i, mut s, mut scenes, mut worlds)
+        s.deinit()
+        scenes.deinit()
+        worlds.deinit()
+        if ok.is_none() { return compare_ecs_snapshots(data, "world spawner", 768, .SpawnerMismatch, out, .None)? }
+    }
+    compare_ecs_snapshots(data, "world spawner", 768, .SpawnerMismatch, out, .Some(()))?
+}

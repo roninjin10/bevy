@@ -1,0 +1,63 @@
+namespace bevy.world_serialization
+
+priv fn cancel_orphans<A, B>(mut store: ByAsset<A>, w: bevy.ecs.World<B>) {
+    // Most frames have no canceled loads. Preserve the queue allocation then.
+    for request in store.pending.view_linear() {
+        if request.parent is .Some(parent) && !w.contains(parent) { break }
+    } else { return }
+    let batch = std.mem.replace(mut store.pending, Vec.new_linear<Pending<A>>())
+    for request in move batch {
+        if request.parent is .Some(parent) && !w.contains(parent) {
+            let Pending { handle, .. } = move request
+            handle.release()
+        } else {
+            store.pending.push_linear(move request)
+        }
+    }
+}
+
+priv fn changed_assets<A: std.Storable>(
+    mut store: ByAsset<A>, events: bevy.ecs.Messages<bevy.asset.AssetEvent<A>>
+) -> Vec<bevy.asset.AssetId<A>> {
+    let changed: Vec<bevy.asset.AssetId<A>> = []
+    while store.reader.next_id(events) is .Some(message) {
+        let .Some(event) = events.get_view(message) else { continue }
+        match event {
+            .Added(key) => store.ages.insert(key, 0),
+            .Modified(key) => {
+                if !store.ages.contains(key) && store.groups.contains(key) { changed.push(key) }
+                store.ages.insert(key, 0)
+            },
+            _ => (),
+        }
+    }
+    move changed
+}
+
+priv fn age_events<A>(mut ages: Map<bevy.asset.AssetId<A>, u32>) {
+    ages.retain({ _, age => age <= 2 })
+    let values = ages.values_view_mut()
+    for age in mut values { age += 1 }
+}
+
+/// Returns ready events in trigger order after both queues and all reloads
+/// finish. A caller may observe the spawner while dispatching the events.
+pub fn world_instance_spawner_system<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, scenes: bevy.asset.Assets<DynamicWorld>,
+    worlds: bevy.asset.Assets<WorldAsset<B>>, dynamic_events: bevy.ecs.Messages<bevy.asset.AssetEvent<DynamicWorld>>,
+    world_events: bevy.ecs.Messages<bevy.asset.AssetEvent<WorldAsset<B>>>, r: bevy.ecs.ComponentRegistry<B>
+) -> Vec<WorldInstanceReady> fails { WorldInstanceSpawnError } {
+    cancel_orphans(mut s.dynamic, w)
+    cancel_orphans(mut s.concrete, w)
+    let concrete = changed_assets(mut s.concrete, world_events)
+    let dynamic = changed_assets(mut s.dynamic, dynamic_events)
+    s.despawn_queued_world_asset_instances(mut w)
+    s.despawn_queued_dynamic_world_instances(mut w)
+    s.spawn_queued_instances(mut w, scenes, worlds, r)?
+    s.update_spawned_instances(mut w, worlds, concrete, r)?
+    s.update_spawned_dynamic_worlds(mut w, scenes, dynamic, r)?
+    let ready = s.drain_ready()
+    age_events(mut s.concrete.ages)
+    age_events(mut s.dynamic.ages)
+    move ready
+}

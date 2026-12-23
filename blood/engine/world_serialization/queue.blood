@@ -1,0 +1,100 @@
+namespace bevy.world_serialization
+
+priv fn enqueue<A>(
+    mut store: ByAsset<A>, move handle: bevy.asset.Handle<A>, parent: Option<bevy.ecs.Entity>
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    match (try instance_id()) {
+        .Err(err) => { handle.release(); fail err },
+        .Ok(id) => {
+            store.pending.push_linear(Pending { handle: move handle, id, parent })
+            id
+        },
+    }
+}
+
+pub fn WorldInstanceSpawner.spawn_dynamic<B>(
+    mut s: WorldInstanceSpawner<B>, move handle: bevy.asset.Handle<DynamicWorld>
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    enqueue(mut s.dynamic, move handle, .None)?
+}
+
+pub fn WorldInstanceSpawner.spawn_dynamic_as_child<B>(
+    mut s: WorldInstanceSpawner<B>, move handle: bevy.asset.Handle<DynamicWorld>, parent: bevy.ecs.Entity
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    enqueue(mut s.dynamic, move handle, .Some(parent))?
+}
+
+pub fn WorldInstanceSpawner.spawn<B>(
+    mut s: WorldInstanceSpawner<B>, move handle: bevy.asset.Handle<WorldAsset<B>>
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    enqueue(mut s.concrete, move handle, .None)?
+}
+
+pub fn WorldInstanceSpawner.spawn_as_child<B>(
+    mut s: WorldInstanceSpawner<B>, move handle: bevy.asset.Handle<WorldAsset<B>>, parent: bevy.ecs.Entity
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    enqueue(mut s.concrete, move handle, .Some(parent))?
+}
+
+// An unavailable asset stays queued with its original strong handle. A write
+// error discards the remainder of this batch, leaving the other queue untouched.
+priv fn process_queue<A: std.Storable, B: std.Storable>(
+    mut instances: Instances, mut store: ByAsset<A>, mut w: bevy.ecs.World<B>, assets: bevy.asset.Assets<A>,
+    write: (A, mut bevy.ecs.World<B>, mut InstanceInfo) -> Result<(), WorldInstanceSpawnError> from {}
+) fails { WorldInstanceSpawnError } {
+    let batch = std.mem.replace(mut store.pending, Vec.new_linear<Pending<A>>())
+    let failure: Option<WorldInstanceSpawnError> = .None
+    for request in move batch {
+        let Pending { handle, id, parent } = move request
+        if failure.is_some() { handle.release(); continue }
+        let key = handle.id()
+        let .Some(asset) = assets.get(key) else {
+            store.pending.push_linear(Pending { handle: move handle, id, parent })
+            continue
+        }
+        let info = InstanceInfo { entity_map: Map.new(), parent }
+        let result = write(asset, mut w, mut info)
+        handle.release()
+        if result is .Err(err) { failure = .Some(err); continue }
+        if (try attach_roots(mut w, info)) is .Err(err) { failure = .Some(err); continue }
+        register_instance(mut instances, mut store, key, id, move info)
+    }
+    if failure is .Some(err) { fail err }
+}
+
+pub fn WorldInstanceSpawner.spawn_queued_instances<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, scenes: bevy.asset.Assets<DynamicWorld>,
+    worlds: bevy.asset.Assets<WorldAsset<B>>, r: bevy.ecs.ComponentRegistry<B>
+) fails { WorldInstanceSpawnError } {
+    process_queue(mut s.instances, mut s.dynamic, mut w, scenes, { scene, mut dest, mut info =>
+        try scene.write_to_world_with(mut dest, mut info.entity_map, r)
+    })?
+    process_queue(mut s.instances, mut s.concrete, mut w, worlds, { asset, mut dest, mut info =>
+        try asset.write_to_world_with(mut dest, mut info.entity_map, r)
+    })?
+}
+
+pub fn WorldInstanceSpawner.despawn<B>(mut s: WorldInstanceSpawner<B>, key: bevy.asset.AssetId<WorldAsset<B>>) {
+    s.concrete.removals.push(key)
+}
+
+pub fn WorldInstanceSpawner.despawn_dynamic<B>(mut s: WorldInstanceSpawner<B>, key: bevy.asset.AssetId<DynamicWorld>) {
+    s.dynamic.removals.push(key)
+}
+
+pub fn WorldInstanceSpawner.despawn_instance<B>(mut s: WorldInstanceSpawner<B>, id: InstanceId) {
+    s.removals.push(id)
+}
+
+pub fn WorldInstanceSpawner.despawn_queued_world_asset_instances<B>(mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>) {
+    let concrete = std.mem.take(mut s.concrete.removals)
+    for key in concrete { s.despawn_sync(mut w, key) }
+    let dynamic = std.mem.take(mut s.dynamic.removals)
+    for key in dynamic { s.despawn_dynamic_sync(mut w, key) }
+}
+
+/// Bevy uses this name for the individual instance queue, which handles both asset kinds.
+pub fn WorldInstanceSpawner.despawn_queued_dynamic_world_instances<B>(mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>) {
+    let ids = std.mem.take(mut s.removals)
+    for id in ids { s.despawn_instance_sync(mut w, id) }
+}
