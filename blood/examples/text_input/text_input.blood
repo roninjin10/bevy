@@ -1,0 +1,258 @@
+namespace text_input
+
+@derive(Copy)
+priv enum System { Tick }
+
+@derive(Copy)
+priv enum Value { Exit(bevy.app.AppExit) }
+
+priv struct Frame { pixels: Vec<u8>, left: str, selected: str, right: str, output: str }
+
+priv fn rgb(r: u8, g: u8, b: u8) -> bevy.color.Color { .Srgba(bevy.color.Srgba.rgba_u8(r, g, b, 255)) }
+
+priv fn place(mut w: bevy.ecs.World<Value>, id: bevy.ecs.Entity, x: f32, y: f32, z: f32) fails { bevy.ecs.ComponentError } {
+    w.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(x, y, z) })])?
+}
+
+priv fn panel(
+    mut w: bevy.ecs.World<Value>, mut sprites: bevy.ecs.Sprites, x: f32, y: f32,
+    width: f32, height: f32, background: bevy.color.Color
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let outer = w.spawn_empty()?
+    let inner = w.spawn_empty()?
+    sprites.insert(mut w, outer, bevy.sprite.Sprite.from_color(rgb(203, 213, 225), bevy.math.Vec2.new(width + 4.0, height + 4.0)))?
+    sprites.insert(mut w, inner, bevy.sprite.Sprite.from_color(background, bevy.math.Vec2.new(width, height)))?
+    place(mut w, outer, x, y, 0.0)?
+    place(mut w, inner, x, y, 1.0)?
+}
+
+priv fn label(
+    mut w: bevy.ecs.World<Value>, mut scene: bevy_metal.Offscreen2d, mut atlases: bevy.text.FontAtlasSet,
+    face: bevy.text.FontFace, text: str, heading: bool
+) -> bevy.ecs.Entity needs { bevy.math.Trigonometry } fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.image.TextureAccessError,
+    bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError, bevy.sprite_render.Text2dError
+} {
+    let settings = bevy.text.SimpleText {
+        font: bevy.text.FontAtlasKey.new(if heading { 2 } else { 1 }, bevy.text.RasterSettings { size: if heading { 25.0 } else { 24.0 } }),
+        layout: bevy.text.TextLayout { linebreak: .WordOrCharacter }
+    }
+    if !heading { settings.bounds = bevy.text.TextBounds.new_horizontal(380.0) }
+    let block = face.layout_simple(text, settings)?
+    let info = bevy.text.TextLayoutInfo {}
+    info.update(mut atlases, mut scene.images, face, block)?
+    let style = bevy.sprite_render.Text2dStyle { anchor: if heading { bevy.sprite.CENTER } else { bevy.sprite.TOP_LEFT } }
+    let root = bevy.sprite_render.spawn_text2d(mut w, mut scene.sprites, mut scene.images, info, style, [])?
+    if heading { place(mut w, root, 0.0, 68.0, 2.0)? }
+    else { place(mut w, root, -190.0, -44.0, 2.0)? }
+    root
+}
+
+priv fn key(
+    mut events: bevy.window.WindowMessages, code: bevy.input.KeyCode, move logical: bevy.input.Key,
+    move text: Option<str>, pressed: bool
+) {
+    let _ = events.raw.write(.KeyboardInput(bevy.input.KeyboardInput {
+        window: bevy.ecs.PLACEHOLDER, repeat: false, key_code: code, logical_key: move logical, text: move text,
+        state: if pressed { .Pressed } else { .Released }
+    }))
+}
+
+priv fn sample_keys(mut events: bevy.window.WindowMessages, step: u64) {
+    match step {
+        1 => key(mut events, .KeyH, .Character("H"), .Some("Hello Bevy"), true),
+        2 => {
+            key(mut events, .AltLeft, .Alt, .None, true)
+            key(mut events, .ShiftLeft, .Shift, .None, true)
+            key(mut events, .ArrowLeft, .ArrowLeft, .None, true)
+        },
+        3 => {
+            key(mut events, .AltLeft, .Alt, .None, false)
+            key(mut events, .ShiftLeft, .Shift, .None, false)
+            key(mut events, .Tab, .Tab, .None, true)
+        },
+        4 => key(mut events, .KeyO, .Character("O"), .Some("Orbit"), true),
+        5 => key(mut events, .Enter, .Enter, .None, true),
+        _ => {}
+    }
+}
+
+priv fn mouse(
+    mut fields: bevy.ecs.World<bevy.ui_widgets.TextField>, ids: [bevy.ecs.Entity], mut focus: bevy.input_focus.InputFocus,
+    mut router: bevy.ui_widgets.TextInputRouter, window: bevy.window.Window, input: bevy.input.InputState
+) {
+    let buttons: view bevy.input.ButtonInput<bevy.input.MouseButton> = input.pointer.buttons
+    if buttons.just_released(.Left) { router.release(mut fields, .Primary) }
+    let .Some(point) = window.cursor_position() else { return }
+    let p = point.sub(window.size().scale(0.5))
+    if buttons.just_pressed(.Left) {
+        let found = false
+        for id in ids {
+            let _ = fields.modify(id, { mut field, _ =>
+                if field.geometry.content.contains(p) {
+                    focus.set(id, .Pressed)
+                    found = true
+                    let _ = field.widget.press(mut field.input, field.geometry, .Primary, p, 1, input.keyboard.keys.pressed(.Shift))
+                }
+            })
+        }
+        if !found { focus.clear() }
+    } else if buttons.pressed(.Left) && focus.get() is .Some(id) {
+        let _ = fields.modify(id, { mut field, _ =>
+            let _ = field.widget.drag(mut field.input, field.geometry, .Primary, p)
+        })
+    }
+}
+
+priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
+    std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath, bevy.math.Trigonometry
+} fails {
+    bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.HierarchyError,
+    bevy.image.TextureAccessError, bevy_metal.MetalError, std.sys.IoError, bevy.sprite_render.SpriteMeshError,
+    bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError,
+    bevy.sprite_render.Text2dError, bevy.text.MaskError
+} {
+    if mode == .Window { bevy_metal.launch_application()? }
+    let app = bevy.app.App.new<bevy_metal.DesktopSystem<System>>()
+    app.add_time()?
+    let w = bevy.ecs.World.new<Value>()?
+    let plugin = mode.plugin("Bevy • Text input", 800, 420)
+    let desktop = bevy_metal.Desktop.build(mut app, mut w, move plugin)?
+    defer { desktop.release() }
+    let window = w.primary_window()
+    app.add_system(.Update, .User(.Tick))
+    let device = bevy_metal.Device.open()?
+    defer { device.release() }
+    let scene = device.offscreen_2d(mut app, 800, 420, bevy.image.ImagePlugin.default_linear())?
+    defer { scene.release() }
+    let heading = bevy.text.FontFace.parse(std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?)?
+    let face = bevy.text.FontFace.parse(std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?)?
+    let atlases = bevy.text.FontAtlasSet.new()
+    defer { atlases.deinit() }
+    let settings = bevy.text.SimpleText {
+        font: bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 24.0 }),
+        layout: bevy.text.TextLayout.no_wrap()
+    }
+    let _ = label(mut w, mut scene, mut atlases, heading, "Enter to submit text\nTab to switch inputs", true)?
+    panel(mut w, mut scene.sprites, 0.0, -60.0, 396.0, 48.0, rgb(43, 43, 43))?
+    let fields = bevy.ecs.World.new<bevy.ui_widgets.TextField>()?
+    let ids: Vec<bevy.ecs.Entity> = []
+    let layouts: Vec<bevy.text.EditableLayout> = []
+    let roots: Vec<Option<bevy.ecs.Entity>> = [.None, .None]
+    let centers = [-82.0f32, 82.0]
+    for i in 0..2 {
+        let field = bevy.ui_widgets.TextField.new("")
+        field.widget.mac = true
+        field.input.visible_width = .Some(10.0)
+        field.input.viewport.size = bevy.math.Vec2.new(144.0, 29.0)
+        field.geometry.content = bevy.math.Rect.from_center_size(bevy.math.Vec2.new(centers[i], 0.0), field.input.viewport.size)
+        if i == 1 { field.input.set_mask("*")? }
+        ids.push(fields.spawn(move field)?)
+        let layout = bevy.text.EditableLayout.new()
+        layout.placeholder = .Some(bevy.text.Placeholder.new(if i == 0 { "Type here" } else { "Password" }))
+        layouts.push(move layout)
+        panel(mut w, mut scene.sprites, centers[i], 0.0, 144.0, 29.0, rgb(169, 169, 169))?
+    }
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let clipboard = bevy.clipboard.Clipboard.new()
+    let router = bevy.ui_widgets.TextInputRouter.new(desktop.runtime.messages.ime)
+    let reader = desktop.runtime.messages.keyboard.keys.cursor()
+    let focus = bevy.input_focus.InputFocus.new()
+    let output = ""
+    let output_root: Option<bevy.ecs.Entity> = .None
+    let samples: Vec<Frame> = []
+    let step = 0u64
+    while mode == .Window || step < 6 {
+        if mode != .Window {
+            if step == 1 { focus.set(ids[0], .Navigated) }
+            sample_keys(mut desktop.runtime.messages, step)
+        }
+        let delta = bevy.time.Duration {}
+        desktop.update(device, mut game, mode.step(100000000), { status => .Exit(status) }, { _, _ => .Ok(true) },
+            { call, _, mut _, mut _ => delta = call.time.delta; .Ok(()) })?
+        if game.should_exit({ value =>
+            if value is .Exit(status) { return status }
+            bevy.app.AppExit.error()
+        }) is .Some(status) {
+            if status.is_error() { fail bevy.app.AppError.SystemFailed }
+            break
+        }
+        if window is .Some(id) && game.world.window(id) is .Some(native) {
+            mouse(mut fields, ids, mut focus, mut router, native, desktop.input)
+        }
+        let _ = router.focus_changes(mut fields, mut focus)
+        let keyboard = router.dispatch_keyboard(mut fields, mut focus, desktop.runtime.messages.keyboard.keys, mut reader, desktop.input.keyboard.keys)
+        for event in keyboard {
+            if !event.state.is_pressed() { continue }
+            if event.logical_key is .Tab {
+                let right = focus.get() == .Some(ids[0]) || (focus.get().is_none() && desktop.input.keyboard.keys.pressed(.Shift))
+                focus.set(if right { ids[1] } else { ids[0] }, .Navigated)
+            }
+            if event.logical_key is .Enter && focus.get() is .Some(id) {
+                let name = if id == ids[0] { "Left" } else { "Right" }
+                let _ = fields.modify(id, { mut field, _ =>
+                    output = "$name: ${field.input.value()}"
+                    field.input.clear()
+                })
+                if output_root.take() is .Some(old) { let _ = game.world.despawn(old); scene.sprites.track(game.world) }
+                output_root = .Some(label(mut game.world, mut scene, mut atlases, face, output, false)?)
+            }
+        }
+        let _ = router.focus_changes(mut fields, mut focus)
+        if window is .Some(id) {
+            let _ = game.world.modify_window(id, { mut native =>
+                router.ime(mut fields, focus, desktop.runtime.messages.ime, mut native)
+            })
+        }
+        for i in 0..2 {
+            let id = ids[i]
+            let focused = focus.get() == .Some(id)
+            let viewport = bevy.text.TextViewport {}
+            let changed = roots[i].is_none()
+            let before = layouts[i].info.cursor
+            let _ = fields.modify(id, { mut field, _ =>
+                changed = layouts[i].update(mut field.input, mut clipboard, mut atlases, mut scene.images,
+                    face, settings, bevy.text.accept_all, focused, delta)? || changed
+                viewport = field.input.viewport
+            })?
+            if !changed && before == layouts[i].info.cursor { continue }
+            if roots[i].take() is .Some(root) { let _ = game.world.despawn(root); scene.sprites.track(game.world) }
+            let style = bevy.sprite_render.TextFieldStyle { cursor: .Some(bevy.text.TextCursorStyle { selection_radius: 0.22 }) }
+            if i == 0 { style.placeholder = .Some(bevy.text.PlaceholderColor { color: rgb(255, 215, 0) }) }
+            let root = bevy.sprite_render.spawn_text_field(mut game.world, mut scene.sprites, mut scene.images, layouts[i], viewport, style)?
+            place(mut game.world, root, centers[i], 0.0, 2.0)?
+            roots[i] = .Some(root)
+        }
+        if window is .Some(target) { let _ = desktop.draw_2d(device, mut scene, mut game.world, target)? }
+        else { let _ = scene.frame(device, mut game.world)? }
+        if mode != .Window && step != 1 && step != 3 {
+            samples.push(Frame {
+                pixels: scene.read()?, left: fields.get(ids[0])?.input.value(),
+                selected: fields.get(ids[0])?.input.selected_text().to_owned(),
+                right: fields.get(ids[1])?.input.raw_text().to_owned(), output: output.clone()
+            })
+        }
+        step += 1
+    }
+    samples
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let .Some(mode) = bevy_example.Mode.parse(std.os.args()) else { return 64 }
+        let result: Option<Vec<Frame>> = try simulate(mode)
+        let .Some(frames) = result else { return 1 }
+        let i = 0u64
+        for frame in move frames {
+            let path = ".blood/text_input-$i.png"
+            let image = bevy.image.DynamicImage {
+                size: bevy.math.UVec2.new(800, 420), format: .Rgba8, data: move frame.pixels
+            }
+            let .Ok(bytes) = try image.encode_png() else { return 2 }
+            std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => { return 3 } }
+            std.sys.Stdio.write_out("$path\n") catch { std.sys.IoError { .. } => { return 4 } }
+            i += 1
+        }
+        0
+    }
+}

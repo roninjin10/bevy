@@ -1,0 +1,130 @@
+namespace bevy.sprite_render
+
+pub struct TextFieldStyle {
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub placeholder: Option<bevy.text.PlaceholderColor> = .None
+    pub cursor: Option<bevy.text.TextCursorStyle> = .None
+    pub mode: bevy.text.TextReadWriteMode = .Editable
+}
+
+// Top-left, top-right, bottom-left, bottom-right horizontal radii.
+// Neighboring lines that touch a corner narrow that corner's ellipse.
+priv fn selection_corners(lines: [bevy.math.Rect], i: u64, radius: f32) -> [f32; 4] {
+    let rect = lines[i]
+    let result = [radius, radius, radius, radius]
+    for side in 0..2 {
+        if (side == 0 && i == 0) || (side == 1 && i + 1 == lines.len()) { continue }
+        let adjacent = lines[if side == 0 { i - 1 } else { i + 1 }]
+        if rect.min.x <= adjacent.max.x {
+            result[side * 2] = (adjacent.min.x - rect.min.x).max(0.0).min(radius)
+        }
+        if adjacent.min.x <= rect.max.x {
+            result[side * 2 + 1] = (rect.max.x - adjacent.max.x).max(0.0).min(radius)
+        }
+    }
+    result
+}
+
+// Emit one instanced strip per visible pixel row for elliptical corners.
+// Clipping is applied after computing the curve in the original rectangle.
+priv fn rounded_rows(
+    mut sprite: bevy.sprite.Sprite, rect: bevy.math.Rect, clip: bevy.math.Rect, radius: f32, corners: [f32; 4]
+) {
+    let center = clip.center()
+    let rows = clip.height().ceil().min(16384.0).to_u64()
+    let step = (clip.height() / rows.to_f32()).max(1.0)
+    for i in 0..rows {
+        let top = clip.min.y + i.to_f32() * step
+        let bottom = (top + step).min(clip.max.y)
+        let mid = (top + bottom) * 0.5
+        let distance = (mid - rect.min.y).min(rect.max.y - mid)
+        let y = (1.0 - distance / radius).max(0.0).min(1.0)
+        let factor = 1.0 - (1.0 - y * y).sqrt()
+        let side = if mid < rect.center().y { 0u64 } else { 2u64 }
+        let left = clip.min.x.max(rect.min.x + factor * corners[side])
+        let right = clip.max.x.min(rect.max.x - factor * corners[side + 1])
+        if left >= right { continue }
+        sprite.slices.push(bevy.sprite.SpriteSlice {
+            offset: bevy.math.Vec2.new((left + right) * 0.5 - center.x, center.y - mid),
+            size: bevy.math.Vec2.new(right - left, bottom - top),
+            rect: bevy.math.Rect.new(0.0, 0.0, 1.0, 1.0)
+        })
+    }
+}
+
+priv fn field_quad<B>(
+    mut world: bevy.ecs.World<B>, mut sprites: bevy.ecs.Sprites, root: bevy.ecs.Entity,
+    lines: [bevy.math.Rect], i: u64, viewport: bevy.math.Rect, color: bevy.color.Color, radius: f32
+) fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let rect = lines[i]
+    let clip = rect.intersect(viewport)
+    if clip.is_empty() || color.is_fully_transparent() { return }
+    let sprite = bevy.sprite.Sprite.from_color(color, clip.size())
+    if radius > 0.0 {
+        rounded_rows(mut sprite, rect, clip, radius, selection_corners(lines, i, radius))
+        if sprite.slices.is_empty() { sprite.release(); return }
+    }
+    let delta = clip.center().sub(viewport.center())
+    add_text_child(mut world, mut sprites, root, bevy.math.Vec2.new(delta.x, -delta.y), move sprite)?
+}
+
+priv fn clipped_glyphs(
+    mut layout: bevy.text.TextLayoutInfo, glyphs: [bevy.text.PositionedGlyph], viewport: bevy.math.Rect,
+    selections: [bevy.math.Rect], hint: bool
+) {
+    for source in glyphs {
+        let atlas = source.atlas_info.rect
+        let rect = bevy.math.Rect.from_center_size(source.position, atlas.size())
+        let clip = rect.intersect(viewport)
+        if clip.is_empty() { continue }
+        let glyph = source.clone()
+        glyph.position = clip.center()
+        glyph.atlas_info.rect.min = atlas.min.add(clip.min.sub(rect.min))
+        glyph.atlas_info.rect.max = atlas.max.sub(rect.max.sub(clip.max))
+        glyph.section_index = if hint { 1 } else { 0 }
+        if !source.atlas_info.is_alpha_mask { glyph.section_index = 3 }
+        else if !hint {
+            for selected in selections {
+                if selected.contains(rect.min) && selected.contains(rect.max) { glyph.section_index = 2; break }
+            }
+        }
+        layout.glyphs.push(move glyph)
+    }
+}
+
+/// Extract a clipped text field in physical pixels, centered on its root.
+pub fn spawn_text_field<B>(
+    mut world: bevy.ecs.World<B>, mut sprites: bevy.ecs.Sprites, mut images: bevy.asset.Assets<bevy.image.Image>,
+    field: bevy.text.EditableLayout, viewport: bevy.text.TextViewport, style: TextFieldStyle
+) -> bevy.ecs.Entity fails { Text2dError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let root = world.spawn_empty()?
+    errdefer { let _ = world.despawn(root); sprites.track(world) }
+    world.insert_spatial(root, [.Transform(bevy.transform.Transform {}), .Visibility(.Inherited)])?
+    let info: view bevy.text.TextLayoutInfo = field.info
+    let clip = viewport.rect()
+    let highlight = style.color
+    if style.cursor is .Some(cursor) {
+        highlight = cursor.selected_text_color ?? style.color
+        if style.mode != .Static {
+            let color = cursor.selection(field.focused() && style.mode == .Editable)
+            for i in 0..info.selection_rects.len() {
+                let radius = cursor.radius(info.selection_rects[i].height())
+                field_quad(mut world, mut sprites, root, info.selection_rects, i, clip, color, radius)?
+            }
+        }
+    }
+    let layout = bevy.text.TextLayoutInfo {}
+    clipped_glyphs(mut layout, info.glyphs, clip, info.selection_rects, false)
+    clipped_glyphs(mut layout, info.placeholder_glyphs, clip, [], true)
+    let hint = bevy.text.PlaceholderColor.resolve(style.placeholder, style.color)
+    let sections = [TextSection { color: style.color }, TextSection { color: hint }, TextSection { color: highlight }, TextSection {}]
+    let origin = bevy.math.Vec2.new(-clip.center().x, clip.center().y)
+    text_glyphs(mut world, mut sprites, mut images, root, layout, TextSpace { origin, scale: 1.0 }, sections, .None)?
+    for i in 0..info.preedit_underline_rects.len() {
+        field_quad(mut world, mut sprites, root, info.preedit_underline_rects, i, clip, style.color, 0.0)?
+    }
+    if style.mode != .Static && style.cursor is .Some(cursor) && info.cursor is .Some((true, rect)) {
+        field_quad(mut world, mut sprites, root, [rect], 0, clip, cursor.color, 0.0)?
+    }
+    root
+}

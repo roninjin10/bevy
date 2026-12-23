@@ -1,0 +1,126 @@
+namespace bevy.text
+
+@derive(Copy, Eq)
+pub enum PlaceholderMode { WhileEmpty, UnlessFocused }
+
+@derive(Eq)
+pub struct Placeholder {
+    pub text: str
+    pub mode: PlaceholderMode = .WhileEmpty
+}
+
+pub fn Placeholder.new(move text: str) -> Placeholder { Placeholder { text: move text } }
+
+pub fn Placeholder.is_shown(hint: Placeholder, input: EditableText, focused: bool) -> bool {
+    input.raw_text().is_empty() && !(focused && hint.mode == .UnlessFocused)
+}
+
+@derive(Copy, Eq)
+pub struct PlaceholderColor { pub color: bevy.color.Color }
+
+pub fn PlaceholderColor.resolve(override: Option<PlaceholderColor>, text: bevy.color.Color) -> bevy.color.Color {
+    if override is .Some(value) { return value.color }
+    text.with_alpha(text.alpha() * 0.4)
+}
+
+@derive(Eq)
+pub struct TextCursorStyle {
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba { red: 0.2, green: 0.25490198, blue: 0.33333334 })
+    pub selection_color: bevy.color.Color = .Srgba(bevy.color.Srgba { red: 0.49019608, green: 0.827451, blue: 0.9882353 })
+    pub unfocused_selection_color: bevy.color.Color = .Srgba(bevy.color.Srgba { red: 0.21960784, green: 0.7411765, blue: 0.972549 })
+    pub selected_text_color: Option<bevy.color.Color> = .None
+    pub selection_radius: f32 = 0.0
+}
+
+pub fn TextCursorStyle.selection(style: TextCursorStyle, focused: bool) -> bevy.color.Color {
+    if focused { style.selection_color } else { style.unfocused_selection_color }
+}
+
+pub fn TextCursorStyle.radius(style: TextCursorStyle, height: f32) -> f32 {
+    style.selection_radius.max(0.0).min(0.5) * height
+}
+
+pub struct EditableLayout {
+    pub info: TextLayoutInfo = TextLayoutInfo {}
+    pub placeholder: Option<Placeholder> = .None
+    priv settings: Option<SimpleText> = .None
+    priv shown: Option<Placeholder> = .None
+    priv display: str = ""
+    priv blink: CursorBlink = CursorBlink {}
+    priv previous: Option<(TextCursor, TextCursor, Option<ByteRange>)> = .None
+    priv block: ShapedText = ShapedText { size: bevy.math.Vec2 { x: 0.0, y: 0.0 } }
+}
+
+pub fn EditableLayout.new() -> EditableLayout { EditableLayout {} }
+
+pub fn EditableLayout.invalidate(mut field: EditableLayout) { field.settings = .None }
+
+pub fn EditableLayout.shaped(field: EditableLayout) -> view ShapedText from { field } { field.block }
+
+pub fn EditableLayout.focused(field: EditableLayout) -> bool { field.blink.focused }
+
+priv fn EditableLayout.refresh_hint(
+    mut field: EditableLayout, input: EditableText, focused: bool, rebuild: bool,
+    mut atlases: FontAtlasSet, mut images: bevy.asset.Assets<bevy.image.Image>, face: FontFace, settings: SimpleText
+) needs { bevy.math.Trigonometry } fails {
+    FontRunError, OutlineError, RasterError, bevy.image.TextureAccessError, TextError
+} {
+    if field.placeholder is .Some(hint) && hint.is_shown(input, focused) {
+        if !rebuild && field.shown == field.placeholder { return }
+        let glyphs = TextLayoutInfo {}
+        let block = face.layout_simple(hint.text, settings)?
+        glyphs.update(mut atlases, mut images, face, block)?
+        field.info.placeholder_glyphs = move glyphs.glyphs
+        field.shown = field.placeholder.clone()
+    } else {
+        field.info.placeholder_glyphs.clear()
+        field.shown = .None
+    }
+}
+
+/// Returns true when the editor layout or selection changed. An idle frame
+/// only advances the blink timer. A hint has its own glyph list and never
+/// participates in selection or in the editor's measured content size.
+pub fn EditableLayout.update(
+    mut field: EditableLayout, mut input: EditableText, mut clipboard: bevy.clipboard.Clipboard,
+    mut atlases: FontAtlasSet, mut images: bevy.asset.Assets<bevy.image.Image>,
+    face: FontFace, settings: SimpleText, filter: (u32) -> bool, focused: bool, delta: bevy.time.Duration
+) -> bool needs { bevy.math.Trigonometry } fails {
+    FontRunError, OutlineError, RasterError, bevy.image.TextureAccessError, TextError
+} {
+    let style_changed = !(field.settings is .Some(old) && old == settings)
+    let rebuild = style_changed || field.display != input.buffer
+    if rebuild || !input.pending_edits.is_empty() || input.pending_paste.is_some() {
+        let updated = input.apply_pending_edits(face, settings, mut clipboard, filter)?
+        rebuild = style_changed || field.display != input.buffer
+        if rebuild {
+            field.invalidate()
+            field.info.update(mut atlases, mut images, face, updated)?
+            field.block = move updated
+            field.settings = .Some(settings.clone())
+            field.display = input.buffer.clone()
+            field.shown = .None
+        }
+    }
+    let key = (input.state.anchor, input.state.focus, input.state.compose)
+    let changed = rebuild || field.previous != .Some(key)
+    let focus_changed = field.blink.focused != focused
+    input.state.focused = focused
+    field.info.update_selection(field.block, input.state, mut field.blink, delta, changed)
+    field.previous = .Some(key)
+    let reveal: Option<bevy.math.Rect> = .None
+    if focused {
+        let cursor = input.state.focus
+        reveal = .Some(field.block.cursor_rect(cursor, field.block.reveal_advance))
+        if focus_changed {
+            let margin = input.cursor_margin
+            field.block.reveal_cursor(mut input.viewport, cursor, margin)
+        }
+    }
+    let width = scrollable_text_layout_width(
+        settings.layout.linebreak, field.block.full_size.x, input.viewport.size.x, reveal
+    )
+    input.viewport.clamp_inside(bevy.math.Vec2.new(width, field.block.full_size.y))
+    field.refresh_hint(input, focused, rebuild, mut atlases, mut images, face, settings)?
+    changed
+}
