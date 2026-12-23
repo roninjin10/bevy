@@ -1,0 +1,65 @@
+namespace parity
+
+priv fn static_inputs(i: u32, dst: bevy.image.TextureFormat) -> Vec<bevy.image.Image> from {} fails { bevy.image.TextureAccessError } {
+    let formats: Vec<bevy.image.TextureFormat> = [.R8Unorm, .Rg8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .R8Uint]
+    let inputs: Vec<bevy.image.Image> = []
+    for n in 0..(i % 19).to_u64() {
+        let j = n.to_u32()
+        let width = if i % 5 == 0 { 4u32 } else { 1 + (7 * i + 17 * j) % 11 }
+        let height = if i % 5 == 0 { 4u32 } else { 1 + (3 * i + 11 * j) % 9 }
+        let format = if i % 3 == 0 { dst } else { formats[n % 5] }
+        let size = bevy.image.Extent3d.new(width, height, 1)
+        let bytes = Vec.zeroed_u8(size.pixel_count()? * format.pixel_size()?)
+        for k in 0..bytes.len() { bytes[k] = ((i * 17 + j * 7 + k.to_u32() * 31) & 255).to_u8() }
+        let img = bevy.image.Image.new(size, .D2, move bytes, format, bevy.asset.RenderAssetUsages {})?
+        if i % 47 == 0 && j == 0 { img.data = .None }
+        inputs.push(move img)
+    }
+    inputs
+}
+
+priv fn static_atlas(data: [u8], mut at: u64, i: u32) -> bool fails { bevy.image.TextureAccessError } {
+    let formats: Vec<bevy.image.TextureFormat> = [.Rgba8UnormSrgb, .R8Unorm, .Rg8Unorm, .Bgra8Unorm]
+    let dst = formats[(i % 4).to_u64()]
+    let ids: Vec<bevy.asset.AssetId<bevy.image.Image>> = [
+        bevy.asset.AssetId.default_id<bevy.image.Image>(), .Uuid(bevy.image.TRANSPARENT_IMAGE_UUID)
+    ]
+    let inputs = static_inputs(i, dst)?
+    let builder = bevy.image.TextureAtlasBuilder.new()
+    builder.initial_size(bevy.math.UVec2.new(4 + i % 9, 3 + i % 7))
+    builder.max_size(bevy.math.UVec2.new(16 + i % 29, 16 + i % 31))
+    builder.format(dst)
+    builder.auto_format_conversion(i % 11 != 0)
+    builder.padding(bevy.math.UVec2.new(i / 4 % 4, i / 16 % 4))
+    for n in 0..inputs.len() { builder.add_texture(ids.get_cloned(n % 3), inputs[n]) }
+    let result = try builder.build()
+    match result {
+        .Ok(atlas) => {
+            let size = atlas.layout.size
+            if !match_pixels(data, mut at, 0, [size.x.to_u8(), size.y.to_u8(), atlas.layout.len().to_u8()]) { return false }
+            for id in ids {
+                if !match_pixels(data, mut at, (atlas.sources.texture_index(id) ?? 255).to_u8(), []) { return false }
+            }
+            for r in atlas.layout.textures {
+                if !match_payload(data, mut at, [r.min.x.to_u8(), r.min.y.to_u8(), r.max.x.to_u8(), r.max.y.to_u8()]) { return false }
+            }
+            let .Some(pixels) = atlas.image.data else { return false }
+            atlas.image.texture_descriptor.format == dst && atlas.image.size() == size && match_payload(data, mut at, pixels)
+        },
+        .Err(.NotEnoughSpace) => match_pixels(data, mut at, 1, []),
+        .Err(.WrongFormat) => match_pixels(data, mut at, 2, []),
+        .Err(.UninitializedSourceTexture) => match_pixels(data, mut at, 3, []),
+        .Err(_) => false
+    }
+}
+
+priv fn static_atlas_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for k in 0..1024 {
+        if !((try static_atlas(data, mut at, k.to_u32())) is .Ok(true)) {
+            std.sys.Stdio.write_out("Static atlas $k differs at byte $at\n")?
+            fail .StaticAtlasMismatch
+        }
+    }
+    if at != data.len() { fail .StaticAtlasMismatch }
+}

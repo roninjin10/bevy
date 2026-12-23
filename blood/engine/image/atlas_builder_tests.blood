@@ -1,0 +1,88 @@
+namespace bevy.image
+
+test "atlas builder grows both dimensions to the cap and retains insertion order" {
+    let small = gray_texture(4, 1, 23)?
+    let large = gray_texture(3, 2, 42)?
+    let id = bevy.asset.AssetId.default_id<Image>()
+    let builder = TextureAtlasBuilder.new()
+    builder.initial_size(point(2, 2))
+    builder.max_size(point(5, 3))
+    builder.format(.R8Uint)
+    builder.padding(point(1, 0))
+    builder.add_texture(.Some(id), small)
+    builder.add_texture(.Some(id), large)
+    let first = builder.build()?
+    assert first.layout.size == point(5, 3)
+    assert first.layout.len() == 2 && first.layout.textures[1].min == point(0, 0)
+    assert first.layout.textures[1].max == point(3, 2)
+    assert first.layout.textures[0].min == point(0, 2)
+    assert first.sources.texture_index(id) == .Some(1)
+    assert first.image.data == .Some([42,42,42,0,0, 42,42,42,0,0, 23,23,23,23,0])
+    let repeated = builder.build()?
+    assert repeated.layout == first.layout && repeated.image == first.image
+}
+
+test "atlas builder reports space failure before format errors and retries after configuration changes" {
+    let image = gray_texture(3, 2, 9)?
+    let b = TextureAtlasBuilder.new()
+    b.initial_size(point(1, 1))
+    b.max_size(point(2, 2))
+    b.auto_format_conversion(false)
+    b.add_texture(.None, image)
+    assert (try b.build()) is .Err(.NotEnoughSpace)
+    b.max_size(point(3, 2))
+    assert (try b.build()) is .Err(.WrongFormat)
+    b.auto_format_conversion(true)
+    let skipped = b.build()?
+    assert skipped.layout.len() == 1 && skipped.image.data == .Some(Vec.zeroed_u8(24))
+    b.format(.R8Uint)
+    let exact = b.build()?
+    assert exact.image == image
+}
+
+test "atlas builder converts sources with alpha and keeps padding clear" {
+    let tile = Image.new(Extent3d {}, .D2, [32, 99], .Rg8Unorm, bevy.asset.RenderAssetUsages {})?
+    let white = Image.default()
+    let b = TextureAtlasBuilder.new()
+    b.initial_size(point(4, 1))
+    b.padding(point(1, 0))
+    b.add_texture(.None, tile)
+    b.add_texture(.None, white)
+    let result = b.build()?
+    assert result.image.data == .Some([32,32,32,99, 0,0,0,0, 255,255,255,255, 0,0,0,0])
+    assert result.sources.texture_ids.is_empty()
+}
+
+test "atlas builder handles empty input, invalid limits and uninitialized sources" {
+    let absent = Image.default_uninit()
+    let b = TextureAtlasBuilder.new()
+    let empty = b.build()?
+    assert empty.layout.size == point(256, 256) && empty.layout.is_empty()
+    assert empty.image.texture_descriptor.format == .Rgba8UnormSrgb
+    b.add_texture(.None, absent)
+    assert (try b.build()) is .Err(.UninitializedSourceTexture)
+    b.initial_size(point(2049, 1))
+    assert (try b.build()) is .Err(.NotEnoughSpace)
+    b.initial_size(point(0, 0))
+    assert (try b.build()) is .Err(.NotEnoughSpace)
+    b.initial_size(point(1, 1))
+    b.format(.Bc1RgbaUnorm)
+    assert (try b.build()) is .Err(.TextureAccess(.UnsupportedTextureFormat(.Bc1RgbaUnorm)))
+    b.padding(point(0xffffffff, 0))
+    assert (try b.build()) is .Err(.NotEnoughSpace)
+}
+
+test "atlas builder validates both padding axes, output capacity and short input before copying" {
+    let short = Image.default()
+    short.data = .Some([1, 2, 3])
+    let b = TextureAtlasBuilder.new()
+    b.initial_size(point(1, 1))
+    b.add_texture(.None, short)
+    assert (try b.build()) is .Err(.TextureAccess(.InvalidDataLength))
+    b.padding(point(0, 0xffffffff))
+    assert (try b.build()) is .Err(.NotEnoughSpace)
+    b.padding(point(0, 0))
+    b.initial_size(point(65536, 65536))
+    b.max_size(point(65536, 65536))
+    assert (try b.build()) is .Err(.TextureAccess(.SizeOverflow))
+}

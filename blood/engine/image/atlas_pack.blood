@@ -1,0 +1,59 @@
+namespace bevy.image
+
+@derive(Copy)
+priv struct FreeStrips {
+    full: bevy.math.URect
+    rest: bevy.math.URect
+}
+
+/// With one layer, rectangle-pack's six candidate partitions reduce to
+/// two choices. Keep the larger strip intact. On ties the bottom wins.
+/// Guillotiere uses the same choice with scores saturated to i32::MAX.
+priv fn split_space(space: bevy.math.URect, size: bevy.math.UVec2, saturate: bool) -> FreeStrips {
+    let end = space.min.add(size)
+    let right = bevy.math.UVec2.new(end.x, space.min.y)
+    let below = bevy.math.UVec2.new(space.min.x, end.y)
+    let dx = space.max.x - end.x
+    let dy = space.max.y - end.y
+    let right_area = dx.to_u64() * size.y.to_u64()
+    let below_area = size.x.to_u64() * dy.to_u64()
+    if right_area > below_area && (!saturate || below_area < 0x7fffffff) {
+        return FreeStrips {
+            full: bevy.math.URect { min: right, max: space.max },
+            rest: bevy.math.URect { min: below, max: bevy.math.UVec2.new(end.x, space.max.y) }
+        }
+    }
+    FreeStrips {
+        full: bevy.math.URect { min: below, max: space.max },
+        rest: bevy.math.URect { min: right, max: bevy.math.UVec2.new(space.max.x, end.y) }
+    }
+}
+
+@derive(Copy)
+priv enum AtlasCopyError {
+    UninitializedAtlas
+    UninitializedSourceTexture
+    TextureAccess(TextureAccessError)
+}
+
+priv fn place_tile(
+    mut atlas: Image, texture: Image, rect: bevy.math.URect
+) fails { AtlasCopyError } {
+    let stride = atlas.texture_descriptor.format.pixel_size() catch { reason => fail .TextureAccess(reason) }
+    if atlas.data.is_none() { fail .UninitializedAtlas }
+    let .Some(src) = texture.data else { fail .UninitializedSourceTexture }
+    if rect.max.x > atlas.width() || rect.max.y > atlas.height() { fail .TextureAccess(.InvalidDataLength) }
+    let width = atlas.width().to_u64()
+    let row_bytes = texture.width().to_u64() * stride
+    let height = texture.height().to_u64()
+    if row_bytes == 0 || height == 0 { return }
+    if height > src.len() / row_bytes { fail .TextureAccess(.InvalidDataLength) }
+    let .Some(dest) = atlas.data.take() else { fail .UninitializedAtlas }
+    defer { atlas.data = .Some(move dest) }
+    let end = (rect.max.y.to_u64() - 1) * width + rect.max.x.to_u64()
+    if end > dest.len() / stride { fail .TextureAccess(.InvalidDataLength) }
+    for row in 0..height {
+        let start = ((rect.min.y.to_u64() + row) * width + rect.min.x.to_u64()) * stride
+        dest.copy_from_slice(start, src, row * row_bytes, row_bytes)
+    }
+}

@@ -1,0 +1,145 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum TextureAtlasBuilderError {
+    NotEnoughSpace
+    WrongFormat
+    UninitializedAtlas
+    UninitializedSourceTexture
+    TextureAccess(TextureAccessError)
+}
+
+priv struct AtlasEntry {
+    id: Option<bevy.asset.AssetId<Image>>
+    image: view Image
+}
+
+/// Borrows the source images until the last build. Every build produces
+/// independent pixels, rectangles and source indices.
+pub struct TextureAtlasBuilder {
+    priv entries: Vec<AtlasEntry> = []
+    priv initial: bevy.math.UVec2 = bevy.math.UVec2 { x: 256, y: 256 }
+    priv limit: bevy.math.UVec2 = bevy.math.UVec2 { x: 2048, y: 2048 }
+    priv output: TextureFormat = .Rgba8UnormSrgb
+    priv convert: bool = true
+    priv gap: bevy.math.UVec2 = bevy.math.UVec2 { x: 0, y: 0 }
+}
+
+pub struct BuiltTextureAtlas {
+    pub layout: TextureAtlasLayout
+    pub sources: TextureAtlasSources
+    pub image: Image
+}
+
+pub fn TextureAtlasBuilder.new() -> TextureAtlasBuilder { TextureAtlasBuilder {} }
+pub fn TextureAtlasBuilder.initial_size(mut b: TextureAtlasBuilder, size: bevy.math.UVec2) { b.initial = size }
+pub fn TextureAtlasBuilder.max_size(mut b: TextureAtlasBuilder, size: bevy.math.UVec2) { b.limit = size }
+pub fn TextureAtlasBuilder.format(mut b: TextureAtlasBuilder, format: TextureFormat) { b.output = format }
+pub fn TextureAtlasBuilder.auto_format_conversion(mut b: TextureAtlasBuilder, enabled: bool) { b.convert = enabled }
+pub fn TextureAtlasBuilder.padding(mut b: TextureAtlasBuilder, padding: bevy.math.UVec2) { b.gap = padding }
+
+pub fn TextureAtlasBuilder.add_texture(mut b: TextureAtlasBuilder, id: Option<bevy.asset.AssetId<Image>>, image: Image) {
+    b.entries.push(AtlasEntry { id, image })
+}
+
+@derive(Copy)
+priv struct ToPack {
+    index: u64
+    size: bevy.math.UVec2
+    area: u64
+}
+
+priv fn sorted_tiles(b: TextureAtlasBuilder) -> Vec<ToPack> from {} fails { TextureAtlasBuilderError } {
+    let tiles: Vec<ToPack> = []
+    for index in 0..b.entries.len() {
+        let image = b.entries[index].image
+        let x = image.width().checked_add(b.gap.x) catch { std.Overflow { .. } => fail .NotEnoughSpace }
+        let y = image.height().checked_add(b.gap.y) catch { std.Overflow { .. } => fail .NotEnoughSpace }
+        tiles.push(ToPack { index, size: bevy.math.UVec2.new(x, y), area: x.to_u64() * y.to_u64() })
+    }
+    tiles.sort_by { a, c => c.area.cmp(a.area) }
+    tiles
+}
+
+// Scan from the end. The smaller new strip must be tried first, and
+// removing an older space must preserve the ordering of the others.
+priv fn take_static_space(mut spaces: Vec<bevy.math.URect>, size: bevy.math.UVec2) -> Option<bevy.math.UVec2> {
+    let index = spaces.len()
+    while index > 0 {
+        index -= 1
+        let space = spaces[index]
+        if space.max.x - space.min.x < size.x || space.max.y - space.min.y < size.y { continue }
+        let parts = split_space(space, size, false)
+        let .Ok(_) = try spaces.remove(index) else { return .None }
+        for strip in [parts.full, parts.rest] {
+            if strip.min.x < strip.max.x && strip.min.y < strip.max.y { spaces.push(strip) }
+        }
+        return .Some(space.min)
+    }
+    .None
+}
+
+priv fn pack_static(
+    tiles: [ToPack], size: bevy.math.UVec2, gap: bevy.math.UVec2
+) -> Option<TextureAtlasLayout> from {} {
+    let zero = bevy.math.UVec2.new(0, 0)
+    let root = bevy.math.URect { min: zero, max: size }
+    let spaces: Vec<bevy.math.URect> = [root]
+    let layout = TextureAtlasLayout.new_empty(size)
+    for _ in 0..tiles.len() { layout.textures.push(root) }
+    for tile in tiles {
+        let min = take_static_space(mut spaces, tile.size)?
+        let content = bevy.math.UVec2.new(tile.size.x - gap.x, tile.size.y - gap.y)
+        layout.textures[tile.index] = bevy.math.URect { min, max: min.add(content) }
+    }
+    .Some(move layout)
+}
+
+priv fn grow_axis(current: u32, limit: u32) -> u32 {
+    if current > limit / 2 { limit } else { current * 2 }
+}
+
+priv fn atlas_layout(b: TextureAtlasBuilder) -> TextureAtlasLayout from {} fails { TextureAtlasBuilderError } {
+    let tiles = sorted_tiles(b)?
+    let size = b.initial
+    while size.x <= b.limit.x && size.y <= b.limit.y {
+        if pack_static(tiles, size, b.gap) is .Some(layout) { return move layout }
+        let next = bevy.math.UVec2.new(grow_axis(size.x, b.limit.x), grow_axis(size.y, b.limit.y))
+        if size == next { break }
+        size = next
+    }
+    fail .NotEnoughSpace
+}
+
+priv fn copy_to_atlas(
+    mut image: Image, tile: Image, rect: bevy.math.URect
+) fails { TextureAtlasBuilderError } {
+    place_tile(mut image, tile, rect) catch {
+        AtlasCopyError.UninitializedAtlas => fail .UninitializedAtlas,
+        AtlasCopyError.UninitializedSourceTexture => fail .UninitializedSourceTexture,
+        AtlasCopyError.TextureAccess(e) => fail .TextureAccess(e)
+    }
+}
+
+pub fn TextureAtlasBuilder.build(b: TextureAtlasBuilder) -> BuiltTextureAtlas from {} fails { TextureAtlasBuilderError } {
+    let layout = atlas_layout(b)?
+    let sources = TextureAtlasSources.new()
+    let size = Extent3d.new(layout.size.x, layout.size.y, 1)
+    let stride = b.output.pixel_size() catch { e => fail .TextureAccess(e) }
+    let count = size.pixel_count() catch { e => fail .TextureAccess(e) }
+    let image = Image.new_uninit(size, .D2, b.output, bevy.asset.RenderAssetUsages {})
+    image.data = .Some(Vec.zeroed_u8(count * stride))
+    for index in 0..b.entries.len() {
+        let entry = b.entries[index]
+        if entry.id is .Some(id) { let _ = sources.texture_ids.insert(id, index) }
+        let rect = layout.textures[index]
+        if entry.image.texture_descriptor.format == b.output {
+            copy_to_atlas(mut image, entry.image, rect)?
+        } else if !b.convert {
+            fail .WrongFormat
+        } else if entry.image.convert(b.output) is .Some(converted) {
+            copy_to_atlas(mut image, converted, rect)?
+        }
+    }
+    BuiltTextureAtlas { layout, sources, image }
+}
