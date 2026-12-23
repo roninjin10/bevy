@@ -1,0 +1,135 @@
+namespace bevy.sprite
+
+@derive(Copy, Eq)
+pub enum SpritePickingMode { BoundingBox, AlphaThreshold(f32) }
+
+@derive(Copy, Eq)
+pub struct SpritePickingSettings {
+    pub require_markers: bool = false
+    pub picking_mode: SpritePickingMode = .AlphaThreshold(0.1)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct SortKey { depth: u32, index: u64 }
+
+priv fn visible_sprites<B>(w: bevy.ecs.World<B>) -> Vec<bevy.ecs.Entity> {
+    let ids = w.query(bevy.ecs.Query { filter: .All([
+        .With(bevy.ecs.SPRITE), .With(bevy.ecs.PICKABLE), .With(bevy.ecs.ANCHOR)
+    ]) })
+    let keys: Vec<SortKey> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Some(vis) = w.view_visibility(id) else { continue }
+        if !vis.get() { continue }
+        let .Some(t) = w.global_transform(id) else { continue }
+        if t.translation.is_nan() || t.x.is_nan() || t.y.is_nan() || t.z.is_nan() { continue }
+        // Sort by -Z in IEEE total order. The query index breaks ties stably.
+        let bits = (-t.translation.z).to_bits()
+        let depth = if bits >> 31 == 1 { bits ^ 0xffffffff } else { bits ^ 0x80000000 }
+        keys.push(SortKey { depth, index: i })
+    }
+    keys.sort()
+    let sorted: Vec<bevy.ecs.Entity> = []
+    for key in keys { sorted.push(ids[key.index]) }
+    move sorted
+}
+
+priv fn camera_for(cameras: [bevy.picking.PickingCamera], id: bevy.ecs.Entity) -> Option<view bevy.picking.PickingCamera> from { cameras } {
+    for i in 0..cameras.len() { if cameras[i].entity == id { return .Some(cameras[i]) } }
+    .None
+}
+
+priv fn pointer_matches(c: bevy.picking.PickingCamera, pointers: [bevy.picking.Pointer], id: bevy.picking.PointerId) -> bool {
+    let .Some(key) = c.target else { return false }
+    for pointer in pointers {
+        if id != pointer.id { continue }
+        let .Some(location) = pointer.location else { continue }
+        if location.target != key { return false }
+        if c.camera.logical_viewport_rect() is .Some(rect) { return rect.contains(location.position) }
+        // A manually supplied ray need not have a computed camera viewport.
+        return true
+    }
+    false
+}
+
+priv fn local_intersection(
+    t: bevy.transform.GlobalTransform, start: bevy.math.Vec3, end: bevy.math.Vec3
+) -> Option<bevy.math.Vec2> {
+    let inverse = t.inverse()
+    let a = inverse.transform_point(start)
+    let b = inverse.transform_point(end)
+    if a.z == b.z { return .None }
+    let factor = (0.0 - a.z) / (b.z - a.z)
+    if !(factor >= 0.0 && factor <= 1.0) { return .None }
+    .Some(a.scale(1.0 - factor).add(b.scale(factor)).xy())
+}
+
+priv fn accepts_pixel(
+    mode: SpritePickingMode, sprite: Sprite, pixel: bevy.math.Vec2, images: bevy.asset.Assets<bevy.image.Image>
+) -> bool {
+    let .AlphaThreshold(cutoff) = mode else { return true }
+    let .Some(image) = images.get(sprite.as_asset_id()) else { return true }
+    let coord = pixel.as_uvec2()
+    let .Ok(color) = try image.get_color_at(coord.x, coord.y) else { return false }
+    color.alpha() > cutoff
+}
+
+priv fn shared_layers<B>(
+    w: bevy.ecs.World<B>, camera: bevy.ecs.Entity, id: bevy.ecs.Entity, base: bevy.camera.RenderLayers
+) -> bool {
+    if w.render_layers(camera) is .Some(a) {
+        if w.render_layers(id) is .Some(b) { return a.intersects(b) }
+        return a.intersects(base)
+    }
+    if w.render_layers(id) is .Some(b) { return base.intersects(b) }
+    true
+}
+
+pub fn SpritePickingSettings.run<B>(
+    settings: SpritePickingSettings, w: bevy.ecs.World<B>, sprites: bevy.ecs.Sprites,
+    images: bevy.asset.Assets<bevy.image.Image>, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>,
+    cameras: [bevy.picking.PickingCamera], mut picking: bevy.picking.PickingState
+) {
+    let ids = visible_sprites(w)
+    let base = bevy.camera.RenderLayers.default_layers()
+    let keys = picking.rays.map.keys_view()
+    let values = picking.rays.map.values_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(c) = camera_for(cameras, key.camera) else { continue }
+        let .Orthographic(ortho) = c.projection else { continue }
+        if !c.camera.is_active || !w.contains(c.entity) || w.is_disabled(c.entity) { continue }
+        if settings.require_markers && !w.has_component(c.entity, bevy.ecs.SPRITE_PICKING_CAMERA) { continue }
+        if !pointer_matches(c, picking.pointers, key.pointer) { continue }
+        let ray = values[i]
+        let end = ray.origin.add(ray.direction.scale(ortho.far - ortho.near))
+        let camera_from_world = c.transform.inverse()
+        let hits = bevy.picking.PointerHits { pointer: key.pointer, order: c.camera.order.to_f32() }
+        for id in ids {
+            if !shared_layers(w, c.entity, id, base) { continue }
+            let .Some(t) = w.global_transform(id) else { continue }
+            let .Some(point) = local_intersection(t, ray.origin, end) else { continue }
+            let .Some(sprite) = sprites.get(w, id) else { continue }
+            let .Some(anchor) = w.anchor(id) else { continue }
+            let .Ok(pixel) = sprite.compute_pixel_space_point(point, anchor, images, layouts) else { continue }
+            if !accepts_pixel(w.sprite_picking_mode(id) ?? settings.picking_mode, sprite, pixel, images) { continue }
+            let .Some(pickable) = w.pickable(id) else { continue }
+            let position = t.transform_point(point.extend(0.0))
+            hits.picks.push((id, bevy.picking.HitData {
+                camera: c.entity, depth: -ortho.near - camera_from_world.transform_point(position).z,
+                position: .Some(position), normal: t.z.try_normalize()
+            }))
+            if pickable.should_block_lower { break }
+        }
+        let _ = picking.hits.write(move hits)
+    }
+}
+
+@derive(Copy)
+pub struct SpritePickingPlugin {}
+
+pub fn SpritePickingPlugin.build<S>(mut app: bevy.app.App<S>, move system: S) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.sprite.picking", move system, { mut a, move backend =>
+        try a.add_system_in_set(.PreUpdate, bevy.picking.BACKEND, move backend)
+    })?
+}

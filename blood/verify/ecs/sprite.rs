@@ -33,6 +33,8 @@ fn main() -> io::Result<()> {
         bevy_mesh::MeshPlugin,
         SpritePlugin,
     ));
+    app.init_resource::<bevy_picking::backend::ray::RayMap>()
+        .add_message::<bevy_picking::backend::PointerHits>();
     let mut images = Assets::<Image>::default();
     let mut image = Image::default_uninit();
     image.texture_descriptor.size.width = 96;

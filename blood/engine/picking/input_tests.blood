@@ -1,0 +1,59 @@
+namespace bevy.picking
+
+test "picking input changes location on movement only and tracks each button per pointer" {
+    let id = bevy.ecs.Entity.new(1, 0)?
+    let p = Location { target: .Window(id), position: bevy.math.Vec2.splat(4.0) }
+    let input = bevy.ecs.Messages.new<PointerInput>()
+    let reader = input.cursor()
+    let pointers: Vec<Pointer> = [Pointer { id: .Mouse }, Pointer { id: .Touch(3) }]
+    let press = PointerInput { pointer_id: .Mouse, location: p.clone(), action: .Press(.Primary) }
+    assert press.button_just_pressed(.Primary) && !press.button_just_released(.Primary)
+    let _ = input.write(move press)
+    let _ = input.write(PointerInput { pointer_id: .Touch(3), location: p.clone(), action: .Move { delta: p.position } })
+    let _ = input.write(PointerInput { pointer_id: .Touch(3), location: p.clone(), action: .Press(.Secondary) })
+    let _ = input.write(PointerInput { pointer_id: .Mouse, location: p.clone(), action: .Cancel })
+    PointerInput.receive(mut reader, input, mut pointers)
+    assert pointers[0].location.is_none() && pointers[0].press.primary
+    assert pointers[1].location == .Some(p.clone()) && pointers[1].press.secondary && !pointers[1].press.primary
+    let release = PointerInput { pointer_id: .Mouse, location: p.clone(), action: .Release(.Primary) }
+    assert release.button_just_released(.Primary) && !release.button_just_released(.Secondary)
+    let _ = input.write(move release)
+    let _ = input.write(PointerInput { pointer_id: .Touch(3), location: p.clone(), action: .Press(.Middle) })
+    PointerInput.receive(mut reader, input, mut pointers)
+    assert !pointers[0].press.is_any_pressed() && pointers[1].press.middle && pointers[1].press.is_any_pressed()
+    assert reader.unread(input) == 0
+}
+
+test "picking window backend supplies a fallback only for located window rays" {
+    let camera = bevy.ecs.Entity.new(12, 0)?
+    let window = bevy.ecs.Entity.new(13, 0)?
+    let point = bevy.math.Vec2.new(45.0, 20.0)
+    let pointers: Vec<Pointer> = [
+        Pointer { id: .Mouse, location: .Some(Location { target: .Window(window), position: point }) },
+        Pointer { id: .Touch(1), location: .Some(Location { target: .None { width: 80, height: 80 }, position: point }) },
+        Pointer { id: .Touch(2) }
+    ]
+    let rays = RayMap.new()
+    for p in pointers {
+        rays.map.insert(RayId { camera, pointer: p.id }, bevy.math.Ray3d { origin: bevy.math.ZERO, direction: bevy.math.Z })
+    }
+    let hits = bevy.ecs.Messages.new<PointerHits>()
+    update_window_hits(pointers, rays, mut hits)
+    let batch = hits.drain()
+    assert batch.len() == 1 && batch[0].order == std.f32.NEG_INFINITY && batch[0].pointer == .Mouse
+    let (entity, hit) = batch[0].picks[0]
+    assert entity == window && hit.camera == camera && hit.depth == 0.0
+    assert hit.position == .Some(point.extend(0.0)) && hit.normal.is_none()
+}
+
+test "picking global and independent gates" {
+    let settings = PickingSettings {}
+    assert settings.multi_click_interval == bevy.time.Duration.from_nanos(500000000)
+    assert settings.input_should_run() && settings.hover_should_run() && settings.window_picking_should_run()
+    settings.is_enabled = false
+    assert !settings.input_should_run() && !settings.hover_should_run() && !settings.window_picking_should_run()
+    settings.is_enabled = true
+    settings.is_input_enabled = false
+    settings.is_window_picking_enabled = false
+    assert !settings.input_should_run() && settings.hover_should_run() && !settings.window_picking_should_run()
+}

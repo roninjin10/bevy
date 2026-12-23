@@ -1,0 +1,95 @@
+namespace bevy.sprite
+
+priv fn at_z(z: f32) -> bevy.transform.GlobalTransform {
+    bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(z) }
+}
+
+priv fn test_view(id: bevy.ecs.Entity) -> bevy.picking.PickingCamera {
+    bevy.picking.PickingCamera {
+        entity: id, camera: bevy.camera.Camera { order: 7 }, target: .Some(.Window(id)),
+        transform: at_z(10.0), projection: .Orthographic(bevy.camera.OrthographicProjection { near: 1.0, far: 13.0 })
+    }
+}
+
+priv fn test_pointer(id: bevy.ecs.Entity) -> bevy.picking.Pointer {
+    bevy.picking.Pointer {
+        id: .Mouse, location: .Some(bevy.picking.Location { target: .Window(id), position: bevy.math.Vec2.splat(1.0) })
+    }
+}
+
+test "sprite picking orders visible pickable sprites, filters layers and stops at the first blocking hit" {
+    let w = bevy.ecs.World.new<u8>()?
+    let sprites = bevy.ecs.Sprites.new()
+    defer { sprites.deinit() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let camera = w.spawn_empty()?
+    let ids: Vec<bevy.ecs.Entity> = []
+    for z in [0.0f32, 3.0, 2.0, 5.0, 4.0, 6.0, 10.0, -4.0] {
+        let id = w.spawn_empty()?
+        ids.push(id)
+        sprites.insert(mut w, id, Sprite.sized(bevy.math.Vec2.splat(4.0)))?
+        w.insert_spatial(id, [.GlobalTransform(at_z(z))])?
+        if z != 5.0 { let _ = w.set_view_visible(id) }
+        if z == 4.0 { w.insert_spatial(id, [.RenderLayers(bevy.camera.RenderLayers.layer(2))])? }
+        if z != 6.0 { w.insert_picking(id, [.Pickable(bevy.picking.Pickable { should_block_lower: z != 3.0 })])? }
+    }
+    let settings = SpritePickingSettings {}
+    let picking = bevy.picking.PickingState.new()
+    picking.rays.map.insert(bevy.picking.RayId { camera, pointer: .Mouse }, bevy.math.Ray3d { origin: bevy.math.Z.scale(9.0), direction: bevy.math.Z.neg() })
+    let cameras = [test_view(camera)]
+    picking.pointers.push(test_pointer(camera))
+    settings.run(w, sprites, images, layouts, cameras, mut picking)
+    let batch = picking.hits.drain()
+    assert batch.len() == 1 && batch[0].pointer == .Mouse && batch[0].order == 7.0
+    let picks = batch[0].picks
+    assert picks.len() == 2
+    let (first, hit) = picks[0]
+    let (second, _) = picks[1]
+    assert first == ids[1] && second == ids[2]
+    assert hit.camera == camera && hit.depth == 6.0
+    assert hit.normal == .Some(bevy.math.Z) && hit.position == .Some(bevy.math.Z.scale(3.0))
+    settings.require_markers = true
+    settings.run(w, sprites, images, layouts, cameras, mut picking)
+    assert picking.hits.len() == 0
+    w.insert_picking(camera, [.SpritePickingCamera])?
+    w.insert_spatial(camera, [.RenderLayers(bevy.camera.RenderLayers.layer(2))])?
+    settings.run(w, sprites, images, layouts, cameras, mut picking)
+    let restricted = picking.hits.drain()
+    assert restricted.len() == 1 && restricted[0].picks.len() == 1
+    let (layered, _) = restricted[0].picks[0]
+    assert layered == ids[4]
+}
+
+test "sprite picking treats the threshold as exclusive and rejects parallel and singular intersections" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let sprite = Sprite.from_image(images.add(bevy.image.Image.new(
+        bevy.image.Extent3d.new(2, 1, 1), .D2, [1, 2, 3, 0, 4, 5, 6, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {}
+    )?))
+    defer { sprite.release() }
+    let left = bevy.math.Vec2.new(0.5, 0.5)
+    let right = bevy.math.Vec2.new(1.0, 0.5)
+    assert !accepts_pixel(.AlphaThreshold(0.0), sprite, left, images)
+    assert accepts_pixel(.BoundingBox, sprite, left, images)
+    assert accepts_pixel(.AlphaThreshold(0.99), sprite, right, images)
+    assert !accepts_pixel(.AlphaThreshold(1.0), sprite, right, images)
+    assert !accepts_pixel(.AlphaThreshold(0.0), sprite, bevy.math.Vec2.new(2.0, 0.0), images)
+    assert local_intersection(at_z(0.0), bevy.math.X, bevy.math.Y).is_none()
+    assert local_intersection(at_z(1.0), bevy.math.Z, bevy.math.ZERO) == .Some(bevy.math.Vec2.splat(0.0))
+    let singular = bevy.transform.GlobalTransform { z: bevy.math.ZERO }
+    assert local_intersection(singular, bevy.math.Z, bevy.math.Z.neg()).is_none()
+}
+
+test "sprite picking plugin runs after ray preparation and before hover regardless of registration order" {
+    let app = bevy.app.App.new<u8>()
+    app.add_system_in_set(.PreUpdate, bevy.picking.HOVER, 3u8)?
+    SpritePickingPlugin.build(mut app, 2u8)?
+    bevy.picking.PickingPlugin.build(mut app, 1u8, 4u8)?
+    let order: Vec<u8> = []
+    app.update(.FixedTimesteps(0), { system, _ => order.push(system); .Ok(()) })?
+    assert order == [1, 2, 4, 3] || order == [1, 4, 2, 3]
+    assert (try SpritePickingPlugin.build(mut app, 2u8)) is .Err(.DuplicatePlugin)
+}

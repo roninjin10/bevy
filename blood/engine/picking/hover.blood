@@ -1,0 +1,180 @@
+namespace bevy.picking
+
+@derive(Copy, Eq, Ord)
+pub enum PickingInteraction { None, Hovered, Pressed }
+
+pub fn Pointer.nearest_hit(p: Pointer) -> Option<(bevy.ecs.Entity, HitData)> { p.interaction.get_cloned(0) }
+
+pub struct PointerCaptureMap { priv entries: Map<PointerId, (bevy.ecs.Entity, HitData)> }
+
+pub fn PointerCaptureMap.new() -> PointerCaptureMap { PointerCaptureMap { entries: Map.new() } }
+
+pub fn PointerCaptureMap.capture(mut c: PointerCaptureMap, pointer: PointerId, entity: bevy.ecs.Entity, data: HitData) {
+    c.entries.insert(pointer, (entity, data))
+}
+
+pub fn PointerCaptureMap.get(c: PointerCaptureMap, pointer: PointerId) -> Option<(bevy.ecs.Entity, HitData)> {
+    c.entries.lookup(pointer)
+}
+
+pub fn PointerCaptureMap.release(mut c: PointerCaptureMap, pointer: PointerId) -> Option<(bevy.ecs.Entity, HitData)> {
+    c.entries.remove(pointer)
+}
+
+pub fn PointerCaptureMap.is_captured(c: PointerCaptureMap, pointer: PointerId) -> bool { c.entries.contains(pointer) }
+
+pub struct HoverState {
+    pub captures: PointerCaptureMap
+    priv current: Map<PointerId, Map<bevy.ecs.Entity, HitData>>
+    priv previous: Map<PointerId, Map<bevy.ecs.Entity, HitData>>
+    priv hits: bevy.ecs.MessageCursor<PointerHits>
+    priv input: bevy.ecs.MessageCursor<PointerInput>
+}
+
+pub fn HoverState.new() -> HoverState {
+    HoverState {
+        captures: PointerCaptureMap.new(), current: Map.new(), previous: Map.new(),
+        hits: bevy.ecs.Messages.new<PointerHits>().cursor(),
+        input: bevy.ecs.Messages.new<PointerInput>().cursor()
+    }
+}
+
+pub fn HoverState.hit(state: HoverState, pointer: PointerId, entity: bevy.ecs.Entity) -> Option<HitData> {
+    let .Some(entries) = state.current.get_view(pointer) else { return .None }
+    entries.lookup(entity)
+}
+
+pub fn HoverState.previous_hit(state: HoverState, pointer: PointerId, entity: bevy.ecs.Entity) -> Option<HitData> {
+    let .Some(entries) = state.previous.get_view(pointer) else { return .None }
+    entries.lookup(entity)
+}
+
+@derive(Copy, Eq)
+priv struct Rank { layer: bevy.math.FloatOrd, depth: bevy.math.FloatOrd, index: u64 }
+
+impl std.Ord for Rank {
+    fn unordered(_: Self) -> bool { false }
+    fn cmp(a: Self, b: Self) -> Ordering {
+        if a.layer != b.layer { return b.layer.cmp(a.layer) }
+        if a.depth != b.depth { return a.depth.cmp(b.depth) }
+        a.index.cmp(b.index)
+    }
+}
+
+priv struct Candidates {
+    values: Vec<(bevy.ecs.Entity, HitData)> = []
+    ranks: Vec<Rank> = []
+}
+
+priv fn gather(
+    mut state: HoverState, pointers: [Pointer], hits: bevy.ecs.Messages<PointerHits>, input: bevy.ecs.Messages<PointerInput>
+) -> Map<PointerId, Candidates> from {} {
+    let candidates = Map.new<PointerId, Candidates>()
+    for p in pointers { candidates.insert(p.id, Candidates {}) }
+    let i = state.captures.entries.len()
+    while i > 0 {
+        i -= 1
+        let id = state.captures.entries.keys_view()[i]
+        if !candidates.contains(id) { let _ = state.captures.release(id) }
+    }
+    let cancelled = Set.new<PointerId>()
+    while state.input.next_id(input) is .Some(id) {
+        let .Some(e) = input.get_view(id) else { continue }
+        if e.action is .Cancel { let _ = cancelled.insert(e.pointer_id) }
+        if e.action is .Cancel || e.action is .Release(_) { let _ = state.captures.release(e.pointer_id) }
+    }
+    while state.hits.next_id(hits) is .Some(id) {
+        let .Some(batch) = hits.get_view(id) else { continue }
+        if cancelled.contains(batch.pointer) || state.captures.is_captured(batch.pointer) { continue }
+        let .Some(slot) = candidates.index_of_opt(batch.pointer) else { continue }
+        let groups = candidates.values_view_mut()
+        for item in batch.picks {
+            let (_, data) = item
+            groups[slot].ranks.push(Rank {
+                layer: bevy.math.FloatOrd.new(batch.order), depth: bevy.math.FloatOrd.new(data.depth),
+                index: groups[slot].values.len()
+            })
+            groups[slot].values.push(item)
+        }
+    }
+    move candidates
+}
+
+priv fn select_hits<B>(
+    w: bevy.ecs.World<B>, move group: Candidates, capture: Option<(bevy.ecs.Entity, HitData)>
+) -> Map<bevy.ecs.Entity, HitData> from {} {
+    let result = Map.new<bevy.ecs.Entity, HitData>()
+    if capture is .Some(pair) {
+        let (entity, data) = pair
+        result.insert(entity, data)
+        return move result
+    }
+    group.ranks.sort()
+    for rank in group.ranks {
+        let (id, data) = group.values[rank.index]
+        let pick = if w.is_disabled(id) { Pickable {} } else { w.pickable(id) ?? Pickable {} }
+        if pick.is_hoverable { result.insert(id, data) }
+        if pick.should_block_lower { break }
+    }
+    move result
+}
+
+priv fn update_mouse<B>(state: HoverState, mut w: bevy.ecs.World<B>) fails { bevy.ecs.ComponentError } {
+    let ids = w.query(bevy.ecs.Query { filter: .Or([.With(bevy.ecs.HOVERED), .With(bevy.ecs.DIRECTLY_HOVERED)]) })
+    if ids.is_empty() { return }
+    let ancestors = Set.new<bevy.ecs.Entity>()
+    if state.current.get_view(.Mouse) is .Some(entries) {
+        for id in entries.keys_view() {
+            let next: Option<bevy.ecs.Entity> = .Some(id)
+            while next is .Some(entity) {
+                if !ancestors.insert(entity) || w.is_disabled(entity) { break }
+                next = w.parent(entity)
+            }
+        }
+    }
+    for id in ids {
+        let hovered = ancestors.contains(id)
+        let direct = state.hit(.Mouse, id).is_some()
+        if w.hovered(id) is .Some(old) && old != hovered { w.insert_picking(id, [.Hovered(hovered)])? }
+        if w.directly_hovered(id) is .Some(old) && old != direct { w.insert_picking(id, [.DirectlyHovered(direct)])? }
+    }
+}
+
+pub fn HoverState.update<B>(
+    mut state: HoverState, mut w: bevy.ecs.World<B>, mut pointers: Vec<Pointer>,
+    hits: bevy.ecs.Messages<PointerHits>, input: bevy.ecs.Messages<PointerInput>
+) fails { bevy.ecs.ComponentError } {
+    std.mem.swap(mut state.previous, mut state.current)
+    state.current.clear()
+    let groups = gather(mut state, pointers, hits, input)
+    let interactions = Map.new<bevy.ecs.Entity, PickingInteraction>()
+    for p in mut pointers {
+        let .Some(group) = groups.remove(p.id) else { continue }
+        let selected = select_hits(w, move group, state.captures.get(p.id))
+        let ranks: Vec<Rank> = []
+        let entities = selected.keys_view()
+        let data = selected.values_view()
+        for i in 0..entities.len() {
+            ranks.push(Rank { layer: bevy.math.FloatOrd.new(0.0), depth: bevy.math.FloatOrd.new(data[i].depth), index: i })
+            if p.press.is_any_pressed() { interactions.insert(entities[i], .Pressed) }
+            else if !interactions.contains(entities[i]) { interactions.insert(entities[i], .Hovered) }
+        }
+        ranks.sort()
+        p.interaction.clear()
+        for rank in ranks { p.interaction.push((entities[rank.index], data[rank.index])) }
+        state.current.insert(p.id, move selected)
+    }
+    for id in interactions.keys_view() {
+        let .Some(value) = interactions.lookup(id) else { continue }
+        if w.contains(id) && w.picking_interaction(id) != .Some(value) { w.insert_picking(id, [.Interaction(value)])? }
+    }
+    for p in pointers {
+        let .Some(old) = state.previous.get_view(p.id) else { continue }
+        for id in old.keys_view() {
+            if !interactions.contains(id) && !w.is_disabled(id) && w.picking_interaction(id) is .Some(value) && value != .None {
+                w.insert_picking(id, [.Interaction(.None)])?
+            }
+        }
+    }
+    update_mouse(state, mut w)?
+}

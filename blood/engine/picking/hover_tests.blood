@@ -1,0 +1,72 @@
+namespace bevy.picking
+
+priv fn hit(depth: f32) -> HitData { HitData { camera: bevy.ecs.PLACEHOLDER, depth } }
+
+test "picking hover orders layers before depth, merges held pointers and respects invisible blockers" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    let d = w.spawn_empty()?
+    w.insert_picking(a, [.Pickable(Pickable { should_block_lower: false })])?
+    w.insert_picking(b, [.Pickable(IGNORE)])?
+    w.insert_picking(c, [.Pickable(Pickable { is_hoverable: false })])?
+    let pointers: Vec<Pointer> = [
+        Pointer { id: .Mouse }, Pointer { id: .Touch(1), press: PointerPressState { middle: true } }
+    ]
+    let hits = bevy.ecs.Messages.new<PointerHits>()
+    let events = bevy.ecs.Messages.new<PointerInput>()
+    let hover = HoverState.new()
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 0.0, picks: [(d, hit(0.0))] })
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 1.0, picks: [(c, hit(5.0)), (a, hit(3.0)), (b, hit(1.0))] })
+    let _ = hits.write(PointerHits { pointer: .Touch(1), order: 1.0, picks: [(a, hit(8.0)), (d, hit(10.0))] })
+    hover.update(mut w, mut pointers, hits, events)?
+    assert pointers[0].interaction.len() == 1 && pointers[0].nearest_hit() == .Some((a, hit(3.0)))
+    assert pointers[1].interaction.len() == 2 && pointers[1].nearest_hit() == .Some((a, hit(8.0)))
+    assert w.picking_interaction(a) == .Some(.Pressed) && w.picking_interaction(d) == .Some(.Pressed)
+    assert w.picking_interaction(b).is_none() && w.picking_interaction(c).is_none()
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 2.0, picks: [(a, hit(7.0))] })
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 0.0, picks: [(d, hit(2.0))] })
+    hover.update(mut w, mut pointers, hits, events)?
+    assert hover.previous_hit(.Mouse, a) == .Some(hit(3.0)) && hover.hit(.Mouse, a) == .Some(hit(7.0))
+    assert pointers[0].nearest_hit() == .Some((d, hit(2.0)))
+    assert w.picking_interaction(a) == .Some(.Hovered) && w.picking_interaction(d) == .Some(.Hovered)
+    hover.update(mut w, mut pointers, hits, events)?
+    assert w.picking_interaction(d) == .Some(.None) && pointers[0].nearest_hit().is_none()
+}
+
+test "picking capture overrides hits until release, cancellation drops the frame and hover reaches mouse ancestors" {
+    let w = bevy.ecs.World.new<u8>()?
+    let parent = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    w.add_child(parent, child)?
+    for id in [parent, child] { w.insert_picking(id, [.Hovered(false), .DirectlyHovered(false)])? }
+    let pointers: Vec<Pointer> = [Pointer { id: .Mouse }]
+    let hits = bevy.ecs.Messages.new<PointerHits>()
+    let input = bevy.ecs.Messages.new<PointerInput>()
+    let hover = HoverState.new()
+    let loc = Location { target: .Window(parent), position: bevy.math.Vec2.splat(0.0) }
+    hover.captures.capture(.Mouse, child, hit(3.0))
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 0.0, picks: [(parent, hit(2.0))] })
+    hover.update(mut w, mut pointers, hits, input)?
+    assert w.hovered(parent) == .Some(true) && w.directly_hovered(parent) == .Some(false)
+    assert w.hovered(child) == .Some(true) && w.directly_hovered(child) == .Some(true)
+    w.clear_trackers()
+    hover.update(mut w, mut pointers, hits, input)?
+    assert !w.is_changed(child, bevy.ecs.PICKING_INTERACTION) && !w.is_changed(parent, bevy.ecs.HOVERED)
+    let _ = input.write(PointerInput { pointer_id: .Mouse, location: loc.clone(), action: .Release(.Primary) })
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 0.0, picks: [(parent, hit(9.0))] })
+    hover.update(mut w, mut pointers, hits, input)?
+    assert !hover.captures.is_captured(.Mouse) && w.directly_hovered(parent) == .Some(true)
+    assert w.hovered(child) == .Some(false)
+    hover.captures.capture(.Mouse, child, hit(4.0))
+    let _ = input.write(PointerInput { pointer_id: .Mouse, location: move loc, action: .Cancel })
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 0.0, picks: [(parent, hit(9.0))] })
+    hover.update(mut w, mut pointers, hits, input)?
+    assert !hover.captures.is_captured(.Mouse) && w.hovered(parent) == .Some(false)
+    assert pointers[0].nearest_hit().is_none()
+    hover.captures.capture(.Mouse, child, hit(1.0))
+    pointers.clear()
+    hover.update(mut w, mut pointers, hits, input)?
+    assert !hover.captures.is_captured(.Mouse)
+}

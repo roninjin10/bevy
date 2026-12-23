@@ -1,0 +1,72 @@
+namespace bevy.picking
+
+@derive(Copy, Eq, Hash)
+pub enum PointerId { Mouse, Touch(u64), Custom(bevy.asset.Uuid) }
+
+pub fn PointerId.is_mouse(id: PointerId) -> bool { id is .Mouse }
+pub fn PointerId.is_touch(id: PointerId) -> bool { id is .Touch(_) }
+pub fn PointerId.is_custom(id: PointerId) -> bool { id is .Custom(_) }
+
+pub fn PointerId.get_touch_id(id: PointerId) -> Option<u64> {
+    if id is .Touch(number) { .Some(number) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub struct Pickable {
+    pub should_block_lower: bool = true
+    pub is_hoverable: bool = true
+}
+
+pub const IGNORE: Pickable = Pickable { should_block_lower: false, is_hoverable: false }
+
+@derive(Eq)
+pub struct Location {
+    pub target: bevy.camera.RenderTargetKey
+    pub position: bevy.math.Vec2
+}
+
+pub struct Pointer {
+    pub id: PointerId
+    pub location: Option<Location> = .None
+    pub press: PointerPressState = PointerPressState {}
+    pub interaction: Vec<(bevy.ecs.Entity, HitData)> = []
+}
+
+/// Snapshot of a camera with its render target already normalized for this frame.
+pub struct PickingCamera {
+    pub entity: bevy.ecs.Entity
+    pub camera: bevy.camera.Camera
+    pub target: Option<bevy.camera.RenderTargetKey>
+    pub transform: bevy.transform.GlobalTransform
+    pub projection: bevy.camera.Projection
+}
+
+pub fn Location.is_in_viewport(p: Location, c: PickingCamera, primary: Option<bevy.ecs.Entity>) -> bool {
+    if primary.is_none() { return false }
+    let .Some(key) = c.target else { return false }
+    if key != p.target { return false }
+    let .Some(rect) = c.camera.logical_viewport_rect() else { return false }
+    rect.contains(p.position)
+}
+
+@derive(Copy, Eq, Hash)
+pub struct RayId { pub camera: bevy.ecs.Entity, pub pointer: PointerId }
+
+pub struct RayMap { pub map: Map<RayId, bevy.math.Ray3d> }
+
+pub fn RayMap.new() -> RayMap { RayMap { map: Map.new() } }
+
+pub fn RayMap.repopulate(
+    mut rays: RayMap, cameras: [PickingCamera], pointers: [Pointer], primary: Option<bevy.ecs.Entity>
+) {
+    rays.map.clear()
+    for c in cameras {
+        if !c.camera.is_active { continue }
+        for pointer in pointers {
+            let .Some(p) = pointer.location else { continue }
+            if !p.is_in_viewport(c, primary) { continue }
+            let .Ok(ray) = try c.camera.viewport_to_world(c.transform, p.position) else { continue }
+            rays.map.insert(RayId { camera: c.entity, pointer: pointer.id }, ray)
+        }
+    }
+}

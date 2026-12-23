@@ -1,0 +1,175 @@
+namespace parity
+
+priv fn picking_sprites(
+    mut w: bevy.ecs.World<u8>, mut sprites: bevy.ecs.Sprites, image: bevy.asset.Handle<bevy.image.Image>,
+    window: bevy.ecs.Entity
+) -> Vec<bevy.ecs.Entity> fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let ids: Vec<bevy.ecs.Entity> = [window]
+    let depths = [0.0f32, 2.0, 5.0, 4.0, 8.0, 7.0, -21.0, 14.0]
+    let sizes = [26.0f32, 10.0, 12.0, 8.0, 14.0, 16.0, 32.0, 32.0]
+    for i in 0..8 {
+        let id = w.spawn_empty()?
+        ids.push(id)
+        let sprite = if i == 2 || i == 3 { bevy.sprite.Sprite.from_image(image.share()) } else { bevy.sprite.Sprite.default() }
+        sprite.custom_size = .Some(bevy.math.Vec2.splat(sizes[i]))
+        sprite.flip_x = i == 2
+        sprites.insert(mut w, id, move sprite)?
+        let t = bevy.transform.Transform {
+            translation: bevy.math.Vec3.new((i % 3).to_f32() - 1.0, 0.0, depths[i]),
+            scale: if i == 2 { bevy.math.Vec3.new(1.5, 0.5, 2.0) } else { bevy.math.ONE }
+        }
+        w.insert_spatial(id, [.GlobalTransform(t.compute_affine())])?
+        if i != 4 { let _ = w.set_view_visible(id) }
+        w.insert_picking(id, [.Pickable(bevy.picking.Pickable { should_block_lower: i != 2 && i != 5 })])?
+        if i == 3 { w.insert_picking(id, [.SpritePickingMode(.BoundingBox)])? }
+        if i == 5 { w.insert_spatial(id, [.RenderLayers(bevy.camera.RenderLayers.layer(1))])? }
+    }
+    for id in ids { w.insert_picking(id, [.Hovered(false), .DirectlyHovered(false)])? }
+    move ids
+}
+
+priv fn picking_camera(entity: bevy.ecs.Entity, window: bevy.ecs.Entity) -> bevy.picking.PickingCamera {
+    let camera = bevy.camera.Camera { order: 5 }
+    let p = bevy.camera.OrthographicProjection { near: 0.0, far: 32.0 }
+    camera.update_target(mut p, bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(24, 24) }, false)
+    bevy.picking.PickingCamera {
+        entity, camera: move camera, projection: .Orthographic(p), target: .Some(.Window(window)),
+        transform: bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(12.0) }
+    }
+}
+
+priv fn picking_value(data: [u8], mut at: u64, value: f32) -> bool {
+    if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != value.to_bits() { return false }
+    at += 4
+    true
+}
+
+priv fn picking_vector(data: [u8], mut at: u64, v: bevy.math.Vec3) -> bool {
+    picking_value(data, mut at, v.x) && picking_value(data, mut at, v.y) && picking_value(data, mut at, v.z)
+}
+
+priv fn compare_picks(
+    data: [u8], mut at: u64, batches: [bevy.picking.PointerHits], ids: [bevy.ecs.Entity], camera: bevy.ecs.Entity
+) -> bool {
+    if at >= data.len() || data[at].to_u64() != batches.len() { return false }
+    at += 1
+    for order in [std.f32.NEG_INFINITY, 5.0] {
+        for batch in batches {
+            if batch.order != order { continue }
+            if batch.pointer != .Mouse || !picking_value(data, mut at, batch.order) { return false }
+            if at >= data.len() || data[at].to_u64() != batch.picks.len() { return false }
+            at += 1
+            for pair in batch.picks {
+                let (id, hit) = pair
+                if at >= data.len() || data[at].to_u64() >= ids.len() || id != ids[data[at].to_u64()] { return false }
+                at += 1
+                if camera != hit.camera || !picking_value(data, mut at, hit.depth) { return false }
+                let .Some(point) = hit.position else { return false }
+                if !picking_vector(data, mut at, point) { return false }
+                if at >= data.len() || (data[at] != 0) != hit.normal.is_some() { return false }
+                at += 1
+                if hit.normal is .Some(n) && !picking_vector(data, mut at, n) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn compare_hover(
+    data: [u8], mut at: u64, w: bevy.ecs.World<u8>, ids: [bevy.ecs.Entity],
+    hover: bevy.picking.HoverState, mouse: bevy.picking.Pointer
+) -> bool {
+    if at + 1 + ids.len() > data.len() { return false }
+    let nearest = data[at].to_u64()
+    if mouse.nearest_hit() is .Some(pair) {
+        let (entity, _) = pair
+        if nearest >= ids.len() || ids[nearest] != entity { return false }
+    } else if nearest != 255 { return false }
+    at += 1
+    for id in ids {
+        let flags: u8 = match w.picking_interaction(id) {
+            .None => 3, .Some(.None) => 0, .Some(.Hovered) => 1, .Some(.Pressed) => 2
+        }
+        if w.hovered(id) == .Some(true) { flags |= 4 }
+        if w.directly_hovered(id) == .Some(true) { flags |= 8 }
+        if hover.previous_hit(.Mouse, id).is_some() { flags |= 16 }
+        if data[at] != flags { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn picking_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let sprites = bevy.ecs.Sprites.new()
+    defer { sprites.deinit() }
+    let bytes: Vec<u8> = []
+    for i in 0..16 { bytes.append_move([40, 50, 60, ((i % 4) * 80).to_u8()]) }
+    let .Ok(img) = try bevy.image.Image.new(
+        bevy.image.Extent3d.new(4, 4, 1), .D2, move bytes, .Rgba8Unorm, bevy.asset.RenderAssetUsages {}
+    ) else { fail .PickingMismatch }
+    let image = images.add(move img)
+    defer { image.release() }
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .PickingMismatch }
+    let .Ok(window) = try w.spawn_empty() else { fail .PickingMismatch }
+    if (try w.insert_window(window, [.PrimaryWindow])) is .Err(_) { fail .PickingMismatch }
+    let .Ok(camera) = try w.spawn_empty() else { fail .PickingMismatch }
+    let cameras = [picking_camera(camera, window)]
+    let objects: Option<Vec<bevy.ecs.Entity>> = try picking_sprites(mut w, mut sprites, image, window)
+    let .Some(ids) = objects else { fail .PickingMismatch }
+    for j in 2..ids.len() {
+        if (try w.add_child(ids[1], ids[j])) is .Err(_) { fail .PickingMismatch }
+    }
+    let picking = bevy.picking.PickingState.new()
+    picking.pointers.push(bevy.picking.Pointer { id: .Mouse })
+    let settings = bevy.sprite.SpritePickingSettings {}
+    let app = bevy.app.App.new<u8>()
+    if (try bevy.picking.PickingPlugin.build(mut app, 1u8, 2u8)) is .Err(_) { fail .PickingMismatch }
+    if (try bevy.sprite.SpritePickingPlugin.build(mut app, 3u8)) is .Err(_) { fail .PickingMismatch }
+    if (try app.add_system_in_set(.PreUpdate, bevy.picking.HOVER, 4u8)) is .Err(_) { fail .PickingMismatch }
+    let at: u64 = 0
+    for i in 0..4096 {
+        settings.picking_mode = .AlphaThreshold(if i / 1024 == 1 { 0.7 } else { 0.1 })
+        settings.require_markers = i >= 2048
+        if i == 3072 {
+            if (try w.insert_picking(camera, [.SpritePickingCamera])) is .Err(_) { fail .PickingMismatch }
+            if (try w.insert_spatial(camera, [.RenderLayers(bevy.camera.RenderLayers.from_layers([0, 1]))])) is .Err(_) { fail .PickingMismatch }
+        }
+        let position = bevy.math.Vec2.new((i % 32).to_f32() - 3.5, (i / 32 % 32).to_f32() - 3.5)
+        picking.begin_frame()
+        if i % 256 == 7 {
+            picking.hover.captures.capture(.Mouse, ids[5], bevy.picking.HitData { camera, depth: 1.0 })
+        }
+        let action: Option<bevy.picking.PointerAction> = match i % 256 {
+            5 => .Some(.Press(.Primary)), 67 => .Some(.Release(.Primary)), 133 => .Some(.Cancel), _ => .None
+        }
+        if action is .Some(value) {
+            let _ = picking.input.write(bevy.picking.PointerInput {
+                pointer_id: .Mouse, location: bevy.picking.Location { position, target: .Window(window) }, action: value
+            })
+        }
+        let _ = picking.input.write(bevy.picking.PointerInput {
+            pointer_id: .Mouse, location: bevy.picking.Location { position, target: .Window(window) },
+            action: .Move { delta: bevy.math.Vec2.splat(0.0) }
+        })
+        let ok: Option<()> = try app.update(.FixedTimesteps(0), { system, _ =>
+            if system == 1 {
+                picking.process_input(w, cameras)
+            } else if system == 2 {
+                picking.window_hits()
+            } else if system == 3 {
+                settings.run(w, sprites, images, layouts, cameras, mut picking)
+            } else if (try picking.update_hover(mut w)) is .Err(_) { return .Err(.SystemFailed) }
+            .Ok(())
+        })
+        if ok.is_none() || !compare_picks(data, mut at, picking.hits.drain(), ids, camera) ||
+            !compare_hover(data, mut at, w, ids, picking.hover, picking.pointers[0]) {
+            std.sys.Stdio.write_out("Picking differs in frame $i at byte $at\n")?
+            fail .PickingMismatch
+        }
+    }
+    if at != data.len() { fail .PickingMismatch }
+}
