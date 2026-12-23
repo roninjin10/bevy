@@ -1,0 +1,58 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+@bevy.ecs.EntityEvent(auto_propagate)
+priv struct Pulse {
+    entity: bevy.ecs.Entity
+    value: u32 = 1
+    trace: u64 = 0
+}
+
+priv fn observer_samples(mut out: Vec<str>) fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError } {
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    for i in 0..256 {
+        let w = bevy.ecs.World.new<()>()?
+        let root = w.spawn_empty()?
+        let mid = w.spawn_empty()?
+        let leaf = w.spawn_empty()?
+        w.add_child(root, mid)?
+        w.add_child(mid, leaf)?
+        let targets: Vec<bevy.ecs.Entity> = []
+        if i & 1 != 0 { targets.push(root) }
+        if i & 2 != 0 || i & 7 == 0 { targets.push(mid) }
+        if i & 4 != 0 { targets.push(leaf) }
+        let global = w.add_observer(ty)?
+        let local = w.observe(ty, targets)?
+        for phase in 0..4 {
+            if phase == 1 { let _ = w.despawn(if i & 128 != 0 { global } else { leaf }) }
+            if phase == 2 { let _ = w.despawn(mid) }
+            if phase == 3 { let _ = w.despawn(root) }
+            let pulse = Pulse { entity: if phase == 2 { root } else { leaf } }
+            w.trigger_entity(mut pulse, { mut on, mut event =>
+                let target = event.entity
+                let pos: u64 = if target == root { 0 } else if target == mid { 1 } else { 2 }
+                if on.observer() == global {
+                    event.trace = event.trace * 10 + pos + 1
+                    event.value += 1
+                    if i & 8 != 0 && target == mid { on.propagate(false) }
+                    if i & 16 != 0 && target == leaf { on.propagate(false) }
+                } else {
+                    assert on.observer() == local
+                    event.trace = event.trace * 10 + pos + 4
+                    event.value = event.value * 2 + if on.get_propagate() { 1 } else { 0 }
+                    if i & 32 != 0 { on.propagate(true) }
+                    if i & 64 != 0 && on.original_event_target() == leaf { on.propagate(false) }
+                }
+            })
+            let end: u64 = if pulse.entity == root { 0 } else if pulse.entity == mid { 1 } else { 2 }
+            out.push("${pulse.trace} ${pulse.value} $end ${w.contains(global)} ${w.contains(local)}")
+        }
+    }
+}
+
+priv fn observers(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "observer", 1024, .ObserversMismatch, { mut out =>
+        let result: Option<()> = try observer_samples(mut out)
+        result
+    })?
+}

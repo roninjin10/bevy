@@ -28,6 +28,7 @@ pub fn Component.take<T: std.Storable>(mut c: Component<T>) -> Option<T> {
 
 pub struct World<B> {
     priv entities: Entities
+    priv observers: Observers
     priv storage: Storage<B>
     priv parents: Map<Entity, Entity>
     priv child_lists: Map<Entity, Vec<Entity>>
@@ -50,6 +51,7 @@ pub fn World.new<B>() -> World<B> fails { EntityError } {
     toggle_marker(mut storage, filters, FILTERS)
     World {
         entities: move pool
+        observers: new_observers()
         storage: move storage
         parents: Map.new()
         child_lists: Map.new()
@@ -79,10 +81,11 @@ pub fn World.despawn_handled<B>(
     mut w: World<B>, id: Entity, handler: (move CommandError) -> () from {}
 ) -> bool {
     if !w.contains(id) { return false }
-    if w.parent(id) is .Some(parent) { let _ = w.detach_child(parent, id) }
     let pending: Vec<Entity> = []
     let current = id
     loop {
+        if w.parent(current) is .Some(parent) && w.contains(parent) { let _ = w.detach_child(parent, current) }
+        if !w.observers.systems.is_empty() { remove_observers(mut w.observers, current, mut pending) }
         let had_resource = drop_row(mut w.storage, current)
         let _ = w.entities.despawn(current)
         let _ = w.parents.remove(current)
@@ -92,10 +95,13 @@ pub fn World.despawn_handled<B>(
             pending.append_move(move list)
         }
         if had_resource { handler(.EntityDespawned(current)) }
-        let .Some(next) = pending.try_pop() else { break }
+        // An observer may also be a child in the hierarchy being removed.
+        let next = loop {
+            let .Some(candidate) = pending.try_pop() else { return true }
+            if w.contains(candidate) { break candidate }
+        }
         current = next
     }
-    true
 }
 
 pub fn World.get<B>(w: World<B>, id: Entity) -> view B fails { EntityError } {

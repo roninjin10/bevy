@@ -115,3 +115,41 @@ test "world plugin installs each stage once and publishes concrete copies from t
         assets.deinit()
     }
 }
+
+test "world plugin sends ready events to observers after all spawns and permits deferred removal" {
+    let registry = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let src = bevy.ecs.World.new<Objects>()?
+    let e = src.spawn_empty()?
+    let ty = bevy.reflect.TypeId.of<WorldInstanceReady>()
+    let global = w.add_observer(ty)?
+    let targeted = w.observe(ty, [parent])?
+    let app = bevy.app.App.new<SceneSystem>()
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+        let scene = DynamicWorld { entities: [DynamicEntity { entity: e }] }
+        let dynamic = assets.dynamic.server.add(move scene)
+        let concrete = assets.concrete.add(WorldAsset.new(move src))
+        let child = try assets.spawner.spawn_dynamic_as_child(move dynamic, parent)
+        let detached = try assets.spawner.spawn(move concrete)
+        assets.update_assets(w.advance_tick(), registry.types)
+        let trace: Vec<bevy.ecs.Entity> = []
+        let result = try assets.spawn_scene_observed(mut w, registry, { on, mut event, world, mut spawner =>
+            trace.push(on.observer())
+            assert child is .Ok(a) && spawner.instance_is_ready(a)
+            assert detached is .Ok(b) && spawner.instance_is_ready(b)
+            assert world.children(parent).len() == 1
+            if on.observer() == targeted {
+                assert event.entity == parent && child is .Ok(c) && c == event.instance_id
+                spawner.despawn_instance(event.instance_id)
+            }
+        })
+        assert result is .Ok(()) && trace == [global, targeted, global]
+        assets.update_assets(w.advance_tick(), registry.types)
+        assert (try assets.spawn_scene_observed(mut w, registry, { _, mut _, _, mut _ => assert false })) is .Ok(())
+        assert w.children(parent).is_empty()
+        assert detached is .Ok(d) && assets.spawner.instance_is_ready(d)
+        assets.deinit()
+    }
+}

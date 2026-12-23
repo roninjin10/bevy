@@ -1,0 +1,89 @@
+namespace bevy.ecs
+
+pub struct EntityEventAttrs {
+    pub target: str = "entity"
+    pub propagate: bool = false
+    pub auto_propagate: bool = false
+}
+
+/// Select the target field and traversal policy once, at compile time.
+@deriver(bevy.ecs.derive_entity_event, attrs: bevy.ecs.EntityEventAttrs, uses: [bevy.ecs.set_event_entity])
+pub trait EntityEvent {
+    fn event_target(event: Self) -> Entity
+    fn set_event_target(mut event: Self, target: Entity)
+    fn propagates() -> bool
+    fn auto_propagates() -> bool
+}
+
+pub fn set_event_entity(mut field: Entity, target: Entity) { field = target }
+
+pub fn derive_entity_event(s: std.meta.Schema) -> std.meta.DerivePlan {
+    plan_event(s) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}
+
+priv fn plan_event(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(s, s.target)
+    let name = std.meta.attr_str(attrs, "target", "entity")?
+    let auto = std.meta.attr_bool(attrs, "auto_propagate")?
+    let enabled = std.meta.attr_bool(attrs, "propagate")? || auto
+    for field in s.fields() {
+        if field.name == name { break }
+    } else { return .Refuse { field: move name, reason: "expected an Entity target field" } }
+    let b = std.meta.builder(s)
+    let event = std.meta.param(mut b, 0)
+    let target = std.meta.field_expr(mut b, event, name)
+    let next = std.meta.param(mut b, 1)
+    let set = std.meta.fn_call(mut b, s.uses[0], [std.meta.inout_arg(target), std.meta.read_arg(next)])
+    let propagate = std.meta.bool_lit(mut b, enabled)
+    let automatic = std.meta.bool_lit(mut b, auto)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "event_target", overflow: .Default, body: target },
+        std.meta.ImplFn { name: "set_event_target", overflow: .Default, body: set },
+        std.meta.ImplFn { name: "propagates", overflow: .Default, body: propagate },
+        std.meta.ImplFn { name: "auto_propagates", overflow: .Default, body: automatic }
+    ])
+}
+
+@derive(Copy)
+pub struct On {
+    priv system: Entity
+    priv original: Entity
+    priv bubbling: bool
+}
+
+pub fn On.observer(on: On) -> Entity { on.system }
+pub fn On.original_event_target(on: On) -> Entity { on.original }
+pub fn On.get_propagate(on: On) -> bool { on.bubbling }
+pub fn On.propagate(mut on: On, enabled: bool) { on.bubbling = enabled }
+
+/// Dispatch globals first, then observers attached to the entity selected
+/// at the start of this step. A stop request applies after both groups run.
+pub fn World.trigger_entity<B, T: EntityEvent + bevy.reflect.TypePath + std.Storable>(
+    w: World<B>, mut event: T, dispatch: (mut On, mut T) -> () from {} fails E
+) fails E {
+    let key = bevy.reflect.TypeId.of<T>()
+    let current = EntityEvent.event_target<T>(event)
+    let on = On { system: PLACEHOLDER, original: current, bubbling: EntityEvent.auto_propagates<T>() }
+    loop {
+        if w.observers.global.get_view(key) is .Some(ids) {
+            for id in ids[..] {
+                on.system = id
+                dispatch(mut on, mut event)?
+            }
+        }
+        if w.observers.targeted.get_view(current) is .Some(ids) {
+            for id in ids[..] {
+                let .Some(system) = w.observers.systems.get_view(id) else { continue }
+                if system.event != key { continue }
+                on.system = id
+                dispatch(mut on, mut event)?
+            }
+        }
+        if !on.bubbling || !EntityEvent.propagates<T>() { break }
+        let .Some(parent) = w.parent(current) else { break }
+        current = parent
+        EntityEvent.set_event_target<T>(mut event, current)
+    }
+}

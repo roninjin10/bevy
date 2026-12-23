@@ -1,0 +1,157 @@
+namespace bevy.ecs
+
+@derive(Copy, bevy.reflect.TypePath)
+priv struct Pulse { count: u32 }
+
+@derive(Copy, bevy.reflect.TypePath)
+priv struct OtherPulse { count: u32 }
+
+test "ECS observers are entities and global events dispatch only to registered types" {
+    let w = World.new<()>()?
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    let first = w.add_observer(ty)?
+    let other = w.add_observer(bevy.reflect.TypeId.of<OtherPulse>())?
+    let second = w.add_observer(ty)?
+    let pulse = Pulse { count: 2 }
+    w.trigger(mut pulse, { move id, mut event =>
+        assert id == first || id == second
+        event.count += 1
+    })
+    assert pulse.count == 4
+    assert w.despawn(first)
+    let replacement = w.spawn_empty()?
+    assert replacement != first
+    w.trigger(mut pulse, { move id, mut event =>
+        assert id == second
+        event.count *= 3
+    })
+    assert pulse.count == 12
+    assert w.despawn(second)
+    w.trigger(mut pulse, { move _, mut _ => assert false })
+    assert w.contains(other) && w.contains(replacement)
+}
+
+test "ECS observer watches multiple targets until the last disappears even during recursive despawn" {
+    let w = World.new<()>()?
+    let root = w.spawn_empty()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    w.add_child(root, b)?
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    let watcher = w.observe(ty, [a, b, a])?
+    let linked = w.observe(ty, [watcher])?
+    let single = w.observe(ty, [a])?
+    assert w.despawn(a) && !w.contains(single)
+    assert w.contains(watcher) && w.contains(linked)
+    assert (try w.observe(ty, [a, b])) is .Err(.NotSpawned)
+    assert w.despawn(root)
+    assert !w.contains(watcher) && !w.contains(linked)
+    let c = w.spawn_empty()?
+    let observer = w.observe(ty, [c])?
+    assert w.despawn(observer)
+    let live = w.spawn_empty()?
+    assert w.despawn(c) && w.contains(live)
+}
+
+@derive(Copy, bevy.reflect.TypePath, EntityEvent)
+@EntityEvent(auto_propagate)
+priv struct Bubble { entity: Entity, value: u32 = 0 }
+
+@derive(Copy, bevy.reflect.TypePath, EntityEvent)
+@EntityEvent(target: "recipient", propagate)
+priv struct Bounce { recipient: Entity }
+
+@derive(Copy, bevy.reflect.TypePath, EntityEvent)
+priv struct DirectHit { entity: Entity }
+
+test "ECS observers see global then targeted mutations on each ancestor and can stop at the current node" {
+    let w = World.new<()>()?
+    let root = w.spawn_empty()?
+    let parent = w.spawn_empty()?
+    let leaf = w.spawn_empty()?
+    w.add_child(root, parent)?
+    w.add_child(parent, leaf)?
+    let ty = bevy.reflect.TypeId.of<Bubble>()
+    let watched = w.observe(ty, [leaf, leaf, parent])?
+    let global = w.add_observer(ty)?
+    let event = Bubble { entity: leaf }
+    let trace: Vec<Entity> = []
+    w.trigger_entity(mut event, { mut on, mut e =>
+        assert on.original_event_target() == leaf
+        trace.push(on.observer())
+        if on.observer() == global {
+            assert on.get_propagate()
+            e.value += 1
+            if e.entity == parent { on.propagate(false) }
+        } else {
+            assert on.observer() == watched
+            assert on.get_propagate() == (e.entity == leaf)
+            e.value *= 2
+        }
+    })
+    assert event.value == 6 && event.entity == parent
+    assert trace == [global, watched, global, watched]
+    assert w.despawn(watched)
+    event.entity = leaf
+    w.trigger_entity(mut event, { mut on, mut e =>
+        assert on.observer() == global
+        e.value += 1
+    })
+    assert event.entity == root && event.value == 9
+}
+
+test "ECS observer propagation is opt in and traversal does not need a listener on every ancestor" {
+    let w = World.new<()>()?
+    let root = w.spawn_empty()?
+    let middle = w.spawn_empty()?
+    let leaf = w.spawn_empty()?
+    w.add_child(root, middle)?
+    w.add_child(middle, leaf)?
+    let event = Bounce { recipient: leaf }
+    let ty = bevy.reflect.TypeId.of<Bounce>()
+    let listener = w.observe(ty, [leaf, root])?
+    let seen: Vec<Entity> = []
+    w.trigger_entity(mut event, { mut on, mut e =>
+        assert on.observer() == listener
+        seen.push(e.recipient)
+    })
+    assert seen == [leaf]
+    w.trigger_entity(mut event, { mut on, mut e =>
+        seen.push(e.recipient)
+        on.propagate(true)
+    })
+    assert seen == [leaf, leaf, root] && event.recipient == root
+    let direct = DirectHit { entity: leaf }
+    let _ = w.add_observer(bevy.reflect.TypeId.of<DirectHit>())?
+    w.trigger_entity(mut direct, { mut on, mut e =>
+        assert e.entity == leaf
+        on.propagate(true)
+    })
+    assert direct.entity == leaf
+}
+
+test "ECS observer cleanup tolerates duplicate hierarchy paths and detaches a surviving parent" {
+    let w = World.new<()>()?
+    let watched = w.spawn_empty()?
+    let other = w.spawn_empty()?
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    let child = w.observe(ty, [watched])?
+    let outside = w.observe(ty, [watched])?
+    w.add_child(watched, child)?
+    w.add_child(other, outside)?
+    let last = w.observe(ty, [child, outside])?
+    assert w.despawn(watched)
+    assert !w.contains(child) && !w.contains(outside) && !w.contains(last)
+    assert w.contains(other) && w.children(other).is_empty()
+    assert w.observers.systems.is_empty() && w.observers.targeted.is_empty()
+}
+
+test "ECS observers clean up long chains without recursive stack growth" {
+    let w = World.new<()>()?
+    let origin = w.spawn_empty()?
+    let last = origin
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    for _ in 0..4096 { last = w.observe(ty, [last])? }
+    assert w.despawn(origin) && !w.contains(last)
+    assert w.observers.systems.is_empty() && w.observers.targeted.is_empty()
+}

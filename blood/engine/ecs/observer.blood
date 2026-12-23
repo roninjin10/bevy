@@ -1,0 +1,72 @@
+namespace bevy.ecs
+
+priv struct Observer {
+    event: bevy.reflect.TypeId
+    targets: Vec<Entity>
+    remaining: u64
+}
+
+/// Observer entities identify the systems to run. As in Schedule, the
+/// application supplies the dispatcher while the world owns routing.
+priv struct Observers {
+    systems: Map<Entity, Observer>
+    global: Map<bevy.reflect.TypeId, Vec<Entity>>
+    targeted: Map<Entity, Vec<Entity>>
+}
+
+priv fn new_observers() -> Observers {
+    Observers { systems: Map.new(), global: Map.new(), targeted: Map.new() }
+}
+
+pub fn World.add_observer<B>(mut w: World<B>, event: bevy.reflect.TypeId) -> Entity fails { EntityError } {
+    w.observe(event, [])?
+}
+
+/// An empty target list observes the event globally. Validate every target
+/// before spawning so a stale generation cannot leave a partial registration.
+pub fn World.observe<B>(
+    mut w: World<B>, event: bevy.reflect.TypeId, targets: [Entity]
+) -> Entity fails { EntityError } {
+    let seen = Set.new<Entity>()
+    let unique: Vec<Entity> = []
+    for target in targets {
+        if !w.contains(target) { fail .NotSpawned }
+        if seen.insert(target) { unique.push(target) }
+    }
+    let id = w.spawn_empty()?
+    if unique.is_empty() { w.observers.global.push_entry(event.clone(), id) }
+    for target in unique { w.observers.targeted.push_entry(target, id) }
+    let remaining = unique.len()
+    w.observers.systems.insert(id, Observer { event: event.clone(), targets: move unique, remaining })
+    id
+}
+
+priv fn unlink<K: std.Hash + std.Eq>(mut index: Map<K, Vec<Entity>>, move key: K, id: Entity) {
+    let .Some(ids) = index.remove(key) else { return }
+    ids.retain({ item => item != id })
+    if !ids.is_empty() { index.insert(move key, move ids) }
+}
+
+priv fn remove_observers(mut registry: Observers, entity: Entity, mut pending: Vec<Entity>) {
+    if registry.systems.remove(entity) is .Some(system) {
+        if system.targets.is_empty() { unlink(mut registry.global, system.event.clone(), entity) }
+        for target in system.targets { unlink(mut registry.targeted, target, entity) }
+    }
+    let .Some(watching) = registry.targeted.get_view(entity) else { return }
+    for id in watching[..] {
+        let .Some(index) = registry.systems.index_of_opt(id) else { continue }
+        let systems = registry.systems.values_view_mut()
+        systems[index].remaining -= 1
+        if systems[index].remaining == 0 { pending.push(id) }
+    }
+}
+
+/// Trigger a global event by reference. Each system observes mutations
+/// made by earlier systems and the caller keeps the final value.
+pub fn World.trigger<B, T: bevy.reflect.TypePath + std.Storable>(
+    w: World<B>, mut event: T, dispatch: (move Entity, mut T) -> () from {} fails E
+) fails E {
+    let key = bevy.reflect.TypeId.of<T>()
+    let .Some(ids) = w.observers.global.get_view(key) else { return }
+    for id in ids[..] { dispatch(id, mut event)? }
+}
