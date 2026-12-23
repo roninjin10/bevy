@@ -1,0 +1,81 @@
+namespace parity
+
+priv fn root_frames(
+    mut out: Vec<str>, i: u64, mut assets: bevy.world_serialization.WorldAssets<WorldObject>,
+    a: bevy.asset.Handle<bevy.world_serialization.DynamicWorld>, b: bevy.asset.Handle<bevy.world_serialization.DynamicWorld>,
+    c: bevy.asset.Handle<bevy.world_serialization.WorldAsset<WorldObject>>, d: bevy.asset.Handle<bevy.world_serialization.WorldAsset<WorldObject>>
+) needs { std.sys.Random } fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.world_serialization.WorldInstanceSpawnError, VerificationError
+} {
+    let w = bevy.ecs.World.new<WorldObject>()?
+    let r = bevy.ecs.ComponentRegistry.new<WorldObject>()?
+    let parent = w.spawn_empty()?
+    let previous: Vec<bevy.ecs.Entity> = []
+    let prior: Option<bevy.world_serialization.InstanceId> = .None
+    let dynamic = i & 1 == 0
+    for frame in 0..8 {
+        if frame == 1 || frame == 3 && i & 8 != 0 || frame == 5 || frame == 6 && i & 32 == 0 {
+            let primary = frame == 3 || frame == 5
+            if primary == dynamic { let _ = assets.remove_dynamic_root(parent) }
+            else { let _ = assets.remove_world_asset_root(parent) }
+        }
+        if frame == 6 && i & 32 != 0 {
+            assert w.despawn(parent)
+            parent = w.spawn_empty()?
+        }
+        if frame == 0 || frame == 2 || frame == 7 {
+            let second = frame == 2 && i & 4 != 0
+            if dynamic { assets.set_dynamic_root(parent, if second { b.share() } else { a.share() }) }
+            else { assets.set_world_asset_root(parent, if second { d.share() } else { c.share() }) }
+        }
+        if frame == 0 && i & 2 != 0 || frame == 4 || frame == 5 && i & 16 != 0 {
+            if dynamic { assets.set_world_asset_root(parent, c.share()) }
+            else { assets.set_dynamic_root(parent, a.share()) }
+        }
+        assets.update_assets(w.advance_tick(), r.types)
+        let ready = assets.spawn_scene(mut w, r)?
+        let id = assets.world_instance(parent)
+        for event in ready {
+            if event.entity != parent || id != .Some(event.instance_id) { fail .WorldRootMismatch }
+        }
+        let live = id is .Some(now) && assets.spawner.instance_is_ready(now)
+        let old_live = prior is .Some(old) && assets.spawner.instance_is_ready(old)
+        let count: u64 = if id is .Some(current) { assets.spawner.iter_instance_entities(current).len() } else { 0 }
+        let kept: u64 = 0
+        for child in previous { if w.contains(child) { kept += 1 } }
+        previous.clear()
+        for child in w.children(parent) { previous.push(child) }
+        out.push("${ready.len()} ${id.is_some()} ${id == prior} $live $old_live $count ${previous.len()} $kept")
+        prior = id
+    }
+}
+
+priv fn root_sample(mut out: Vec<str>, i: u64) -> Option<()> needs { std.sys.Random } {
+    let app = bevy.app.App.new<WorldStage>()
+    let .Ok(first) = try queued_scene(1) else { return .None }
+    let .Ok(second) = try queued_scene(2) else { return .None }
+    let .Ok(third) = try queued_asset(3) else { return .None }
+    let .Ok(fourth) = try queued_asset(4) else { return .None }
+    let .Ok(assets) = try bevy.world_serialization.WorldSerializationPlugin.build<WorldObject, WorldStage>(
+        mut app, .Load, .Spawn, bevy.asset.MemorySource.new()
+    ) else { return .None }
+    let a = assets.dynamic.server.add(move first)
+    let b = assets.dynamic.server.add(move second)
+    let c = assets.concrete.add(move third)
+    let d = assets.concrete.add(move fourth)
+    let ok: Option<()> = try root_frames(mut out, i, mut assets, a, b, c, d)
+    a.release()
+    b.release()
+    c.release()
+    d.release()
+    assets.deinit()
+    ok
+}
+
+priv fn world_roots(data: [u8]) needs { std.sys.Stdio, std.sys.Random } fails { VerificationError } {
+    let out: Vec<str> = []
+    let result = for i in 0..64 {
+        if root_sample(mut out, i).is_none() { break Option<()>.None }
+    } else { .Some(()) }
+    compare_ecs_snapshots(data, "world roots", 512, .WorldRootMismatch, out, result)?
+}

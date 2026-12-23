@@ -9,6 +9,9 @@ pub linear struct WorldAssets<B> {
     pub dynamic: bevy.asset.MemoryAssetServer<DynamicWorld, WorldAssetLoader, ()>
     pub concrete: bevy.asset.AssetServer<WorldAsset<B>>
     pub spawner: WorldInstanceSpawner<B>
+    priv dynamic_roots: Roots<DynamicWorld>
+    priv concrete_roots: Roots<WorldAsset<B>>
+    priv root_instances: Map<bevy.ecs.Entity, InstanceId>
 }
 
 priv fn install_systems<S: std.Copy>(mut app: bevy.app.App<S>, move load: S, move spawn: S) {
@@ -25,11 +28,16 @@ pub fn WorldSerializationPlugin.build<B, S: std.Copy>(
     })?
     let dynamic = bevy.asset.MemoryAssetServer.new<DynamicWorld, WorldAssetLoader>(move source)
     let _ = WorldAssetLoader.register(mut dynamic.loaders)
-    WorldAssets { dynamic: move dynamic, concrete: bevy.asset.AssetServer.new(), spawner: WorldInstanceSpawner.new() }
+    WorldAssets {
+        dynamic: move dynamic, concrete: bevy.asset.AssetServer.new(), spawner: WorldInstanceSpawner.new(),
+        dynamic_roots: new_roots(), concrete_roots: new_roots(), root_instances: Map.new()
+    }
 }
 
 pub fn WorldAssets.deinit<B>(move assets: WorldAssets<B>) {
-    let WorldAssets { dynamic, concrete, spawner } = move assets
+    let WorldAssets { dynamic, concrete, spawner, dynamic_roots, concrete_roots, .. } = move assets
+    release_roots(move dynamic_roots)
+    release_roots(move concrete_roots)
     spawner.deinit()
     concrete.deinit()
     dynamic.deinit()
@@ -44,14 +52,15 @@ pub fn WorldAssets.update_assets<B: std.Storable>(
 
 pub fn WorldAssets.spawn_scene<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
     mut assets: WorldAssets<B>, mut w: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>
-) -> Vec<WorldInstanceReady> fails { WorldInstanceSpawnError } {
+) -> Vec<WorldInstanceReady> needs { std.sys.Random } fails { WorldInstanceSpawnError } {
     assets.spawn_scene_with_lifecycle(mut w, registry, { _, _, _ => })?
 }
 
 pub fn WorldAssets.spawn_scene_with_lifecycle<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
     mut assets: WorldAssets<B>, mut w: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>,
     dispatch: (bevy.ecs.LifecycleEvent, [bevy.ecs.ComponentId], bevy.ecs.World<B>) -> () from {}
-) -> Vec<WorldInstanceReady> fails { WorldInstanceSpawnError } {
+) -> Vec<WorldInstanceReady> needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    world_instance_spawner(mut assets, w)?
     // Asset events are published in PostUpdate, after SpawnScene. The asset
     // values themselves are already available to newly requested instances.
     process_instances(
@@ -65,7 +74,7 @@ pub fn WorldAssets.spawn_scene_with_lifecycle<B: bevy.ecs.ComponentSet + bevy.ec
 pub fn WorldAssets.spawn_scene_observed<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
     mut assets: WorldAssets<B>, mut w: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>,
     dispatch: (bevy.ecs.On, mut WorldInstanceReady, bevy.ecs.World<B>, mut WorldInstanceSpawner<B>) -> () from {}
-) fails { WorldInstanceSpawnError } {
+) needs { std.sys.Random } fails { WorldInstanceSpawnError } {
     let events = assets.spawn_scene(mut w, registry)?
     for event in mut events {
         w.trigger_entity(mut event, { mut on, mut ready =>
@@ -79,7 +88,7 @@ pub fn WorldAssets.spawn_scene_conditional<B: bevy.ecs.ComponentSet + bevy.ecs.R
     mut assets: WorldAssets<B>, mut w: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>,
     mut executor: bevy.ecs.ObserverExecutor<C>, check: (bevy.ecs.Entity, mut C, bevy.ecs.World<B>) -> bool from {},
     dispatch: (bevy.ecs.On, mut WorldInstanceReady, bevy.ecs.World<B>, mut WorldInstanceSpawner<B>) -> () from {}
-) fails { WorldInstanceSpawnError } {
+) needs { std.sys.Random } fails { WorldInstanceSpawnError } {
     let events = assets.spawn_scene(mut w, registry)?
     for event in mut events {
         executor.trigger_entity(mut w, mut event, check, { mut on, mut ready, world =>

@@ -1,0 +1,140 @@
+namespace bevy.world_serialization
+
+// Root components own linear asset handles. Keep the handles in dense
+// storage indexed by the full entity (including its generation).
+priv linear struct Root<A> {
+    entity: bevy.ecs.Entity
+    handle: bevy.asset.Handle<A>
+}
+
+priv linear struct Roots<A> {
+    rows: Vec<Root<A>>
+    indices: Map<bevy.ecs.Entity, u64>
+    changed: Set<bevy.ecs.Entity>
+}
+
+priv fn new_roots<A>() -> Roots<A> {
+    Roots { rows: Vec.new_linear(), indices: Map.new(), changed: Set.new() }
+}
+
+priv fn release_roots<A>(move roots: Roots<A>) {
+    let Roots { rows, .. } = move roots
+    for row in move rows {
+        let Root { handle, .. } = move row
+        handle.release()
+    }
+}
+
+priv fn take_root<A>(mut roots: Roots<A>, entity: bevy.ecs.Entity) -> Option<bevy.asset.AssetId<A>> {
+    let .Some(index) = roots.indices.remove(entity) else { return .None }
+    let _ = roots.changed.remove(entity)
+    let .Ok(row) = try roots.rows.swap_remove(index) else { assert false; return .None }
+    if index < roots.rows.len_linear() {
+        let swapped = roots.rows.view_linear()[index].entity
+        roots.indices.insert(swapped, index)
+    }
+    let Root { handle, .. } = move row
+    let key = handle.id()
+    handle.release()
+    .Some(key)
+}
+
+priv fn set_root<A>(mut roots: Roots<A>, entity: bevy.ecs.Entity, move handle: bevy.asset.Handle<A>) {
+    let _ = take_root(mut roots, entity)
+    roots.indices.insert(entity, roots.rows.len_linear())
+    roots.rows.push_linear(Root { entity, handle: move handle })
+    let _ = roots.changed.insert(entity)
+}
+
+pub fn WorldAssets.set_dynamic_root<B>(
+    mut assets: WorldAssets<B>, entity: bevy.ecs.Entity, move handle: bevy.asset.Handle<DynamicWorld>
+) {
+    set_root(mut assets.dynamic_roots, entity, move handle)
+}
+
+pub fn WorldAssets.set_world_asset_root<B>(
+    mut assets: WorldAssets<B>, entity: bevy.ecs.Entity, move handle: bevy.asset.Handle<WorldAsset<B>>
+) {
+    set_root(mut assets.concrete_roots, entity, move handle)
+}
+
+pub fn WorldAssets.world_instance<B>(assets: WorldAssets<B>, entity: bevy.ecs.Entity) -> Option<InstanceId> {
+    assets.root_instances.lookup(entity)
+}
+
+priv fn forget_instance(mut group: Vec<InstanceId>, id: InstanceId) {
+    group.retain({ other => other != id })
+}
+
+// Removing a root unregisters the instance. The WorldInstance component
+// and already-spawned children stay on the entity until it is despawned.
+priv fn remove_root<A>(
+    mut roots: Roots<A>, mut store: ByAsset<A>, mut instances: Instances,
+    entity: bevy.ecs.Entity, instance: Option<InstanceId>
+) -> bool {
+    let .Some(key) = take_root(mut roots, entity) else { return false }
+    if instance is .Some(id) {
+        if store.groups.index_of_opt(key) is .Some(index) {
+            let groups = store.groups.values_view_mut()
+            forget_instance(mut groups[index], id)
+        }
+        let _ = instances.active.remove(id)
+    }
+    true
+}
+
+pub fn WorldAssets.remove_dynamic_root<B>(mut assets: WorldAssets<B>, entity: bevy.ecs.Entity) -> bool {
+    let id = assets.world_instance(entity)
+    remove_root(mut assets.dynamic_roots, mut assets.spawner.dynamic, mut assets.spawner.instances, entity, id)
+}
+
+pub fn WorldAssets.remove_world_asset_root<B>(mut assets: WorldAssets<B>, entity: bevy.ecs.Entity) -> bool {
+    let id = assets.world_instance(entity)
+    remove_root(mut assets.concrete_roots, mut assets.spawner.concrete, mut assets.spawner.instances, entity, id)
+}
+
+priv fn spawn_roots<A, B>(
+    mut roots: Roots<A>, excluded: Map<bevy.ecs.Entity, u64>, mut store: ByAsset<A>, mut instances: Instances,
+    mut removals: Vec<InstanceId>, mut ids: Map<bevy.ecs.Entity, InstanceId>, w: bevy.ecs.World<B>
+) needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    let dead: Vec<bevy.ecs.Entity> = []
+    for row in roots.rows.view_linear() {
+        if !w.contains(row.entity) { dead.push(row.entity) }
+    }
+    for entity in dead {
+        let _ = remove_root(mut roots, mut store, mut instances, entity, ids.lookup(entity))
+    }
+    // Changed and Without are evaluated together. A conflict consumes the
+    // change even if one of the two components is removed on a later frame.
+    // An ID allocation can fail after earlier handles have moved into the
+    // spawn queue. Retry just the remaining changes without duplicating them.
+    let changed = roots.changed.items_view()
+    for i in 0..changed.len() {
+        let entity = changed[i]
+        if excluded.contains(entity) { continue }
+        let .Some(index) = roots.indices.lookup(entity) else { assert false; continue }
+        let handle = roots.rows.view_linear()[index].handle.share()
+        let next = match (try enqueue(mut store, move handle, .Some(entity))) {
+            .Ok(id) => id,
+            .Err(err) => {
+                let pending = Set.new<bevy.ecs.Entity>()
+                for id in changed[i..] { let _ = pending.insert(id) }
+                roots.changed = move pending
+                fail err
+            },
+        }
+        if ids.lookup(entity) is .Some(old) { removals.push(old) }
+        ids.insert(entity, next)
+    }
+    roots.changed.clear()
+}
+
+pub fn world_instance_spawner<B>(
+    mut assets: WorldAssets<B>, w: bevy.ecs.World<B>
+) needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    spawn_roots(mut assets.concrete_roots, assets.dynamic_roots.indices, mut assets.spawner.concrete,
+        mut assets.spawner.instances, mut assets.spawner.removals, mut assets.root_instances, w)?
+    spawn_roots(mut assets.dynamic_roots, assets.concrete_roots.indices, mut assets.spawner.dynamic,
+        mut assets.spawner.instances, mut assets.spawner.removals, mut assets.root_instances, w)?
+    assets.root_instances.retain({ entity, _ => w.contains(entity) })
+}

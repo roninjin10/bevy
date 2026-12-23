@@ -1,0 +1,115 @@
+namespace bevy.world_serialization
+
+test "world roots replace old children on the next spawn pass and unregister on removal" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let a = bevy.ecs.Entity.new(100, 0)?
+    let b = bevy.ecs.Entity.new(101, 0)?
+    let app = bevy.app.App.new<SceneSystem>()
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+        let first = assets.dynamic.server.add(DynamicWorld { entities: [DynamicEntity { entity: a }] })
+        let second = assets.dynamic.server.add(DynamicWorld { entities: [DynamicEntity { entity: a }, DynamicEntity { entity: b }] })
+        assets.set_dynamic_root(parent, move first)
+        assets.update_assets(w.advance_tick(), r.types)
+        let ready = try assets.spawn_scene(mut w, r)
+        assert ready is .Ok(events) && events.len() == 1 && events[0].entity == parent
+        let old = assets.world_instance(parent)
+        assert old is .Some(id) && assets.spawner.instance_is_ready(id)
+        assert w.children(parent).len() == 1
+        let child = w.children(parent)[0]
+        assets.set_dynamic_root(parent, move second)
+        assert w.contains(child) && assets.world_instance(parent) == old
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(next) && next.len() == 1
+        assert !w.contains(child) && w.children(parent).len() == 2
+        let current = assets.world_instance(parent)
+        assert old != current && old is .Some(previous) && !assets.spawner.instance_is_ready(previous)
+        assert assets.remove_dynamic_root(parent) && !assets.remove_dynamic_root(parent)
+        assert current is .Some(registered) && !assets.spawner.instance_is_ready(registered)
+        assert assets.world_instance(parent) == current && w.children(parent).len() == 2
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(none) && none.is_empty()
+        assert w.despawn(parent)
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(_)
+        assert assets.world_instance(parent).is_none()
+        assets.deinit()
+    }
+}
+
+test "world roots ignore conflicting types until a fresh change and release strong references" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let src = bevy.ecs.World.new<Objects>()?
+    let _ = src.spawn_empty()?
+    let app = bevy.app.App.new<SceneSystem>()
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+        let dynamic = assets.dynamic.server.add(DynamicWorld {})
+        let concrete = assets.concrete.add(WorldAsset.new(move src))
+        let key = concrete.id()
+        assets.set_dynamic_root(parent, move dynamic)
+        assets.set_world_asset_root(parent, concrete.share())
+        assets.update_assets(w.advance_tick(), r.types)
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(none) && none.is_empty()
+        assert assets.world_instance(parent).is_none()
+        assert assets.remove_dynamic_root(parent)
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(skip) && skip.is_empty()
+        assets.set_world_asset_root(parent, move concrete)
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(one) && one.len() == 1
+        assets.update_assets(w.advance_tick(), r.types)
+        assert assets.concrete.assets().contains(key) && w.children(parent).len() == 1
+        let current = assets.world_instance(parent)
+        assert w.despawn(parent)
+        assert (try assets.spawn_scene(mut w, r)) is .Ok(_)
+        assets.update_assets(w.advance_tick(), r.types)
+        assert current is .Some(id) && !assets.spawner.instance_is_ready(id)
+        assert !assets.concrete.assets().contains(key)
+        assets.deinit()
+    }
+}
+
+priv layer FailSecondRoot: std.sys.Random {
+    let counter: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let serial = std.sync.Shared.with_mutex(counter, { mut count =>
+            count += 1
+            count
+        })
+        if serial == 2 { fail std.os.Errno { code: 5 } }
+        std.rand.stream_bytes(serial, n)
+    }
+}
+
+test "world roots retry only unprocessed changes and keep shared handles alive" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    let app = bevy.app.App.new<SceneSystem>()
+    let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+    let handle = assets.dynamic.server.add(DynamicWorld { entities: [DynamicEntity { entity: a }] })
+    let key = handle.id()
+    assets.set_dynamic_root(a, handle.share())
+    assets.set_dynamic_root(b, handle.share())
+    assets.set_dynamic_root(c, move handle)
+    assets.update_assets(w.advance_tick(), r.types)
+    provide { FailSecondRoot } {
+        assert (try assets.spawn_scene(mut w, r)) is .Err(.Random(_))
+        let first = assets.world_instance(a)
+        assert first.is_some() && assets.world_instance(b).is_none() && assets.world_instance(c).is_none()
+        let result = try assets.spawn_scene(mut w, r)
+        assert result is .Ok(events) && events.len() == 3
+        assert assets.world_instance(a) == first
+        for parent in [a, b, c] { assert w.children(parent).len() == 1 }
+        assert assets.remove_dynamic_root(a)
+        assert assets.remove_dynamic_root(c)
+        assets.update_assets(w.advance_tick(), r.types)
+        assert assets.dynamic.server.assets().contains(key)
+        assert assets.remove_dynamic_root(b)
+        assets.update_assets(w.advance_tick(), r.types)
+        assert !assets.dynamic.server.assets().contains(key)
+    }
+    assets.deinit()
+}
