@@ -1,0 +1,105 @@
+namespace bevy.asset
+
+test "labeled values keep their insertion order and overwrite duplicate names" {
+    let root = LoadedAsset<u32> { value: 1 }
+    root.add_labeled_asset("Z", 4)
+    root.add_labeled_asset("A", 7)
+    root.add_labeled_asset("Z", 10)
+    assert root.labels() == ["Z", "A"]
+    if root.get_labeled("Z") is .Some(loaded) { assert loaded.value == 10 } else { assert false }
+    assert root.get_labeled("other").is_none()
+}
+
+test "a subasset request decodes the unlabeled path and releases unrequested siblings" {
+    let path = AssetPath.parse("pack://trees.bundle#Oak")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [9])?
+    let app = MemoryAssetServer.new<u32, u32>(MemorySource.new())
+    app.sources.insert("pack", move source)
+    let _ = app.loaders.register("trees", ["bundle"], 1)
+    let h = app.load(path)
+    let id = h.id()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, base, bytes =>
+        assert base.label.is_none() && base.source == .Some("pack")
+        let decoded = LoadedAsset<u32> { value: 100 }
+        decoded.add_labeled_asset("Pine", 8)
+        decoded.add_labeled_asset("Oak", bytes[0].to_u32())
+        .Ok(move decoded)
+    })
+    if app.server.get(id) is .Some(value) { assert value == 9 } else { assert false }
+    assert app.server.store.len() == 1
+    assert app.server.id_for_path(path) == .Some(id)
+    assert app.server.id_for_path(path.without_label()).is_none()
+    h.release()
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("unexpected load") })
+    assert app.server.store.is_empty()
+    app.deinit()
+}
+
+test "missing labels report sorted alternatives without publishing any decoded value" {
+    let path = AssetPath.parse("tree.bundle#Elm")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [2])?
+    let app = MemoryAssetServer.new<u32, u32>(move source)
+    let _ = app.loaders.register("trees", ["bundle"], 1)
+    let h = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ =>
+        let decoded = LoadedAsset<u32> { value: 1 }
+        decoded.add_labeled_asset("Z", 9)
+        decoded.add_labeled_asset("A", 2)
+        .Ok(move decoded)
+    })
+    let failures = app.server.failures.drain()
+    assert failures.len() == 1 && failures[0].id == h.id()
+    if failures[0].error is .MissingLabel(base, missing, names) {
+        assert base == path.without_label() && missing == "Elm" && names == ["A", "Z"]
+    } else { assert false }
+    assert app.server.store.is_empty()
+    for event in app.server.events.drain() { assert event is .Unused(_) }
+    h.release()
+    app.deinit()
+}
+
+test "nested labeled values publish children before containers while held paths remain live" {
+    let path = AssetPath.parse("world.bundle")?
+    let mesh = AssetPath.parse("world.bundle#Mesh")?
+    let node = AssetPath.parse("world.bundle#Node")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [10])?
+    let app = MemoryAssetServer.new<u32, u32>(move source)
+    let _ = app.loaders.register("containers", ["bundle"], 0)
+    let outer = app.load(path)
+    let child = app.server.reserve_path(node)
+    let leaf = app.server.reserve_path(mesh)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ =>
+        let root = LoadedAsset<u32> { value: 1 }
+        let branch = LoadedAsset<u32> { value: 2 }
+        branch.add_labeled_asset("Mesh", 3)
+        root.add_loaded_labeled_asset("Node", move branch)
+        .Ok(move root)
+    })
+    assert app.server.events.drain() == [
+        AssetEvent.LoadedWithDependencies(leaf.id()), .LoadedWithDependencies(child.id()), .LoadedWithDependencies(outer.id()),
+        .Added(leaf.id()), .Added(child.id()), .Added(outer.id())
+    ]
+    if app.server.get(leaf.id()) is .Some(value) { assert value == 3 } else { assert false }
+    outer.release()
+    leaf.release()
+    child.release()
+    app.deinit()
+}
+
+test "a decoder failure releases the base reservation for a labeled request" {
+    let path = AssetPath.parse("scene.bundle#Camera")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("decoder", ["bundle"], 1)
+    let h = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("unexpected end") })
+    let unused = app.server.events.drain()
+    assert unused.len() == 1 && unused[0] is .Unused(id) && id != h.id()
+    assert app.server.failures.drain()[0].error is .AssetLoaderError("unexpected end")
+    h.release()
+    app.deinit()
+}

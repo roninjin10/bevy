@@ -1,0 +1,79 @@
+namespace parity
+
+priv fn label_events(mut server: bevy.asset.AssetServer<u32>) -> str {
+    let out = std.text.Builder.new()
+    for event in server.events.drain() {
+        let (tag, id) = match event {
+            .Added(key) => ("A", key),
+            .Removed(key) => ("R", key),
+            .Unused(key) => ("U", key),
+            .Modified(key) => ("M", key),
+            .LoadedWithDependencies(key) => ("L", key),
+        }
+        out.push_str(tag)
+        out.push_u64(asset_bits(id))
+        out.push_str(",")
+    }
+    out.finish()
+}
+
+priv fn label_trial(mut app: bevy.asset.MemoryAssetServer<u32, u8>, i: u64, path: bevy.asset.AssetPath) -> str {
+    let inserted = try app.source.insert(path.path, .Asset, [i.to_u8()])
+    assert inserted is .Ok(_)
+    let handle = app.load(path)
+    let copy = app.load(path)
+    let id = handle.id()
+    let same = id == copy.id()
+    app.update(bevy.ecs.Tick { value: i.to_u32() * 2 }, { _, base, bytes =>
+        if base.label.is_some() { return .Err("unexpected label on base path") }
+        let n = bytes[0].to_u32()
+        if n >= 128 { return .Err("fixture rejection") }
+        let asset = bevy.asset.LoadedAsset<u32> { value: n + 1 }
+        if n % 5 != 0 {
+            asset.add_labeled_asset("Z", n + 100)
+            asset.add_labeled_asset("A", n + 200)
+            if n % 2 == 0 { asset.add_labeled_asset("Z", n + 300) }
+            if n % 3 == 0 { asset.add_labeled_asset("Leaf", n + 400) }
+        }
+        .Ok(move asset)
+    })
+    let value = if app.server.get(id) is .Some(item) { "$item" } else { "absent" }
+    for failure in app.server.failures.drain() {
+        if failure.error is .AssetLoaderError(_) { value = "decode" }
+        if failure.error is .MissingLabel(base, label, names) {
+            let joined = std.text.join(names, ",")
+            value = "missing:${base.display()}#$label:$joined"
+        }
+    }
+    let first = label_events(mut app.server)
+    handle.release()
+    copy.release()
+    assert same
+    app.update(bevy.ecs.Tick { value: i.to_u32() * 2 + 1 }, { _, _, _ => .Err("unexpected load") })
+    assert app.server.store.is_empty()
+    let last = label_events(mut app.server)
+    "${path.display()}\t${asset_bits(id)}\t$value\t$first\t$last"
+}
+
+priv fn asset_labels(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .LabelMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 161
+    let app = bevy.asset.MemoryAssetServer.new<u32, u8>(bevy.asset.MemorySource.new())
+    let _ = app.loaders.register("labels::Loader", ["bundle"], 1)
+    let actual: Vec<str> = []
+    for i in 0..160 {
+        let fields = rows[i].split("\t")
+        if (try bevy.asset.AssetPath.parse(fields[0])) is .Ok(path) {
+            actual.push(label_trial(mut app, i, path))
+        }
+    }
+    app.deinit()
+    assert actual.len() == 160
+    for i in 0..160 {
+        if actual[i] != rows[i] {
+            std.sys.Stdio.eprintln("label load $i expected ${rows[i]} got ${actual[i]}")
+            fail .LabelMismatch
+        }
+    }
+}
