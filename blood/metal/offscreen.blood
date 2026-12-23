@@ -1,0 +1,95 @@
+namespace bevy_metal
+
+/// A single orthographic view with its own ECS stores and render targets.
+/// Use one scene per world. The caller owns the world and device.
+pub linear struct Offscreen2d {
+    pub sprites: bevy.ecs.Sprites
+    pub images: bevy.asset.Assets<bevy.image.Image>
+    pub layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+    pub loaders: bevy.asset.AssetLoaders<bevy.image.ImageLoader>
+    pub view: SpriteView
+    pub projection: bevy.camera.OrthographicProjection
+    pub limiter: bevy.render.RenderAssetBytesPerFrameLimiter = bevy.render.RenderAssetBytesPerFrameLimiter {}
+    priv meshes: bevy.ecs.Meshes
+    priv quads: bevy.asset.Assets<bevy.mesh.Mesh>
+    priv materials: bevy.sprite_render.SpriteMeshes
+    priv plugin: bevy.image.ImagePlugin
+    priv textures: GpuImages
+    priv target: GpuImage
+    priv depth: ViewDepthTexture
+    priv renderer: SpriteRenderer
+    priv events: Vec<bevy.asset.AssetEvent<bevy.image.Image>> = []
+}
+
+pub fn Device.offscreen_2d<S>(
+    d: Device, mut app: bevy.app.App<S>, width: u32, height: u32, move plugin: bevy.image.ImagePlugin
+) -> Offscreen2d needs { Metal } fails { MetalError, bevy.app.AppError, bevy.image.TextureAccessError } {
+    let depth = d.create_depth(width, height)?
+    errdefer { depth.release() }
+    let image = bevy.image.Image.new_target_texture(width, height, .Rgba8UnormSrgb, .None)?
+    let target = d.create_image(image, plugin)?
+    errdefer { target.release() }
+    let renderer = d.sprite_renderer(.Rgba8UnormSrgb)?
+    errdefer { renderer.release() }
+    let projection = bevy.camera.OrthographicProjection.default_2d()
+    let camera = bevy.camera.Camera {}
+    camera.update_target(mut projection, bevy.camera.RenderTargetInfo { physical_size: image.size() }, false)
+    let view_camera = bevy.camera.CameraView.new(bevy.camera.compute_frustum(projection, bevy.transform.GlobalTransform {}))
+    view_camera.camera = move camera
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    errdefer { images.deinit() }
+    let loaders = bevy.asset.AssetLoaders.new<bevy.image.ImageLoader>()
+    let _ = plugin.build(mut app, mut images, mut loaders, bevy.image.ImageLoader.extensions())?
+    let _ = bevy.image.ImageLoader.new(bevy.image.CompressedImageFormats {}).register(mut loaders)
+    Offscreen2d {
+        sprites: bevy.ecs.Sprites.new(), images: move images, layouts: bevy.asset.Assets.new(),
+        loaders: move loaders, view: SpriteView { camera: move view_camera }, projection: move projection,
+        meshes: bevy.ecs.Meshes.new(), quads: bevy.asset.Assets.new(), materials: bevy.sprite_render.SpriteMeshes.new(),
+        plugin: move plugin, textures: GpuImages.new(), target: move target, depth: move depth, renderer: move renderer
+    }
+}
+
+pub fn Offscreen2d.release(move scene: Offscreen2d) needs { Metal } {
+    let Offscreen2d { sprites, images, layouts, meshes, quads, materials, textures, target, depth, renderer, .. } = move scene
+    renderer.release()
+    depth.release()
+    target.release()
+    textures.release()
+    materials.deinit()
+    meshes.deinit()
+    quads.deinit()
+    sprites.deinit()
+    layouts.deinit()
+    images.deinit()
+}
+
+pub fn Offscreen2d.read(scene: Offscreen2d) -> Vec<u8> from {} needs { Metal } fails { MetalError } {
+    scene.target.read(0, 0)?
+}
+
+pub fn Offscreen2d.frame<B>(
+    mut s: Offscreen2d, d: Device, mut world: bevy.ecs.World<B>
+) -> SpriteReport needs { Metal, bevy.color.ColorMath } fails {
+    MetalError, bevy.sprite_render.SpriteMeshError, bevy.ecs.ComponentError
+} {
+    if s.depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    s.meshes.track(world)
+    let _ = s.materials.update(mut world, s.sprites, mut s.meshes, mut s.quads, s.layouts)?
+    s.sprites.calculate_bounds_2d(mut world, s.images, s.layouts)?
+    world.propagate_transforms()
+    s.view.camera.camera.update_target(mut s.projection, bevy.camera.RenderTargetInfo { physical_size: s.depth.size }, false)
+    s.view.camera.frustum = bevy.camera.compute_frustum(s.projection, s.view.world_from_view)
+    world.begin_visibility_frame()
+    s.view.camera.check_visibility(mut world)
+    world.finish_visibility_frame()
+    s.quads.track()
+    let _ = s.quads.drain_events()
+    s.layouts.track()
+    let _ = s.layouts.drain_events()
+    s.images.track()
+    for event in move s.images.drain_events() { s.events.push(event) }
+    s.limiter.reset()
+    s.textures.sync_limited(d, s.plugin, mut s.images, s.events, mut s.limiter)?
+    s.events.clear()
+    s.renderer.render(d, mut s.target, mut s.depth, world, s.materials, s.textures, s.view)?
+}

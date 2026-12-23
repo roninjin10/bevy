@@ -1,0 +1,36 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "offscreen 2d runs sprite systems, culls movement and releases despawned images across frames" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 8, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let id = world.spawn_empty()?
+        let red = bevy.color.Color.from_components(.LinearRgba, [1.0, 0.0, 0.0, 1.0])
+        scene.sprites.insert(mut world, id, bevy.sprite.Sprite.from_color(red, bevy.math.Vec2.splat(4.0)))?
+        assert scene.frame(d, mut world)?.draws == 1
+        let first = scene.read()?
+        assert first[288..292] == [255u8, 0, 0, 255]
+        assert first[..4] == [43u8, 44, 47, 255]
+        world.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.X.scale(32.0) })])?
+        assert scene.frame(d, mut world)?.draws == 0
+        let second = scene.read()?
+        assert second[288..292] == second[..4]
+        let other = world.spawn_empty()?
+        let tex = scene.images.add(bevy.image.Image.default())
+        let key = tex.id()
+        scene.sprites.insert(mut world, other, bevy.sprite.Sprite.from_image(move tex))?
+        scene.limiter.max_bytes = .Some(0)
+        assert scene.frame(d, mut world)?.missing_images == 1
+        scene.limiter.max_bytes = .Some(1)
+        assert scene.frame(d, mut world)?.draws == 1
+        assert scene.limiter.bytes_written == 4
+        assert world.despawn(other)
+        assert scene.frame(d, mut world)?.draws == 0
+        assert !scene.images.contains(key) && scene.textures.get(key).is_none()
+    }
+}

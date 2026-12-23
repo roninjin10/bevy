@@ -1,0 +1,88 @@
+namespace move_sprite
+
+@derive(Copy, Eq)
+priv enum Direction { Left, Right }
+
+@derive(Copy)
+priv enum System { Movement }
+
+priv struct Frame { step: u64, x: f32, pixels: Vec<u8> }
+
+priv fn encode_frame(move frame: Frame) -> Vec<u8> fails { bevy.image.PngEncodeError } {
+    let image = bevy.image.DynamicImage {
+        size: bevy.math.UVec2.new(768, 256), format: .Rgba8, data: move frame.pixels
+    }
+    image.encode_png()?
+}
+
+priv fn sprite_movement(
+    mut w: bevy.ecs.World<Direction>, key: bevy.ecs.ComponentId, dt: f32
+) fails { bevy.ecs.ComponentError } {
+    for id in w.query(bevy.ecs.Query { filter: .With(key) }) {
+        let .Some(t) = w.transform(id) else { continue }
+        let direction = w.component(id, key)?.value
+        t.translation.x += if direction == .Right { 150.0 * dt } else { -150.0 * dt }
+        if t.translation.x > 200.0 { let _ = w.insert_component(id, key, .Left)? }
+        else if t.translation.x < -200.0 { let _ = w.insert_component(id, key, .Right)? }
+        w.insert_spatial(id, [.Transform(t)])?
+    }
+}
+
+/// Headless version of examples/2d/move_sprite.rs with deterministic steps.
+priv fn simulate() -> Vec<Frame> needs { std.sys.Fs, bevy_metal.Metal, bevy.color.ColorMath } fails {
+    bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.image.ImageLoaderError,
+    bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.asset.ParseAssetPathError, std.sys.IoError,
+    bevy.sprite_render.SpriteMeshError, NotFound
+} {
+    let app = bevy.app.App.new<System>()
+    app.add_time()?
+    app.add_system(.Update, .Movement)
+    let device = bevy_metal.Device.open()?
+    defer { device.release() }
+    let scene = device.offscreen_2d(mut app, 768, 256, bevy.image.ImagePlugin.default_linear())?
+    defer { scene.release() }
+    let path = bevy.asset.AssetPath.parse("branding/icon.png")?
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/branding/icon.png", 1048576)?
+    let slot = scene.loaders.by_path(path).get()?
+    let .Some(loader) = scene.loaders.get(slot) else { fail NotFound {} }
+    let icon = loader.load(path, bytes, bevy.image.ImageLoaderSettings {})?
+    let w = bevy.ecs.World.new<Direction>()?
+    let key = w.register_component("Direction", .Table)?
+    let id = w.spawn_empty()?
+    scene.sprites.insert(mut w, id, bevy.sprite.Sprite.from_image(scene.images.add(move icon)))?
+    let _ = w.insert_component(id, key, .Right)?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let samples: Vec<Frame> = []
+    for step in 0..43 {
+        game.update(.Duration(bevy.time.Duration.from_nanos(100000000)), { _, _ => .Ok(true) },
+            { call, mut world, mut _ =>
+                if (try sprite_movement(mut world, key, call.time.delta.seconds())) is .Err(_) {
+                    return .Err(.DispatchFailed(call.node))
+                }
+                .Ok(())
+            })?
+        let report = scene.frame(device, mut game.world)?
+        if report.draws != 1 { fail bevy_metal.MetalError.InvalidMesh }
+        if step == 0 || step == 14 || step == 15 || step == 42 {
+            let x = game.world.transform(id).get()?.translation.x
+            samples.push(Frame { step, x, pixels: scene.read()? })
+        }
+    }
+    samples
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy.color.PortableMath } {
+        let result: Option<Vec<Frame>> = try simulate()
+        let .Some(frames) = result else { return 1 }
+        std.sys.Fs.make_dir_all(".blood/move_sprite") catch { std.sys.IoError { .. } => { return 2 } }
+        for frame in move frames {
+            let path = ".blood/move_sprite/frame-${frame.step}.png"
+            let x = frame.x
+            let .Ok(bytes) = try encode_frame(move frame) else { return 3 }
+            std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => { return 4 } }
+            std.sys.Stdio.write_out("x = $x  $path\n") catch { std.sys.IoError { .. } => { return 5 } }
+        }
+        0
+    }
+}

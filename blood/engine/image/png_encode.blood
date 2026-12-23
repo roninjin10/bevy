@@ -1,0 +1,57 @@
+namespace bevy.image
+
+priv fn write_png_chunk(mut out: Vec<u8>, kind: u32, payload: [u8]) {
+    let at = out.len()
+    out.resize_u8(at + 8, 0)
+    std.bytes.store_u32_be_slice(mut out, at, payload.len().to_u32())
+    std.bytes.store_u32_be_slice(mut out, at + 4, kind)
+    out.push_bytes(payload)
+    let end = out.len()
+    let crc = std.hash.crc32(out[at + 4..end])
+    out.resize_u8(end + 4, 0)
+    std.bytes.store_u32_be_slice(mut out, end, crc)
+}
+
+@derive(Copy, Eq)
+pub enum PngEncodeError { InvalidDimensions, UnsupportedFormat, InvalidDataLength }
+
+/// Encode a non-interlaced integer plane. Each row uses filter type zero.
+pub fn DynamicImage.encode_png(img: DynamicImage) -> Vec<u8> from {} fails { PngEncodeError } {
+    let width = img.size.x.to_u64()
+    let height = img.size.y.to_u64()
+    if width == 0 || height == 0 || width > 0x7fffffff || height > 0x7fffffff ||
+        width * height > 0xffffffff { fail .InvalidDimensions }
+    let bytes = img.format.sample_bytes()
+    if bytes > 2 { fail .UnsupportedFormat }
+    let stride = width * bytes * img.format.channels()
+    if img.data.len() != stride * height { fail .InvalidDataLength }
+    let header = Vec.zeroed_u8(13)
+    std.bytes.store_u32_be_slice(mut header, 0, img.size.x)
+    std.bytes.store_u32_be_slice(mut header, 4, img.size.y)
+    header[8] = (bytes * 8).to_u8()
+    header[9] = match img.format.channels() { 1 => 0, 2 => 4, 3 => 2, _ => 6 }
+    let raw = Vec.zeroed_u8((stride + 1) * height)
+    for row in 0..height {
+        let start = row * stride
+        let dest = start + row + 1
+        if bytes == 1 {
+            raw.copy_from_slice(dest, img.data, start, stride)
+        } else {
+            for i in 0..stride / 2 {
+                raw[dest + i * 2] = img.data[start + i * 2 + 1]
+                raw[dest + i * 2 + 1] = img.data[start + i * 2]
+            }
+        }
+    }
+    let out: Vec<u8> = [137,80,78,71,13,10,26,10]
+    write_png_chunk(mut out, 0x49484452, header)
+    let data = std.compress.deflate.deflate_zlib(raw)
+    let offset = 0u64
+    while offset < data.len() {
+        let end = std.num.min(offset + 65536, data.len())
+        write_png_chunk(mut out, 0x49444154, data[offset..end])
+        offset = end
+    }
+    write_png_chunk(mut out, 0x49454e44, [])
+    out
+}
