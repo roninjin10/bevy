@@ -1,0 +1,67 @@
+namespace parity
+
+priv fn atmospheric_value(
+    data: [u8], mut at: u64, value: f32, group: str
+) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+    if value.to_bits() != expected.to_bits() {
+        let a = expected.to_bits()
+        let b = value.to_bits()
+        std.sys.Stdio.write_out("Atmosphere $group offset $at expected $a got $b\n")?
+        fail .AtmosphereMismatch
+    }
+    at += 4
+}
+
+priv fn atmospheric_medium(
+    data: [u8], mut at: u64, medium: bevy.light.ScatteringMedium, mars: bool
+) needs { std.sys.Stdio, bevy.light.AtmosphericMath } fails { VerificationError, std.sys.IoError } {
+    for term in medium.terms {
+        for v in [term.absorption, term.scattering] {
+            for x in [v.x, v.y, v.z] { atmospheric_value(data, mut at, x, "coefficient")? }
+        }
+        for i in 0..257 {
+            let p = i.to_f32() / 256.0
+            atmospheric_value(data, mut at, term.falloff.sample_with_math(p), "falloff")?
+            let .Some(c) = term.phase.sample(2.0 * p - 1.0) else { fail .AtmosphereMismatch }
+            atmospheric_value(data, mut at, c.red, "phase")?
+            if mars {
+                for v in [c.green, c.blue, c.alpha] { atmospheric_value(data, mut at, v, "chromatic phase")? }
+            }
+        }
+    }
+}
+
+priv fn atmosphere(data: [u8]) needs { std.sys.Stdio, bevy.light.AtmosphericMath } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 122648 { fail .AtmosphereMismatch }
+    let at: u64 = 0
+    for aerosol in [bevy.light.Aerosol {}, bevy.light.CONTINENTAL_CLEAN, bevy.light.CONTINENTAL_AVERAGE,
+        bevy.light.URBAN, bevy.light.DESERT, bevy.light.MARITIME_CLEAN] {
+        for scale in [0.25f32, 1.0, 2.0] {
+            let earth = bevy.light.ScatteringMedium.earth_with_aerosol(128, 256, aerosol).with_density_multiplier(scale)
+            atmospheric_medium(data, mut at, earth, false)?
+        }
+    }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let media = bevy.asset.Assets.new<bevy.light.ScatteringMedium>()
+    defer { media.deinit() }
+    let bytes = Vec.zeroed_u8(17 * 16)
+    for i in 0..17 {
+        let p = i.to_f32()
+        let channels = [p * 0.125, 2.0 - p * 0.0625, 0.125, p / 16.0]
+        for j in 0..4 { std.bytes.store_u32_le_slice(mut bytes, i * 16 + j * 4, channels[j].to_bits()) }
+    }
+    let image = bevy.image.Image.new(bevy.image.Extent3d.new(17, 1, 1), .D1, move bytes,
+        .Rgba32Float, bevy.asset.RenderAssetUsages {}) catch { _ => { fail .AtmosphereMismatch } }
+    let handle = images.add(move image)
+    defer { handle.release() }
+    let mars = media.add(bevy.light.ScatteringMedium.mars(128, 256, handle.id()))
+    defer { mars.release() }
+    provide { bevy.color.PortableMath } {
+        bevy.light.extract_chromatic_phase_textures(images, mut media, [.LoadedWithDependencies(handle.id())])
+    }
+    let .Some(loaded) = media.get(mars.id()) else { fail .AtmosphereMismatch }
+    atmospheric_medium(data, mut at, loaded, true)?
+    if data.len() != at { fail .AtmosphereMismatch }
+}

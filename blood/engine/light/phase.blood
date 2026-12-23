@@ -1,0 +1,121 @@
+namespace bevy.light
+
+pub enum Falloff {
+    Linear
+    Exponential { scale: f32 }
+    Tent { center: f32, width: f32 }
+    Curve(bevy.curve.EvenCore<f32>)
+    MarsDust
+}
+
+// Preserve single-precision input arithmetic, including the endpoints.
+// Round the exponential once so subnormal densities survive.
+pub service AtmosphericMath { fn exp(x: f32) -> f32 }
+
+pub layer PortableAtmosphericMath: AtmosphericMath {
+    fn exp(x: f32) -> f32 { x.to_f64().exp().to_f32() }
+}
+
+priv fn sample_scalar(curve: bevy.curve.EvenCore<f32>, p: f32) -> f32 {
+    if !curve.domain().contains(p) { return 0.0 }
+    curve.sample_with(p, { a, b, t => a + (b - a) * t })
+}
+
+pub fn Falloff.sample(f: Falloff, p: f32) -> f32 {
+    provide { PortableAtmosphericMath } { f.sample_with_math(p) }
+}
+
+pub fn Falloff.sample_with_math(f: Falloff, p: f32) -> f32 needs { AtmosphericMath } {
+    match f {
+        .Linear => p,
+        .Exponential { scale } => {
+            if scale == 0.0 { return p }
+            let slope = -1.0 / scale
+            let low = AtmosphericMath.exp(slope)
+            (AtmosphericMath.exp((1.0 - p) * slope) - low) / (1.0 - low)
+        },
+        .Tent { center, width } => (1.0 - (p - center).abs() / (0.5 * width)).max(0.0),
+        .Curve(curve) => sample_scalar(curve, p),
+        .MarsDust => {
+            if !bevy.curve.UNIT.contains(p) { return 0.0 }
+            let h = (1.0 - p) * 120000.0
+            0.75 * AtmosphericMath.exp(1.0 - AtmosphericMath.exp(h / 4000.0)) +
+                0.25 * AtmosphericMath.exp(1.0 - AtmosphericMath.exp(h / 20000.0))
+        }
+    }
+}
+
+pub enum PhaseFunction {
+    Isotropic
+    Rayleigh
+    Mie { asymmetry: f32 }
+    Curve(bevy.curve.EvenCore<f32>)
+    ChromaticCurve(bevy.curve.EvenCore<bevy.color.LinearRgba>)
+    ChromaticTexture(bevy.asset.AssetId<bevy.image.Image>)
+}
+
+pub fn PhaseFunction.sample(phase: PhaseFunction, cosine: f32) -> Option<bevy.color.LinearRgba> {
+    let uniform = 0.25f32 / std.f32.PI
+    match phase {
+        .Isotropic => .Some(bevy.color.LinearRgba.gray(uniform)),
+        .Rayleigh => .Some(bevy.color.LinearRgba.gray((0.1875 / std.f32.PI) * (1.0 + cosine * cosine))),
+        .Mie { asymmetry } => {
+            let square = asymmetry * asymmetry
+            let denom = 1.0 + square - 2.0 * asymmetry * cosine
+            let value = uniform * (1.0 - square) / (denom * denom.sqrt())
+            .Some(bevy.color.LinearRgba { red: value, green: value, blue: value })
+        },
+        .Curve(curve) => .Some(bevy.color.LinearRgba.gray(sample_scalar(curve, cosine))),
+        .ChromaticCurve(curve) => {
+            if !curve.domain().contains(cosine) { return .Some(bevy.color.LinearRgba.gray(0.0)) }
+            .Some(curve.sample_with(cosine, { a, b, t => a.mix(b, t) }))
+        },
+        .ChromaticTexture(_) => .None
+    }
+}
+
+priv fn phase_curve(
+    image: bevy.image.Image
+) -> Option<bevy.curve.EvenCore<bevy.color.LinearRgba>> from {} needs { bevy.color.ColorMath } {
+    if image.texture_descriptor.format != .Rgba32Float || image.texture_descriptor.dimension != .D1 ||
+        image.width() < 2 { return .None }
+    let values = Vec.with_capacity<bevy.color.LinearRgba>(image.width().to_u64())
+    for i in 0..image.width().to_u64() {
+        let .Ok(c) = try image.get_color_at_1d(i.to_u32()) else { return .None }
+        values.push(c.to_linear())
+    }
+    let .Ok(domain) = try bevy.curve.Interval.new(-1.0, 1.0) else { return .None }
+    let .Ok(curve) = try bevy.curve.EvenCore.new(domain, move values) else { return .None }
+    .Some(move curve)
+}
+
+/// Only dependency completion makes a texture available to phase sampling.
+/// An invalid image leaves the reference intact for a later load.
+pub fn extract_chromatic_phase_textures(
+    images: bevy.asset.Assets<bevy.image.Image>, mut media: bevy.asset.Assets<ScatteringMedium>,
+    events: [bevy.asset.AssetEvent<bevy.image.Image>]
+) needs { bevy.color.ColorMath } {
+    let pending = Map.new<bevy.asset.AssetId<bevy.image.Image>, Vec<bevy.asset.AssetId<ScatteringMedium>>>()
+    for id in media.ids() {
+        let .Some(medium) = media.get(id) else { continue }
+        let referenced = Set.new<bevy.asset.AssetId<bevy.image.Image>>()
+        for term in medium.terms[..] {
+            if term.phase is .ChromaticTexture(key) && referenced.insert(key) { pending.push_entry(key, id) }
+        }
+    }
+    for event in events {
+        let .LoadedWithDependencies(key) = event else { continue }
+        let .Some(ids) = pending.remove(key) else { continue }
+        let .Some(image) = images.get(key) else { continue }
+        let .Some(curve) = phase_curve(image) else { continue }
+        for id in ids {
+            let _ = media.modify(id, { mut medium =>
+                for term in mut medium.terms {
+                    if term.phase is .ChromaticTexture(k) && k == key {
+                        term.phase = .ChromaticCurve(curve.clone())
+                    }
+                }
+            })
+        }
+    }
+}

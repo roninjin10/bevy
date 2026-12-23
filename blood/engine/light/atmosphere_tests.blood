@@ -1,0 +1,123 @@
+namespace bevy.light
+
+test "atmospheric falloff and phase curves use black outside their domains and wait for textures" {
+    let tent = Falloff.Tent { center: 0.75, width: 0.5 }
+    assert tent.sample(0.5) == 0.0 && tent.sample(0.75) == 1.0 && tent.sample(0.875) == 0.5
+    assert Falloff.Exponential { scale: 0.0 }.sample(0.25) == 0.25
+    let exponential = Falloff.Exponential { scale: 0.08 }
+    assert exponential.sample(0.0) == 0.0 && exponential.sample(1.0) == 1.0
+    let curve = Falloff.Curve(bevy.curve.EvenCore.new<f32>(bevy.curve.UNIT, [1.0, 0.5, 0.0])?)
+    assert curve.sample(0.25) == 0.75 && curve.sample(-0.5) == 0.0
+    let phase = PhaseFunction.Curve(bevy.curve.EvenCore.new<f32>(bevy.curve.UNIT, [0.5, 0.25])?)
+    assert phase.sample(0.5) == .Some(bevy.color.LinearRgba.gray(0.375))
+    assert phase.sample(-0.1) == .Some(bevy.color.LinearRgba.gray(0.0))
+    let dust = PhaseFunction.ChromaticTexture(bevy.asset.AssetId.default_id<bevy.image.Image>())
+    assert dust.sample(0.0).is_none()
+}
+
+test "atmospheric presets scale absorption and scattering independently of altitude" {
+    let earth = ScatteringMedium.default()
+    assert earth.label == .Some("earth_atmosphere") && earth.terms.len() == 3
+    assert earth.falloff_resolution == 256 && earth.phase_resolution == 256
+    let medium = earth.clone().with_density_multiplier(3.0)
+    for i in 0..3 {
+        assert medium.terms[i].absorption == earth.terms[i].absorption.scale(3.0)
+        assert medium.terms[i].scattering == earth.terms[i].scattering.scale(3.0)
+        assert medium.terms[i].falloff.sample(0.2) == earth.terms[i].falloff.sample(0.2)
+    }
+    assert medium.terms[2].falloff.sample(0.75) == 1.0
+    let mars = ScatteringMedium.mars(16, 32, bevy.asset.AssetId.default_id<bevy.image.Image>())
+    assert mars.label == .Some("mars_atmosphere") && mars.terms.len() == 2
+    assert mars.terms[1].falloff.sample(1.0) == 1.0 && mars.terms[1].falloff.sample(-0.2) == 0.0
+}
+
+test "atmospheric assets extract one dimensional RGBA float samples only on dependency completion" {
+    provide { bevy.color.PortableMath } {
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let media = bevy.asset.Assets.new<ScatteringMedium>()
+        defer { media.deinit() }
+        let image = bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D1, Vec.zeroed_u8(32),
+            .Rgba32Float, bevy.asset.RenderAssetUsages {})?
+        image.set_color_at_1d(1, .LinearRgba(bevy.color.LinearRgba {}))?
+        let handle = images.add(move image)
+        defer { handle.release() }
+        let first = media.add(ScatteringMedium.mars(32, 32, handle.id()))
+        defer { first.release() }
+        let second = media.add(ScatteringMedium.mars(128, 128, handle.id()))
+        defer { second.release() }
+        let id = handle.id()
+        extract_chromatic_phase_textures(images, mut media, [.Added(id), .Modified(id)])
+        assert media.get(first.id()) is .Some(a) && a.terms[1].phase.sample(0.0).is_none()
+        extract_chromatic_phase_textures(images, mut media, [.LoadedWithDependencies(id)])
+        for key in [first.id(), second.id()] {
+            let value = media.get(key).get()?
+            let color = value.terms[1].phase.sample(0.0).get()?
+            assert color.red == 0.5 && color.alpha == 0.5
+            assert value.terms[1].phase.sample(1.25) == .Some(bevy.color.LinearRgba.gray(0.0))
+        }
+    }
+}
+
+namespace bevy.light
+
+test "atmospheric transforms default to the planet center on insertion and preserve nonidentity transforms" {
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let media = bevy.asset.Assets.new<ScatteringMedium>()
+    defer { media.deinit() }
+    let handle = media.add(ScatteringMedium.default())
+    defer { handle.release() }
+    let earth = Atmosphere.earth(handle.id())
+    let mars = Atmosphere.mars(handle.id())
+    assert earth.inner_radius == 6360000.0 && earth.outer_radius == 6460000.0
+    assert mars.inner_radius == 3389500.0 && mars.outer_radius == 3509500.0
+    assert earth.ground_albedo == bevy.math.ONE.scale(0.3) && mars.ground_albedo == bevy.math.ONE.scale(0.1)
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    w.insert_spatial(b, [.GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.X })])?
+    w.insert_spatial(c, [.GlobalTransform(bevy.transform.GlobalTransform {})])?
+    w.insert_lighting(a, .Atmosphere(earth.clone()))?
+    w.insert_lighting(b, .Atmosphere(mars.clone()))?
+    w.insert_lighting(c, .Atmosphere(mars.clone()))?
+    assert w.global_transform(a) is .Some(first) && first.translation == bevy.math.Y.scale(-earth.inner_radius)
+    assert w.global_transform(b) is .Some(second) && second.translation == bevy.math.X
+    assert w.global_transform(c) is .Some(third) && third.translation == bevy.math.Y.scale(-mars.inner_radius)
+    assert w.transform(a).is_none()
+    w.insert_spatial(a, [.GlobalTransform(bevy.transform.GlobalTransform {})])?
+    w.insert_lighting(a, .Atmosphere(mars.clone()))?
+    assert w.global_transform(a) == .Some(bevy.transform.GlobalTransform {})
+    assert w.get_typed(a, bevy.reflect.TypeId.of<Atmosphere>()) is .Some(.Atmosphere(value)) && value == mars
+}
+
+test "atmospheric extraction ignores incomplete images and updates shared terms once per asset" {
+    provide { bevy.color.PortableMath } {
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let media = bevy.asset.Assets.new<ScatteringMedium>()
+        defer { media.deinit() }
+        let texture = images.reserve_handle()
+        defer { texture.release() }
+        let id = texture.id()
+        let phase = PhaseFunction.ChromaticTexture(id)
+        let term = ScatteringTerm { phase: move phase }
+        let medium = media.add(ScatteringMedium.new(64, 64, [term.clone(), move term]))
+        defer { medium.release() }
+        let events: Vec<bevy.asset.AssetEvent<bevy.image.Image>> = [.LoadedWithDependencies(id)]
+        extract_chromatic_phase_textures(images, mut media, events)
+        for bad in [bevy.image.Image.default(),
+            bevy.image.Image.new_uninit(bevy.image.Extent3d.new(2, 1, 1), .D1, .Rgba32Float, bevy.asset.RenderAssetUsages {}),
+            bevy.image.Image.new(bevy.image.Extent3d {}, .D1, Vec.zeroed_u8(16), .Rgba32Float, bevy.asset.RenderAssetUsages {})?] {
+            images.insert(id, bad.clone())?
+            extract_chromatic_phase_textures(images, mut media, events)
+            assert media.get(medium.id()) is .Some(old) && old.terms[0].phase.sample(0.0).is_none()
+        }
+        let _ = media.drain_events()
+        images.insert(id, bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D1, Vec.zeroed_u8(32),
+            .Rgba32Float, bevy.asset.RenderAssetUsages {})?)?
+        extract_chromatic_phase_textures(images, mut media, events)
+        assert media.get(medium.id()) is .Some(m) && m.terms[0].phase.sample(0.0).is_some() &&
+            m.terms[1].phase.sample(0.0).is_some()
+        assert media.drain_events().len() == 1
+    }
+}

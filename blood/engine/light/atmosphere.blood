@@ -1,0 +1,147 @@
+namespace bevy.light
+
+pub const EARTH_ATMOSPHERE_HEIGHT: f32 = 100000.0
+
+pub struct ScatteringTerm {
+    pub absorption: bevy.math.Vec3 = bevy.math.ZERO
+    pub scattering: bevy.math.Vec3 = bevy.math.ZERO
+    pub falloff: Falloff = .Linear
+    pub phase: PhaseFunction = .Mie { asymmetry: 0.8 }
+}
+
+@derive(Copy, Eq)
+pub struct Aerosol {
+    pub optical_depth: f32 = 0.005328
+    pub angstrom_exponent: f32 = 0.0
+    pub single_scattering_albedo: f32 = 0.9
+    pub asymmetry: f32 = 0.8
+    pub scale_height: f32 = 1200.0
+}
+
+pub const CONTINENTAL_CLEAN: Aerosol = Aerosol {
+    optical_depth: 0.064, angstrom_exponent: 1.42, single_scattering_albedo: 0.972,
+    asymmetry: 0.709, scale_height: 2500.0
+}
+
+pub const CONTINENTAL_AVERAGE: Aerosol = Aerosol {
+    optical_depth: 0.151, angstrom_exponent: 1.42, single_scattering_albedo: 0.925,
+    asymmetry: 0.703, scale_height: 2000.0
+}
+
+pub const URBAN: Aerosol = Aerosol {
+    optical_depth: 0.643, angstrom_exponent: 1.43, single_scattering_albedo: 0.817,
+    asymmetry: 0.689, scale_height: 1800.0
+}
+
+pub const DESERT: Aerosol = Aerosol {
+    optical_depth: 0.286, angstrom_exponent: 0.17, single_scattering_albedo: 0.888,
+    asymmetry: 0.729, scale_height: 2000.0
+}
+
+pub const MARITIME_CLEAN: Aerosol = Aerosol {
+    optical_depth: 0.096, angstrom_exponent: 0.08, single_scattering_albedo: 0.997,
+    asymmetry: 0.772, scale_height: 1100.0
+}
+
+pub fn Aerosol.scattering_term(a: Aerosol, height: f32) -> ScatteringTerm {
+    let scale = a.scale_height / height
+    let integral = height * (scale - 1.0 / (1.0 / scale).expm1())
+    let wavelengths = bevy.math.Vec3.new(
+        (680.0f32 / 550.0).pow(-a.angstrom_exponent), 1.0, (440.0f32 / 550.0).pow(-a.angstrom_exponent)
+    )
+    let extinction = wavelengths.scale(a.optical_depth / integral)
+    ScatteringTerm {
+        absorption: extinction.scale(1.0 - a.single_scattering_albedo),
+        scattering: extinction.scale(a.single_scattering_albedo),
+        falloff: .Exponential { scale }, phase: .Mie { asymmetry: a.asymmetry }
+    }
+}
+
+@derive(bevy.reflect.TypePath)
+pub struct ScatteringMedium {
+    pub label: Option<str> = .None
+    pub falloff_resolution: u32
+    pub phase_resolution: u32
+    pub terms: Vec<ScatteringTerm>
+}
+
+pub fn ScatteringMedium.new(
+    falloff_resolution: u32, phase_resolution: u32, move terms: Vec<ScatteringTerm>
+) -> ScatteringMedium {
+    ScatteringMedium { falloff_resolution, phase_resolution, terms: move terms }
+}
+
+pub fn ScatteringMedium.with_label(move medium: ScatteringMedium, move label: str) -> ScatteringMedium {
+    medium.label = .Some(move label)
+    move medium
+}
+
+pub fn ScatteringMedium.with_density_multiplier(move medium: ScatteringMedium, density: f32) -> ScatteringMedium {
+    for term in mut medium.terms {
+        term.absorption = term.absorption.scale(density)
+        term.scattering = term.scattering.scale(density)
+    }
+    move medium
+}
+
+pub fn ScatteringMedium.default() -> ScatteringMedium { ScatteringMedium.earth(256, 256) }
+
+pub fn ScatteringMedium.earth(falloff_resolution: u32, phase_resolution: u32) -> ScatteringMedium {
+    ScatteringMedium.earth_with_aerosol(falloff_resolution, phase_resolution, Aerosol {})
+}
+
+pub fn ScatteringMedium.earth_with_aerosol(
+    falloff_resolution: u32, phase_resolution: u32, aerosol: Aerosol
+) -> ScatteringMedium {
+    ScatteringMedium.new(falloff_resolution, phase_resolution, [
+        ScatteringTerm {
+            scattering: bevy.math.Vec3.new(5.802e-6, 13.558e-6, 33.100e-6),
+            falloff: .Exponential { scale: 8000.0 / EARTH_ATMOSPHERE_HEIGHT }, phase: .Rayleigh
+        },
+        aerosol.scattering_term(EARTH_ATMOSPHERE_HEIGHT),
+        ScatteringTerm {
+            absorption: bevy.math.Vec3.new(0.650e-6, 1.881e-6, 0.085e-6),
+            falloff: .Tent { center: 0.75, width: 0.3 }, phase: .Isotropic
+        }
+    ]).with_label("earth_atmosphere")
+}
+
+pub fn ScatteringMedium.mars(
+    falloff_resolution: u32, phase_resolution: u32, dust: bevy.asset.AssetId<bevy.image.Image>
+) -> ScatteringMedium {
+    ScatteringMedium.new(falloff_resolution, phase_resolution, [
+        ScatteringTerm {
+            scattering: bevy.math.Vec3.new(9.91e-8, 2.32e-7, 5.65e-7),
+            falloff: .Exponential { scale: 8000.0 / 120000.0 }, phase: .Rayleigh
+        },
+        ScatteringTerm {
+            absorption: bevy.math.Vec3.new(1.26e-6, 5.25e-6, 9.33e-6),
+            scattering: bevy.math.Vec3.new(30.67e-6, 25.39e-6, 20.93e-6),
+            falloff: .MarsDust, phase: .ChromaticTexture(dust)
+        }
+    ]).with_label("mars_atmosphere")
+}
+
+/// The owner of the atmosphere keeps its medium handle alive. The typed
+/// component carries the asset identity used to look up the scattering data.
+@derive(Eq, bevy.reflect.TypePath)
+pub struct Atmosphere {
+    pub inner_radius: f32
+    pub outer_radius: f32
+    pub ground_albedo: bevy.math.Vec3
+    pub medium: bevy.asset.AssetId<ScatteringMedium>
+}
+
+pub fn Atmosphere.earth(medium: bevy.asset.AssetId<ScatteringMedium>) -> Atmosphere {
+    Atmosphere {
+        inner_radius: 6360000.0, outer_radius: 6360000.0 + EARTH_ATMOSPHERE_HEIGHT,
+        ground_albedo: bevy.math.ONE.scale(0.3), medium
+    }
+}
+
+pub fn Atmosphere.mars(medium: bevy.asset.AssetId<ScatteringMedium>) -> Atmosphere {
+    Atmosphere {
+        inner_radius: 3389500.0, outer_radius: 3509500.0,
+        ground_albedo: bevy.math.ONE.scale(0.1), medium
+    }
+}
