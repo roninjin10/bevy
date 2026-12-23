@@ -1,0 +1,146 @@
+namespace bevy.asset
+
+@derive(Copy, bevy.reflect.TypePath)
+@bevy.reflect.TypePath(module: "media", name: "Asset")
+priv struct SoundClip { samples: u32 }
+
+@derive(Copy, bevy.reflect.TypePath)
+@bevy.reflect.TypePath(module: "media", name: "Asset")
+priv struct Picture { width: u32 }
+
+test "untyped IDs separate equal slot numbers and UUIDs across asset types" {
+    let key = AssetIndex.from_bits(0xfffe000012345678)
+    let sound: AssetId<SoundClip> = .Index(key)
+    let image: AssetId<Picture> = .Index(key)
+    let clip = sound.untyped()
+    let picture = image.untyped()
+    assert clip != picture
+    assert clip.type_id() == bevy.reflect.TypeId.of<SoundClip>()
+    assert (try UntypedAssetId.try_typed<SoundClip>(clip)) == .Ok(sound)
+    if (try UntypedAssetId.try_typed<Picture>(clip)) is .Err(.TypeIdMismatch { expected, found }) {
+        assert expected == picture.type_id() && found == clip.type_id()
+    } else { assert false }
+    let ids = Set.new<UntypedAssetId>()
+    assert ids.insert(move clip) && ids.insert(move picture)
+    assert !ids.insert(sound.untyped())
+    assert ids.insert(AssetId.default_id<SoundClip>().untyped())
+    assert ids.insert(AssetId.default_id<Picture>().untyped())
+    assert ids.len() == 4
+}
+
+test "untyped strong handles retain the original path and lifetime across conversions" {
+    let path = AssetPath.parse("sound://fx/click.wav#left")?
+    let server = AssetServer.new<SoundClip>()
+    let h = server.add_with_path(path, SoundClip { samples: 32 })
+    let id = h.id()
+    let erased = h.untyped()
+    assert erased.id() == id.untyped()
+    assert erased.type_id() == bevy.reflect.TypeId.of<SoundClip>()
+    assert erased.path() == .Some(path.clone())
+    let wrong = try UntypedHandle.try_typed<Picture>(erased.share())
+    match move wrong {
+        .Err(.TypeIdMismatch { expected, found }) => {
+            assert expected == bevy.reflect.TypeId.of<Picture>()
+            assert found == erased.type_id()
+        },
+        .Ok(other) => { other.release(); assert false },
+    }
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert server.is_loaded(id)
+    let right = try UntypedHandle.try_typed<SoundClip>(move erased)
+    match move right {
+        .Err(_) => { assert false },
+        .Ok(typed) => {
+            assert typed.id() == id && typed.is_strong()
+            if server.get(typed.id()) is .Some(value) { assert value.samples == 32 } else { assert false }
+            typed.release()
+        },
+    }
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert !server.is_managed(id)
+    server.deinit()
+}
+
+test "untyped default handles keep UUID identity without a path or owner" {
+    let h = UntypedHandle.default_for_type(bevy.reflect.TypeId.of<Picture>())
+    assert h.id() == AssetId.default_id<Picture>().untyped()
+    assert h.path().is_none()
+    match move (try UntypedHandle.try_typed<Picture>(move h)) {
+        .Ok(handle) => { assert handle.is_uuid(); handle.release() },
+        .Err(_) => { assert false },
+    }
+}
+
+@derive(AssetStores)
+priv linear struct Media {
+    sound: AssetServer<SoundClip>
+    image: AssetServer<Picture>
+}
+
+test "asset stores look up two types at one path without crossing handle families" {
+    let path = AssetPath.parse("demo.bundle")?
+    let stores = Media { sound: AssetServer.new<SoundClip>(), image: AssetServer.new<Picture>() }
+    let first = stores.sound.add_with_path(path, SoundClip { samples: 23 })
+    let second = stores.image.add_with_path(path, Picture { width: 64 })
+    let a = first.id().untyped()
+    let b = second.id().untyped()
+    let ids = get_path_ids(stores, path)
+    assert ids.len() == 2 && ids[0] == a && ids[1] == b
+    let both = get_handles_untyped(mut stores, path)
+    assert both.len_linear() == 2
+    let held = get_id_handle_untyped(mut stores, b)
+    first.release()
+    second.release()
+    for h in move both { h.release() }
+    stores.sound.update(bevy.ecs.Tick { value: 1 })
+    stores.image.update(bevy.ecs.Tick { value: 1 })
+    assert stores.sound.id_for_path(path).is_none()
+    assert get_path_ids(stores, path).len() == 1
+    match move held {
+        .Some(h) => { assert h.id() == b; h.release() },
+        .None => { assert false },
+    }
+    stores.image.update(bevy.ecs.Tick { value: 2 })
+    assert get_path_ids(stores, path).is_empty()
+    let Media { sound, image } = move stores
+    sound.deinit()
+    image.deinit()
+}
+
+test "untyped lookups distinguish folders, members and stale generations" {
+    let dir = AssetPath.parse("audio")?
+    let path = AssetPath.parse("audio/chime.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [65])?
+    let app = MemoryAssetServer.new<SoundClip, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let folder = app.load_folder(dir)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: SoundClip { samples: bytes[0].to_u32() } }) })
+    let id = get_path_id(app, path)
+    assert get_path_id(app, dir) == .Some(folder.id().untyped())
+    let a = get_handle_untyped(mut app, dir)
+    let b = get_path_and_type_id_handle(mut app, path, bevy.reflect.TypeId.of<SoundClip>())
+    let wrong = get_path_and_type_id_handle(mut app, path, bevy.reflect.TypeId.of<Picture>())
+    assert wrong.is_none()
+    if move wrong is .Some(h) { h.release() }
+    if move a is .Some(h) {
+        assert h.id() == folder.id().untyped()
+        h.release()
+    } else { assert false }
+    if move b is .Some(h) {
+        assert id == .Some(h.id())
+        h.release()
+    } else { assert false }
+    folder.release()
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("unexpected") })
+    assert get_path_id(app, dir).is_none()
+    let fresh = app.load(path)
+    if id is .Some(old) {
+        assert fresh.id().untyped() != old
+        let stale = get_id_handle_untyped(mut app, old)
+        assert stale.is_none()
+        if move stale is .Some(h) { h.release() }
+    } else { assert false }
+    fresh.release()
+    app.deinit()
+}

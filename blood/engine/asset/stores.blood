@@ -1,0 +1,112 @@
+namespace bevy.asset
+
+/// A statically composed group of typed stores. Derivation dispatches to
+/// each field in declaration order. No payload is cast or boxed.
+@deriver(bevy.asset.derive_asset_stores)
+pub trait AssetStores {
+    fn collect_ids(stores: Self, path: AssetPath, mut ids: Vec<UntypedAssetId>)
+    fn collect_handles(mut stores: Self, search: HandleSearch, mut handles: Vec<UntypedHandle>)
+}
+
+pub enum HandleSearch {
+    All(AssetPath)
+    Path(AssetPath)
+    Id(UntypedAssetId)
+    Typed(AssetPath, bevy.reflect.TypeId)
+}
+
+pub fn derive_asset_stores(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let fields = s.fields()
+    if fields.is_empty() { return .Refuse { field: "", reason: "expected a struct with asset server fields" } }
+    let b = std.meta.builder(s)
+    let methods: Vec<std.meta.ImplFn> = []
+    for name in ["collect_ids", "collect_handles"] {
+        let calls: Vec<std.meta.Expr> = []
+        for field in fields {
+            let root = std.meta.param(mut b, 0)
+            let store = std.meta.field_expr(mut b, root, field.name)
+            let receiver = if name == "collect_handles" { std.meta.inout_arg(store) } else { std.meta.read_arg(store) }
+            let search = std.meta.param(mut b, 1)
+            let out = std.meta.param(mut b, 2)
+            calls.push(std.meta.trait_call_typed(mut b, s.trait_def, name, [field.ty],
+                [receiver, std.meta.read_arg(search), std.meta.inout_arg(out)]))
+        }
+        let body = std.meta.block_stmts(mut b, calls)
+        methods.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body })
+    }
+    std.meta.emit(b, methods)
+}
+
+impl<A: bevy.reflect.TypePath> AssetStores for AssetServer<A> {
+    fn collect_ids(server: Self, path: AssetPath, mut ids: Vec<UntypedAssetId>) {
+        if server.id_for_path(path) is .Some(id) { ids.push(id.untyped()) }
+    }
+
+    fn collect_handles(mut server: Self, search: HandleSearch, mut handles: Vec<UntypedHandle>) {
+        if !handles.is_empty() && !(search is .All(_)) { return }
+        let found = match search {
+            .Path(path) | .All(path) => server.get_handle(path),
+            .Id(id) => {
+                let .Ok(key) = try UntypedAssetId.try_typed<A>(id) else { return }
+                server.get_id_handle(key)
+            },
+            .Typed(path, kind) => {
+                if kind != bevy.reflect.TypeId.of<A>() { return }
+                server.get_handle(path)
+            },
+        }
+        if move found is .Some(h) { handles.push_linear(h.untyped()) }
+    }
+}
+
+pub fn get_path_ids<S: ?Discard + AssetStores>(stores: S, path: AssetPath) -> Vec<UntypedAssetId> {
+    let ids: Vec<UntypedAssetId> = []
+    stores.collect_ids(path, mut ids)
+    move ids
+}
+
+pub fn get_handles_untyped<S: ?Discard + AssetStores>(mut stores: S, path: AssetPath) -> Vec<UntypedHandle> {
+    let handles = Vec.new_linear<UntypedHandle>()
+    stores.collect_handles(.All(path.clone()), mut handles)
+    move handles
+}
+
+priv fn find_handle<S: ?Discard + AssetStores>(mut stores: S, search: HandleSearch) -> Option<UntypedHandle> {
+    let handles = Vec.new_linear<UntypedHandle>()
+    stores.collect_handles(search, mut handles)
+    let result: Option<UntypedHandle> = try handles.pop_linear()
+    Vec.drain_with(move handles, { move h => h.release() })
+    move result
+}
+
+pub fn get_id_handle_untyped<S: ?Discard + AssetStores>(mut stores: S, id: UntypedAssetId) -> Option<UntypedHandle> {
+    find_handle(mut stores, .Id(id.clone()))
+}
+
+pub fn get_path_id<S: ?Discard + AssetStores>(stores: S, path: AssetPath) -> Option<UntypedAssetId> {
+    let ids = get_path_ids(stores, path)
+    if ids.is_empty() { return .None }
+    .Some(ids[0].clone())
+}
+
+pub fn get_handle_untyped<S: ?Discard + AssetStores>(mut stores: S, path: AssetPath) -> Option<UntypedHandle> {
+    find_handle(mut stores, .Path(path.clone()))
+}
+
+pub fn get_path_and_type_id_handle<S: ?Discard + AssetStores>(
+    mut stores: S, path: AssetPath, kind: bevy.reflect.TypeId
+) -> Option<UntypedHandle> {
+    find_handle(mut stores, .Typed(path.clone(), kind.clone()))
+}
+
+impl<A: bevy.reflect.TypePath, L, C> AssetStores for MemoryAssetServer<A, L, C> {
+    fn collect_ids(app: Self, path: AssetPath, mut ids: Vec<UntypedAssetId>) {
+        app.server.collect_ids(path, mut ids)
+        app.folders.collect_ids(path, mut ids)
+    }
+
+    fn collect_handles(mut app: Self, search: HandleSearch, mut handles: Vec<UntypedHandle>) {
+        app.server.collect_handles(search, mut handles)
+        app.folders.collect_handles(search, mut handles)
+    }
+}

@@ -1,0 +1,99 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath)
+priv struct Clip {}
+@derive(Copy, bevy.reflect.TypePath)
+priv struct Photo {}
+
+@derive(bevy.asset.AssetStores)
+priv linear struct MediaStores {
+    clips: bevy.asset.AssetServer<Clip>
+    photos: bevy.asset.AssetServer<Photo>
+}
+
+priv fn accepts<A: bevy.reflect.TypePath>(move h: bevy.asset.UntypedHandle) -> bool {
+    match move (try bevy.asset.UntypedHandle.try_typed<A>(move h)) {
+        .Ok(typed) => { typed.release(); true },
+        .Err(_) => false,
+    }
+}
+
+priv fn found_handle(move handle: Option<bevy.asset.UntypedHandle>) -> bool {
+    if move handle is .Some(h) { h.release(); return true }
+    false
+}
+
+priv fn untyped_snapshot(
+    mut stores: MediaStores, a: bevy.asset.UntypedAssetId, b: bevy.asset.UntypedAssetId, mut out: Vec<u8>
+) {
+    let tick = bevy.ecs.Tick { value: out.len().to_u32() }
+    stores.clips.update(tick)
+    stores.photos.update(tick)
+    let path = bevy.asset.AssetPath { path: "mix" }
+    let ids = bevy.asset.get_path_ids(stores, path)
+    let handles = bevy.asset.get_handles_untyped(mut stores, path)
+    out.push(ids.len().to_u8())
+    out.push(handles.len_linear().to_u8())
+    let flags: u8 = 0
+    let paths_match = true
+    for h in move handles {
+        paths_match = paths_match && h.path() == .Some(path.clone())
+        if accepts<Clip>(h.share()) { flags = flags | 1 }
+        if accepts<Photo>(h.share()) { flags = flags | 2 }
+        if h.id() == a { flags = flags | 4 }
+        if h.id() == b { flags = flags | 8 }
+        h.release()
+    }
+    assert paths_match
+    if found_handle(bevy.asset.get_id_handle_untyped(mut stores, a)) { flags = flags | 16 }
+    if found_handle(bevy.asset.get_id_handle_untyped(mut stores, b)) { flags = flags | 32 }
+    if found_handle(bevy.asset.get_path_and_type_id_handle(mut stores, path, a.type_id())) { flags = flags | 64 }
+    if found_handle(bevy.asset.get_path_and_type_id_handle(mut stores, path, b.type_id())) { flags = flags | 128 }
+    out.push(flags)
+}
+
+priv fn untyped_trial(mut stores: MediaStores, mode: u64, mut out: Vec<u8>) {
+    let path = bevy.asset.AssetPath { path: "mix" }
+    let other = bevy.asset.AssetPath { path: if mode & 1 == 0 { "mix" } else { "other" } }
+    let left = stores.clips.add_with_path(path, Clip {}).untyped()
+    let right = stores.photos.add_with_path(other, Photo {}).untyped()
+    let a = left.id()
+    let b = right.id()
+    let keep_a: Option<bevy.asset.Handle<Clip>> = if mode & 2 != 0 {
+        try bevy.asset.UntypedHandle.try_typed<Clip>(left.share())
+    } else { .None }
+    let keep_b: Option<bevy.asset.UntypedHandle> = if mode & 4 != 0 { .Some(right.share()) } else { .None }
+    untyped_snapshot(mut stores, a, b, mut out)
+    let bad_a = if mode & 8 == 0 { left.release(); false } else { accepts<Photo>(move left) }
+    let bad_b = if mode & 16 == 0 { right.release(); false } else { accepts<Clip>(move right) }
+    untyped_snapshot(mut stores, a, b, mut out)
+    let fresh: Option<bevy.asset.Handle<Clip>> = if mode & 32 != 0 {
+        .Some(stores.clips.add_with_path(path, Clip {}))
+    } else { .None }
+    untyped_snapshot(mut stores, a, b, mut out)
+    release_optional(move keep_a)
+    let _ = found_handle(move keep_b)
+    release_optional(move fresh)
+    untyped_snapshot(mut stores, a, b, mut out)
+    assert !bad_a && !bad_b && a != b
+}
+
+priv fn untyped_stores(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let stores = MediaStores { clips: bevy.asset.AssetServer.new<Clip>(), photos: bevy.asset.AssetServer.new<Photo>() }
+    let out: Vec<u8> = []
+    for mode in 0..64 { untyped_trial(mut stores, mode, mut out) }
+    let MediaStores { clips, photos } = move stores
+    clips.deinit()
+    photos.deinit()
+    assert out.len() == 768 && data.len() == 768
+    for i in 0..768 {
+        if out[i] == data[i] { continue }
+        let mode = i / 12
+        let phase = (i % 12) / 3
+        let field = i % 3
+        let expected = data[i]
+        let got = out[i]
+        std.sys.Stdio.eprintln("untyped handles mode $mode phase $phase field $field expected $expected got $got")
+        fail .UntypedMismatch
+    }
+}
