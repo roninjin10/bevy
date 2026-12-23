@@ -1,0 +1,107 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq)
+pub enum InputResponse { Consume, Propagate, BlurAndPropagate }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TextInput {
+    pub mac: bool = false
+    pub mode: bevy.text.TextReadWriteMode = .Editable
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Modifier { Plain, Command, Word, Alt, Other }
+
+priv fn modifier(keys: bevy.input.ButtonInput<bevy.input.Key>, mac: bool) -> Modifier {
+    let ctrl = keys.pressed(.Control)
+    let alt = keys.pressed(.Alt)
+    let command = keys.pressed(.Super)
+    if command { return if mac && !ctrl && !alt { .Command } else { .Other } }
+    if ctrl { return if !mac && !alt { .Command } else { .Other } }
+    if alt { return if mac { .Word } else { .Alt } }
+    .Plain
+}
+
+priv fn shortcut(value: str, code: bevy.input.KeyCode) -> Option<bevy.text.TextEdit> {
+    for c in value.chars() {
+        if c > 127 {
+            return match code {
+                .KeyA => .Some(.SelectAll), .KeyC => .Some(.Copy),
+                .KeyV => .Some(.Paste), .KeyX => .Some(.Cut), _ => .None
+            }
+        }
+    }
+    if value.len() != 1 { return .None }
+    match value.byte(0) {
+        65 | 97 => .Some(.SelectAll), 67 | 99 => .Some(.Copy),
+        86 | 118 => .Some(.Paste), 88 | 120 => .Some(.Cut), _ => .None
+    }
+}
+
+priv fn key_edit(
+    event: bevy.input.KeyboardInput, mac: bool, m: Modifier, shift: bool, multiline: bool
+) -> Option<bevy.text.TextEdit> from {} {
+    let plain = m == .Plain
+    let command = m == .Command
+    let word = m == .Word || (!mac && command)
+    if command && !shift && event.logical_key is .Character(c) { return shortcut(c, event.key_code) }
+    if word && !shift {
+        if event.logical_key is .Backspace { return .Some(.BackspaceWord) }
+        if event.logical_key is .Delete { return .Some(.DeleteWord) }
+    }
+    match event.logical_key {
+        .ArrowLeft | .ArrowRight => {
+            let left = event.logical_key is .ArrowLeft
+            if mac && command { return .Some(if left { .HardLineStart(shift) } else { .HardLineEnd(shift) }) }
+            if word { return .Some(if left { .WordLeft(shift) } else { .WordRight(shift) }) }
+            if plain { return .Some(if left { .Left(shift) } else { .Right(shift) }) }
+        },
+        .ArrowUp | .ArrowDown => {
+            let up = event.logical_key is .ArrowUp
+            if mac && command { return .Some(if up { .TextStart(shift) } else { .TextEnd(shift) }) }
+            if plain { return .Some(if up { .Up(shift) } else { .Down(shift) }) }
+            if !mac && command && !shift { return .Some(.ScrollByLines(if up { -1.0 } else { 1.0 })) }
+        },
+        .Home | .End => {
+            let home = event.logical_key is .Home
+            if m == .Alt { return .Some(if home { .HardLineStart(shift) } else { .HardLineEnd(shift) }) }
+            if command { return .Some(if home { .TextStart(shift) } else { .TextEnd(shift) }) }
+            if plain { return .Some(if home { .LineStart(shift) } else { .LineEnd(shift) }) }
+        },
+        .Character(_) | .Unidentified(_) | .Space => {
+            if plain && (!shift || !(event.logical_key is .Space)) && event.text is .Some(text) && !text.is_empty() {
+                return .Some(.Insert(text.clone()))
+            }
+        },
+        .Backspace => { if plain { return .Some(.Backspace) } },
+        .Delete => {
+            if plain && !shift { return .Some(.Delete) }
+            if plain && !mac { return .Some(.Cut) }
+        },
+        .Copy => { if plain && !shift { return .Some(.Copy) } },
+        .Cut => { if plain && !shift { return .Some(.Cut) } },
+        .Paste => { if plain && !shift { return .Some(.Paste) } },
+        .Escape => { if plain && !shift { return .Some(.CollapseSelection) } },
+        .Enter => { if plain && !shift && multiline { return .Some(.Insert("\n")) } },
+        _ => {}
+    }
+    .None
+}
+
+/// Route a focused keyboard event. Escape clears focus on press before the
+/// same event bubbles. While composing, the IME owns even Tab and Escape.
+pub fn TextInput.keyboard(
+    widget: TextInput, mut input: bevy.text.EditableText, event: bevy.input.KeyboardInput,
+    keys: bevy.input.ButtonInput<bevy.input.Key>
+) -> InputResponse {
+    if input.is_composing() { return .Consume }
+    let m = modifier(keys, widget.mac)
+    let .Some(edit) = key_edit(event, widget.mac, m, keys.pressed(.Shift), input.allow_newlines) else { return .Propagate }
+    let pressed = event.state.is_pressed()
+    let escape = edit is .CollapseSelection
+    let allowed = widget.mode == .Editable || (!edit.is_destructive() && (!widget.disabled || widget.mode == .ReadOnly))
+    if allowed && pressed { input.queue_edit(move edit) }
+    if escape { return if pressed { .BlurAndPropagate } else { .Propagate } }
+    .Consume
+}

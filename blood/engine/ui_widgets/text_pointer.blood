@@ -1,0 +1,82 @@
+namespace bevy.ui_widgets
+
+@derive(Copy)
+pub struct TextInputGeometry {
+    pub content: bevy.math.Rect
+    pub transform: bevy.math.Affine2 = bevy.math.Affine2 {}
+    pub target_scale: f32 = 1.0
+    pub ui_scale: f32 = 1.0
+}
+
+priv fn TextInputGeometry.local(geo: TextInputGeometry, point: bevy.math.Vec2) -> Option<bevy.math.Vec2> {
+    let .Some(inverse) = geo.transform.try_inverse() else { return .None }
+    if geo.ui_scale <= 0.0 || geo.target_scale <= 0.0 { return .None }
+    let p = inverse.transform_point(point.scale(geo.target_scale).scale(1.0 / geo.ui_scale))
+    if !p.x.is_finite() || !p.y.is_finite() { return .None }
+    .Some(p)
+}
+
+pub fn TextInput.press(
+    widget: TextInput, mut input: bevy.text.EditableText, geo: TextInputGeometry,
+    button: bevy.picking.PointerButton, point: bevy.math.Vec2, clicks: u32, shift: bool
+) -> InputResponse {
+    if button != .Primary || widget.mode == .Static { return .Propagate }
+    if input.is_composing() { return .Consume }
+    let .Some(p) = geo.local(point) else { return .Consume }
+    if !geo.content.contains(p) { return .Consume }
+    let pos = p.sub(geo.content.min).add(input.viewport.offset)
+    match clicks {
+        1 => input.queue_edit(if shift { .ShiftClickExtension(pos) } else { .MoveToPoint(pos) }),
+        2 => input.queue_edit(.SelectWordAtPoint(pos)),
+        _ => input.queue_edit(.SelectAll)
+    }
+    .Consume
+}
+
+pub fn TextInput.drag(
+    widget: TextInput, mut input: bevy.text.EditableText, geo: TextInputGeometry,
+    button: bevy.picking.PointerButton, point: bevy.math.Vec2
+) -> InputResponse {
+    if button != .Primary || widget.mode == .Static { return .Propagate }
+    if input.is_composing() { return .Consume }
+    let .Some(p) = geo.local(point) else { return .Consume }
+    let pos = geo.content.clamp_point(p).sub(geo.content.min).add(input.viewport.offset)
+    input.queue_edit(.ExtendSelectionToPoint(pos))
+    .Consume
+}
+
+priv fn autoscroll_axis(overflow: f32, size: f32, delta: f32) -> f32 {
+    if overflow == 0.0 || size <= 0.0 { return 0.0 }
+    let ramp = (overflow.abs() / (size * 0.5)).min(1.0)
+    let speed = 0.75 + ramp * 1.25
+    (if overflow < 0.0 { -size } else { size }) * speed * delta
+}
+
+pub fn TextInput.autoscroll(
+    widget: TextInput, mut input: bevy.text.EditableText, geo: TextInputGeometry, point: bevy.math.Vec2,
+    info: bevy.text.TextLayoutInfo, wrap: bevy.text.LineBreak, delta: f32
+) {
+    if widget.mode == .Static || input.is_composing() { return }
+    for edit in input.pending_edits {
+        if edit is .ImeSetCompose(value, _) && !value.is_empty() { return }
+    }
+    let size = input.viewport.size
+    if size.x <= 0.0 || size.y <= 0.0 { return }
+    let .Some(p) = geo.local(point) else { return }
+    let edge = geo.content.clamp_point(p)
+    let overflow = p.sub(edge)
+    let zero = bevy.math.Vec2.splat(0.0)
+    if overflow == zero { return }
+    let distance = bevy.math.Vec2.new(
+        autoscroll_axis(overflow.x, size.x, delta), autoscroll_axis(overflow.y, size.y, delta)
+    )
+    let caret: Option<bevy.math.Rect> = .None
+    if info.cursor is .Some((_, rect)) { caret = .Some(rect) }
+    let width = bevy.text.scrollable_text_layout_width(wrap, info.size.x, size.x, caret)
+    let extent = bevy.math.Vec2.new(width, info.size.y).sub(size).max(zero)
+    let offset = input.viewport.offset.add(distance).max(zero).min(extent)
+    let change = offset.sub(input.viewport.offset)
+    if change == zero { return }
+    input.queue_edit(.ScrollBy(change))
+    input.queue_edit(.ExtendSelectionToPoint(edge.sub(geo.content.min).add(offset)))
+}

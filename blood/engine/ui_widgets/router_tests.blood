@@ -1,0 +1,109 @@
+namespace bevy.ui_widgets
+
+test "text widget records distinct focus transitions and waits for primary release before selecting all" {
+    let world = bevy.ecs.World.new<TextField>()?
+    let a = world.spawn(TextField { input: bevy.text.EditableText.new("abc"), select_all_on_focus: true })?
+    let b = world.spawn(TextField { input: bevy.text.EditableText.new("xyz"), select_all_on_focus: true })?
+    let focus = bevy.input_focus.InputFocus.from_entity(a)
+    focus.set(a, .Pressed)
+    focus.set(b, .Pressed)
+    let router = TextInputRouter.new(bevy.ecs.Messages.new<bevy.window.Ime>())
+    let events = router.focus_changes(mut world, mut focus)
+    assert events.len() == 3 && events[0] is .Gained(first, .Navigated) && first == a
+    assert events[1] is .Lost(lost) && lost == a
+    assert events[2] is .Gained(last, .Pressed) && last == b
+    assert focus.get() == .Some(b) && router.focus_changes(mut world, mut focus).is_empty()
+    assert world.get(a)?.input.pending_edits[1] is .SelectAll
+    assert world.get(a)?.input.pending_edits[2] is .ImeSetCompose("", .None)
+    assert world.get(a)?.input.pending_edits[3] is .CollapseSelection
+    router.release(mut world, .Secondary)
+    assert world.get(b)?.input.pending_edits.len() == 1
+    router.release(mut world, .Primary)
+    router.release(mut world, .Primary)
+    assert world.get(b)?.input.pending_edits.len() == 2 && world.get(b)?.input.pending_edits[1] is .SelectAllIfCollapsed
+    focus.clear()
+    focus.clear()
+    let blur = router.focus_changes(mut world, mut focus)
+    assert blur.len() == 1 && blur[0] is .Lost(id) && id == b
+}
+
+test "text widget drains stale IME events, protects composition from Tab and transforms the candidate box" {
+    provide { std.sys.Host } {
+        let world = bevy.ecs.World.new<TextField>()?
+        let events = bevy.ecs.Messages.new<bevy.window.Ime>()
+        let router = TextInputRouter.new(events)
+        let focus = bevy.input_focus.InputFocus.new()
+        let id = world.spawn(TextField {
+            input: bevy.text.EditableText.new("abc"),
+            geometry: TextInputGeometry {
+                content: bevy.math.Rect.new(-40.0, -10.0, 40.0, 10.0),
+                transform: bevy.math.Affine2 { translation: bevy.math.Vec2.new(100.0, 50.0) },
+                target_scale: 2.0
+            }
+        })?
+        let window = bevy.window.Window {}
+        let _ = events.write(.Commit { window: id, value: "stale" })
+        router.ime(mut world, focus, events, mut window)
+        assert !window.ime_enabled
+        focus.set(id, .Navigated)
+        router.ime(mut world, focus, events, mut window)
+        assert window.ime_enabled && world.get(id)?.input.pending_edits.len() == 1
+        let _ = events.write(.Preedit { window: id, value: "dd", cursor: .Some((1, 2)) })
+        router.ime(mut world, focus, events, mut window)
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = bevy.text.FontFace.parse(bytes)?
+        let settings = bevy.text.SimpleText { font: bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 20.0 }) }
+        let clipboard = bevy.clipboard.Clipboard.new()
+        assert world.modify(id, { mut field, _ =>
+            field.input.viewport.size = bevy.math.Vec2.new(80.0, 24.0)
+            let block = field.input.apply_pending_edits(face, settings, mut clipboard, bevy.text.accept_all)?
+            field.update_ime_position(block, mut window)
+        })?
+        assert world.get(id)?.input.raw_text() == "abcdd" && world.get(id)?.input.value() == "abc"
+        assert window.ime_position == bevy.math.Vec2.new(30.0, 32.0)
+        let tab = keystroke(.Tab, .Tab, .None)
+        let keys = bevy.input.ButtonInput.new<bevy.input.Key>()
+        assert router.keyboard(mut world, mut focus, tab, keys) == .Consume
+        assert world.get(id)?.input.pending_edits.is_empty()
+        let _ = events.write(.Disabled { window: id })
+        router.ime(mut world, focus, events, mut window)
+        assert world.get(id)?.input.pending_edits[0] is .ImeSetCompose("", .None)
+    }
+}
+
+test "text widget routes live keyboard messages to a focused entity and leaves others untouched" {
+    let messages = bevy.window.WindowMessages.new()
+    let router = TextInputRouter.new(messages.ime)
+    let world = bevy.ecs.World.new<TextField>()?
+    let id = world.spawn(TextField.new("test"))?
+    let second = world.spawn(TextField.new("other"))?
+    let focus = bevy.input_focus.InputFocus.from_entity(id)
+    let keys = bevy.input.KeyboardState.new(messages.keyboard)
+    let reader = messages.keyboard.keys.cursor()
+    let _ = messages.keyboard.keys.write(keystroke(.KeyA, .Character("a"), .Some("á")))
+    let _ = messages.keyboard.keys.write(keystroke(.Escape, .Escape, .None))
+    let _ = messages.keyboard.keys.write(keystroke(.KeyB, .Character("b"), .Some("b")))
+    keys.update(messages.keyboard)
+    let propagated = router.dispatch_keyboard(mut world, mut focus, messages.keyboard.keys, mut reader, keys.keys)
+    assert propagated.len() == 2 && propagated[0].logical_key is .Escape && propagated[1].logical_key is .Character("b")
+    assert focus.get().is_none() && world.get(second)?.input.pending_edits.len() == 1
+    assert world.get(id)?.input.pending_edits[1] is .Insert("á")
+    assert world.get(id)?.input.pending_edits[2] is .CollapseSelection
+    assert router.dispatch_keyboard(mut world, mut focus, messages.keyboard.keys, mut reader, keys.keys).is_empty()
+    focus.set(second, .Auto)
+    let window = bevy.window.Window {}
+    assert world.modify(second, { mut field, _ => field.input.set_mask("*")? })?
+    router.ime(mut world, focus, messages.ime, mut window)
+    assert !window.ime_enabled
+    assert world.modify(second, { mut field, _ => field.widget.mode = .ReadOnly })
+    let _ = messages.ime.write(.Commit { window: id, value: "stale" })
+    router.ime(mut world, focus, messages.ime, mut window)
+    assert world.get(second)?.input.pending_edits.len() == 2
+    assert world.get(second)?.input.pending_edits[1] is .ImeSetCompose("", .None)
+    assert world.modify(second, { mut field, _ =>
+        field.widget.mode = .Editable
+        field.input.remove_mask()
+    })
+    router.ime(mut world, focus, messages.ime, mut window)
+    assert window.ime_enabled && world.get(second)?.input.pending_edits.len() == 2
+}

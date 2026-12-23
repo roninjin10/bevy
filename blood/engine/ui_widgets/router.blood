@@ -1,0 +1,124 @@
+namespace bevy.ui_widgets
+
+pub struct TextField {
+    pub input: bevy.text.EditableText
+    pub widget: TextInput = TextInput {}
+    pub geometry: TextInputGeometry = TextInputGeometry { content: bevy.math.Rect {
+        min: bevy.math.Vec2 { x: 0.0, y: 0.0 }, max: bevy.math.Vec2 { x: 0.0, y: 0.0 }
+    } }
+    pub select_all_on_focus: bool = false
+    priv previous_mode: bevy.text.TextReadWriteMode = .Editable
+}
+
+pub struct TextInputRouter {
+    priv ime_reader: bevy.ecs.MessageCursor<bevy.window.Ime>
+    priv select_on_release: Option<bevy.ecs.Entity> = .None
+}
+
+pub fn TextInputRouter.new(events: bevy.ecs.Messages<bevy.window.Ime>) -> TextInputRouter from {} {
+    TextInputRouter { ime_reader: events.cursor() }
+}
+
+pub fn TextInputRouter.focus_changes(
+    mut router: TextInputRouter, mut world: bevy.ecs.World<TextField>, mut focus: bevy.input_focus.InputFocus
+) -> Vec<bevy.input_focus.FocusEvent> from {} {
+    let events = focus.process_recorded_changes()
+    for event in events {
+        match event {
+            .Lost(id) => {
+                let _ = world.modify(id, { mut field, _ =>
+                    field.input.queue_edit(.ImeSetCompose("", .None))
+                    field.input.queue_edit(.CollapseSelection)
+                })
+            },
+            .Gained(id, cause) => {
+                let _ = world.modify(id, { mut field, _ =>
+                    if field.select_all_on_focus {
+                        if cause == .Pressed { router.select_on_release = .Some(id) }
+                        else { field.input.queue_edit(.SelectAll) }
+                    }
+                })
+            }
+        }
+    }
+    events
+}
+
+pub fn TextInputRouter.release(
+    mut router: TextInputRouter, mut world: bevy.ecs.World<TextField>, button: bevy.picking.PointerButton
+) {
+    if button != .Primary { return }
+    let .Some(id) = router.select_on_release.take() else { return }
+    let _ = world.modify(id, { mut field, _ =>
+        if field.select_all_on_focus { field.input.queue_edit(.SelectAllIfCollapsed) }
+    })
+}
+
+pub fn TextInputRouter.keyboard(
+    _router: TextInputRouter, mut world: bevy.ecs.World<TextField>, mut focus: bevy.input_focus.InputFocus,
+    event: bevy.input.KeyboardInput, keys: bevy.input.ButtonInput<bevy.input.Key>
+) -> InputResponse {
+    let .Some(id) = focus.get() else { return .Propagate }
+    let result = InputResponse.Propagate
+    let _ = world.modify(id, { mut field, _ =>
+        result = field.widget.keyboard(mut field.input, event, keys)
+    })
+    if result == .BlurAndPropagate { focus.clear() }
+    result
+}
+
+priv fn receive_ime(mut input: bevy.text.EditableText, move event: bevy.window.Ime) {
+    match event {
+        .Preedit { value, cursor, .. } => {
+            let selection: Option<bevy.text.ImeCursor> = .None
+            if cursor is .Some((anchor, focus)) { selection = .Some(bevy.text.ImeCursor { anchor, focus }) }
+            input.queue_edit(.ImeSetCompose(move value, selection))
+        },
+        .Commit { value, .. } => input.queue_edit(.ImeCommit(move value)),
+        .Enabled { .. } | .Disabled { .. } => input.queue_edit(.ImeSetCompose("", .None))
+    }
+}
+
+pub fn TextInputRouter.ime(
+    mut router: TextInputRouter, mut world: bevy.ecs.World<TextField>, focus: bevy.input_focus.InputFocus,
+    events: bevy.ecs.Messages<bevy.window.Ime>, mut window: bevy.window.Window
+) {
+    window.ime_enabled = false
+    if focus.get() is .Some(id) {
+        let _ = world.modify(id, { mut field, _ =>
+            let mode = field.widget.mode
+            if field.previous_mode != mode && mode != .Editable { field.input.queue_edit(.ImeSetCompose("", .None)) }
+            field.previous_mode = mode
+            window.ime_enabled = mode == .Editable && !field.input.is_masked()
+            if mode == .Editable && !field.widget.disabled {
+                while router.ime_reader.read_next(events) is .Some(event) {
+                    receive_ime(mut field.input, move event)
+                }
+            }
+        })
+    }
+    router.ime_reader.clear(events)
+}
+
+pub fn TextField.update_ime_position(field: TextField, block: bevy.text.ShapedText, mut window: bevy.window.Window) {
+    if field.widget.mode != .Editable || field.widget.disabled || field.geometry.target_scale <= 0.0 { return }
+    let area = field.input.ime_cursor_area(block, .None)
+    let pos = bevy.math.Vec2.new(area.min.x, area.max.y).add(field.geometry.content.min).sub(field.input.viewport.offset)
+    window.ime_position = field.geometry.transform.transform_point(pos).scale(field.geometry.ui_scale / field.geometry.target_scale)
+}
+
+pub fn TextField.new(move text: str) -> TextField {
+    TextField { input: bevy.text.EditableText.new(move text) }
+}
+
+pub fn TextInputRouter.dispatch_keyboard(
+    router: TextInputRouter, mut world: bevy.ecs.World<TextField>, mut focus: bevy.input_focus.InputFocus,
+    messages: bevy.ecs.Messages<bevy.input.KeyboardInput>, mut reader: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>,
+    keys: bevy.input.ButtonInput<bevy.input.Key>
+) -> Vec<bevy.input.KeyboardInput> from {} {
+    let unhandled: Vec<bevy.input.KeyboardInput> = []
+    while reader.read_next(messages) is .Some(event) {
+        if router.keyboard(mut world, mut focus, event, keys) != .Consume { unhandled.push(move event) }
+    }
+    unhandled
+}

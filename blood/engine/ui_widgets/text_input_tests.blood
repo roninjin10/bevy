@@ -1,0 +1,107 @@
+namespace bevy.ui_widgets
+
+priv fn keystroke(code: bevy.input.KeyCode, move logical: bevy.input.Key, move text: Option<str>) -> bevy.input.KeyboardInput {
+    bevy.input.KeyboardInput {
+        key_code: code, logical_key: move logical, text: move text,
+        state: .Pressed, repeat: false, window: bevy.ecs.PLACEHOLDER
+    }
+}
+
+test "text widget maps command shortcuts by logical ASCII and falls back to physical keys for other scripts" {
+    let keys = bevy.input.ButtonInput.new<bevy.input.Key>()
+    let input = bevy.text.EditableText.new("abc")
+    let widget = TextInput { mac: true }
+    keys.press(.Super)
+    let copy = keystroke(.KeyX, .Character("C"), .None)
+    let cut = keystroke(.KeyX, .Character("ч"), .None)
+    let skip = keystroke(.KeyA, .Character("q"), .None)
+    assert widget.keyboard(mut input, copy, keys) == .Consume
+    assert widget.keyboard(mut input, cut, keys) == .Consume
+    assert widget.keyboard(mut input, skip, keys) == .Propagate
+    assert input.pending_edits[1] is .Copy && input.pending_edits[2] is .Cut
+    keys.press(.Shift)
+    let left = keystroke(.ArrowLeft, .ArrowLeft, .None)
+    assert widget.keyboard(mut input, left, keys) == .Consume && input.pending_edits[3] is .HardLineStart(true)
+    keys.release(.Super)
+    keys.press(.Alt)
+    assert widget.keyboard(mut input, left, keys) == .Consume && input.pending_edits[4] is .WordLeft(true)
+    widget.mac = false
+    assert widget.keyboard(mut input, left, keys) == .Propagate
+    keys.release(.Alt)
+    keys.press(.Control)
+    assert widget.keyboard(mut input, left, keys) == .Consume && input.pending_edits[5] is .WordLeft(true)
+    keys.release(.Shift)
+    let up = keystroke(.ArrowUp, .ArrowUp, .None)
+    assert widget.keyboard(mut input, up, keys) == .Consume && input.pending_edits[6] is .ScrollByLines(n) && n == -1.0
+}
+
+test "text widget consumes handled releases, bubbles submit and Escape, and suppresses edits in read-only fields" {
+    let keys = bevy.input.ButtonInput.new<bevy.input.Key>()
+    let input = bevy.text.EditableText.new("")
+    let widget = TextInput { mode: .ReadOnly, disabled: true }
+    let key = keystroke(.KeyE, .Character("e"), .Some("é"))
+    assert widget.keyboard(mut input, key, keys) == .Consume && input.pending_edits.len() == 1
+    let right = keystroke(.ArrowRight, .ArrowRight, .None)
+    assert widget.keyboard(mut input, right, keys) == .Consume && input.pending_edits[1] is .Right(false)
+    widget.mode = .Editable
+    widget.disabled = false
+    assert widget.keyboard(mut input, key, keys) == .Consume && input.pending_edits[2] is .Insert("é")
+    key.state = .Released
+    assert widget.keyboard(mut input, key, keys) == .Consume && input.pending_edits.len() == 3
+    let enter = keystroke(.Enter, .Enter, .Some("\r"))
+    assert widget.keyboard(mut input, enter, keys) == .Propagate
+    input.allow_newlines = true
+    assert widget.keyboard(mut input, enter, keys) == .Consume && input.pending_edits[3] is .Insert("\n")
+    let esc = keystroke(.Escape, .Escape, .None)
+    assert widget.keyboard(mut input, esc, keys) == .BlurAndPropagate
+    assert input.pending_edits[4] is .CollapseSelection
+    esc.state = .Released
+    assert widget.keyboard(mut input, esc, keys) == .Propagate
+}
+
+test "text widget transforms pointer presses and clamps drags to the scrolled content box" {
+    let widget = TextInput {}
+    let input = bevy.text.EditableText.new("abc")
+    input.viewport.offset = bevy.math.Vec2.new(6.0, 3.0)
+    let geometry = TextInputGeometry {
+        content: bevy.math.Rect.new(-40.0, -10.0, 40.0, 10.0),
+        transform: bevy.math.Affine2 {
+            x: bevy.math.Vec2.new(0.0, 2.0), y: bevy.math.Vec2.new(-2.0, 0.0),
+            translation: bevy.math.Vec2.new(100.0, 120.0)
+        },
+        target_scale: 3.0, ui_scale: 1.5
+    }
+    let hit = bevy.math.Vec2.new(47.0, 70.0)
+    assert widget.press(mut input, geometry, .Secondary, hit, 1, false) == .Propagate
+    assert widget.press(mut input, geometry, .Primary, hit, 1, false) == .Consume
+    assert input.pending_edits[1] is .MoveToPoint(p) && p == bevy.math.Vec2.new(56.0, 16.0)
+    assert widget.press(mut input, geometry, .Primary, hit, 2, true) == .Consume
+    assert input.pending_edits[2] is .SelectWordAtPoint(p) && p == bevy.math.Vec2.new(56.0, 16.0)
+    assert widget.press(mut input, geometry, .Primary, hit, 3, false) == .Consume
+    assert input.pending_edits[3] is .SelectAll
+    let outside = bevy.math.Vec2.new(80.0, 120.0)
+    assert widget.press(mut input, geometry, .Primary, outside, 1, false) == .Consume
+    assert input.pending_edits.len() == 4
+    assert widget.drag(mut input, geometry, .Primary, outside) == .Consume
+    assert input.pending_edits[4] is .ExtendSelectionToPoint(p) && p == bevy.math.Vec2.new(86.0, 3.0)
+    geometry.transform.x = geometry.transform.y
+    assert widget.drag(mut input, geometry, .Primary, hit) == .Consume && input.pending_edits.len() == 5
+    widget.mode = .Static
+    assert widget.press(mut input, geometry, .Primary, hit, 1, false) == .Propagate
+}
+
+test "text widget drag autoscroll extends selection at the post-scroll offset and waits during composition" {
+    let widget = TextInput {}
+    let input = bevy.text.EditableText.new("")
+    input.viewport.size = bevy.math.Vec2.new(80.0, 40.0)
+    input.viewport.offset = bevy.math.Vec2.new(30.0, 20.0)
+    let geo = TextInputGeometry { content: bevy.math.Rect.new(0.0, 0.0, 80.0, 40.0) }
+    let info = bevy.text.TextLayoutInfo { size: bevy.math.Vec2.new(135.0, 180.0) }
+    let point = bevy.math.Vec2.new(120.0, -10.0)
+    widget.autoscroll(mut input, geo, point, info, .NoWrap, 0.25)
+    assert input.pending_edits[1] is .ScrollBy(d) && d == bevy.math.Vec2.new(25.0, -13.75)
+    assert input.pending_edits[2] is .ExtendSelectionToPoint(p) && p == bevy.math.Vec2.new(135.0, 6.25)
+    input.queue_edit(.ImeSetCompose("é", .None))
+    widget.autoscroll(mut input, geo, point, info, .NoWrap, 0.25)
+    assert input.pending_edits.len() == 4
+}
