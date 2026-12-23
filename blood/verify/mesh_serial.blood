@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn serial_geometry(
+    data: [u8], mut at: u64, i: u64, text: str
+) -> bool needs { std.sys.Stdio } fails { bevy.mesh.MeshReadError, bevy.mesh.MeshAccessError, bevy.ron.WriteError, std.sys.IoError } {
+    let encoded = bevy.mesh.SerializedMesh.from_ron(text.clone())?
+    let written = encoded.to_ron()?
+    if written != text {
+        let k: u64 = 0
+        while k < text.len() && k < written.len() && text.byte(k) == written.byte(k) { k += 1 }
+        std.sys.Stdio.write_out("Mesh RON $i differs at byte $k\n$text\n$written\n")?
+        return false
+    }
+    let reader = bevy.mesh.MeshDeserializer.new()
+    let formats = vertex_formats()
+    let attr = bevy.mesh.MeshVertexAttribute { name: "Wind", id: 91, format: formats[i % formats.len()] }
+    match i / 46 % 5 {
+        1 => reader.add_custom_vertex_attribute("Wind", attr),
+        2 => {
+            attr.id = 92
+            reader.add_custom_vertex_attribute("Wind", attr)
+        },
+        3 => reader.add_custom_vertex_attribute("Gust", attr),
+        4 => {
+            attr.name = "Gust"
+            reader.add_custom_vertex_attribute("Wind", attr)
+        },
+        _ => {}
+    }
+    let mesh = reader.deserialize(move encoded)
+    if mesh.morph_target_names()?.is_some() || !mesh.asset_usage.main_world || !mesh.asset_usage.render_world { return false }
+    let packed = mesh.create_packed_vertex_buffer_data()?
+    if at + 4 > data.len() || std.bytes.load_u32_le(data, at).to_u64() != packed.len() { return false }
+    at += 4
+    if !match_payload(data, mut at, packed) { return false }
+    if mesh.get_index_buffer_bytes()? is .Some(bytes) {
+        if !match_pixels(data, mut at, bytes.len().to_u8(), bytes) { return false }
+    } else if !match_payload(data, mut at, [255]) { return false }
+    let attrs = mesh.attributes()?
+    let alias = attrs.len() > 0 && attrs[attrs.len() - 1].attribute.name == "Gust"
+    match_payload(data, mut at, [if alias { 1 } else { 0 }])
+}
+
+priv fn mesh_serial_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..460 {
+        if at + 4 > data.len() { fail .MeshSerialMismatch }
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if at + n > data.len() { fail .MeshSerialMismatch }
+        let .Ok(text) = try std.text.from_utf8_slice(data[at..at + n]) else { fail .MeshSerialMismatch }
+        at += n
+        let ok: Option<bool> = try serial_geometry(data, mut at, i, text)
+        if ok != .Some(true) {
+            std.sys.Stdio.write_out("Serialized mesh $i failed at trace byte $at\n")?
+            fail .MeshSerialMismatch
+        }
+    }
+    if at != data.len() { fail .MeshSerialMismatch }
+}

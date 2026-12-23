@@ -65,12 +65,12 @@ priv fn write_value(value: Value, mut out: std.text.Builder, unit: str, indent: 
         .Float32(n) => {
             let text: str = ""
             std.text.push_f32_shortest(mut text, n)
-            out.push_str(text)
+            write_shortest(mut out, text, n.to_f64())
         },
         .Float(n) => {
             let text: str = ""
             std.text.push_f64_shortest(mut text, n)
-            out.push_str(text)
+            write_shortest(mut out, text, n)
         },
         .Text(text) => write_string(text, mut out),
         .Character(cp) => {
@@ -129,4 +129,64 @@ priv fn write_value(value: Value, mut out: std.text.Builder, unit: str, indent: 
             out.push_str("}")
         },
     }
+}
+
+/// Rust Debug chooses the larger magnitude at a shortest-decimal tie.
+/// Blood uses ties-to-even. Compare the exact binary value to the midpoint
+/// (2*m + 1) * 10^k / 2 using integers to avoid a second rounding.
+priv fn write_shortest(mut out: std.text.Builder, text: str, value: f64) {
+    if value.is_nan() {
+        out.push_str(if value.to_bits() >> 63 == 1 { "-NaN" } else { "NaN" })
+        return
+    }
+    let .Some(i) = upper_tie(text, value) else { out.push_str(text); return }
+    out.push_str(text[0..i])
+    out.push_byte(text.byte(i) + 1)
+    out.push_str(text[i+1..text.len()])
+}
+
+priv fn upper_tie(text: str, value: f64) -> Option<u64> {
+    if !value.is_finite() || value == 0.0 { return .None }
+    let bits = value.abs().to_bits()
+    let exponent = (bits >> 52).to_i64() - 1023 - 52
+    let odd = (bits & 0x000fffffffffffff) | 0x0010000000000000
+    while odd & 1 == 0 { odd = odd >> 1; exponent += 1 }
+    // In a shortest binary64 decimal there are at most 17 significant
+    // digits. A factor of 5^25 exceeds even twice the largest mantissa.
+    if exponent < -25 || exponent > 21 { return .None }
+    let power: i64 = 0
+    let fraction = false
+    let m: u64 = 0
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        if b == 101 || b == 69 {
+            let parsed: Option<i64> = try std.num.parse_i64(text[at+1..text.len()])
+            power += parsed?
+            break
+        }
+        if b == 46 { fraction = true }
+        if std.text.is_ascii_digit(b) {
+            m = m * 10 + (b - 48).to_u64()
+            if fraction { power -= 1 }
+            if b != 48 { last = at }
+        }
+        at += 1
+    }
+    if m == 0 { return .None }
+    while m % 10 == 0 { m = m / 10; power += 1 }
+    if power != exponent + 1 || m & 1 != 0 { return .None }
+    let midpoint = 2 * m + 1
+    while power < 0 {
+        if midpoint % 5 != 0 { return .None }
+        midpoint = midpoint / 5
+        power += 1
+    }
+    while power > 0 {
+        if odd % 5 != 0 { return .None }
+        odd = odd / 5
+        power -= 1
+    }
+    if midpoint == odd { .Some(last) } else { .None }
 }

@@ -1,0 +1,126 @@
+namespace bevy.mesh
+
+test "serialized mesh preserves geometry but resets usage, morphs and cached bounds" {
+    let mesh = geometry_mesh(.TriangleStrip)?
+    mesh.insert_indices(.U16([0, 2, 1, 3]))?
+    mesh.asset_usage.main_world = false
+    mesh.set_morph_targets([])?
+    mesh.set_morph_target_names(["smile"])?
+    mesh.final_aabb = .Some(bevy.camera.Aabb.from_min_max(bevy.math.ZERO, bevy.math.ZERO))
+    let packed = mesh.create_packed_vertex_buffer_data()?
+    let encoded = SerializedMesh.from_mesh(move mesh)?
+    let result = encoded.into_mesh()
+    assert result.primitive_topology() == .TriangleStrip
+    assert result.create_packed_vertex_buffer_data()? == packed
+    assert result.asset_usage.main_world && result.asset_usage.render_world
+    assert result.final_aabb.is_none()
+    assert !result.has_morph_targets()? && result.morph_target_names()?.is_none()
+    assert result.try_indices()?.values() == [0, 2, 1, 3]
+}
+
+test "serialized mesh requires a registered name and matching ID and honors later registrations" {
+    let mesh = geometry_mesh(.TriangleList)?
+    let custom = MeshVertexAttribute { name: "Wind", id: 91, format: .Uint32 }
+    let values = VertexAttributeValues.encode<u32>([7, 2])
+    mesh.insert_attribute(custom, values.clone())?
+    let data = SerializedMesh.from_mesh(move mesh)?
+    let plain = data.clone().into_mesh()
+    assert plain.attributes()?.len() == 1 && plain.attribute(91)?.is_none()
+    let reader = MeshDeserializer.new()
+    reader.add_custom_vertex_attribute("Wind", MeshVertexAttribute { name: "Wind", id: 90, format: .Uint32 })
+    let wrong = reader.deserialize(data.clone())
+    assert wrong.attribute(91)?.is_none()
+    let alias = MeshVertexAttribute { name: "Gust", id: 91, format: .Uint32 }
+    reader.add_custom_vertex_attribute("Wind", alias)
+    let result = reader.deserialize(move data)
+    assert result.attributes()?.len() == 2
+    assert result.attributes()?[1].attribute == alias
+    assert result.try_attribute(91)?.bytes() == values.bytes()
+}
+
+test "serialized mesh rejects extracted data and preserves absent versus empty indices" {
+    let mesh = geometry_mesh(.PointList)?
+    let no_indices = SerializedMesh.from_mesh(mesh.clone())?.into_mesh()
+    assert no_indices.indices()?.is_none()
+    mesh.insert_indices(.U32([]))?
+    let empty = SerializedMesh.from_mesh(mesh.clone())?.into_mesh()
+    assert empty.try_indices()?.format() == .Uint32 && empty.try_indices()?.len() == 0
+    let _ = mesh.take_gpu_data()?
+    assert (try SerializedMesh.from_mesh(move mesh)) is .Err(.ExtractedToRenderWorld)
+}
+
+test "serialized mesh registration determines layout while the payload keeps its original type" {
+    let mesh = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    let attr = MeshVertexAttribute { name: "Wind", id: 91, format: .Uint8 }
+    mesh.insert_attribute(attr, VertexAttributeValues.from_bytes(.Uint8, [1, 2, 3, 4, 5])?)?
+    mesh.insert_indices(.U16([4, 1]))?
+    let reader = MeshDeserializer.new()
+    reader.add_custom_vertex_attribute("Wind", MeshVertexAttribute { name: "Wind", id: 91, format: .Uint32 })
+    let result = reader.deserialize(SerializedMesh.from_mesh(move mesh)?)
+    assert result.get_vertex_size()? == 4
+    assert result.try_attribute(91)?.format() == .Uint8
+    assert (try result.set_vertex(91, 0, 7u32)) is .Err(.InvalidFormat)
+    let packed = result.create_packed_vertex_buffer_data()?
+    assert packed.len() == 20 && std.bytes.load_u32_le(packed, 0) == 0x04030201
+    for i in 4..20 { assert packed[i] == 0 }
+    result.duplicate_vertices()?
+    let expected: Vec<u8> = [5, 2]
+    assert result.try_attribute(91)?.bytes() == expected[..]
+}
+
+test "serialized mesh vertex names distinguish the WebGPU format from the Bevy array variant" {
+    let all = VertexNames.all<VertexFormat>()
+    assert all.len() == 46
+    let names = Set.new<str>()
+    for f in all {
+        let key = f.format_name()
+        assert names.insert(key.clone())
+        assert find_format(key, true) == .Some(f)
+        assert find_format(f.value_name(), false) == .Some(f)
+    }
+    let packed = VertexFormat.Unorm10_10_10_2
+    let bgra = VertexFormat.Unorm8x4Bgra
+    assert packed.format_name() == "unorm10-10-10-2" && packed.value_name() == "Unorm10_10_10_2"
+    assert bgra.format_name() == "unorm8x4-bgra" && bgra.value_name() == "Unorm8x4Bgra"
+    assert find_format("Float32x3", true).is_none()
+}
+
+test "serialized mesh RON round trips packed arrays and both index widths" {
+    for short in [true, false] {
+        let mesh = geometry_mesh(.TriangleStrip)?
+        if short { mesh.insert_indices(.U16([65535, 1]))? } else { mesh.insert_indices(.U32([65536, 9]))? }
+        let attr = MeshVertexAttribute { name: "Wind", id: 91, format: .Snorm16x2 }
+        let raw: Vec<u8> = [0, 128, 255, 127, 255, 255, 0, 0]
+        mesh.insert_attribute(attr, VertexAttributeValues.from_bytes(attr.format, raw.clone())?)?
+        let encoded = SerializedMesh.from_mesh(move mesh)?
+        let text = encoded.to_ron()?
+        let parsed = SerializedMesh.from_ron(text.clone())?
+        assert parsed.to_ron()? == text
+        let reader = MeshDeserializer.new()
+        reader.add_custom_vertex_attribute("Wind", attr)
+        let result = reader.deserialize(move parsed)
+        assert result.try_attribute(91)?.bytes() == raw[..]
+        assert result.try_indices()?.format() == (if short { IndexFormat.Uint16 } else { IndexFormat.Uint32 })
+        assert result.primitive_topology() == .TriangleStrip
+    }
+}
+
+test "serialized mesh RON rejects malformed indices and mismatched tuple widths" {
+    let bad_index = "(primitive_topology:r#point-list,attributes:[],indices:Some(U16([65536])))"
+    assert (try SerializedMesh.from_ron(bad_index)) is .Err(.OutOfRange)
+    let wrong = "(primitive_topology:r#point-list,attributes:[((0),(attribute:(name:\"Vertex_Position\",id:(0),format:float32x3),values:Float32x3([(1.0,2.0)])))],indices:None)"
+    assert (try SerializedMesh.from_ron(wrong)) is .Err(.InvalidColumn)
+    assert (try SerializedMesh.from_ron("()")) is .Err(.InvalidMesh)
+    assert (try SerializedMesh.from_ron("[")) is .Err(.Parse(_))
+}
+
+test "serialized mesh rebuilds sorted unique columns after repeated and out of order entries" {
+    let normal = "((1),(attribute:(name:\"Vertex_Normal\",id:(1),format:float32x3),values:Float32x3([(0.0,0.0,1.0)])))"
+    let position = "((0),(attribute:(name:\"Vertex_Position\",id:(0),format:float32x3),values:Float32x3([(1.0,0.0,0.0)])))"
+    let other = normal.replace("0.0,0.0,1.0", "0.0,1.0,0.0")
+    let text = "(primitive_topology:r#point-list,attributes:[$normal,$position,$other],indices:None)"
+    let mesh = SerializedMesh.from_ron(move text)?.into_mesh()
+    assert mesh.attributes()?.len() == 2
+    assert mesh.attributes()?[0].attribute == ATTRIBUTE_POSITION
+    assert mesh.try_attribute(1)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.Y)
+}
