@@ -1,0 +1,56 @@
+namespace parity
+
+priv fn layout_float(data: [u8], at: u64, i: u64, field: u64, got: f32) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError
+} {
+    let bits = std.bytes.load_u32_le(data, at)
+    if bits != got.to_bits() {
+        let want = std.f32.from_bits(bits)
+        std.sys.Stdio.write_out("Layout $i field $field at $at expected $want ($bits) got $got (${got.to_bits()})\n")?
+        fail .TextLayoutMismatch
+    }
+}
+
+priv fn text_layout(data: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { VerificationError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+    let .Ok(face) = try bevy.text.FontFace.parse(bytes) else { fail .TextLayoutMismatch }
+    let texts = ["a", "A B\n\nA\n", "Hello world!", "a\nb", "A ", "a\n", "", "1234\nx\nyz"]
+    let at = 0u64
+    for i in 0..2048 {
+        let size = 8.0 + (i / 8).to_f32() / 8.0
+        let settings = bevy.text.SimpleText {
+            font: bevy.text.FontAtlasKey.new(0, bevy.text.RasterSettings { size }),
+            letter_spacing: (i / 16 % 4).to_f32() * 0.25,
+            line_height: if (i & 64) == 0 { .RelativeToFont(1.2) } else { .Px(38.5) }
+        }
+        let .Ok(block) = try face.layout_simple(texts[i % 8], settings) else { fail .TextLayoutMismatch }
+        if at + 9 > data.len() { fail .TextLayoutMismatch }
+        layout_float(data, at, i, 0, block.size.x)?
+        layout_float(data, at + 4, i, 1, block.size.y)?
+        at += 8
+        for run in block.runs {
+            let g = run.geometry
+            if at + 35 + 9 * run.glyphs.len() > data.len() ||
+               data[at].to_u32() != run.line_index || data[at + 1].to_u64() != run.glyphs.len() {
+                std.sys.Stdio.write_out("Layout $i run mismatch at $at\n")?
+                fail .TextLayoutMismatch
+            }
+            at += 2
+            let fields = [g.bounds.min.x, g.bounds.min.y, g.bounds.max.x, g.bounds.max.y,
+                g.strikethrough_y, g.strikethrough_thickness, g.underline_y, g.underline_thickness]
+            for j in 0..8 {
+                layout_float(data, at, i, j + 2, fields[j])?
+                at += 4
+            }
+            for glyph in run.glyphs {
+                if data[at].to_u32() != glyph.id { fail .TextLayoutMismatch }
+                layout_float(data, at + 1, i, 10, glyph.position.x)?
+                layout_float(data, at + 5, i, 11, glyph.position.y)?
+                at += 9
+            }
+        }
+        if data[at] != 255 { fail .TextLayoutMismatch }
+        at += 1
+    }
+    if at != data.len() { fail .TextLayoutMismatch }
+}

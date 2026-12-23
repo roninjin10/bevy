@@ -1,0 +1,70 @@
+namespace bevy.text
+
+test "font atlas set separates every run attribute and counts only live textures" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let set = FontAtlasSet.new()
+    defer { set.deinit() }
+    let font = FontAtlasKey.new(42, RasterSettings { size: 24.0 })
+    assert font.font_size_bits == 24.0f32.to_bits() && font.synthetic_skew_bits == 0
+    let keys = [font, font, font, font, font, font, font, font]
+    keys[1].index = 1
+    keys[2].id += 1
+    keys[3].hinting = .Enabled
+    keys[4].font_size_bits += 1
+    keys[5].variations_hash = 47
+    keys[6].synthetic_skew_bits = 14.0f32.to_bits()
+    keys[7].font_smoothing = .None
+    let key = GlyphCacheKey { glyph_id: 42, subpixel_bin: 0 }
+    let other = GlyphCacheKey { glyph_id: 42, subpixel_bin: 1 }
+    for i in 0..keys.len() {
+        assert !set.has_glyph(key, keys[i])
+        let raster = GlyphRaster.new(bevy.math.UVec2.new(2, 1), bevy.math.IVec2 { x: -1, y: 1 },
+            .Mask, [50, 220], keys[i].font_smoothing)?
+        let info = set.cache(mut images, keys[i], key, raster)?
+        assert set.has_glyph(key, keys[i]) && !set.has_glyph(other, keys[i])
+        assert set.get(key, keys[i]).get()? == info
+        assert set.len() == i + 1 && set.total_bytes(images) == (i + 1) * 512 * 512 * 4
+    }
+    let first = set.get(key, font).get()?
+    let _ = images.remove(first.texture)
+    assert set.total_bytes(images) == 7 * 512 * 512 * 4
+    set.clear()
+    assert set.len() == 0 && set.total_bytes(images) == 0 && !set.has_glyph(key, font)
+    images.track()
+    assert images.len() == 0
+}
+
+test "font atlas set reuses cached glyphs without texture changes and retains no failed runs" {
+    provide { std.sys.Host, bevy.math.PortableTrig } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let set = FontAtlasSet.new()
+        defer { set.deinit() }
+        let font = FontAtlasKey.new(4, RasterSettings { size: 16.0 })
+        let key = GlyphCacheKey { glyph_id: face.glyph_id(65), subpixel_bin: 1 }
+        let info = set.get_or_rasterize(mut images, face, font, key)?
+        assert info.rect.height() == 12.0
+        let _ = images.drain_events()
+        assert set.get_or_rasterize(mut images, face, font, key)? == info
+        assert images.drain_events().is_empty()
+        let shifted = GlyphCacheKey { glyph_id: key.glyph_id, subpixel_bin: 3 }
+        let next = set.get_or_rasterize(mut images, face, font, shifted)?
+        assert next.texture == info.texture && next.rect != info.rect
+        let bad = font
+        bad.hinting = .Enabled
+        let failed: Option<GlyphAtlasInfo> = try set.get_or_rasterize(mut images, face, bad, key)
+        assert failed.is_none() && set.len() == 1
+        // Like Bevy, disable hinting for aliased runs regardless of the requested mode.
+        bad.font_smoothing = .None
+        let sharp = set.get_or_rasterize(mut images, face, bad, key)?
+        assert sharp.texture != info.texture && set.len() == 2
+        set.clear()
+        images.track()
+        assert images.len() == 0
+        let fresh = set.get_or_rasterize(mut images, face, font, key)?
+        assert fresh.texture != info.texture && set.len() == 1
+    }
+}
