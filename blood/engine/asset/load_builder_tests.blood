@@ -1,0 +1,92 @@
+namespace bevy.asset
+
+@derive(Copy)
+priv enum BiasEdit { Add(u32), Multiply(u32), Reject }
+
+priv fn update_bias(mut app: MemoryAssetServer<u32, u8, BiasEdit>, tick: u32) {
+    MemoryAssetServer.update_configured<u32, u8, BiasEdit, u32>(mut app, bevy.ecs.Tick { value: tick }, { _, raw =>
+        let .Some(options) = raw else { return .Ok(1) }
+        let .Some(.Unsigned(n)) = options.field("bias") else { return .Err("missing bias") }
+        .Ok(n.to_u32())
+    }, { _, edit, move bias =>
+        match edit {
+            .Add(n) => bias + n,
+            .Multiply(n) => bias * n,
+            .Reject => 77,
+        }
+    }, { _, _, bytes, bias =>
+        if bias == 77 { return .Err("rejected") }
+        .Ok(LoadedAsset { value: bytes[0].to_u32() + bias })
+    })
+}
+
+test "load builder changes chain in order and survive duplicate requests and metadata reloads" {
+    let path = AssetPath.parse("value.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [5])?
+    let app = MemoryAssetServer.configured<u32, u8, BiasEdit>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let first = LoadBuilder.new<BiasEdit>().with_settings(.Add(3)).with_settings(.Multiply(2)).load(mut app, path)
+    let id = first.id()
+    let second = LoadBuilder.new<BiasEdit>().with_settings(.Add(400)).load(mut app, path)
+    assert second.id() == id
+    update_bias(mut app, 1)
+    if app.server.get(id) is .Some(value) { assert value == 13 } else { assert false }
+    let meta = "(asset:Load(loader:\"binary\",settings:(bias:10)),meta_format_version:\"1.0\")"
+    assert (try memory_meta(mut app.source, path.path, meta)) is .Ok(_)
+    app.reload(path)
+    update_bias(mut app, 2)
+    if app.server.get(id) is .Some(value) { assert value == 31 } else { assert false }
+    first.release()
+    second.release()
+    update_bias(mut app, 3)
+    assert app.transforms.is_empty()
+    let fresh = app.load(path)
+    update_bias(mut app, 4)
+    if app.server.get(fresh.id()) is .Some(value) { assert value == 15 } else { assert false }
+    fresh.release()
+    app.deinit()
+}
+
+test "reload fallback decodes the raw settings after an override rejects the initial attempt" {
+    let path = AssetPath.parse("../file.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [7])?
+    let app = MemoryAssetServer.configured<u32, u8, BiasEdit>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    app.unapproved_path_mode = .Deny
+    let h = LoadBuilder.new<BiasEdit>().override_unapproved().with_settings(.Reject).load(mut app, path)
+    update_bias(mut app, 1)
+    assert app.server.load_state(h.id()) is .Failed(_)
+    let _ = app.server.failures.drain()
+    app.reload(path)
+    update_bias(mut app, 2)
+    assert app.server.failures.len() == 1 && app.server.is_loaded(h.id())
+    if app.server.get(h.id()) is .Some(value) { assert value == 8 } else { assert false }
+    h.release()
+    app.deinit()
+}
+
+test "owned edits apply after the loader registers and never mutate stored metadata" {
+    let path = AssetPath.parse("unit.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    let app = MemoryAssetServer.configured<str, u8, str>(move source)
+    let _ = app.loaders.reserve("binary", ["bin"])
+    let h = LoadBuilder.new<str>().with_settings("a").with_settings("b").load(mut app, path)
+    let edits: u32 = 0
+    for step in 0..3 {
+        if step == 1 { let _ = app.loaders.register("binary", ["bin"], 1) }
+        if step == 2 { app.reload(path) }
+        MemoryAssetServer.update_configured<str, u8, str, str>(mut app, bevy.ecs.Tick { value: step.to_u32() },
+            { _, _ => .Ok("start") },
+            { _, edit, move prefix => edits += 1; "$prefix-$edit" },
+            { _, _, _, result => .Ok(LoadedAsset { value: result.clone() }) })
+        assert edits == step.to_u32() * 2
+        if step != 0 {
+            if app.server.get(h.id()) is .Some(value) { assert value == "start-a-b" } else { assert false }
+        }
+    }
+    h.release()
+    app.deinit()
+}

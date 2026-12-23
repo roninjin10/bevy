@@ -1,0 +1,97 @@
+namespace parity
+
+@derive(Copy)
+priv enum Edit { Add(u32), Multiply(u32), Set(u32), Unit }
+
+priv fn put_bias(mut source: bevy.asset.MemorySource, path: str, loader: str, bias: u64) {
+    let bytes: Vec<u8> = []
+    bytes.push_str("(asset:Load(loader:\"$loader\",settings:(bias:$bias)),meta_format_version:\"1.0\")")
+    assert (try source.insert(path, .Metadata, move bytes)) is .Ok(_)
+}
+
+priv fn settings_snapshot(
+    mut app: bevy.asset.MemoryAssetServer<u32, u8, Edit>,
+    id: bevy.asset.AssetId<u32>, i: u64, phase: u64
+) -> str {
+    bevy.asset.MemoryAssetServer.update_configured<u32, u8, Edit, u32>(
+        mut app, bevy.ecs.Tick { value: (i * 5 + phase).to_u32() }, { _, raw =>
+            let .Some(meta) = raw else { return .Ok(0) }
+            let .Some(.Unsigned(bias)) = meta.field("bias") else { return .Err("missing bias") }
+            .Ok(bias.to_u32())
+        }, { _, edit, move bias =>
+            match edit {
+                .Add(n) => bias + n,
+                .Multiply(n) => bias * n,
+                .Set(n) => n,
+                .Unit => bias,
+            }
+        }, { _, _, bytes, bias =>
+            if bias == 77 { return .Err("fixture rejection") }
+            .Ok(bevy.asset.LoadedAsset { value: 100000 + bytes[0].to_u32() + bias })
+        }
+    )
+    let state = match app.server.load_state(id) {
+        .Loaded => "ok",
+        .Failed(_) => "failed",
+        _ => "unresolved",
+    }
+    let errors = app.server.failures.drain().len()
+    let value = if app.server.get(id) is .Some(n) { "$n" } else { "0" }
+    let changes = std.text.Builder.new()
+    for event in app.server.events.drain() {
+        changes.push_str(match event {
+            .Added(_) => "A",
+            .Modified(_) => "M",
+            .LoadedWithDependencies(_) => "L",
+            _ => "?",
+        })
+    }
+    "$i $phase $state $value $errors ${changes.finish()}"
+}
+
+priv fn settings_trial(mut app: bevy.asset.MemoryAssetServer<u32, u8, Edit>, i: u64, loader: str, mut out: Vec<str>) {
+    let path = bevy.asset.AssetPath { path: "value$i.bin" }
+    assert (try app.source.insert(path.path, .Asset, [i.to_u8()])) is .Ok(_)
+    if i % 2 == 1 { put_bias(mut app.source, path.path, loader, i) }
+    let builder = bevy.asset.LoadBuilder.new<Edit>()
+    let request = match i % 5 {
+        0 => builder.with_settings(.Add(i.to_u32())).with_settings(.Multiply(3)),
+        1 => builder.with_settings(.Multiply(3)).with_settings(.Add(i.to_u32())),
+        2 => builder.with_settings(.Set(77)),
+        3 => builder.with_settings(.Unit),
+        _ => move builder,
+    }
+    let h = request.load(mut app, path)
+    let copy = bevy.asset.LoadBuilder.new<Edit>().with_settings(.Set(999)).load(mut app, path)
+    let same = copy.id() == h.id()
+    let id = h.id()
+    out.push(settings_snapshot(mut app, id, i, 0))
+    put_bias(mut app.source, path.path, loader, i + 10)
+    app.reload(path)
+    out.push(settings_snapshot(mut app, id, i, 1))
+    h.release()
+    copy.release()
+    assert same
+    let _ = settings_snapshot(mut app, id, i, 2)
+    let fresh = app.load(path)
+    out.push(settings_snapshot(mut app, fresh.id(), i, 2))
+    fresh.release()
+    let _ = settings_snapshot(mut app, id, i, 3)
+}
+
+priv fn load_settings(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .SettingsMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 242
+    let actual: Vec<str> = []
+    let app = bevy.asset.MemoryAssetServer.configured<u32, u8, Edit>(bevy.asset.MemorySource.new())
+    let _ = app.loaders.register(rows[0], ["bin"], 1)
+    for i in 0..80 { settings_trial(mut app, i, rows[0], mut actual) }
+    app.deinit()
+    for i in 0..240 {
+        if actual[i] != rows[i + 1] {
+            std.sys.Stdio.eprintln("setting $i expected ${rows[i + 1]} got ${actual[i]}")
+            fail .SettingsMismatch
+        }
+    }
+}

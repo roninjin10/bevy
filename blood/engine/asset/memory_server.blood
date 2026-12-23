@@ -20,7 +20,7 @@ priv struct PendingRead<A> {
 
 /// Drive memory-backed loads on updates. The loader value can be an enum
 /// selecting one of several decoders. Each decoder borrows the source bytes.
-pub linear struct MemoryAssetServer<A, L> {
+pub linear struct MemoryAssetServer<A, L, C> {
     pub server: AssetServer<A>
     pub folders: AssetServer<LoadedFolder<A>>
     priv folder_waits: Vec<FolderWait> = []
@@ -30,32 +30,37 @@ pub linear struct MemoryAssetServer<A, L> {
     pub meta_check: AssetMetaCheck = .Always
     pub source: MemorySource
     pub sources: Map<str, MemorySource>
+    priv transforms: Map<AssetIndex, Vec<C>>
     priv pending: Vec<PendingRead<A>> = []
 }
 
-pub fn MemoryAssetServer.new<A, L>(move source: MemorySource) -> MemoryAssetServer<A, L> {
+pub fn MemoryAssetServer.new<A, L>(move source: MemorySource) -> MemoryAssetServer<A, L, ()> {
+    MemoryAssetServer.configured<A, L, ()>(move source)
+}
+
+pub fn MemoryAssetServer.configured<A, L, C>(move source: MemorySource) -> MemoryAssetServer<A, L, C> {
     MemoryAssetServer {
         server: AssetServer.new<A>(), folders: AssetServer.new<LoadedFolder<A>>(),
         loaders: AssetLoaders.new<L>(),
-        source: move source, sources: Map.new()
+        source: move source, sources: Map.new(), transforms: Map.new()
     }
 }
 
-pub fn MemoryAssetServer.deinit<A, L>(move app: MemoryAssetServer<A, L>) {
+pub fn MemoryAssetServer.deinit<A, L, C>(move app: MemoryAssetServer<A, L, C>) {
     let MemoryAssetServer { server, folders, .. } = move app
     folders.deinit()
     server.deinit()
 }
 
-pub fn MemoryAssetServer.load<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath) -> Handle<A> {
+pub fn MemoryAssetServer.load<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPath) -> Handle<A> {
     request_read(mut app, path, false)
 }
 
-pub fn MemoryAssetServer.load_override_unapproved<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath) -> Handle<A> {
+pub fn MemoryAssetServer.load_override_unapproved<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPath) -> Handle<A> {
     request_read(mut app, path, true)
 }
 
-priv fn request_read<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath, override_unapproved: bool) -> Handle<A> {
+priv fn request_read<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPath, override_unapproved: bool) -> Handle<A> {
     if (try app.unapproved_path_mode.validate_path(path, override_unapproved)) is .Err(_) {
         return Handle.uuid<A>(DEFAULT_UUID)
     }
@@ -66,12 +71,12 @@ priv fn request_read<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath, ov
 
 /// Force a fresh loader selection for an active path. The old value and
 /// load state remain available until the new result is published.
-pub fn MemoryAssetServer.reload<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath) {
+pub fn MemoryAssetServer.reload<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPath) {
     let .Some(.Index(key)) = app.server.id_for_path(path) else { return }
     if is_live(app.server, key) { enqueue_read(mut app, .Index(key), path, true) }
 }
 
-priv fn enqueue_read<A, L>(mut app: MemoryAssetServer<A, L>, id: AssetId<A>, path: AssetPath, reload: bool) {
+priv fn enqueue_read<A, L, C>(mut app: MemoryAssetServer<A, L, C>, id: AssetId<A>, path: AssetPath, reload: bool) {
     let selection = prepare_read(app, path)
     // Bevy retains the input handle while awaiting a preregistered loader.
     let retained: Option<AssetIndex> = .None
@@ -82,21 +87,32 @@ priv fn enqueue_read<A, L>(mut app: MemoryAssetServer<A, L>, id: AssetId<A>, pat
     app.pending.push(PendingRead { id, path: path.clone(), selection: move selection, reload, retained })
 }
 
-priv fn memory_source<A, L>(app: MemoryAssetServer<A, L>, path: AssetPath) -> Option<view MemorySource> from { app } {
+priv fn memory_source<A, L, C>(app: MemoryAssetServer<A, L, C>, path: AssetPath) -> Option<view MemorySource> from { app } {
     if path.source is .Some(name) { return app.sources.get_view(name) }
     .Some(app.source)
 }
 
-priv fn prepare_read<A, L>(app: MemoryAssetServer<A, L>, path: AssetPath) -> Result<Selection, AssetLoadError> {
+priv fn prepare_read<A, L, C>(app: MemoryAssetServer<A, L, C>, path: AssetPath) -> Result<Selection, AssetLoadError> {
     let .Some(source) = memory_source(app, path) else { return .Err(.MissingAssetSource) }
     select_loader(app.loaders, path, source, app.meta_check)
 }
 
+@derive(Copy)
+priv enum ReadMode { Direct(AssetIndex), Fallback, Folder }
+
 priv enum ReadOutcome<A> { Pending, Existing, Ready(Result<LoadedAsset<A>, AssetLoadError>) }
 
-priv fn decode_memory<A, L, S>(
-    app: MemoryAssetServer<A, L>, path: AssetPath, selection: Result<Selection, AssetLoadError>, reuse_active: bool,
+priv fn apply_changes<L, C, S>(
+    loader: L, changes: [C], move settings: S, apply: (L, C, move S) -> S
+) -> S {
+    for i in 0..changes.len() { settings = apply(loader, changes[i], move settings) }
+    move settings
+}
+
+priv fn decode_memory<A, L, C, S>(
+    app: MemoryAssetServer<A, L, C>, path: AssetPath, selection: Result<Selection, AssetLoadError>, mode: ReadMode,
     configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    apply: (L, C, move S) -> S,
     decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
 ) -> ReadOutcome<A> {
     let selected = match selection {
@@ -116,8 +132,12 @@ priv fn decode_memory<A, L, S>(
         .Err(reason) => { return .Ready(.Err(.AssetReaderError(reason))) },
         .Ok(data) => data,
     }
+    // Only direct loads carry the original request’s settings edits.
+    if mode is .Direct(index) && app.transforms.get_view(index) is .Some(changes) {
+        settings = apply_changes<L, C, S>(loader, changes.view_of(), move settings, apply)
+    }
     // Folder reads resolve the metadata and reader before acquiring an ID.
-    if reuse_active && app.server.id_for_path(path) is .Some(id) {
+    if mode is .Folder && app.server.id_for_path(path) is .Some(id) {
         let state = app.server.load_state(id)
         if state == .Loading || state == .Loaded { return .Existing }
     }
@@ -129,7 +149,7 @@ priv fn decode_memory<A, L, S>(
 }
 
 pub fn MemoryAssetServer.update<A: std.Storable, L>(
-    mut app: MemoryAssetServer<A, L>, tick: bevy.ecs.Tick,
+    mut app: MemoryAssetServer<A, L, ()>, tick: bevy.ecs.Tick,
     decode: (L, AssetPath, [u8]) -> Result<LoadedAsset<A>, str> from {}
 ) {
     MemoryAssetServer.update_typed<A, L, ()>(mut app, tick, { _, settings =>
@@ -139,23 +159,32 @@ pub fn MemoryAssetServer.update<A: std.Storable, L>(
 }
 
 pub fn MemoryAssetServer.update_typed<A: std.Storable, L, S>(
-    mut app: MemoryAssetServer<A, L>, tick: bevy.ecs.Tick,
+    mut app: MemoryAssetServer<A, L, ()>, tick: bevy.ecs.Tick,
     configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) {
+    MemoryAssetServer.update_configured<A, L, (), S>(mut app, tick, configure, { _, _, move value => move value }, decode)
+}
+
+pub fn MemoryAssetServer.update_configured<A: std.Storable, L, C, S>(
+    mut app: MemoryAssetServer<A, L, C>, tick: bevy.ecs.Tick,
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    apply: (L, C, move S) -> S,
     decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
 ) {
     let batch = std.mem.take(mut app.pending)
     for request in move batch {
         if app.server.states(request.id).is_none() { continue }
-        match decode_memory(app, request.path, request.selection, false, configure, decode) {
+        let .Index(key) = request.id else { continue }
+        match decode_memory(app, request.path, request.selection, .Direct(key), configure, apply, decode) {
             .Pending => app.pending.push(move request),
             .Existing => { assert false },
             .Ready(result) => {
                 if request.retained is .Some(index) { release_index(app.server.store.drops, index) }
                 let outcome = publish_result(mut app.server, request.id, request.path, move result)
                 if !request.reload || !(outcome is .DecodeFailed) { continue }
-                let .Index(key) = request.id else { continue }
                 if !is_live(app.server, key) { continue }
-                if decode_memory(app, request.path, request.selection, false, configure, decode) is .Ready(fallback) {
+                if decode_memory(app, request.path, request.selection, .Fallback, configure, apply, decode) is .Ready(fallback) {
                     let _ = publish_result(mut app.server, request.id, request.path, move fallback)
                 }
             },
@@ -168,5 +197,13 @@ pub fn MemoryAssetServer.update_typed<A: std.Storable, L, S>(
     let retired: Vec<AssetId<A>> = []
     finish_update(mut app.folders, tick, { folder => for id in folder.ids { retired.push(id) } })
     release_members(app.server.store.drops, retired)
+    let cursor = app.server.events.cursor_current()
     finish_update(mut app.server, tick, { _ => })
+    if !app.transforms.is_empty() {
+        while cursor.next_id(app.server.events) is .Some(id) {
+            if app.server.events.get_view(id) is .Some(.Unused(.Index(key))) {
+                let _ = app.transforms.remove(key)
+            }
+        }
+    }
 }
