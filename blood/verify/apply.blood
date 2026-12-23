@@ -1,0 +1,121 @@
+namespace parity
+
+priv fn patch_inputs() -> Vec<bevy.reflect.DynamicValue> fails { bevy.reflect.AccessErrorKind, bevy.reflect.ReflectCloneError } {
+    let first: Vec<i32> = [1]
+    let second: Vec<i32> = [2, 3]
+    let other: Vec<u32> = [4, 5]
+    let values: Vec<bevy.reflect.DynamicValue> = [
+        comparison_int(1), number_node(2), comparison_int(3),
+        bevy.reflect.to_dynamic(first)?, bevy.reflect.to_dynamic(second)?, bevy.reflect.to_dynamic(other)?,
+        bevy.reflect.DynamicValue.list([]),
+        bevy.reflect.DynamicValue.array([comparison_int(1)]),
+        bevy.reflect.DynamicValue.array([comparison_int(2), comparison_int(3)]),
+        bevy.reflect.DynamicValue.array([comparison_int(4), comparison_int(5)]),
+        bevy.reflect.DynamicValue.tuple([comparison_int(1), comparison_int(2)]),
+        bevy.reflect.DynamicValue.tuple([comparison_int(9), number_node(3)]),
+        bevy.reflect.DynamicValue.tuple_struct([comparison_int(4), comparison_int(5)]),
+        bevy.reflect.DynamicValue.tuple_struct([comparison_int(6), comparison_int(7)])
+    ]
+    let xy = comparison_point(1, 2, false)
+    let yx = bevy.reflect.DynamicValue.structure()
+    yx.insert_field("y", comparison_int(9))
+    yx.insert_field("x", number_node(3))
+    let yz = bevy.reflect.DynamicValue.structure()
+    yz.insert_field("y", comparison_int(7))
+    yz.insert_field("z", comparison_int(8))
+    values.push(xy.clone())
+    values.push(yx.clone())
+    values.push(yz.clone())
+    values.push(bevy.reflect.DynamicValue.structure())
+    let opts: Vec<Option<i32>> = [.None, .Some(5), .Some(6)]
+    for item in opts { values.push(bevy.reflect.to_dynamic(item)?) }
+    values.push(bevy.reflect.DynamicValue.struct_variant("Named", 5, move xy))
+    values.push(bevy.reflect.DynamicValue.struct_variant("Named", 7, move yx))
+    values.push(bevy.reflect.DynamicValue.tuple_variant("Named", 4, [comparison_int(17)]))
+    values.push(bevy.reflect.DynamicValue.struct_variant("Other", 2, move yz))
+    let a = bevy.reflect.DynamicValue.map(.U8)
+    a.insert_key("1", bevy.reflect.DynamicValue.list([comparison_int(8), comparison_int(9)]))?
+    a.insert_key("2", bevy.reflect.DynamicValue.list([comparison_int(5)]))?
+    values.push(move a)
+    let b = bevy.reflect.DynamicValue.map(.U8)
+    b.insert_key("1", bevy.reflect.DynamicValue.list([comparison_int(3)]))?
+    b.insert_key("3", bevy.reflect.DynamicValue.list([comparison_int(2), comparison_int(1)]))?
+    values.push(move b)
+    values.push(bevy.reflect.DynamicValue.map(.U8))
+    for k in 1..3 {
+        let set = bevy.reflect.DynamicValue.set(.U8)
+        let next = k + 1
+        set.insert_member("$k")?
+        set.insert_member("$next")?
+        values.push(move set)
+    }
+    values.push(bevy.reflect.DynamicValue.set(.U8))
+    let nested: Vec<Vec<i32>> = [[1, 2], [3]]
+    values.push(bevy.reflect.to_dynamic(nested)?)
+    move values
+}
+
+priv fn snapshot_patch(v: bevy.reflect.DynamicValue) -> str {
+    if v.as_scalar() is .Some(leaf) {
+        return match leaf {
+            .I32(n) => "i$n",
+            .U32(n) => "u$n",
+            _ => { assert false; "" },
+        }
+    }
+    let kind = std.Name.name(v.kind())
+    let out = std.text.Builder.from_str("$kind[")
+    if v.variant() is .Some(variant) {
+        let name = variant.name
+        let index = variant.index
+        let shape = std.Name.name(variant.kind)
+        out.push_str("$name:$index:$shape;")
+    }
+    if v.kind() == .Map || v.kind() == .Set {
+        for key in 1..4 {
+            if (try v.reflect_path("[\"$key\"]")) is .Ok(child) {
+                if v.kind() == .Set { out.push_str("$key,") }
+                else {
+                    let payload = snapshot_patch(child)
+                    out.push_str("$key=$payload,")
+                }
+            }
+        }
+    } else {
+        for i in 0..v.len() {
+            if v.name_at(i) is .Some(name) { out.push_str(name) }
+            let payload = if v.field_at(i) is .Some(field) {
+                snapshot_patch(field)
+            } else {
+                let .Some(item) = v.get(i) else { assert false; return "" }
+                snapshot_patch(item)
+            }
+            out.push_str("=$payload,")
+        }
+    }
+    out.push_str("]")
+    out.finish()
+}
+
+priv fn patches(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .PatchMismatch }
+    let rows = text.split("\n")
+    let input: Option<Vec<bevy.reflect.DynamicValue>> = try patch_inputs()
+    let .Some(values) = move input else { fail .PatchMismatch }
+    assert rows.len() == 1025 && values.len() == 32
+    for i in 0..values.len() {
+        for j in 0..values.len() {
+            let dest = values[i].clone()
+            let status = match (try dest.try_apply(values[j])) {
+                .Ok(_) => "ok",
+                .Err(err) => err.describe(),
+            }
+            let snapshot = snapshot_patch(dest)
+            let got = "$status|$snapshot"
+            let want = rows[i * values.len() + j]
+            if got == want { continue }
+            std.sys.Stdio.eprintln("patch $j on $i expected '$want' got '$got'")
+            fail .PatchMismatch
+        }
+    }
+}

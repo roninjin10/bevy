@@ -1,0 +1,134 @@
+namespace bevy.reflect
+
+@derive(Eq)
+pub enum ApplyError {
+    MismatchedKinds { from_kind: ReflectKind, to_kind: ReflectKind }
+    MismatchedTypes { from_type: str, to_type: str }
+    DifferentSize { from_size: u64, to_size: u64 }
+}
+
+/// A dynamic wrapper's concrete path can differ from its represented type.
+pub fn DynamicValue.reflect_type_path(value: DynamicValue) -> str {
+    match value.shape {
+        .Struct(_) => "bevy_reflect::DynamicStruct",
+        .TupleStruct => "bevy_reflect::DynamicTupleStruct",
+        .Tuple => "bevy_reflect::DynamicTuple",
+        .List => "bevy_reflect::DynamicList",
+        .Array => "bevy_reflect::DynamicArray",
+        .Map(_) => "bevy_reflect::DynamicMap",
+        .Set(_) => "bevy_reflect::DynamicSet",
+        .Enum(_) => "bevy_reflect::DynamicEnum",
+        .Opaque(_) => {
+            let .Some(ty) = value.represented else { assert false; return "" }
+            ty.paths.path.clone()
+        },
+    }
+}
+
+/// Apply in the patch's iteration order. As in PartialReflect::try_apply,
+/// updates preceding an incompatible field remain visible on error.
+pub fn DynamicValue.try_apply(mut dest: DynamicValue, patch: DynamicValue) fails { ApplyError } {
+    if dest.kind() == .Opaque {
+        let .Some(ty) = dest.represented else { assert false; return }
+        if patch.kind() != .Opaque || !(patch.represented is .Some(p) && p.id == ty.id) {
+            fail .MismatchedTypes { from_type: patch.reflect_type_path(), to_type: dest.reflect_type_path() }
+        }
+        dest.shape = patch.shape.clone()
+        return
+    }
+    if dest.kind() != patch.kind() { fail .MismatchedKinds { from_kind: patch.kind(), to_kind: dest.kind() } }
+    match patch.shape {
+        .Struct(names) => apply_named(mut dest, patch, names)?,
+        .Enum(variant) => apply_variant(mut dest, patch, variant)?,
+        .Map(keys) => apply_map(mut dest, patch, keys)?,
+        .Set(_) => {
+            dest.shape = patch.shape.clone()
+            dest.children = patch.children.clone()
+        },
+        .Array => {
+            if dest.len() != patch.len() { fail .DifferentSize { from_size: patch.len(), to_size: dest.len() } }
+            apply_positions(mut dest, patch)?
+        },
+        .List => {
+            apply_positions(mut dest, patch)?
+            while dest.len() < patch.len() {
+                let i = dest.len()
+                dest.children.push(patch.children[i].clone())
+            }
+        },
+        .Tuple | .TupleStruct => apply_positions(mut dest, patch)?,
+        .Opaque(_) => { assert false },
+    }
+}
+
+priv fn apply_named(mut dest: DynamicValue, patch: DynamicValue, names: Map<str, u64>) fails { ApplyError } {
+    let fields = names.keys_view()
+    for i in 0..fields.len() {
+        if dest.index_of_name(fields[i]) is .Some(j) {
+            dest.children[j].try_apply(patch.children[i])?
+        }
+    }
+}
+
+priv fn apply_positions(mut dest: DynamicValue, patch: DynamicValue) fails { ApplyError } {
+    for i in 0..std.num.min(dest.len(), patch.len()) {
+        dest.children[i].try_apply(patch.children[i])?
+    }
+}
+
+priv fn apply_variant(mut dest: DynamicValue, patch: DynamicValue, incoming: DynamicVariant) fails { ApplyError } {
+    let .Enum(current) = dest.shape else { assert false; return }
+    if incoming.name != current.name {
+        // DynamicEnum::set_variant changes the name and data only.
+        let replacement = incoming.clone()
+        replacement.index = current.index
+        dest.shape = .Enum(move replacement)
+        dest.children = patch.children.clone()
+        return
+    }
+    match incoming.kind {
+        .Struct => apply_named(mut dest, patch, incoming.names)?,
+        .Tuple => apply_positions(mut dest, patch)?,
+        .Unit => {},
+    }
+}
+
+priv fn apply_map(mut dest: DynamicValue, patch: DynamicValue, incoming: KeyIndex) fails { ApplyError } {
+    let .Map(keys) = std.mem.replace(mut dest.shape, .Tuple) else { assert false; return }
+    let result = try merge_entries(mut dest.children, mut keys, patch, incoming)
+    dest.shape = .Map(move keys)
+    if result is .Err(err) { fail move err }
+}
+
+priv fn merge_entries(mut values: Vec<DynamicValue>, mut keys: KeyIndex, patch: DynamicValue, incoming: KeyIndex) fails { ApplyError } {
+    let names = incoming.indices.keys_view()
+    for i in 0..names.len() {
+        if keys.indices.lookup(names[i]) is .Some(j) {
+            values[j].try_apply(patch.children[i])?
+        } else {
+            keys.indices.insert(names[i].clone(), values.len())
+            values.push(patch.children[i].clone())
+        }
+    }
+    // Retain only after every update succeeds. Move surviving children
+    // into patch order so their slots line up with the new key index.
+    let kept: Vec<DynamicValue> = []
+    for name in names {
+        let .Some(j) = keys.indices.lookup(name) else { assert false; return }
+        kept.push(std.mem.replace(mut values[j], DynamicValue.tuple([])))
+    }
+    keys = incoming.clone()
+    values = move kept
+}
+
+pub fn ApplyError.describe(err: ApplyError) -> str {
+    match err {
+        .MismatchedKinds { from_kind, to_kind } => {
+            let source = std.Name.name(from_kind)
+            let target = std.Name.name(to_kind)
+            "attempted to apply `$source` to `$target`"
+        },
+        .MismatchedTypes { from_type, to_type } => "`$from_type` is not `$to_type`",
+        .DifferentSize { from_size, to_size } => "attempted to apply type with $from_size size to a type with $to_size size",
+    }
+}

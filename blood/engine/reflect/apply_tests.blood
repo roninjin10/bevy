@@ -1,0 +1,131 @@
+namespace bevy.reflect
+
+test "dynamic patch applies common named fields in patch order and stops at the first error" {
+    let dest = ordered_pair(1, 2, false)
+    let delta = DynamicValue.structure()
+    delta.insert_field("z", int_leaf(10))
+    delta.insert_field("y", int_leaf(8))
+    delta.insert_field("x", DynamicValue.scalar(.U32(6)))
+    let result = try dest.try_apply(delta)
+    let .Err(.MismatchedTypes { from_type, to_type }) = result else { assert false; return }
+    assert from_type == "u32" && to_type == "i32"
+    assert dest.len() == 2 && dest.reflect_partial_eq(ordered_pair(1, 8, false)) == .Some(true)
+    delta.insert_field("x", int_leaf(4))
+    dest.try_apply(delta)?
+    assert dest.reflect_partial_eq(ordered_pair(4, 8, false)) == .Some(true)
+}
+
+test "dynamic patch distinguishes incompatible shapes from concrete type mismatches" {
+    let dest = DynamicValue.tuple([int_leaf(3)])
+    let wrong = try dest.try_apply(DynamicValue.tuple_struct([]))
+    assert wrong is .Err(.MismatchedKinds { from_kind: .TupleStruct, to_kind: .Tuple })
+    dest.try_apply(DynamicValue.tuple([int_leaf(4), int_leaf(5)]))?
+    assert dest.len() == 1 && dest.reflect_path(".0")?.as_scalar() is .Some(.I32(4))
+    let item = int_leaf(2)
+    assert (try item.try_apply(dest)) is .Err(.MismatchedTypes { .. })
+}
+
+test "dynamic patch lists extend by cloning new children and retain their trailing values" {
+    let input: Vec<Vec<str>> = [["A"], ["B"]]
+    let dest = to_dynamic(input)?
+    let patch = DynamicValue.list([DynamicValue.list([DynamicValue.scalar(.Text("edited")), DynamicValue.scalar(.Text("new"))])])
+    dest.try_apply(patch)?
+    patch.modify_path("[0][1]", { mut child => child = int_leaf(-3) })?
+    let output = FromReflect.reconstruct<Vec<Vec<str>>>(dest)?
+    assert output[0][0] == "edited" && output[0][1] == "new"
+    assert output.len() == 2 && output[1][0] == "B" && dest.represents<Vec<Vec<str>>>()
+}
+
+test "dynamic patch checks array size before applying any elements" {
+    let dest = DynamicValue.array([int_leaf(1), int_leaf(2)])
+    let result = try dest.try_apply(DynamicValue.array([int_leaf(9)]))
+    assert result is .Err(.DifferentSize { from_size: 1, to_size: 2 })
+    assert dest.reflect_path("[0]")?.as_scalar() is .Some(.I32(1))
+    dest.try_apply(DynamicValue.array([int_leaf(5), int_leaf(4)]))?
+    assert dest.reflect_path("[1]")?.as_scalar() is .Some(.I32(4))
+}
+
+test "dynamic patch switches variant data while preserving the original index and reflected type" {
+    let start: Option<i32> = .None
+    let dest = to_dynamic(start)?
+    dest.try_apply(DynamicValue.tuple_variant("Some", 1, [int_leaf(12)]))?
+    assert dest.variant() is .Some(v) && v.index == 0 && v.name == "Some" && v.kind == .Tuple
+    assert dest.represents<Option<i32>>() && from_reflect<Option<i32>>(dest) == .Some(.Some(12))
+    dest.try_apply(DynamicValue.tuple_variant("Some", 8, [int_leaf(8), int_leaf(13)]))?
+    assert dest.len() == 1 && from_reflect<Option<i32>>(dest) == .Some(.Some(8))
+    dest.try_apply(DynamicValue.unit_variant("None", 9))?
+    assert from_reflect<Option<i32>>(dest) == .Some(.None)
+}
+
+test "dynamic patch map updates shared values and retains only incoming keys on success" {
+    let dest = DynamicValue.map(.Text)
+    dest.insert_key("old", int_leaf(9))?
+    dest.insert_key("shared", DynamicValue.list([int_leaf(1), int_leaf(2)]))?
+    let patch = DynamicValue.map(.Text)
+    patch.insert_key("new", int_leaf(3))?
+    patch.insert_key("shared", DynamicValue.list([int_leaf(7)]))?
+    dest.try_apply(patch)?
+    assert dest.len() == 2
+    assert dest.reflect_path("[\"shared\"][1]")?.as_scalar() is .Some(.I32(2))
+    assert dest.reflect_path("[\"shared\"][0]")?.as_scalar() is .Some(.I32(7))
+    assert dest.reflect_path("[\"new\"]")?.as_scalar() is .Some(.I32(3))
+    assert (try dest.reflect_path("[\"old\"]")) is .Err(_)
+    dest.try_apply(DynamicValue.map(.Text))?
+    assert dest.len() == 0
+}
+
+test "dynamic patch failure in a map preserves prior insertions and defers removal" {
+    let dest = DynamicValue.map(.Text)
+    dest.insert_key("old", int_leaf(4))?
+    dest.insert_key("bad", int_leaf(5))?
+    let patch = DynamicValue.map(.Text)
+    patch.insert_key("new", int_leaf(9))?
+    patch.insert_key("bad", DynamicValue.scalar(.Bool(true)))?
+    assert (try dest.try_apply(patch)) is .Err(.MismatchedTypes { .. })
+    assert dest.len() == 3
+    assert dest.reflect_path("[\"old\"]")?.as_scalar() is .Some(.I32(4))
+    assert dest.reflect_path("[\"new\"]")?.as_scalar() is .Some(.I32(9))
+    assert dest.reflect_path("[\"bad\"]")?.as_scalar() is .Some(.I32(5))
+}
+
+test "dynamic patch replaces set membership and leaves source independent" {
+    let dest = DynamicValue.set(.U8)
+    dest.insert_member("9")?
+    let patch = DynamicValue.set(.U8)
+    patch.insert_member("4")?
+    dest.try_apply(patch)?
+    patch.insert_member("8")?
+    assert dest.len() == 1 && dest.reflect_path("[\"4\"]")?.as_scalar() is .Some(.U8(4))
+}
+
+test "dynamic patch named fields retain insertion order and support empty keys" {
+    let value = DynamicValue.structure()
+    value.insert_field("other", int_leaf(2))
+    value.insert_field("", int_leaf(5))
+    let update = DynamicValue.structure()
+    update.insert_field("", int_leaf(7))
+    value.try_apply(update)?
+    assert value.name_at(0) is .Some(s) && s == "other"
+    assert value.name_at(1) is .Some(empty) && empty == ""
+    assert value.index_of_name("") == .Some(1)
+    assert value.field("") is .Some(v) && v.as_scalar() is .Some(.I32(7))
+    assert value.field_at(0) is .Some(first) && first.as_scalar() is .Some(.I32(2))
+    assert value.name_at(2).is_none() && value.field_at(2).is_none() && value.field("missing").is_none()
+    let e = DynamicValue.struct_variant("Fields", 0, move value)
+    assert e.name_at(1) is .Some(key) && key == ""
+    assert e.field("other") is .Some(child) && child.as_scalar() is .Some(.I32(2))
+    let list = DynamicValue.list([int_leaf(1)])
+    assert list.field_at(0).is_none() && list.get(0).is_some() && list.get(1).is_none()
+    assert e.get(1).is_none() && list.name_at(0).is_none()
+}
+
+test "dynamic patch describes type, size and kind errors" {
+    let dest = DynamicValue.array([int_leaf(2)])
+    let .Err(size) = try dest.try_apply(DynamicValue.array([])) else { assert false; return }
+    assert size.describe() == "attempted to apply type with 0 size to a type with 1 size"
+    let .Err(kind) = try dest.try_apply(DynamicValue.tuple_struct([])) else { assert false; return }
+    assert kind.describe() == "attempted to apply `tuple struct` to `array`"
+    let n = int_leaf(4)
+    let .Err(ty) = try n.try_apply(dest) else { assert false; return }
+    assert ty.describe() == "`bevy_reflect::DynamicArray` is not `i32`"
+}
