@@ -1,0 +1,75 @@
+namespace bevy_metal
+
+pub struct ForwardClusters {
+    pub config: bevy.pbr.ExtractedClusterConfig
+    pub bindings: bevy.pbr.ViewClusterBindings
+}
+
+@derive(Copy, bevy.render.ShaderType)
+priv struct FragmentGrid {
+    plane: bevy.math.Vec4 = bevy.math.Vec4.new(0.0, 0.0, 0.0, 0.0)
+    viewport: bevy.math.Vec4 = bevy.math.Vec4.new(0.0, 0.0, 0.0, 0.0)
+    factors: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    orthographic: u32 = 0
+    mode: u32 = 0
+    dimensions: bevy.math.UVec3 = bevy.math.UVec3.new(0, 0, 0)
+    index_count: u32 = 0
+}
+
+priv fn grid_params(scene: PbrView, grid: ForwardClusters) -> FragmentGrid fails { MetalError } {
+    let config = grid.config
+    let dims = config.dimensions
+    let count = dims.x.to_u64() * dims.y.to_u64()
+    if count > std.u32.MAX_U64 || count * dims.z.to_u64() != grid.bindings.n_offsets() { fail .InvalidLayout }
+    let camera: view bevy.camera.Camera = scene.scene.camera
+    let .Some(size) = camera.physical_viewport_size() else { fail .InvalidTarget }
+    let viewport = camera.viewport ?? bevy.camera.Viewport { physical_size: size }
+    let origin = viewport.physical_position.as_vec2()
+    let ortho = camera.clip_from_view().w.w == 1.0
+    let factors = if dims.z < 2 { bevy.math.Vec2.splat(0.0) } else {
+        bevy.light.calculate_cluster_factors(config.near, config.far, dims.z.to_f32(), ortho)
+    }
+    FragmentGrid {
+        plane: scene.scene.world_from_view.inverse().to_matrix().row(2),
+        viewport: bevy.math.Vec4.new(origin.x, origin.y, size.x.to_f32(), size.y.to_f32()),
+        factors, orthographic: if ortho { 1 } else { 0 },
+        mode: if grid.bindings.kind() == .Storage { 1 } else { 2 },
+        dimensions: dims, index_count: grid.bindings.n_indices().to_u32()
+    }
+}
+
+priv fn bind_words(d: Device, encoder: Object, slot: u64, words: [u32]) needs { Metal } fails { MetalError } {
+    if words.is_empty() {
+        let zero = [0u32]
+        Metal.bind_fragment(encoder, zero, 4, slot)
+    } else if words.len() <= 1024 {
+        Metal.bind_fragment(encoder, words, words.len() * 4, slot)
+    } else {
+        let storage = d.upload(words)?
+        defer { storage.release() }
+        Metal.bind_fragment_buffer(encoder, storage.handle, 0, slot)
+    }
+}
+
+/// Bind view-wide light records and cluster indirection once per pass.
+priv fn bind_view_lights(d: Device, encoder: Object, scene: PbrView) needs { Metal } fails { MetalError } {
+    let counts = scene.local_lights.counts()
+    let count = counts.points + counts.spots
+    if count == 0 {
+        let empty: [u32; 20] = [0; 20]
+        Metal.bind_fragment(encoder, empty, 80, 2)
+    } else {
+        bind_words(d, encoder, 2, scene.local_lights.words()[..count * 20])?
+    }
+    let params = FragmentGrid {}
+    if scene.clusters is .Some(grid) {
+        params = grid_params(scene, grid)?
+        bind_words(d, encoder, 3, grid.bindings.offset_words())?
+        bind_words(d, encoder, 4, grid.bindings.index_words())?
+    } else {
+        bind_words(d, encoder, 3, [])?
+        bind_words(d, encoder, 4, [])?
+    }
+    let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { fail .InvalidLayout }
+    Metal.bind_fragment(encoder, words, words.len() * 4, 5)
+}

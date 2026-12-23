@@ -2,6 +2,7 @@ namespace bevy_metal
 
 pub struct PbrView {
     pub scene: View3d
+    pub clusters: Option<ForwardClusters> = .None
     pub local_lights: bevy.pbr.GpuClusteredLights = bevy.pbr.GpuClusteredLights.new(.Storage)
     pub lights: Vec<bevy.pbr.GpuSun> = []
     pub filter: bevy.light.ShadowFilteringMethod = .Gaussian
@@ -100,26 +101,6 @@ priv fn resolve_textures(
     bindings
 }
 
-/// Metal copies small records into the encoder. For larger arrays the
-/// command buffer retains the uploaded resource through completion.
-priv fn bind_local_lights(
-    d: Device, encoder: Object, records: bevy.pbr.GpuClusteredLights, count: u32
-) needs { Metal } fails { MetalError } {
-    if count == 0 {
-        let empty: [u32; 20] = [0; 20]
-        Metal.bind_fragment(encoder, empty, 80, 2)
-        return
-    }
-    let words = records.words()[..count.to_u64() * 20]
-    if words.len() <= 1024 {
-        Metal.bind_fragment(encoder, words, words.len() * 4, 2)
-    } else {
-        let storage = d.upload(words)?
-        defer { storage.release() }
-        Metal.bind_fragment_buffer(encoder, storage.handle, 0, 2)
-    }
-}
-
 /// One forward opaque or alpha-masked pass. Unbound slots use ImagePlugin's
 /// default image. A referenced image must be resident before encoding.
 pub fn Device.draw_standard(
@@ -137,6 +118,7 @@ pub fn Device.draw_standard(
     )?
     {
         errdefer { Metal.end(encoder) }
+        bind_view_lights(d, encoder, scene)?
         encode_standard(d, target, depth, pipeline, gpu, transform, scene, material, images, encoder,
             clip_from_world, bevy.pbr.MeshFlags.from_transform(transform, .None))?
     }
@@ -195,7 +177,6 @@ priv fn encode_standard(
     }
     if pipeline.shadows is .Some(maps) { Metal.bind_texture(encoder, maps.cubes, 10) }
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
-    bind_local_lights(d, encoder, scene.local_lights, lighting.local_count)?
     issue_mesh(encoder, gpu)
 }
 
