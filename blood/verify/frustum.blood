@@ -1,0 +1,45 @@
+namespace parity
+
+priv fn vector4(data: [u8], at: u64) -> bevy.math.Vec4 {
+    vector(data, at).extend(scalar(data, at + 12))
+}
+
+priv fn frustum(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 4096 * 280 { fail .FrustumMismatch }
+    for i in 0..4096 {
+        let at = i * 280
+        let matrix = bevy.math.Mat4.from_columns(
+            vector4(data, at), vector4(data, at + 16), vector4(data, at + 32), vector4(data, at + 48)
+        )
+        let f = if i & 2 == 0 { bevy.camera.Frustum.from_clip_from_world(matrix) }
+        else { bevy.camera.Frustum { shape: bevy.shape.ViewFrustum.from_clip_from_world_custom_far(
+            matrix, vector(data, at + 64), vector(data, at + 76), 4.0
+        ) } }
+        let t = bevy.transform.GlobalTransform {
+            x: vector(data, at + 88), y: vector(data, at + 100), z: vector(data, at + 112), translation: vector(data, at + 124)
+        }
+        let box = bevy.camera.Aabb { center: vector(data, at + 136), half_extents: vector(data, at + 148) }
+        let sphere = bevy.camera.Sphere { center: vector(data, at + 160), radius: scalar(data, at + 172) }
+        let .Some(points) = f.shape.corners() else { fail .FrustumMismatch }
+        for j in 0..8 {
+            let delta = points[j].sub(vector(data, at + 176 + j * 12)).length()
+            if !(delta < 0.00001) {
+                std.sys.Stdio.write_out("Frustum $i corner $j distance $delta\n")?
+                fail .FrustumMismatch
+            }
+        }
+        let plane = f.shape.half_spaces[i % 6]
+        let checks = [
+            f.intersects_sphere(sphere, i & 8 != 0),
+            f.intersects_obb(box, t, bevy.camera.DepthPlanes { near: i & 4 != 0, far: i & 8 != 0 }),
+            f.intersects_obb_identity(box), f.contains_aabb(box, t), f.contains_aabb_identity(box),
+            sphere.intersects_obb(box, t), box.is_in_half_space(plane, t), box.is_in_half_space_identity(plane)
+        ]
+        for j in 0..8 {
+            if checks[j] != (data[at + 272 + j] == 1) {
+                std.sys.Stdio.write_out("Frustum $i check $j differs\n")?
+                fail .FrustumMismatch
+            }
+        }
+    }
+}

@@ -1,0 +1,74 @@
+namespace bevy.camera
+
+pub struct VisibleEntities {
+    priv groups: Map<bevy.reflect.TypeId, Vec<bevy.ecs.Entity>>
+    priv empty: Vec<bevy.ecs.Entity> = []
+}
+
+pub fn VisibleEntities.get(visible: VisibleEntities, ty: bevy.reflect.TypeId) -> [bevy.ecs.Entity] from { visible } {
+    let .Some(ids) = visible.groups.get_view(ty) else { return visible.empty[..] }
+    ids[..]
+}
+
+pub struct CameraView {
+    pub frustum: Frustum
+    pub layers: RenderLayers
+    pub is_active: bool = true
+    pub no_cpu_culling: bool = false
+    pub visible: VisibleEntities
+}
+
+pub fn CameraView.new(move frustum: Frustum) -> CameraView {
+    CameraView {
+        frustum: move frustum, layers: RenderLayers.default_layers(),
+        visible: VisibleEntities { groups: Map.new() }
+    }
+}
+
+priv fn in_frustum<B>(f: Frustum, w: bevy.ecs.World<B>, id: bevy.ecs.Entity) -> bool {
+    if w.has_component(id, bevy.ecs.NO_FRUSTUM_CULLING) { return true }
+    if w.aabb(id) is .Some(box) {
+        let .Some(t) = w.global_transform(id) else { return false }
+        let sphere = Sphere {
+            center: t.transform_point(box.center), radius: t.transform_vector(box.half_extents).length()
+        }
+        return f.intersects_sphere(sphere, false) && f.intersects_obb(box, t, DepthPlanes { far: false })
+    }
+    if w.sphere(id) is .Some(sphere) { return f.intersects_sphere(sphere, false) }
+    true
+}
+
+pub fn CameraView.check_visibility<B>(mut camera: CameraView, mut w: bevy.ecs.World<B>) {
+    camera.check_visibility_in_range(mut w, { _ => true })
+}
+
+pub fn CameraView.check_visibility_with_ranges<B>(
+    mut camera: CameraView, mut w: bevy.ecs.World<B>, entity: bevy.ecs.Entity, ranges: VisibleEntityRanges
+) {
+    camera.check_visibility_in_range(mut w, { id => ranges.entity_is_in_range_of_view(id, entity) })
+}
+
+priv fn CameraView.check_visibility_in_range<B>(
+    mut camera: CameraView, mut w: bevy.ecs.World<B>, in_range: (bevy.ecs.Entity) -> bool from {}
+) {
+    if !camera.is_active { return }
+    let groups = camera.visible.groups.values_view_mut()
+    for group in mut groups { group.clear() }
+    let base = RenderLayers.default_layers()
+    let ids = w.query(bevy.ecs.Query { filter: .All([
+        .With(bevy.ecs.INHERITED_VISIBILITY), .With(bevy.ecs.VIEW_VISIBILITY),
+        .With(bevy.ecs.GLOBAL_TRANSFORM), .Without(bevy.ecs.NO_CPU_CULLING)
+    ]) })
+    for id in ids {
+        let .Some(inherited) = w.inherited_visibility(id) else { continue }
+        if !inherited.get() { continue }
+        let intersects = if w.render_layers(id) is .Some(mask) { camera.layers.intersects(mask) }
+        else { camera.layers.intersects(base) }
+        if !intersects || (w.has_component(id, bevy.ecs.VISIBILITY_RANGE) && !in_range(id)) { continue }
+        if !camera.no_cpu_culling && !in_frustum(camera.frustum, w, id) { continue }
+        let _ = w.set_view_visible(id)
+        if w.visibility_class(id) is .Some(classes) {
+            for class in classes[..] { camera.visible.groups.push_entry(class.clone(), id) }
+        }
+    }
+}

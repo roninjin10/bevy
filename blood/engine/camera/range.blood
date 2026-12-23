@@ -1,0 +1,82 @@
+namespace bevy.camera
+
+@derive(Copy, Eq)
+pub struct Margin { pub start: f32 = 0.0, pub end: f32 = 0.0 }
+
+@derive(Copy, Eq)
+pub struct VisibilityRange {
+    pub start_margin: Margin = Margin {}
+    pub end_margin: Margin = Margin {}
+    pub use_aabb: bool = false
+}
+
+pub fn VisibilityRange.abrupt(start: f32, end: f32) -> VisibilityRange {
+    VisibilityRange {
+        start_margin: Margin { start, end: start },
+        end_margin: Margin { start: end, end }
+    }
+}
+
+pub fn VisibilityRange.is_abrupt(r: VisibilityRange) -> bool {
+    r.start_margin.start == r.start_margin.end && r.end_margin.start == r.end_margin.end
+}
+
+pub fn VisibilityRange.is_visible_at_all(r: VisibilityRange, distance: f32) -> bool {
+    distance >= r.start_margin.start && distance < r.end_margin.end
+}
+
+pub fn VisibilityRange.is_culled(r: VisibilityRange, distance: f32) -> bool {
+    !r.is_visible_at_all(distance)
+}
+
+@derive(Copy, Eq)
+pub struct RangeView {
+    pub entity: bevy.ecs.Entity
+    pub position: bevy.math.Vec3
+    pub is_active: bool = true
+}
+
+pub struct VisibleEntityRanges {
+    priv views: Map<bevy.ecs.Entity, u32>
+    priv entities: Map<bevy.ecs.Entity, u32>
+}
+
+pub fn VisibleEntityRanges.new() -> VisibleEntityRanges {
+    VisibleEntityRanges { views: Map.new(), entities: Map.new() }
+}
+
+pub fn VisibleEntityRanges.entity_is_in_range_of_view(
+    ranges: VisibleEntityRanges, entity: bevy.ecs.Entity, camera: bevy.ecs.Entity
+) -> bool {
+    let .Some(mask) = ranges.entities.get_view(entity) else { return false }
+    let .Some(bit) = ranges.views.get_view(camera) else { return false }
+    mask & bit != 0
+}
+
+/// Pass camera and shadow origins in query order. Each active view occupies one bit.
+pub fn VisibleEntityRanges.update<B>(mut ranges: VisibleEntityRanges, w: bevy.ecs.World<B>, views: [RangeView]) {
+    ranges.views.clear()
+    ranges.entities.clear()
+    let ids = w.query(bevy.ecs.Query { filter: .All([
+        .With(bevy.ecs.VISIBILITY_RANGE), .With(bevy.ecs.GLOBAL_TRANSFORM), .Without(bevy.ecs.NO_CPU_CULLING)
+    ]) })
+    if ids.is_empty() { return }
+    let positions: Vec<bevy.math.Vec3> = []
+    for v in views {
+        if !v.is_active { continue }
+        ranges.views.insert(v.entity, 1u32 << positions.len().to_u32())
+        positions.push(v.position)
+        if positions.len() == 32 { break }
+    }
+    for id in ids {
+        let .Some(range) = w.visibility_range(id) else { continue }
+        let .Some(t) = w.global_transform(id) else { continue }
+        let center = if range.use_aabb && w.aabb(id) is .Some(box) { t.transform_point(box.center) }
+            else { t.translation }
+        let mask: u32 = 0
+        for i in 0..positions.len() {
+            if range.is_visible_at_all(positions[i].sub(center).length()) { mask |= 1u32 << i.to_u32() }
+        }
+        if mask != 0 { ranges.entities.insert(id, mask) }
+    }
+}

@@ -1,0 +1,68 @@
+namespace bevy.camera
+
+test "CPU culling checks layers, inheritance and bounds before reporting visible classes" {
+    let w = bevy.ecs.World.new<u32>()?
+    let ty = bevy.reflect.TypeId.of<u32>()
+    let extra = bevy.reflect.TypeId.of<str>()
+    let id = w.spawn_empty()?
+    let off = w.spawn_empty()?
+    let box = Aabb.from_min_max(bevy.math.ONE.scale(-0.1), bevy.math.ONE.scale(0.1))
+    w.insert_spatial(id, [
+        .Transform(bevy.transform.Transform {}), .Visibility(.Inherited), .Aabb(box),
+        .VisibilityClass([ty.clone(), extra.clone()]), .RenderLayers(RenderLayers.from_layers([65]))
+    ])?
+    w.insert_spatial(off, [
+        .Transform(bevy.transform.Transform { translation: bevy.math.X.scale(8.0) }), .Visibility(.Visible),
+        .Aabb(box), .VisibilityClass([ty.clone()])
+    ])?
+    let camera = CameraView.new(unit_frustum())
+    w.propagate_transforms()
+    w.begin_visibility_frame()
+    camera.check_visibility(mut w)
+    assert camera.visible.get(ty).is_empty() && camera.visible.get(extra).is_empty()
+    camera.layers.insert(65)
+    camera.check_visibility(mut w)
+    assert camera.visible.get(ty).len() == 1 && camera.visible.get(ty)[0] == id
+    assert camera.visible.get(extra).len() == 1 && camera.visible.get(extra)[0] == id
+    w.finish_visibility_frame()
+    assert w.view_visibility(id) is .Some(v) && v.get()
+    assert w.view_visibility(off) is .Some(hidden) && !hidden.get()
+    w.insert_spatial(off, [.NoFrustumCulling])?
+    w.insert_spatial(id, [.Visibility(.Hidden)])?
+    w.begin_visibility_frame()
+    camera.check_visibility(mut w)
+    w.finish_visibility_frame()
+    assert camera.visible.get(ty).len() == 1 && camera.visible.get(ty)[0] == off
+    assert camera.visible.get(extra).is_empty()
+    assert w.view_visibility(id) is .Some(h) && !h.get()
+}
+
+test "CPU culling keeps inactive view lists and marks classless, sphere-only and GPU objects independently" {
+    let w = bevy.ecs.World.new<u32>()?
+    let ty = bevy.reflect.TypeId.of<u32>()
+    let id = w.spawn_empty()?
+    let gpu = w.spawn_empty()?
+    let point = w.spawn_empty()?
+    w.insert_spatial(id, [.Transform(bevy.transform.Transform {}), .Visibility(.Inherited),
+        .Sphere(Sphere { center: bevy.math.X.scale(5.0), radius: 0.5 }), .VisibilityClass([ty.clone()])])?
+    w.insert_spatial(gpu, [.Transform(bevy.transform.Transform {}), .Visibility(.Inherited), .NoCpuCulling, .VisibilityClass([ty.clone()])])?
+    w.insert_spatial(point, [.Transform(bevy.transform.Transform {}), .Visibility(.Inherited)])?
+    let camera = CameraView.new(unit_frustum())
+    w.propagate_transforms()
+    w.begin_visibility_frame()
+    camera.check_visibility(mut w)
+    assert camera.visible.get(ty).is_empty()
+    assert w.view_visibility(point) is .Some(p) && p.get()
+    assert w.view_visibility(gpu) is .Some(g) && g.get()
+    camera.no_cpu_culling = true
+    camera.check_visibility(mut w)
+    assert camera.visible.get(ty).len() == 1 && camera.visible.get(ty)[0] == id
+    w.finish_visibility_frame()
+    camera.is_active = false
+    w.begin_visibility_frame()
+    camera.check_visibility(mut w)
+    w.finish_visibility_frame()
+    assert camera.visible.get(ty).len() == 1
+    assert w.view_visibility(id) is .Some(h) && !h.get()
+    assert w.despawn(id) && w.sphere(id).is_none() && w.visibility_class(id).is_none()
+}

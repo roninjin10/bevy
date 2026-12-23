@@ -1,0 +1,51 @@
+namespace bevy.camera
+
+test "visibility ranges include fade margins and exclude the upper endpoint" {
+    let abrupt = VisibilityRange.abrupt(2.0, 6.0)
+    assert abrupt.is_abrupt() && abrupt.is_visible_at_all(2.0) && abrupt.is_culled(6.0)
+    let fade = VisibilityRange {
+        start_margin: Margin { start: 2.0, end: 3.0 },
+        end_margin: Margin { start: 4.0, end: 6.0 }
+    }
+    assert !fade.is_abrupt() && fade.is_culled(1.99) && fade.is_visible_at_all(5.99)
+    assert VisibilityRange {}.is_culled(0.0)
+}
+
+test "visibility ranges reserve slots for 32 active views, clear stale masks and use transformed centers" {
+    let w = bevy.ecs.World.new<u32>()?
+    let model = w.spawn_empty()?
+    let range = VisibilityRange.abrupt(4.0, 5.0)
+    range.use_aabb = true
+    w.insert_spatial(model, [
+        .Transform(bevy.transform.Transform { translation: bevy.math.X.scale(2.0), scale: bevy.math.ONE.scale(2.0) }),
+        .Visibility(.Inherited), .Aabb(Aabb { center: bevy.math.X, half_extents: bevy.math.ZERO }),
+        .NoFrustumCulling, .VisibilityRange(range)
+    ])?
+    let views: Vec<RangeView> = []
+    for i in 0..73 { views.push(RangeView { entity: w.spawn_empty()?, position: bevy.math.ZERO, is_active: i >= 40 }) }
+    let ranges = VisibleEntityRanges.new()
+    w.propagate_transforms()
+    ranges.update(w, views)
+    assert !ranges.entity_is_in_range_of_view(model, views[39].entity)
+    assert ranges.entity_is_in_range_of_view(model, views[40].entity)
+    assert ranges.entity_is_in_range_of_view(model, views[71].entity)
+    assert !ranges.entity_is_in_range_of_view(model, views[72].entity)
+    let camera = CameraView.new(unit_frustum())
+    w.begin_visibility_frame()
+    camera.check_visibility_with_ranges(mut w, views[71].entity, ranges)
+    w.finish_visibility_frame()
+    assert w.view_visibility(model) is .Some(first) && first.get()
+    assert w.remove_spatial(model, bevy.ecs.AABB)
+    ranges.update(w, views)
+    assert !ranges.entity_is_in_range_of_view(model, views[71].entity)
+    w.begin_visibility_frame()
+    camera.check_visibility_with_ranges(mut w, views[71].entity, ranges)
+    w.finish_visibility_frame()
+    assert w.view_visibility(model) is .Some(second) && !second.get()
+    views[40].position = bevy.math.X.scale(-2.0)
+    ranges.update(w, views)
+    assert ranges.entity_is_in_range_of_view(model, views[40].entity)
+    w.insert_spatial(model, [.NoCpuCulling])?
+    ranges.update(w, views)
+    assert !ranges.entity_is_in_range_of_view(model, views[40].entity)
+}
