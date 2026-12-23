@@ -108,7 +108,7 @@ priv fn register_column<B>(mut storage: Storage<B>, kind: StorageType) -> Compon
     key
 }
 
-priv fn Storage.intern<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u64 {
+priv fn intern_archetype<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u64 {
     if s.by_keys.lookup(keys) is .Some(found) { return found }
     let dense: Vec<ComponentId> = []
     for key in keys {
@@ -149,7 +149,7 @@ priv fn Storage.destination<B>(mut s: Storage<B>, source: u64, key: ComponentId)
     } else {
         insert_sorted_key(mut keys, key)
     }
-    let dest = s.intern(move keys)
+    let dest = intern_archetype(mut s, move keys)
     s.archetypes[source].edges.insert(key, dest)
     s.archetypes[dest].edges.insert(key, source)
     dest
@@ -215,12 +215,22 @@ priv fn pop_row<B>(mut cells: Vec<Stored<B>>, row: u64) -> Option<Stored<B>> {
 priv fn Storage.transition<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> Option<Stored<B>> {
     let source = s.locations[id.index.to_u64()].archetype
     let dest = s.destination(source, key)
-    migrate_row(mut s, id, dest, .Some(key))
+    let .Single(item) = migrate_row(mut s, id, dest, .Single(.None)) else { assert false; return .None }
+    move item
 }
 
-// A single removal may return one owned cell. Bulk insertion can add
-// several new columns in any position, filled by the caller after migration.
-priv fn migrate_row<B>(mut s: Storage<B>, id: Entity, dest: u64, removing: Option<ComponentId>) -> Option<Stored<B>> {
+priv enum Displaced<B> {
+    Single(Option<Stored<B>>)
+    Bundle(Map<ComponentId, B>)
+    Discard
+}
+
+// Merge the two sorted column lists. The caller supplies any new cells
+// after migration and receives each displaced cell in storage order.
+priv fn migrate_row<B>(
+    mut s: Storage<B>, id: Entity, dest: u64,
+    move removed: Displaced<B>
+) -> Displaced<B> {
     let slot = id.index.to_u64()
     let old = s.locations[slot]
     s.unlink_archetype(old)
@@ -228,22 +238,23 @@ priv fn migrate_row<B>(mut s: Storage<B>, id: Entity, dest: u64, removing: Optio
     s.locations[slot].archetype_row = s.archetypes[dest].ids.len()
     s.archetypes[dest].ids.push(id)
     let table = s.archetypes[dest].table
-    if old.table == table { return .None }
+    if old.table == table { return move removed }
     s.unlink_table(old)
-    let removed: Option<Stored<B>> = .None
-    // Both column lists are in canonical order.
     let j: u64 = 0
     for i in 0..s.tables[old.table].columns.len() {
         let current = s.tables[old.table].columns[i].key
-        let item = pop_row(mut s.tables[old.table].columns[i].cells, old.table_row)
-        if removing == .Some(current) {
-            removed = move item
-        } else {
-            let .Some(cell) = move item else { assert false; continue }
-            while s.tables[table].columns[j].key.index < current.index { j += 1 }
-            assert s.tables[table].columns[j].key == current
+        let .Some(cell) = pop_row(mut s.tables[old.table].columns[i].cells, old.table_row) else { assert false; continue }
+        let count = s.tables[table].columns.len()
+        while j < count && s.tables[table].columns[j].key.index < current.index { j += 1 }
+        if j < count && s.tables[table].columns[j].key == current {
             s.tables[table].columns[j].cells.push(move cell)
             j += 1
+        } else {
+            removed = match move removed {
+                .Single(item) => { assert item.is_none(); .Single(.Some(move cell)) },
+                .Bundle(values) => { values.insert(current, move cell.value); .Bundle(move values) },
+                .Discard => .Discard,
+            }
         }
     }
     s.locations[slot].table = table
@@ -328,8 +339,8 @@ priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(Component
         if !keys.contains(key) { insert_sorted_key(mut keys, key) }
     }
     if keys.len() != w.storage.archetypes[old].keys.len() {
-        let dest = w.storage.intern(move keys)
-        let _ = migrate_row(mut w.storage, id, dest, .None)
+        let dest = intern_archetype(mut w.storage, move keys)
+        let _ = migrate_row(mut w.storage, id, dest, .Discard)
     }
     for item in move prepared {
         let (key, value) = move item

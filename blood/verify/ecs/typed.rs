@@ -101,5 +101,51 @@ fn main() -> io::Result<()> {
         snapshot(&mut out, &w, [a, b])?;
         w.despawn(b);
     }
+    for i in 0..128i32 {
+        w.clear_trackers();
+        let a = w
+            .spawn((
+                Coordinates { x: i, y: -i },
+                Label(format!("item{i}")),
+                Motion(3),
+            ))
+            .id();
+        let b = w
+            .spawn((
+                Coordinates { x: -i, y: i },
+                Label("peer".into()),
+                Motion(-1),
+            ))
+            .id();
+        if i & 1 != 0 {
+            w.entity_mut(a).remove::<Motion>();
+        }
+        assert!(w.entity_mut(a).take::<()>().is_none());
+        snapshot(&mut out, &w, [a, b])?;
+        w.clear_trackers();
+        let taken = w.entity_mut(a).take::<(Label, Motion, Coordinates)>();
+        if i & 1 == 0 {
+            let (label, speed, pos) = taken.unwrap();
+            assert_eq!(
+                (label.0, speed.0, pos.x, pos.y),
+                (format!("item{i}"), 3, i, -i)
+            );
+        } else {
+            assert!(taken.is_none());
+        }
+        snapshot(&mut out, &w, [a, b])?;
+        w.entity_mut(a).remove::<(Motion, Label)>();
+        w.entity_mut(b).remove::<(Label, Coordinates)>();
+        snapshot(&mut out, &w, [a, b])?;
+        let mut commands = Commands::new(&mut queue, &w);
+        commands
+            .entity(b)
+            .insert(Label("added".into()))
+            .try_remove::<(Motion, Label)>();
+        queue.apply(&mut w);
+        snapshot(&mut out, &w, [a, b])?;
+        w.despawn(a);
+        w.despawn(b);
+    }
     out.flush()
 }

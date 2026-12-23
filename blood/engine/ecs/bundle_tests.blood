@@ -1,0 +1,82 @@
+namespace bevy.ecs
+
+test "bundle take returns owned values in request order in one archetype transition" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_typed([.Title("owned"), .Speed(Motion { dx: 27 }), .Position(Coordinates { x: 1, y: 2 })])?
+    let b = w.spawn_typed([.Title("other"), .Speed(Motion { dx: 8 }), .Position(Coordinates { x: 3, y: 4 })])?
+    let keys = [bevy.reflect.TypeId.of<str>(), bevy.reflect.TypeId.of<Motion>(), bevy.reflect.TypeId.of<Coordinates>()]
+    w.clear_trackers()
+    let .Some(values) = w.take_bundle(a, keys)? else { assert false; return }
+    assert values.len() == 3 && values[0] is .Title("owned")
+    assert values[1] is .Speed(m) && m.dx == 27
+    assert values[2] is .Position(p) && p.x == 1 && p.y == 2
+    assert w.location(a).get()?.archetype == 0
+    assert w.location(b).get()?.table_row == 0 && w.location(b).get()?.archetype_row == 0
+    assert w.storage.tables.len() == 3 && w.storage.archetypes.len() == 3
+    for ty in keys {
+        let key = w.typed_id(ty).get()?
+        assert w.removed(key) == [a] && !w.has_component(a, key)
+        assert w.has_component(b, key) && !w.is_changed(b, key)
+    }
+    assert w.get_typed(b, keys[0]) is .Some(.Title("other"))
+}
+
+test "bundle take is atomic on missing components while remove takes the intersection" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_typed([.Title("keep"), .Speed(Motion { dx: 4 })])?
+    let keys = [bevy.reflect.TypeId.of<Motion>(), bevy.reflect.TypeId.of<Coordinates>()]
+    let sparse = w.typed_id(keys[0]).get()?
+    let dense = w.typed_id(keys[1]).get()?
+    let start = w.location(a).get()?
+    assert w.take_bundle(a, keys)?.is_none()
+    assert w.location(a).get()? == start && w.removed(sparse).is_empty()
+    assert w.has_component(a, sparse) && w.take_bundle(a, [])?.is_none()
+    w.remove_bundle(a, keys)?
+    w.remove_bundle(a, keys)?
+    assert !w.has_component(a, sparse) && w.removed(sparse) == [a]
+    assert w.removed(dense).is_empty()
+    let after = w.location(a).get()?
+    assert start.table == after.table && start.table_row == after.table_row
+    assert w.get_typed(a, bevy.reflect.TypeId.of<str>()) is .Some(.Title("keep"))
+}
+
+test "bundle removal validates the whole list before touching storage" {
+    let w = World.new<Gameplay>()?
+    let id = w.spawn_typed([.Title("check")])?
+    let label = bevy.reflect.TypeId.of<str>()
+    assert (try w.take_bundle(id, [label.clone(), label.clone()])) is .Err(.DuplicateType)
+    assert (try w.remove_bundle(id, [label.clone(), bevy.reflect.TypeId.of<u32>()])) is .Err(.UnknownComponent)
+    assert w.get_typed(id, label) is .Some(.Title("check"))
+    assert w.despawn(id)
+    assert (try w.take_bundle(id, [label.clone()])) is .Err(.NotSpawned)
+}
+
+test "bundle removal retains later dense columns with their original ticks" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_typed([.Title("untouched"), .Position(Coordinates { x: 1, y: 2 }), .Speed(Motion { dx: 3 })])?
+    let title = w.typed_id(bevy.reflect.TypeId.of<str>()).get()?
+    w.clear_trackers()
+    let keys = [bevy.reflect.TypeId.of<Motion>(), bevy.reflect.TypeId.of<Coordinates>()]
+    w.remove_bundle(a, keys)?
+    assert !w.is_changed(a, title) && w.component(a, title)?.value is .Title("untouched")
+    assert w.location(a).get()?.archetype == 3 && w.location(a).get()?.table == 3
+}
+
+test "bundle removal commands resolve types now and membership at apply time" {
+    let w = World.new<Gameplay>()?
+    let q = Commands.new<Gameplay>()
+    let keys = [bevy.reflect.TypeId.of<str>(), bevy.reflect.TypeId.of<Motion>()]
+    let e = q.spawn_typed(mut w, [.Title("test"), .Position(Coordinates { x: 9, y: 4 })])?
+    q.try_insert_typed(mut w, e, .Speed(Motion { dx: 3 }), false)?
+    q.try_remove_bundle(mut w, e, keys)?
+    assert !w.contains(e)
+    q.apply(mut w)?
+    assert w.get_typed(e, keys[0]).is_none() && w.get_typed(e, keys[1]).is_none()
+    assert w.get_typed(e, bevy.reflect.TypeId.of<Coordinates>()) is .Some(.Position(pos)) && pos.x == 9
+    q.try_despawn(e)
+    q.try_remove_bundle(mut w, e, keys)?
+    q.apply(mut w)?
+    assert q.is_empty() && !w.contains(e)
+    assert (try q.try_remove_bundle(mut w, e, [keys[0].clone(), keys[0].clone()])) is .Err(.DuplicateType)
+    assert q.is_empty()
+}

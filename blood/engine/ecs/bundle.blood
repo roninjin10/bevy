@@ -1,0 +1,77 @@
+namespace bevy.ecs
+
+priv fn bundle_keys<B: ComponentSet>(mut w: World<B>, types: [bevy.reflect.TypeId]) -> Vec<ComponentId> fails { ComponentError } {
+    ensure_bindings(mut w)?
+    let seen = Set.new<u64>()
+    let slots: Vec<u64> = []
+    for ty in types {
+        let .Some(slot) = w.storage.typed.index_of_opt(ty) else { fail .UnknownComponent }
+        if !seen.insert(slot) { fail .DuplicateType }
+        slots.push(slot)
+    }
+    let keys: Vec<ComponentId> = []
+    for slot in slots { keys.push(register_slot(mut w, slot)?) }
+    move keys
+}
+
+@derive(Copy, Eq)
+priv enum RemovalMode { Take, Discard }
+
+/// Resolve membership before changing the row. Dense values leave storage
+/// in column order and sparse values by key. The result follows bundle order.
+priv fn extract_bundle<B>(
+    mut s: Storage<B>, id: Entity, keys: [ComponentId], mode: RemovalMode
+) -> Option<Vec<B>> {
+    let source = s.locations[id.index.to_u64()].archetype
+    let present = Set.new<ComponentId>()
+    for key in keys {
+        if s.archetypes[source].keys.contains(key) { let _ = present.insert(key) }
+        else if mode == .Take { return .None }
+    }
+    if present.is_empty() { return .None }
+    let retained = s.archetypes[source].keys.clone()
+    retained.retain { k => !present.contains(k) }
+    let dest = intern_archetype(mut s, move retained)
+    let collect: Displaced<B> = if mode == .Take { .Bundle(Map.new()) } else { .Discard }
+    let dense = match migrate_row(mut s, id, dest, move collect) {
+        .Bundle(values) => move values,
+        .Discard => Map.new<ComponentId, B>(),
+        .Single(_) => { assert false; return .None },
+    }
+    let result: Vec<B> = []
+    for key in keys {
+        if !present.contains(key) { continue }
+        let _ = s.registry[key.index].removed.write(id)
+        if s.registry[key.index].kind == .SparseSet {
+            let .Some(cell) = s.registry[key.index].sparse.remove(id) else { assert false; continue }
+            if mode == .Take { result.push(move cell.value) }
+        } else if mode == .Take {
+            let .Some(value) = dense.remove(key) else { assert false; continue }
+            result.push(move value)
+        }
+    }
+    if mode == .Take { .Some(move result) } else { .None }
+}
+
+pub fn World.take_bundle<B: ComponentSet>(
+    mut w: World<B>, id: Entity, types: [bevy.reflect.TypeId]
+) -> Option<Vec<B>> fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let keys = bundle_keys(mut w, types)?
+    extract_bundle(mut w.storage, id, keys, .Take)
+}
+
+pub fn World.remove_bundle<B: ComponentSet>(
+    mut w: World<B>, id: Entity, types: [bevy.reflect.TypeId]
+) fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let keys = bundle_keys(mut w, types)?
+    let _ = extract_bundle(mut w.storage, id, keys, .Discard)
+}
+
+pub fn Commands.try_remove_bundle<B: ComponentSet>(
+    mut queue: Commands<B>, mut w: World<B>, id: Entity, types: [bevy.reflect.TypeId]
+) fails { ComponentError } {
+    let keys = bundle_keys(mut w, types)?
+    queue.pending.push(.RemoveBundle(id, move keys))
+}
