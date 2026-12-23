@@ -1,10 +1,33 @@
 namespace bevy.pbr
 
+/// Interpolated MikkTSpace basis. Preserve the lengths and relative angle
+/// of both vectors through interpolation. Only the result is normalized.
+@derive(Copy, Eq)
+pub struct TangentFrame {
+    pub normal: bevy.math.Vec3
+    pub tangent: bevy.math.Vec4
+}
+
+pub fn TangentFrame.map_normal(
+    frame: TangentFrame, sample: bevy.math.Vec3, flags: u32, scale: f32, flip_face: bool
+) -> Option<bevy.math.Vec3> {
+    let n = sample.scale(2.0).sub(bevy.math.ONE)
+    if (flags & TWO_COMPONENT_NORMAL_MAP) != 0 {
+        n.z = (1.0f32 - (n.x * n.x + n.y * n.y).min(1.0)).sqrt()
+    }
+    if (flags & FLIP_NORMAL_MAP_Y) != 0 { n.y = -n.y }
+    let t = frame.tangent.xyz()
+    let b = frame.normal.cross(t).scale(frame.tangent.w)
+    let result = t.scale(n.x * scale).add(b.scale(n.y * scale)).add(frame.normal.scale(n.z))
+    if flip_face { result.neg().try_normalize() } else { result.try_normalize() }
+}
+
 /// Direct lighting from pbr_lighting.wesl, using the analytic DFG approximation.
 @derive(Copy, Eq)
 pub struct DirectSurface {
     pub normal: bevy.math.Vec3
     pub view: bevy.math.Vec3
+    pub clearcoat_normal: Option<bevy.math.Vec3> = .None
 }
 
 pub fn range_falloff(distance_squared: f32, inverse_range_squared: f32) -> f32 {
@@ -54,14 +77,16 @@ pub fn f_ab(perceptual: f32, nv: f32) -> bevy.math.Vec2 {
 }
 
 /// Given normalized directions, evaluate direct diffuse and specular
-/// reflection. Clearcoat shares the surface normal. Emission and ambient
+/// reflection. Clearcoat defaults to the base normal. Emission and ambient
 /// contributions are applied separately, once per fragment.
 pub fn DirectSurface.evaluate(
     s: DirectSurface, material: StandardMaterialUniform,
     direction: bevy.math.Vec3, radiance: bevy.math.Vec3
 ) -> bevy.math.Vec3 {
     let nl = s.normal.dot(direction).max(0.0).min(1.0)
-    if nl == 0.0 { return bevy.math.ZERO }
+    let coat_normal = s.clearcoat_normal ?? s.normal
+    let coat_nl = coat_normal.dot(direction).max(0.0).min(1.0)
+    if nl == 0.0 && (material.clearcoat <= 0.0 || coat_nl == 0.0) { return bevy.math.ZERO }
     let .Some(h) = direction.add(s.view).try_normalize() else { return bevy.math.ZERO }
     let nv = s.normal.dot(s.view).max(0.0001).min(1.0)
     let nh = s.normal.dot(h).max(0.0).min(1.0)
@@ -83,6 +108,7 @@ pub fn DirectSurface.evaluate(
     let fc = schlick(0.04, 1.0, lh) * material.clearcoat
     let inv = 1.0f32 - fc
     let clamped_lh = lh.max(0.0001)
-    let coat = distribution(roughness(material.clearcoat_perceptual_roughness), nh) * (0.25 / (clamped_lh * clamped_lh)) * fc
-    diffuse.add(specular.scale(inv)).scale(inv * nl).add(bevy.math.ONE.scale(coat * nl)).mul(radiance)
+    let coat_nh = coat_normal.dot(h).max(0.0).min(1.0)
+    let coat = distribution(roughness(material.clearcoat_perceptual_roughness), coat_nh) * (0.25 / (clamped_lh * clamped_lh)) * fc
+    diffuse.add(specular.scale(inv)).scale(inv * nl).add(bevy.math.ONE.scale(coat * coat_nl)).mul(radiance)
 }

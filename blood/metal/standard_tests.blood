@@ -211,3 +211,89 @@ test "Metal PBR resolves material images, separates RG and glTF channels and wai
         assert target.read(0, 0)?[592..596] == [102u8, 0, 0, 255]
     }
 }
+
+@target(os: "macos")
+test "Metal PBR uses independent base and clearcoat tangent normals under reflections" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let pipeline = d.standard_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let quad = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(2.0, 2.0))?
+        let tangent = bevy.math.X.extend(1.0)
+        quad.insert_attribute(bevy.mesh.ATTRIBUTE_TANGENT,
+            bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>([tangent, tangent, tangent, tangent]))?
+        let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+        let mesh = d.upload_mesh(quad, mut layouts)?
+        defer { mesh.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let size = bevy.image.Extent3d.new(1, 1, 1)
+        let usage = bevy.asset.RenderAssetUsages {}
+        let bump = images.add(bevy.image.Image.new(size, .D2, [201, 190], .Rg8Unorm, usage)?)
+        defer { bump.release() }
+        let coat = images.add(bevy.image.Image.new(size, .D2, [104, 155], .Rg8Unorm, usage)?)
+        defer { coat.release() }
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        let scene = pbr_view(image.size())
+        let dir = bevy.math.Vec3.new(0.6, 0.5, 0.7).try_normalize().get()?
+        scene.lights[0].dir_to_light = dir
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        m.properties.double_sided = true
+        m.properties.cull_mode = .None
+        m.properties.clearcoat = 0.9
+        m.properties.clearcoat_perceptual_roughness = 0.45
+        m.properties.perceptual_roughness = 0.75
+        m.set_texture(.Normal, bump.share())
+        let expected_flat = bevy.pbr.DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let ref_flat = expected_flat.evaluate(m.uniform({ _ => .Some(.Rg8Unorm) }), dir, bevy.math.ONE)
+        let byte = bevy.color.LinearRgba { red: ref_flat.x }.to_u8_array()[0]
+        let flat = upload_quad(d)?
+        defer { flat.release() }
+        let identity = bevy.transform.GlobalTransform {}
+        assert d.draw_standard(mut target, mut depth, pipeline, flat, identity, scene, m, textures)?
+        assert (target.read(0, 0)?[576].to_i64() - byte.to_i64()).abs() <= 1
+        let _ = quad.remove_attribute(bevy.mesh.ATTRIBUTE_UV_0.id)?
+        let no_uv = d.upload_mesh(quad, mut layouts)?
+        defer { no_uv.release() }
+        m.set_texture(.BaseColor, coat.share())
+        assert d.draw_standard(mut target, mut depth, pipeline, no_uv, identity, scene, m, textures)?
+        assert (target.read(0, 0)?[576].to_i64() - byte.to_i64()).abs() <= 1
+        assert m.remove_texture(.BaseColor)
+        for i in 0..24 {
+            let sign = if (i & 1) == 0 { 1.0f32 } else { -1.0f32 }
+            let t = bevy.transform.GlobalTransform { x: bevy.math.X.scale(sign * 1.5) }
+            let frame = bevy.pbr.TangentFrame { normal: bevy.math.Z, tangent: bevy.math.X.scale(sign).extend(sign) }
+            m.properties.flip_normal_map_y = (i & 2) != 0
+            m.properties.normal_map_scale = (i / 8).to_f32() * 0.75
+            let mapped = (i & 4) != 0
+            if mapped { m.set_texture(.ClearcoatNormal, coat.share()) } else { let _ = m.remove_texture(.ClearcoatNormal) }
+            let u = m.uniform({ _ => .Some(.Rg8Unorm) })
+            let texel = bevy.math.Vec3.new(201.0, 190.0, 0.0).scale(1.0 / 255.0)
+            let surface = bevy.pbr.DirectSurface {
+                normal: frame.map_normal(texel, u.flags, u.normal_map_scale, false).get()?,
+                view: bevy.math.Z, clearcoat_normal: .Some(bevy.math.Z)
+            }
+            if mapped {
+                let top = bevy.math.Vec3.new(104.0, 155.0, 0.0).scale(1.0 / 255.0)
+                surface.clearcoat_normal = frame.map_normal(top, u.flags, 1.0, false)
+            }
+            let color = surface.evaluate(u, dir, bevy.math.ONE)
+            let expected = bevy.color.LinearRgba { red: color.x, green: color.y, blue: color.z }.to_u8_array()
+            assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
+            let pixels = target.read(0, 0)?
+            for j in 0..4 { assert (pixels[576 + j].to_i64() - expected[j].to_i64()).abs() <= 1 }
+        }
+    }
+}

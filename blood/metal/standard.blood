@@ -18,6 +18,8 @@ priv struct StandardDraw {
     color: u32
     uv: u32
     uv1: u32
+    tangent: u32
+    orientation: f32
 }
 
 @derive(bevy.render.ShaderType)
@@ -27,6 +29,7 @@ priv struct DirectLights {
     count: u32
     exposure: f32
     uv_selectors: u32 = 0
+    active_maps: u32 = 0
 }
 
 pub fn Device.standard_pipeline(
@@ -55,19 +58,22 @@ priv struct TextureBinding { texture: Object, sampler: Object }
 priv fn resolve_textures(
     d: Device, images: GpuImages, material: bevy.pbr.StandardMaterial, gpu: GpuMesh, mut lighting: DirectLights
 ) -> Vec<TextureBinding> from {} fails { MetalError } {
-    let slots: Vec<bevy.pbr.MaterialSlot> = [
-        .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint
+    let slots: [bevy.pbr.MaterialSlot; 9] = [
+        .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint,
+        .Normal, .ClearcoatNormal
     ]
     let bindings: Vec<TextureBinding> = []
     let bound = 0u64
+    let has_uv = gpu.uv != std.u32.MAX || gpu.uv1 != std.u32.MAX
     for i in 0..slots.len() {
         let slot = slots[i]
         let id = material.texture(slot)
         if id.is_some() {
             bound += 1
-            let secondary = material.channel(slot) == .Uv1
-            if secondary { lighting.uv_selectors |= 1u32 << i.to_u32() }
-            if gpu.uv == std.u32.MAX && gpu.uv1 == std.u32.MAX { fail .InvalidLayout }
+            let bit = 1u32 << i.to_u32()
+            let tangent_space = slot == .Normal || slot == .ClearcoatNormal
+            if has_uv && (!tangent_space || gpu.tangent != std.u32.MAX) { lighting.active_maps |= bit }
+            if material.channel(slot) == .Uv1 { lighting.uv_selectors |= bit }
         }
         let .Some(source) = images.get(id ?? bevy.asset.AssetId.default_id<bevy.image.Image>()) else { fail .MissingImage }
         validate_source(d, source)?
@@ -115,7 +121,8 @@ pub fn Device.draw_standard(
         stride: gpu.stride, position: gpu.position, normal: gpu.normal, color: gpu.color,
         // Bevy uses the other UV set if only one is present.
         uv: if gpu.uv == std.u32.MAX { gpu.uv1 } else { gpu.uv },
-        uv1: if gpu.uv1 == std.u32.MAX { gpu.uv } else { gpu.uv1 }
+        uv1: if gpu.uv1 == std.u32.MAX { gpu.uv } else { gpu.uv1 },
+        tangent: gpu.tangent, orientation: if transform.x.dot(transform.y.cross_fused(transform.z)) > 0.0 { 1.0 } else { -1.0 }
     }
     let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { Metal.end(encoder); fail .InvalidLayout }
     Metal.bind_pipeline(encoder, pipeline.state)
