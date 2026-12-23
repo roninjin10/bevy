@@ -17,6 +17,7 @@ esac
 mkdir -p .blood/reference
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin glyphs > .blood/reference/glyphs.bin
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin layout > .blood/reference/text_layout.bin
+cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin pairs > .blood/reference/pairs.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target
 fi

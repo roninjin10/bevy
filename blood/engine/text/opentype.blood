@@ -1,0 +1,246 @@
+namespace bevy.text
+
+// OpenType layout tables use offsets relative to the containing object.
+// Optional features with malformed ranges are ignored. Never let one
+// feature reference a table outside its own GSUB or GPOS byte slice.
+priv fn ot_word(data: [u8], at: u64) -> Option<u64> {
+    if at + 2 > data.len() { return .None }
+    .Some(std.bytes.load_u16_be(data, at).to_u64())
+}
+
+priv fn ot_ref(data: [u8], base: u64, at: u64) -> Option<u64> {
+    let offset = ot_word(data, at)?
+    if offset == 0 || base + offset >= data.len() { return .None }
+    .Some(base + offset)
+}
+
+priv fn ot_record(data: [u8], base: u64, index: u64, tag: u32) -> Option<u64> {
+    if index >= ot_word(data, base)? { return .None }
+    let at = base + 2 + index * 6
+    if at + 6 > data.len() || std.bytes.load_u32_be(data, at) != tag { return .None }
+    ot_ref(data, base, at + 4)
+}
+
+priv fn default_latin(data: [u8], scripts: u64) -> Option<u64> {
+    let count = ot_word(data, scripts)?
+    if scripts + 2 + count * 6 > data.len() { return .None }
+    for tag in [0x6c61746eu32, 0x44464c54] {
+        for i in 0..count {
+            if ot_record(data, scripts, i, tag) is .Some(script) { return ot_ref(data, script, script) }
+        }
+    }
+    .None
+}
+
+priv fn layout_feature(data: [u8], tag: u32) -> Option<u64> {
+    if ot_word(data, 0)? != 1 { return .None }
+    let lang = default_latin(data, ot_ref(data, 0, 4)?)?
+    let features = ot_ref(data, 0, 6)?
+    let n = ot_word(data, lang + 4)?
+    for i in 0..n {
+        let index = ot_word(data, lang + 6 + i * 2)?
+        if ot_record(data, features, index, tag) is .Some(feature) { return .Some(feature) }
+    }
+    .None
+}
+
+priv fn lookup_list(data: [u8], tag: u32) -> Vec<u64> from {} {
+    let result: Vec<u64> = []
+    let .Some(feature) = layout_feature(data, tag) else { return result }
+    let .Some(lookups) = ot_ref(data, 0, 8) else { return result }
+    let count = ot_word(data, lookups) ?? 0
+    let n = ot_word(data, feature + 2) ?? 0
+    for i in 0..n {
+        let .Some(index) = ot_word(data, feature + 4 + i * 2) else { break }
+        if index >= count { continue }
+        if ot_ref(data, lookups, lookups + 2 + index * 2) is .Some(lookup) {
+            if !result.contains(lookup) { result.push(lookup) }
+        }
+        if result.len() >= 256 { break }
+    }
+    result
+}
+
+// Search a sorted glyph array or a sorted sequence of inclusive ranges.
+priv fn glyph_record(data: [u8], base: u64, count: u64, stride: u64, id: u64, ranges: bool) -> Option<u64> {
+    if base + stride * count > data.len() { return .None }
+    let lo = 0u64
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = base + mid * stride
+        let start = ot_word(data, at)?
+        if id < start { hi = mid; continue }
+        let end = if ranges { ot_word(data, at + 2)? } else { start }
+        if id > end { lo = mid + 1; continue }
+        return .Some(mid)
+    }
+    .None
+}
+
+priv fn coverage_index(data: [u8], subtable: u64, id: u64) -> Option<u64> {
+    let base = ot_ref(data, subtable, subtable + 2)?
+    let count = ot_word(data, base + 2)?
+    match ot_word(data, base)? {
+        1 => glyph_record(data, base + 4, count, 2, id, false),
+        2 => {
+            let index = glyph_record(data, base + 4, count, 6, id, true)?
+            let at = base + 4 + index * 6
+            .Some(ot_word(data, at + 4)? + id - ot_word(data, at)?)
+        },
+        _ => .None,
+    }
+}
+
+priv fn glyph_class(data: [u8], base: u64, id: u64) -> Option<u64> {
+    match ot_word(data, base)? {
+        1 => {
+            let first = ot_word(data, base + 2)?
+            let n = ot_word(data, base + 4)?
+            if id < first || id >= first + n { return .Some(0) }
+            ot_word(data, base + 6 + 2 * (id - first))
+        },
+        2 => {
+            let count = ot_word(data, base + 2)?
+            if base + 4 + count * 6 > data.len() { return .None }
+            let .Some(index) = glyph_record(data, base + 4, count, 6, id, true) else { return .Some(0) }
+            ot_word(data, base + 8 + index * 6)
+        },
+        _ => .None,
+    }
+}
+
+priv fn value_size(format: u64) -> u64 {
+    let bytes = 0u64
+    for i in 0..8 { if (format & (1u64 << i)) != 0 { bytes += 2 } }
+    bytes
+}
+
+priv fn pair_adjustment(data: [u8], base: u64, left: u64, right: u64) -> Option<i32> {
+    let index = coverage_index(data, base, left)?
+    let first = ot_word(data, base + 4)?
+    let second = ot_word(data, base + 6)?
+    if (first & 4) == 0 || first > 255 || second > 255 { return .None }
+    let stride = value_size(first) + value_size(second)
+    let record = match ot_word(data, base)? {
+        1 => {
+            if index >= ot_word(data, base + 8)? { return .None }
+            let pairs = ot_ref(data, base, base + 10 + index * 2)?
+            let count = ot_word(data, pairs)?
+            let j = glyph_record(data, pairs + 2, count, stride + 2, right, false)?
+            pairs + 4 + j * (stride + 2)
+        },
+        2 => {
+            let a = glyph_class(data, ot_ref(data, base, base + 8)?, left)?
+            let b = glyph_class(data, ot_ref(data, base, base + 10)?, right)?
+            let columns = ot_word(data, base + 14)?
+            if a >= ot_word(data, base + 12)? || b >= columns { return .None }
+            base + 16 + (a * columns + b) * stride
+        },
+        _ => return .None,
+    }
+    if record + stride > data.len() { return .None }
+    .Some(signed_word(data, record + value_size(first & 3)))
+}
+
+priv fn lookup_subtable(
+    data: [u8], lookup: u64, i: u64, kind: u64, extension: u64
+) -> Option<u64> {
+    let actual = ot_word(data, lookup)?
+    let sub = ot_ref(data, lookup, lookup + 6 + i * 2)?
+    if actual == kind { return .Some(sub) }
+    if actual != extension || sub + 8 > data.len() || ot_word(data, sub)? != 1 ||
+       ot_word(data, sub + 2)? != kind { return .None }
+    .Some(sub + std.bytes.load_u32_be(data, sub + 4).to_u64())
+}
+
+priv fn kerning(data: [u8], lookups: [u64], left: u32, right: u32) -> i32 {
+    let adjustment = 0i32
+    for lookup in lookups {
+        let n = ot_word(data, lookup + 4) ?? 0
+        for i in 0..n {
+            let .Some(base) = lookup_subtable(data, lookup, i, 2, 9) else { break }
+            if pair_adjustment(data, base, left.to_u64(), right.to_u64()) is .Some(delta) {
+                adjustment += delta
+                break
+            }
+        }
+    }
+    adjustment
+}
+
+@derive(Copy)
+priv struct Ligature { id: u16, length: u64 }
+
+priv fn ligature_substitution(
+    data: [u8], base: u64, glyphs: [NominalGlyph], start: u64
+) -> Option<Ligature> {
+    if ot_word(data, base)? != 1 { return .None }
+    let index = coverage_index(data, base, glyphs[start].id.to_u64())?
+    if index >= ot_word(data, base + 4)? { return .None }
+    let set = ot_ref(data, base, base + 6 + index * 2)?
+    let n = ot_word(data, set)?
+    // Font order determines preference when several substitutions match.
+    for j in 0..n {
+        let at = ot_ref(data, set, set + 2 + j * 2)?
+        let length = ot_word(data, at + 2)?
+        if length < 2 || start + length > glyphs.len() { continue }
+        let matches = for k in 1..length {
+            let glyph = glyphs[start + k]
+            if glyph.code == 10 || glyph.id.to_u64() != ot_word(data, at + 2 + k * 2)? {
+                break false
+            }
+        } else { true }
+        if matches { return .Some(Ligature { id: ot_word(data, at)?.to_u16(), length }) }
+    }
+    .None
+}
+
+priv fn apply_ligatures(face: FontFace, mut glyphs: Vec<NominalGlyph>) {
+    for lookup in lookup_list(face.gsub, STANDARD_LIGATURES.code) {
+        let count = ot_word(face.gsub, lookup + 4) ?? 0
+        let read = 0u64
+        let write = 0u64
+        while read < glyphs.len() {
+            let glyph = glyphs[read]
+            let length = 1u64
+            if glyph.code != 10 {
+                for i in 0..count {
+                    let .Some(base) = lookup_subtable(face.gsub, lookup, i, 4, 7) else { break }
+                    let .Some(lig) = ligature_substitution(face.gsub, base, glyphs, read) else { continue }
+                    if lig.id >= face.glyph_count { continue }
+                    glyph.id = lig.id.to_u32()
+                    length = lig.length
+                    break
+                }
+            }
+            glyphs[write] = glyph
+            write += 1
+            read += length
+        }
+        glyphs.truncate(write)
+    }
+}
+
+// Perform substitutions before positioning. Pair adjustments are in design
+// units, so combine them with the advance before rounding to pixel units.
+priv fn shape_latin(face: FontFace, text: str, settings: SimpleText, scale: f32) -> Vec<NominalGlyph> from {} {
+    let glyphs = Vec.with_capacity<NominalGlyph>(text.len())
+    for code in text.chars() {
+        if code != 13 { glyphs.push(NominalGlyph { id: face.glyph_id(code).to_u32(), code, advance: 0.0 }) }
+    }
+    if settings.features.get(STANDARD_LIGATURES) != .Some(0) {
+        apply_ligatures(face, mut glyphs)
+    }
+    let pairs = if settings.features.get(KERNING) == .Some(0) { [] } else { lookup_list(face.gpos, KERNING.code) }
+    for j in 0..glyphs.len() {
+        if glyphs[j].code == 10 { continue }
+        let id = glyphs[j].id
+        let .Some(metric) = face.horizontal(id.to_u16()) else { continue }
+        let delta = if j + 1 < glyphs.len() && glyphs[j + 1].code != 10 {
+            kerning(face.gpos, pairs, id, glyphs[j + 1].id)
+        } else { 0i32 }
+        glyphs[j].advance = (metric.advance.to_i32() + delta).to_f32() * scale + settings.letter_spacing
+    }
+    move glyphs
+}
