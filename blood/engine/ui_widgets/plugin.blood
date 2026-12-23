@@ -1,0 +1,107 @@
+namespace bevy.ui_widgets
+
+pub const UI_FOCUS: str = "bevy.ui.Focus"
+pub const IME_INPUT: str = "bevy.ui_widgets.ImeInput"
+pub const SYNC_VIEWPORTS: str = "bevy.ui.SyncEditableTextViewports"
+pub const AUTOSCROLL: str = "bevy.ui_widgets.Autoscroll"
+pub const EDITABLE_TEXT: str = "bevy.text.EditableTextSystems"
+pub const IME_POSITION: str = "bevy.ui_widgets.ImePosition"
+
+@derive(Copy, Eq)
+pub enum TextInputStep { Ime, SyncViewports, Autoscroll, Layout, ImePosition }
+
+@derive(Copy)
+pub struct TextInputPlugin {}
+
+priv fn schedule_text_input<S>(
+    mut app: bevy.app.App<S>, system: (TextInputStep) -> S from {}
+) fails { bevy.app.AppError } {
+    for before in [bevy.input.INPUT_SYSTEMS, bevy.input_focus.DISPATCH, UI_FOCUS] {
+        app.order_sets(.PreUpdate, before, IME_INPUT)?
+    }
+    app.add_system_in_set(.PreUpdate, IME_INPUT, system(.Ime))?
+    app.order_sets(.PostUpdate, bevy.input_focus.FOCUS_CHANGE_EVENTS, AUTOSCROLL)?
+    app.order_sets(.PostUpdate, SYNC_VIEWPORTS, AUTOSCROLL)?
+    app.order_sets(.PostUpdate, AUTOSCROLL, EDITABLE_TEXT)?
+    app.order_sets(.PostUpdate, EDITABLE_TEXT, IME_POSITION)?
+    app.add_system_in_set(.PostUpdate, SYNC_VIEWPORTS, system(.SyncViewports))?
+    app.add_system_in_set(.PostUpdate, AUTOSCROLL, system(.Autoscroll))?
+    app.add_system_in_set(.PostUpdate, EDITABLE_TEXT, system(.Layout))?
+    app.add_system_in_set(.PostUpdate, IME_POSITION, system(.ImePosition))?
+}
+
+pub fn TextInputPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (TextInputStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.ui_widgets.text_input", { mut a => try schedule_text_input(mut a, system) })?
+}
+
+pub fn TextField.spawn(
+    move field: TextField, mut world: bevy.ecs.World<TextField>, mut focus: bevy.input_focus.InputFocus
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let id = world.spawn(move field)?
+    errdefer { let _ = world.despawn(id) }
+    world.insert_focus(id, [.Focusable], mut focus)?
+    id
+}
+
+pub fn TextInputRouter.sync_viewports(_router: TextInputRouter, mut world: bevy.ecs.World<TextField>) {
+    world.each_stored({ move _, mut cell, tick =>
+        let changed = false
+        cell.bypass_change_detection({ mut field =>
+            let size = field.geometry.content.size()
+            if size != field.input.viewport.size {
+                field.input.viewport.size = size
+                changed = true
+            }
+        })
+        if changed { cell.set_changed(tick) }
+    })
+}
+
+pub fn TextInputRouter.autoscroll(
+    _router: TextInputRouter, mut world: bevy.ecs.World<TextField>, focus: bevy.input_focus.InputFocus,
+    drag: Option<bevy.math.Vec2>, wrap: bevy.text.LineBreak, delta: bevy.time.Duration
+) {
+    let .Some(point) = drag else { return }
+    let .Some(id) = focus.get() else { return }
+    if !world.matches_default_filters(id) { return }
+    let _ = world.modify(id, { mut field, _ =>
+        field.widget.autoscroll(mut field.input, field.geometry, point, field.layout.info, wrap, delta.seconds())
+    })
+}
+
+pub fn TextInputRouter.layout(
+    _router: TextInputRouter, mut world: bevy.ecs.World<TextField>, focus: bevy.input_focus.InputFocus,
+    mut clipboard: bevy.clipboard.Clipboard, mut atlases: bevy.text.FontAtlasSet,
+    mut images: bevy.asset.Assets<bevy.image.Image>, face: bevy.text.FontFace, settings: bevy.text.SimpleText,
+    filter: (u32) -> bool, delta: bevy.time.Duration
+) -> Vec<bevy.text.TextEditChange> from {} needs { bevy.math.Trigonometry } fails {
+    bevy.text.FontRunError, bevy.text.OutlineError, bevy.text.RasterError, bevy.image.TextureAccessError, bevy.text.TextError
+} {
+    let changes: Vec<bevy.text.TextEditChange> = []
+    world.each_stored({ move id, mut cell, tick =>
+        let edited = false
+        let changed = false
+        cell.bypass_change_detection({ mut field =>
+            let before = field.input.viewport
+            let style = settings.clone()
+            style.bounds = bevy.text.TextBounds.new_horizontal(before.size.x)
+            edited = field.layout.update(mut field.input, mut clipboard, mut atlases, mut images,
+                face, style, filter, focus.is_focused(id), delta)?
+            changed = field.layout.needs_redraw()
+        })?
+        if changed { cell.set_changed(tick) }
+        if edited { changes.push(bevy.text.TextEditChange { entity: id }) }
+    })?
+    changes
+}
+
+pub fn TextInputRouter.update_ime_position(
+    _router: TextInputRouter, world: bevy.ecs.World<TextField>, focus: bevy.input_focus.InputFocus, mut window: bevy.window.Window
+) {
+    let .Some(id) = focus.get() else { return }
+    if !world.matches_default_filters(id) { return }
+    let .Ok(field) = try world.get(id) else { return }
+    field.update_ime_position(field.layout.shaped(), mut window)
+}

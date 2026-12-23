@@ -1,12 +1,16 @@
 namespace text_input
 
 @derive(Copy)
-priv enum System { Tick }
+priv enum System { Pointer, Keyboard, Submit, FocusChanges, Widget(bevy.ui_widgets.TextInputStep) }
 
 @derive(Copy)
 priv enum Value { Exit(bevy.app.AppExit) }
 
-priv struct Frame { pixels: Vec<u8>, left: str, selected: str, right: str, output: str }
+priv struct Frame {
+    ime_enabled: bool
+    candidate: bevy.math.Vec2
+    pixels: Vec<u8>, left: str, selected: str, right: str, output: str
+}
 
 priv fn rgb(r: u8, g: u8, b: u8) -> bevy.color.Color { .Srgba(bevy.color.Srgba.rgba_u8(r, g, b, 255)) }
 
@@ -83,8 +87,14 @@ priv fn mouse(
 ) {
     let buttons: view bevy.input.ButtonInput<bevy.input.MouseButton> = input.pointer.buttons
     if buttons.just_released(.Left) { router.release(mut fields, .Primary) }
+    let origin = window.size().scale(0.5)
+    for id in ids {
+        if (try fields.get(id)) is .Ok(field) && field.geometry.transform.translation != origin {
+            let _ = fields.modify(id, { mut item, _ => item.geometry.transform.translation = origin })
+        }
+    }
     let .Some(point) = window.cursor_position() else { return }
-    let p = point.sub(window.size().scale(0.5))
+    let p = point.sub(origin)
     if buttons.just_pressed(.Left) {
         let found = false
         for id in ids {
@@ -92,14 +102,14 @@ priv fn mouse(
                 if field.geometry.content.contains(p) {
                     focus.set(id, .Pressed)
                     found = true
-                    let _ = field.widget.press(mut field.input, field.geometry, .Primary, p, 1, input.keyboard.keys.pressed(.Shift))
+                    let _ = field.widget.press(mut field.input, field.geometry, .Primary, point, 1, input.keyboard.keys.pressed(.Shift))
                 }
             })
         }
         if !found { focus.clear() }
     } else if buttons.pressed(.Left) && focus.get() is .Some(id) {
         let _ = fields.modify(id, { mut field, _ =>
-            let _ = field.widget.drag(mut field.input, field.geometry, .Primary, p)
+            let _ = field.widget.drag(mut field.input, field.geometry, .Primary, point)
         })
     }
 }
@@ -120,7 +130,13 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
     let desktop = bevy_metal.Desktop.build(mut app, mut w, move plugin)?
     defer { desktop.release() }
     let window = w.primary_window()
-    app.add_system(.Update, .User(.Tick))
+    app.add_system_in_set(.PreUpdate, bevy.ui_widgets.UI_FOCUS, .User(.Pointer))?
+    app.add_system_in_set(.PreUpdate, bevy.input_focus.DISPATCH, .User(.Keyboard))?
+    app.order_sets(.PreUpdate, bevy.input.INPUT_SYSTEMS, bevy.ui_widgets.UI_FOCUS)?
+    app.order_sets(.PreUpdate, bevy.ui_widgets.UI_FOCUS, bevy.input_focus.DISPATCH)?
+    app.add_system(.Update, .User(.Submit))
+    app.add_system_in_set(.PostUpdate, bevy.input_focus.FOCUS_CHANGE_EVENTS, .User(.FocusChanges))?
+    bevy.ui_widgets.TextInputPlugin.build(mut app, { step => .User(.Widget(step)) })?
     let device = bevy_metal.Device.open()?
     defer { device.release() }
     let scene = device.offscreen_2d(mut app, 800, 420, bevy.image.ImagePlugin.default_linear())?
@@ -141,7 +157,6 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
     let group = fields.spawn_empty()?
     fields.insert_focus(group, [.TabGroup(bevy.input_focus.TabGroup.new(0)), .AutoFocus], mut focus)?
     let ids: Vec<bevy.ecs.Entity> = []
-    let layouts: Vec<bevy.text.EditableLayout> = []
     let roots: Vec<Option<bevy.ecs.Entity>> = [.None, .None]
     let centers = [-82.0f32, 82.0]
     for i in 0..2 {
@@ -153,13 +168,11 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
         field.input.viewport.size = size
         field.geometry.content = bevy.math.Rect.from_center_size(bevy.math.Vec2.new(centers[i], 0.0), field.input.viewport.size)
         if i == 1 { field.input.set_mask("*")? }
-        let id = fields.spawn(move field)?
+        field.layout.placeholder = .Some(bevy.text.Placeholder.new(if i == 0 { "Type here" } else { "Password" }))
+        let id = field.spawn(mut fields, mut focus)?
         fields.insert_focus(id, [.TabIndex(i.to_i32())], mut focus)?
         fields.add_child(group, id)?
         ids.push(id)
-        let layout = bevy.text.EditableLayout.new()
-        layout.placeholder = .Some(bevy.text.Placeholder.new(if i == 0 { "Type here" } else { "Password" }))
-        layouts.push(move layout)
         panel(mut w, mut scene.sprites, centers[i], 0.0, size.x, size.y, rgb(169, 169, 169))?
     }
     let game = bevy.app.RunningApp.new(move app, move w)?
@@ -175,9 +188,51 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
             if step == 1 { key(mut desktop.runtime.messages, .Tab, .Tab, .None, true) }
             if step > 1 { sample_keys(mut desktop.runtime.messages, step - 1) }
         }
-        let delta = bevy.time.Duration {}
-        desktop.update(device, mut game, mode.step(100000000), { status => .Exit(status) }, { _, _ => .Ok(true) },
-            { call, _, mut _, mut _ => delta = call.time.delta; .Ok(()) })?
+        let submitted = false
+        let drag: Option<bevy.math.Vec2> = .None
+        desktop.update_with_messages(device, mut game, mode.step(100000000), { status => .Exit(status) }, { _, _ => .Ok(true) },
+            { call, input, messages, mut world, mut _ =>
+                match call.system {
+                    .Pointer => if window is .Some(id) && world.window(id) is .Some(native) {
+                        mouse(mut fields, ids, mut focus, mut router, native, input)
+                        if input.pointer.buttons.pressed(.Left) && native.cursor_position() is .Some(point) {
+                            drag = .Some(point)
+                        }
+                    },
+                    .Keyboard => {
+                        let events = router.dispatch_keyboard(mut fields, mut focus, messages.keyboard.keys, mut reader, input.keyboard.keys)
+                        for event in events {
+                            let _ = bevy.input_focus.handle_tab_navigation(fields, mut focus, mut visible, event, input.keyboard.codes)
+                        }
+                    },
+                    .Submit => if input.keyboard.codes.just_pressed(.Enter) && focus.get() is .Some(id) {
+                        let name = if id == ids[0] { "Left" } else { "Right" }
+                        submitted = fields.modify(id, { mut field, _ =>
+                            output = "$name: ${field.input.value()}"
+                            field.input.clear()
+                        })
+                    },
+                    .FocusChanges => { let _ = router.focus_changes(mut fields, mut focus) },
+                    .Widget(step_kind) => match step_kind {
+                        .Ime => if window is .Some(id) {
+                            let _ = world.modify_window(id, { mut native =>
+                                router.ime(mut fields, focus, messages.ime, mut native)
+                            })
+                        },
+                        .SyncViewports => router.sync_viewports(mut fields),
+                        .Autoscroll => router.autoscroll(mut fields, focus, drag, settings.layout.linebreak, call.time.delta),
+                        .Layout => {
+                            let result: Option<Vec<bevy.text.TextEditChange>> = try router.layout(mut fields, focus, mut clipboard, mut atlases, mut scene.images,
+                                face, settings, bevy.text.accept_all, call.time.delta)
+                            if result.is_none() { return .Err(.DispatchFailed(call.node)) }
+                        },
+                        .ImePosition => if window is .Some(id) {
+                            let _ = world.modify_window(id, { mut native => router.update_ime_position(fields, focus, mut native) })
+                        }
+                    }
+                }
+                .Ok(())
+            })?
         if game.should_exit({ value =>
             if value is .Exit(status) { return status }
             bevy.app.AppExit.error()
@@ -185,54 +240,31 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
             if status.is_error() { fail bevy.app.AppError.SystemFailed }
             break
         }
-        if window is .Some(id) && game.world.window(id) is .Some(native) {
-            mouse(mut fields, ids, mut focus, mut router, native, desktop.input)
-        }
-        let _ = router.focus_changes(mut fields, mut focus)
-        let keyboard = router.dispatch_keyboard(mut fields, mut focus, desktop.runtime.messages.keyboard.keys, mut reader, desktop.input.keyboard.keys)
-        for event in keyboard {
-            if !event.state.is_pressed() { continue }
-            let tab = bevy.input_focus.handle_tab_navigation(fields, mut focus, mut visible, event, desktop.input.keyboard.codes)
-            if tab.consumed { continue }
-            if event.logical_key is .Enter && focus.get() is .Some(id) {
-                let name = if id == ids[0] { "Left" } else { "Right" }
-                let _ = fields.modify(id, { mut field, _ =>
-                    output = "$name: ${field.input.value()}"
-                    field.input.clear()
-                })
-                if output_root.take() is .Some(old) { let _ = game.world.despawn(old); scene.sprites.track(game.world) }
-                output_root = .Some(label(mut game.world, mut scene, mut atlases, face, output, false)?)
-            }
-        }
-        let _ = router.focus_changes(mut fields, mut focus)
-        if window is .Some(id) {
-            let _ = game.world.modify_window(id, { mut native =>
-                router.ime(mut fields, focus, desktop.runtime.messages.ime, mut native)
-            })
+        if submitted {
+            if output_root.take() is .Some(old) { let _ = game.world.despawn(old); scene.sprites.track(game.world) }
+            output_root = .Some(label(mut game.world, mut scene, mut atlases, face, output, false)?)
         }
         for i in 0..2 {
-            let id = ids[i]
-            let focused = focus.get() == .Some(id)
-            let viewport = bevy.text.TextViewport {}
-            let changed = roots[i].is_none()
-            let before = layouts[i].info.cursor
-            let _ = fields.modify(id, { mut field, _ =>
-                changed = layouts[i].update(mut field.input, mut clipboard, mut atlases, mut scene.images,
-                    face, settings, bevy.text.accept_all, focused, delta)? || changed
-                viewport = field.input.viewport
-            })?
-            if !changed && before == layouts[i].info.cursor { continue }
+            let field = fields.get(ids[i])?
+            if !field.layout.needs_redraw() && roots[i].is_some() { continue }
             if roots[i].take() is .Some(root) { let _ = game.world.despawn(root); scene.sprites.track(game.world) }
             let style = bevy.sprite_render.TextFieldStyle { cursor: .Some(bevy.text.TextCursorStyle { selection_radius: 0.22 }) }
             if i == 0 { style.placeholder = .Some(bevy.text.PlaceholderColor { color: rgb(255, 215, 0) }) }
-            let root = bevy.sprite_render.spawn_text_field(mut game.world, mut scene.sprites, mut scene.images, layouts[i], viewport, style)?
+            let root = bevy.sprite_render.spawn_text_field(mut game.world, mut scene.sprites, mut scene.images, field.layout, field.input.viewport, style)?
             place(mut game.world, root, centers[i], 0.0, 2.0)?
             roots[i] = .Some(root)
         }
         if window is .Some(target) { let _ = desktop.draw_2d(device, mut scene, mut game.world, target)? }
         else { let _ = scene.frame(device, mut game.world)? }
         if mode != .Window && step != 1 && step != 2 && step != 4 {
+            let enabled = false
+            let candidate = bevy.math.Vec2.splat(0.0)
+            if window is .Some(id) && game.world.window(id) is .Some(native) {
+                enabled = native.ime_enabled
+                candidate = native.ime_position
+            }
             samples.push(Frame {
+                ime_enabled: enabled, candidate,
                 pixels: scene.read()?, left: fields.get(ids[0])?.input.value(),
                 selected: fields.get(ids[0])?.input.selected_text().to_owned(),
                 right: fields.get(ids[1])?.input.raw_text().to_owned(), output: output.clone()

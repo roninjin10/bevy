@@ -1,0 +1,89 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq)
+priv enum TestSystem { Input, Dispatch, Pointer, FocusEvents, Widget(TextInputStep), Update }
+
+test "scheduled text input orders viewport sync, autoscroll and layout before IME positioning" {
+    let app = bevy.app.App.new<TestSystem>()
+    TextInputPlugin.build(mut app, { step => .Widget(step) })?
+    bevy.input.InputPlugin.build(mut app, .Input)?
+    app.add_system_in_set(.PreUpdate, bevy.input_focus.DISPATCH, .Dispatch)?
+    app.add_system_in_set(.PreUpdate, UI_FOCUS, .Pointer)?
+    app.add_system_in_set(.PostUpdate, bevy.input_focus.FOCUS_CHANGE_EVENTS, .FocusEvents)?
+    app.add_system(.Update, .Update)
+    let ran: Vec<TestSystem> = []
+    app.update(.Duration(bevy.time.Duration {}), { system, _ => ran.push(system); .Ok(()) })?
+    assert ran.len() == 10
+    for system in [TestSystem.Input, .Dispatch, .Pointer] { assert ran[0..3].to_vec().contains(system) }
+    assert ran[3] == .Widget(.Ime) && ran[4] == .Update
+    assert ran[5..7].to_vec().contains(.FocusEvents) && ran[5..7].to_vec().contains(.Widget(.SyncViewports))
+    assert ran[7] == .Widget(.Autoscroll) && ran[8] == .Widget(.Layout) && ran[9] == .Widget(.ImePosition)
+}
+
+test "scheduled text input reports cursor changes to ECS observers without idle or blink events" {
+    provide { std.sys.Host, bevy.math.PortableTrig } {
+        let w = bevy.ecs.World.new<TextField>()?
+        let focus = bevy.input_focus.InputFocus.new()
+        let fields: Vec<bevy.ecs.Entity> = []
+        for text in ["abcdef", "xyz"] {
+            let field = TextField.new(text.clone())
+            field.geometry.content = bevy.math.Rect.new(0.0, 0.0, 48.0, 24.0)
+            fields.push(field.spawn(mut w, mut focus)?)
+        }
+        let id = fields[0]
+        assert w.has_component(id, bevy.ecs.FOCUSABLE)
+        let handler = w.observe(bevy.reflect.TypeId.of<bevy.text.TextEditChange>(), [id])?
+        let messages = bevy.window.WindowMessages.new()
+        let runtime = TextInputRouter.new(messages.ime)
+        let clipboard = bevy.clipboard.Clipboard.new()
+        let atlases = bevy.text.FontAtlasSet.new()
+        defer { atlases.deinit() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = bevy.text.FontFace.parse(bytes)?
+        let settings = bevy.text.SimpleText {
+            font: bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 20.0 }),
+            layout: bevy.text.TextLayout.no_wrap()
+        }
+        focus.set(id, .Navigated)
+        let keys = bevy.input.ButtonInput.new<bevy.input.Key>()
+        let received = 0u64
+        for frame in 0..4 {
+            if frame == 2 {
+                let event = keystroke(.ArrowLeft, .ArrowLeft, .None)
+                assert runtime.keyboard(mut w, mut focus, event, keys) == .Consume
+            }
+            runtime.sync_viewports(mut w)
+            let changed = runtime.layout(mut w, focus, mut clipboard, mut atlases, mut images, face, settings,
+                bevy.text.accept_all, bevy.time.Duration.from_nanos(600000000))?
+            for change in move changed {
+                let event = change
+                w.trigger_entity(mut event, { mut on, mut e =>
+                    assert on.observer() == handler && e.entity == id
+                    received += 1
+                })
+            }
+            assert received == if frame < 2 { 1u64 } else { 2u64 }
+        }
+        let hint = fields[1]
+        let empty = bevy.time.Duration {}
+        assert w.modify(hint, { mut field, _ =>
+            field.input.clear()
+            field.layout.placeholder = .Some(bevy.text.Placeholder.new("xyz"))
+        })
+        let first = runtime.layout(mut w, focus, mut clipboard, mut atlases, mut images, face, settings, bevy.text.accept_all, empty)?
+        assert first.len() == 1 && first[0].entity == hint && w.get(hint)?.layout.needs_redraw()
+        assert w.modify(hint, { mut field, _ => field.layout.placeholder = .Some(bevy.text.Placeholder.new("abc")) })
+        assert runtime.layout(mut w, focus, mut clipboard, mut atlases, mut images, face, settings, bevy.text.accept_all, empty)?.is_empty()
+        assert w.get(hint)?.layout.needs_redraw()
+        assert runtime.layout(mut w, focus, mut clipboard, mut atlases, mut images, face, settings, bevy.text.accept_all, empty)?.is_empty()
+        assert !w.get(hint)?.layout.needs_redraw()
+        assert w.get(id)?.input.viewport.size == bevy.math.Vec2.new(48.0, 24.0)
+        assert w.get(id)?.input.selection().focus.index == 5
+        assert w.get(id)?.layout.info.glyphs.len() == 6 && w.get(hint)?.layout.info.placeholder_glyphs.len() == 3
+        let window = bevy.window.Window {}
+        runtime.update_ime_position(w, focus, mut window)
+        assert window.ime_position.y == 24.0 && window.ime_position.x <= 48.0
+    }
+}
