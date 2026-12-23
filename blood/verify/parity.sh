@@ -79,6 +79,13 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin block > .blood/reference/block.bin
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin position > .blood/reference/position.bin
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin ui_clip > .blood/reference/ui_clip.bin
+{
+    echo '{'
+    sed -n '/let resolve_val = |val: Val/,/let transform = geometry.transform \*/p' ../crates/bevy_ui_render/src/box_shadow.rs | sed 's/continue;/return None;/'
+    echo 'Some((transform, shadow_size, bounds, radius, blur_radius))'
+    echo '}'
+} > .blood/reference/box_shadow.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin box_shadow > .blood/reference/box_shadow.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

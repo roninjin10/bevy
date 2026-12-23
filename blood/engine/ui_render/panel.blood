@@ -7,6 +7,8 @@ pub const BORDER_RIGHT: u32 = 1024
 pub const BORDER_BOTTOM: u32 = 2048
 pub const BORDER_ALL: u32 = 3840
 pub const INVERT: u32 = 4096
+pub const BOX_SHADOW: u32 = 8192
+pub const DEFAULT_SHADOW_SAMPLES: u32 = 4
 
 @derive(Eq)
 pub struct UiVertex {
@@ -18,6 +20,7 @@ pub struct UiVertex {
     pub border: bevy.ui.BorderRect
     pub size: bevy.math.Vec2
     pub point: bevy.math.Vec2
+    pub blur: f32 = 0.0
 }
 
 @derive(Eq)
@@ -35,6 +38,8 @@ pub struct UiMeta {
 
 priv struct Quad {
     transform: bevy.math.Affine2
+    bounds: Option<bevy.math.Vec2> = .None
+    blur: f32 = 0.0
     size: bevy.math.Vec2
     radius: bevy.ui.ResolvedBorderRadius
     border: bevy.ui.BorderRect = bevy.ui.BorderRect {}
@@ -63,11 +68,12 @@ priv fn emit_quad(
     flags: u32, image: Option<bevy.asset.AssetId<bevy.image.Image>>
 ) {
     if color.alpha <= 0.0 { return }
+    let bounds = quad.bounds ?? quad.size
     let input: Vec<(bevy.math.Vec2, Varying)> = []
     for i in 0..4 {
         let right = i == 1 || i == 2
         let bottom = i >= 2
-        let point = bevy.math.Vec2.new(if right { 0.5 } else { -0.5 }, if bottom { 0.5 } else { -0.5 }).mul(quad.size)
+        let point = bevy.math.Vec2.new(if right { 0.5 } else { -0.5 }, if bottom { 0.5 } else { -0.5 }).mul(bounds)
         let uv = bevy.math.Vec2.new(
             if right { quad.uv_max.x } else { quad.uv_min.x },
             if bottom { quad.uv_max.y } else { quad.uv_min.y }
@@ -81,7 +87,7 @@ priv fn emit_quad(
     for v in polygon {
         meta.vertices.push(UiVertex {
             position: v.0, uv: v.1.uv, point: v.1.point, color, flags,
-            radius: quad.radius, border: quad.border, size: quad.size
+            radius: quad.radius, border: quad.border, size: quad.size, blur: quad.blur
         })
     }
     for i in 1..(polygon.len() - 1) {
@@ -178,11 +184,27 @@ priv fn draw_border(mut meta: UiMeta, node: bevy.ui.UiNode, quad: Quad) {
 }
 
 pub fn UiMeta.push_node(mut meta: UiMeta, node: bevy.ui.UiNode) {
-    push_layers(mut meta, node, node.paint.image)
+    let ctx = bevy.ui.ValContext { scale_factor: 1.0 / node.computed.inverse_scale_factor }
+    push_layers(mut meta, node, node.paint.image, ctx, { _, mut _ => 0.0 })
 }
 
-priv fn push_layers(mut meta: UiMeta, node: bevy.ui.UiNode, resolved: Option<bevy.ui.UiImage>) {
+priv fn push_layers(
+    mut meta: UiMeta, node: bevy.ui.UiNode, resolved: Option<bevy.ui.UiImage>,
+    ctx: bevy.ui.ValContext, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) {
     if node.ghost || node.display_none() || node.clip.is_fully_clipped() || node.computed.is_empty() { return }
+    if !node.box_shadow.is_empty() {
+        let context = node.context(ctx)
+        context.em_size = node.em_size ?? ctx.em_size
+        for layer in node.box_shadow {
+            let .Some(s) = layer.resolve(node.computed, context, calculate) else { continue }
+            let transform = node.global.affine
+            transform.translation = transform.transform_point(s.offset)
+            push_quad(mut meta, node.clip, Quad {
+                transform, size: s.size, bounds: .Some(s.bounds), radius: s.radius, blur: s.blur
+            }, layer.color, BOX_SHADOW)
+        }
+    }
     let quad = Quad {
         transform: node.global.affine, size: node.computed.size, radius: node.computed.border_radius
     }
@@ -250,6 +272,14 @@ pub fn UiMeta.prepare_images(
     mut meta: UiMeta, world: bevy.ecs.World<bevy.ui.UiNode>, stack: bevy.ui.UiStack, camera: Option<bevy.ecs.Entity>,
     resolve: (bevy.ui.UiImage) -> Option<bevy.math.Vec2> from {}
 ) -> u64 {
+    meta.prepare_view(world, stack, camera, bevy.ui.ValContext {}, { _, mut _ => 0.0 }, resolve)
+}
+
+pub fn UiMeta.prepare_view(
+    mut meta: UiMeta, world: bevy.ecs.World<bevy.ui.UiNode>, stack: bevy.ui.UiStack, camera: Option<bevy.ecs.Entity>,
+    ctx: bevy.ui.ValContext, calculate: (u64, mut bevy.ui.CalcContext) -> f32,
+    resolve: (bevy.ui.UiImage) -> Option<bevy.math.Vec2> from {}
+) -> u64 {
     let missing = 0u64
     meta.vertices.clear()
     meta.indices.clear()
@@ -269,7 +299,7 @@ pub fn UiMeta.prepare_images(
                 resolved = .Some(move copy)
             } else { missing += 1 }
         }
-        push_layers(mut meta, node, resolved)
+        push_layers(mut meta, node, resolved, ctx, calculate)
         if node.text is .Some(text) {
             missing += meta.push_text(node, text, { id => resolve(bevy.ui.UiImage { id }) })
         }

@@ -356,6 +356,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [UiText](engine/ui/text.blood) extracts glyphs, backgrounds, shadows, decorations, selection and caret geometry from TextLayoutInfo. Set UiNode.text after each layout or style change. Call extract_inline for image boxes. UiPass positions the result at the content origin and applies the editing viewport and ancestor clips. Set UiTextStyle.layout_scale when reusing a layout measured at a different display scale.
 
+- [ShadowStyle](engine/ui/box_shadow.blood) draws UiNode.box_shadow layers back to front, behind the background. Set UiPass.shadow_samples per view. Four samples is the default and zero disables coverage. The verifier compares 4,096 cases with Bevy’s prepare_shadows, including negative spread and mixed length units.
+
 - [spawn_text2d](engine/sprite_render/text2d.blood) builds a world-space hierarchy from an existing layout. The root controls transforms, visibility and despawn. Adjacent glyphs with the same texture and section share one [instanced Metal draw](metal/slices.blood). Spaces contribute to layout without emitting quads. Styles support anchors, explicit bounds, run backgrounds, shadows, strikethroughs and underlines. Rebuild the hierarchy when its text changes.
 
 - [Desktop](metal/desktop.blood) installs `WindowPlugin` and `InputPlugin` on `App<DesktopSystem<S>>`. Standalone executables call `launch_application()` once before showing windows. Register application systems with `.User(system)`, call `desktop.update` on the main thread, check `game.should_exit`, then call `desktop.draw_2d` for the target window entity. [Tests](metal/desktop_tests.blood) cover native key delivery before Update, resize and presentation, run conditions and shutdown.

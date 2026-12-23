@@ -1,0 +1,89 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "UI box shadow Gaussian falloff follows the normal CDF and respects independent corners" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let target = d.create_image(bevy.image.Image.new_target_texture(16, 16, .Rgba8Unorm, .None)?, plugin)?
+        defer { target.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        let pipeline = d.ui_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let node = ui_square()
+        node.computed.size = bevy.math.Vec2.new(8.0, 16.0)
+        node.paint = bevy.ui.UiPaint {}
+        node.box_shadow.push(bevy.ui.ShadowStyle { x_offset: .Auto, y_offset: .Auto, blur_radius: .Px(2.0) })
+        let meta = bevy.ui_render.UiMeta {}
+        meta.push_node(node)
+        d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+        d.draw_ui(mut target, pipeline, meta, textures, true)?
+        let pixels = target.read(0, 0)?
+        // Phi((x - 4) / 2) - Phi((x - 12) / 2) at pixel centers.
+        // Allow one byte for the polynomial approximation and quadrature.
+        let expected: [u8; 8] = [10, 27, 58, 102, 153, 197, 227, 241]
+        for x in 0..8 {
+            let alpha = ui_pixel(pixels, x, 7)[3]
+            assert alpha >= expected[x] - 1 && alpha <= expected[x] + 1
+            assert ui_pixel(pixels, 15 - x, 8)[3] == alpha
+        }
+        node.computed.border_radius.top_left = bevy.math.Vec2.new(4.0, 7.0)
+        node.box_shadow[0].blur_radius = .Px(0.0)
+        let hard = bevy.ui_render.UiMeta {}
+        hard.push_node(node)
+        d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+        d.draw_ui(mut target, pipeline, hard, textures, false)?
+        let rounded = target.read(0, 0)?
+        assert ui_pixel(rounded, 4, 0)[3] == 0
+        assert ui_pixel(rounded, 11, 0)[3] == 255
+        assert ui_pixel(rounded, 4, 15)[3] == 255
+        assert ui_pixel(rounded, 4, 7)[3] == 255
+    }
+}
+
+@target(os: "macos")
+test "UI box shadow view samples affect coverage and calc offsets use the active viewport" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let w = bevy.ecs.World.new<u8>()?
+        let _ = ui.world.spawn(bevy.ui.UiNode {
+            layout_style: .Some(bevy.ui.NodeStyle {
+                position_type: .Absolute,
+                width: bevy.ui.AxisStyle { preferred: .Px(6.0) },
+                height: bevy.ui.AxisStyle { preferred: .Px(8.0) }
+            }),
+            paint: bevy.ui.UiPaint { background_color: bevy.color.LinearRgba.gray(0.0) },
+            box_shadow: [bevy.ui.ShadowStyle {
+                x_offset: .Calc(1, 1.0), y_offset: .Vh(25.0), blur_radius: .Px(0.0), color: bevy.color.LinearRgba {}
+            }]
+        })?
+        assert ui.shadow_samples == 4
+        for n in [4u32, 2, 0] {
+            ui.shadow_samples = n
+            let _ = scene.frame(d, mut w)?
+            let report = scene.composite_ui(d, mut ui, { key, mut ctx => if key == 1 { ctx.vw(50.0) } else { 0.0 } })?
+            assert report.triangles == 4 && report.draws == 1
+            let pixels = scene.read()?
+            let value = ui_pixel(pixels, 10, 8)[0]
+            if n == 4 { assert value == 255 }
+            if n == 2 { assert value >= 228 && value <= 230 }
+            if n == 0 { assert value == 43 }
+            assert ui_pixel(pixels, 10, 3)[0] == 43
+            assert ui_pixel(pixels, 7, 8)[0] == 43
+            assert ui_pixel(pixels, 0, 0)[0] == 0
+        }
+    }
+}

@@ -11,7 +11,9 @@ priv fn ui_words(vertices: [bevy.ui_render.UiVertex]) -> Vec<u32> from {} {
     for v in vertices {
         let c = v.color
         let r = v.radius
+        // A shadow has no border. Its blur shares the first inset word.
         let b = v.border
+        if (v.flags & bevy.ui_render.BOX_SHADOW) != 0 { b.min_inset.x = v.blur }
         for x in [v.position.x, v.position.y, v.uv.x, v.uv.y, c.red, c.green, c.blue, c.alpha] {
             words.push(x.to_bits())
         }
@@ -51,12 +53,12 @@ pub fn Device.draw_ui(
 ) needs { Metal } fails { MetalError } {
     let size = target.info.texture_descriptor.size
     let viewport = bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(size.width, size.height) }
-    draw_ui_view(d, mut target, pipeline, meta, textures, antialias, viewport)?
+    draw_ui_view(d, mut target, pipeline, meta, textures, antialias, bevy.ui_render.DEFAULT_SHADOW_SAMPLES, viewport)?
 }
 
 priv fn draw_ui_view(
     d: Device, mut target: GpuImage, pipeline: MeshPipeline, meta: bevy.ui_render.UiMeta,
-    textures: GpuImages, antialias: bool, viewport: bevy.camera.Viewport
+    textures: GpuImages, antialias: bool, shadow_samples: u32, viewport: bevy.camera.Viewport
 ) needs { Metal } fails { MetalError } {
     if pipeline.owner.ptr != d.device.ptr || target.owner.ptr != d.device.ptr { fail .WrongDevice }
     if pipeline.kind != .Ui || pipeline.format != target_format(target) { fail .InvalidTarget }
@@ -70,14 +72,14 @@ priv fn draw_ui_view(
     defer { Metal.pop_pool(pool) }
     let size = target.info.texture_descriptor.size
     let raster = as_viewport(viewport, bevy.math.UVec2.new(size.width, size.height))?
-    let args: [u32; 3] = [viewport.physical_size.x, viewport.physical_size.y, if antialias { 1 } else { 0 }]
+    let args: [u32; 4] = [viewport.physical_size.x, viewport.physical_size.y, if antialias { 1 } else { 0 }, shadow_samples]
     let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
     {
         errdefer { Metal.end(encoder) }
         Metal.viewport(encoder, raster)
         Metal.bind_pipeline(encoder, pipeline.state)
         Metal.bind_vertex(encoder, vertex.handle, 0, 0)
-        Metal.bind_params(encoder, args, 12, 1)
+        Metal.bind_params(encoder, args, 16, 1)
         for batch in meta.batches {
             let id = batch.image ?? bevy.asset.AssetId.default_id<bevy.image.Image>()
             let .Some(source) = textures.get(id) else { fail .MissingImage }
