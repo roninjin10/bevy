@@ -1,0 +1,65 @@
+namespace bevy.text
+
+@derive(Copy, Eq)
+pub enum MaskError { InvalidGlyph }
+
+priv struct Masked { glyph: str, entered: str }
+
+priv fn mask_string(glyph: str, count: u64) -> str from {} {
+    let result = ""
+    for _ in 0..count { result.push(glyph) }
+    result
+}
+
+priv fn byte_at_scalar(text: str, index: u64) -> u64 {
+    let offset = 0u64
+    for _ in 0..index {
+        if offset == text.len() { break }
+        offset = next_scalar(text, offset)
+    }
+    offset
+}
+
+priv fn mask_cursor(text: str, index: u64) -> TextCursor {
+    let byte = byte_at_scalar(text, index)
+    TextCursor { index: byte, affinity: if byte == text.len() { .Upstream } else { .Downstream } }
+}
+
+/// Preserve direction as well as the selected characters when the byte width
+/// of each display glyph changes. The actual value never enters layout.
+pub fn EditableText.set_mask(mut input: EditableText, move glyph: str) fails { MaskError } {
+    if scalar_count(glyph) != 1 { fail .InvalidGlyph }
+    if input.state.compose.take() is .Some(range) {
+        input.buffer = splice(input.buffer, range, "")
+        input.state.cursor_hidden = false
+        input.state.focus = TextCursor { index: range.start }
+        input.state.anchor = input.state.focus
+    }
+    let anchor = scalar_count(input.buffer[0..input.state.anchor.index])
+    let focus = scalar_count(input.buffer[0..input.state.focus.index])
+    let entered = if input.masked.take() is .Some(old) { move old.entered } else { std.mem.replace(mut input.buffer, "") }
+    input.buffer = mask_string(glyph, scalar_count(entered))
+    input.masked = .Some(Masked { glyph: move glyph, entered: move entered })
+    input.state.anchor = mask_cursor(input.buffer, anchor)
+    input.state.focus = mask_cursor(input.buffer, focus)
+    input.preferred_x = .None
+}
+
+pub fn EditableText.remove_mask(mut input: EditableText) {
+    let .Some(masked) = input.masked.take() else { return }
+    let width = masked.glyph.len()
+    input.buffer = move masked.entered
+    input.state.anchor = mask_cursor(input.buffer, input.state.anchor.index / width)
+    input.state.focus = mask_cursor(input.buffer, input.state.focus.index / width)
+    input.preferred_x = .None
+}
+
+priv fn replace_masked(mut masked: Masked, range: ByteRange, replacement: str) -> str from {} {
+    let width = masked.glyph.len()
+    let real = ByteRange {
+        start: byte_at_scalar(masked.entered, range.start / width),
+        end: byte_at_scalar(masked.entered, range.end / width)
+    }
+    masked.entered = splice(masked.entered, real, replacement)
+    mask_string(masked.glyph, scalar_count(replacement))
+}

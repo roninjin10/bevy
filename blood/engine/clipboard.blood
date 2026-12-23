@@ -1,0 +1,113 @@
+namespace bevy.clipboard
+
+@derive(Copy, Eq)
+pub enum ClipboardError {
+    ContentNotAvailable, ClipboardNotSupported, ClipboardOccupied, ConversionFailure, Unknown
+}
+
+pub enum ClipboardRead {
+    Pending(u64), Ready(Result<str, ClipboardError>), Taken
+}
+
+pub fn ClipboardRead.request(read: ClipboardRead) -> Option<u64> {
+    if read is .Pending(id) { return .Some(id) }
+    .None
+}
+
+pub fn ClipboardRead.resolve(
+    mut read: ClipboardRead, id: u64, move result: Result<str, ClipboardError>
+) -> bool {
+    if read.request() != .Some(id) { return false }
+    read = .Ready(move result)
+    true
+}
+
+pub fn ClipboardRead.poll_result(mut read: ClipboardRead) -> Option<Result<str, ClipboardError>> from {} {
+    if read is .Ready(_) {
+        let .Ready(result) = std.mem.replace(mut read, .Taken) else { return .None }
+        return .Some(move result)
+    }
+    .None
+}
+
+@derive(Copy)
+priv enum Backend { Local, Deferred, Unavailable(ClipboardError) }
+
+/// The default Bevy clipboard belongs to the application. A host with
+/// asynchronous reads can resolve each pending request by its identifier.
+@derive(bevy.reflect.TypePath)
+pub struct Clipboard {
+    priv backend: Backend = .Local
+    priv text: str = ""
+    priv next_id: u64 = 0
+    priv writes: Vec<str> = []
+}
+
+pub fn Clipboard.new() -> Clipboard { Clipboard {} }
+
+pub fn Clipboard.deferred() -> Clipboard { Clipboard { backend: .Deferred } }
+
+pub fn Clipboard.unavailable(reason: ClipboardError) -> Clipboard { Clipboard { backend: .Unavailable(reason) } }
+
+pub fn Clipboard.take_writes(mut c: Clipboard) -> Vec<str> from {} { std.mem.take(mut c.writes) }
+
+pub fn Clipboard.set_text(mut c: Clipboard, move text: str) fails { ClipboardError } {
+    match c.backend {
+        .Local => { c.text = move text },
+        .Deferred => c.writes.push(move text),
+        .Unavailable(reason) => fail reason
+    }
+}
+
+pub fn Clipboard.fetch_text(mut c: Clipboard) -> ClipboardRead from {} {
+    match c.backend {
+        .Local => .Ready(.Ok(c.text.clone())),
+        .Deferred => {
+            let id = c.next_id
+            c.next_id += 1
+            .Pending(id)
+        },
+        .Unavailable(reason) => .Ready(.Err(reason))
+    }
+}
+
+pub struct ImageData { pub width: u64, pub height: u64, pub bytes: Vec<u8> }
+
+priv fn packed_size(width: u64, height: u64) -> u64 fails { ClipboardError } {
+    if width > 0xffffffff || height > 0xffffffff || width * height > 0x3fffffffffffffff { fail .ConversionFailure }
+    width * height * 4
+}
+
+pub fn ImageData.from_image(image: bevy.image.Image) -> ImageData from {} fails { ClipboardError } {
+    let format = image.texture_descriptor.format
+    if format != .Rgba8Unorm && format != .Rgba8UnormSrgb { fail .ConversionFailure }
+    let .Some(data) = image.data else { fail .ConversionFailure }
+    let width = image.width().to_u64()
+    let height = image.height().to_u64()
+    if packed_size(width, height)? != data.len() { fail .ConversionFailure }
+    ImageData { width, height, bytes: data.clone() }
+}
+
+pub fn ImageData.into_image(move data: ImageData) -> bevy.image.Image from {} fails { ClipboardError } {
+    if packed_size(data.width, data.height)? != data.bytes.len() { fail .ConversionFailure }
+    let size = bevy.image.Extent3d.new(data.width.to_u32(), data.height.to_u32(), 1)
+    let image = bevy.image.Image.new_uninit(size, .D2, .Rgba8UnormSrgb, bevy.asset.RenderAssetUsages {})
+    image.data = .Some(move data.bytes)
+    image
+}
+
+@derive(Copy)
+pub struct ClipboardPlugin {}
+
+pub fn ClipboardPlugin.build<S, B: bevy.ecs.ComponentSet>(
+    mut app: bevy.app.App<S>, mut world: bevy.ecs.World<B>, wrap: (move Clipboard) -> B from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin_in_world("bevy.clipboard", mut world, { mut w =>
+        let ty = bevy.reflect.TypeId.of<Clipboard>()
+        if w.get_typed_resource(ty).is_none() {
+            let inserted: Option<bevy.ecs.Entity> = try w.insert_typed_resource(wrap(Clipboard.new()))
+            if inserted.is_none() { return .Err(.PluginBuildFailed) }
+        }
+        .Ok(())
+    })?
+}

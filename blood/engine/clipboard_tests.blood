@@ -1,0 +1,83 @@
+namespace bevy.clipboard
+
+test "clipboard snapshots writes, delivers reads once and isolates separate buffers" {
+    let a = Clipboard {}
+    let b = Clipboard {}
+    a.set_text("café")?
+    let old = a.fetch_text()
+    a.set_text("next")?
+    let current = a.fetch_text()
+    let blank = b.fetch_text()
+    assert old.poll_result() is .Some(.Ok(text)) && text == "café"
+    assert old.poll_result().is_none()
+    assert current.poll_result() is .Some(.Ok(text)) && text == "next"
+    assert blank.poll_result() is .Some(.Ok(text)) && text == ""
+    let unavailable = Clipboard.unavailable(.ClipboardOccupied)
+    assert (try unavailable.set_text("ignored")) is .Err(.ClipboardOccupied)
+    let failed = unavailable.fetch_text()
+    assert failed.poll_result() is .Some(.Err(.ClipboardOccupied)) && failed.poll_result().is_none()
+}
+
+test "clipboard deferred reads accept only their own completion and never deliver it twice" {
+    let c = Clipboard.deferred()
+    c.set_text("first")?
+    c.set_text("second")?
+    assert c.take_writes() == ["first", "second"] && c.take_writes().is_empty()
+    let a = c.fetch_text()
+    let b = c.fetch_text()
+    let .Some(first) = a.request() else { assert false; return }
+    let .Some(second) = b.request() else { assert false; return }
+    assert first != second && a.poll_result().is_none() && a.poll_result().is_none()
+    assert !a.resolve(second, .Ok("wrong"))
+    assert b.resolve(second, .Err(.ContentNotAvailable)) && !b.resolve(second, .Ok("late"))
+    assert b.poll_result() is .Some(.Err(.ContentNotAvailable)) && b.poll_result().is_none()
+    assert a.resolve(first, .Ok("hello"))
+    assert a.poll_result() is .Some(.Ok(text)) && text == "hello"
+    assert !a.resolve(first, .Ok("late"))
+}
+
+test "clipboard image conversion accepts packed RGBA8 only with checked sizes" {
+    let img = bevy.image.Image.transparent()
+    for format in [bevy.image.TextureFormat.Rgba8Unorm, .Rgba8UnormSrgb] {
+        img.texture_descriptor.format = format
+        let data = ImageData.from_image(img)?
+        assert data.width == 1 && data.height == 1 && data.bytes == [255u8, 255, 255, 0]
+        let result = data.into_image()?
+        assert result == bevy.image.Image.transparent()
+    }
+    img.texture_descriptor.format = .Bgra8Unorm
+    assert (try ImageData.from_image(img)) is .Err(.ConversionFailure)
+    img.texture_descriptor.format = .Rgba8Unorm
+    img.data = .None
+    assert (try ImageData.from_image(img)) is .Err(.ConversionFailure)
+    img.data = .Some([0, 1, 2])
+    assert (try ImageData.from_image(img)) is .Err(.ConversionFailure)
+    img.texture_descriptor.size = bevy.image.Extent3d.new(0xffffffff, 0xffffffff, 1)
+    assert (try ImageData.from_image(img)) is .Err(.ConversionFailure)
+    let over = ImageData { width: 4294967296, height: 1, bytes: [] }
+    assert (try over.into_image()) is .Err(.ConversionFailure)
+    let short = ImageData { width: 1, height: 1, bytes: [1, 2] }
+    assert (try short.into_image()) is .Err(.ConversionFailure)
+}
+
+@derive(bevy.ecs.ComponentSet)
+priv enum ClipWorld {
+    @bevy.ecs.ComponentSet(resource)
+    Data(Clipboard)
+}
+
+test "clipboard plugin initializes a typed resource once and preserves an installed host backend" {
+    let app = bevy.app.App.new<u32>()
+    let world = bevy.ecs.World.new<ClipWorld>()?
+    ClipboardPlugin.build(mut app, mut world, { move c => .Data(move c) })?
+    let ty = bevy.reflect.TypeId.of<Clipboard>()
+    let .Some(.Data(default_clip)) = world.take_typed_resource(ty) else { assert false; return }
+    let read = default_clip.fetch_text()
+    assert read.poll_result() is .Some(.Ok(text)) && text.is_empty()
+    let _ = world.insert_typed_resource(.Data(Clipboard.deferred()))?
+    let next = bevy.app.App.new<u32>()
+    ClipboardPlugin.build(mut next, mut world, { move c => .Data(move c) })?
+    assert (try ClipboardPlugin.build(mut next, mut world, { move c => .Data(move c) })) is .Err(.DuplicatePlugin)
+    let .Some(.Data(custom)) = world.take_typed_resource(ty) else { assert false; return }
+    assert custom.fetch_text().request().is_some()
+}

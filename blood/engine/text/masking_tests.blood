@@ -1,0 +1,69 @@
+namespace bevy.text
+
+test "editable text masks preserve multibyte selections through conceal, glyph changes and reveal" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let clip = bevy.clipboard.Clipboard.new()
+        let input = EditableText.new("aéøz")
+        input.queue_edit(.Left(false))
+        input.queue_edit(.Left(true))
+        let first = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert first.text_len == 6 && input.selected_text() == "ø"
+        assert (try input.set_mask("")) is .Err(.InvalidGlyph)
+        assert (try input.set_mask("**")) is .Err(.InvalidGlyph)
+        input.set_mask("*")?
+        let masked = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert masked.text_len == 4 && input.raw_text() == "****" && input.value() == "aéøz"
+        assert input.selection().anchor.index == 3 && input.selection().focus.index == 2
+        input.set_mask("•")?
+        let bullets = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert bullets.text_len == 12 && input.raw_text() == "••••" && input.selected_text() == "•"
+        assert input.selection().anchor.index == 9 && input.selection().focus.index == 6
+        input.queue_edit(.Insert("中"))
+        input.queue_edit(.Backspace)
+        input.queue_edit(.Delete)
+        let edited = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert input.value() == "aé" && edited.text_len == 6 && input.raw_text() == "••"
+        input.remove_mask()
+        let revealed = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert input.raw_text() == "aé" && revealed.text_len == 3 && input.selection().focus.index == 3
+    }
+}
+
+test "editable text masks suppress copy, cut delivery and preedit, filtering entered scalars before masking" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let clip = bevy.clipboard.Clipboard.new()
+        clip.set_text("OK")?
+        let input = EditableText.new("aé")
+        input.set_mask("*")?
+        input.max_characters = .Some(3)
+        input.queue_edit(.Cut)
+        input.queue_edit(.ImeSetCompose("x", .None))
+        let concealed = input.apply_pending_edits(face, settings, mut clip, editor_letters)?
+        assert concealed.text_len == 2 && input.raw_text() == "**" && !input.is_composing()
+        input.queue_edit(.Left(true))
+        input.queue_edit(.Copy)
+        input.queue_edit(.Cut)
+        input.queue_edit(.Insert("1"))
+        input.queue_edit(.Paste)
+        input.queue_edit(.Insert("z"))
+        let result = input.apply_pending_edits(face, settings, mut clip, editor_letters)?
+        let read = clip.fetch_text()
+        assert read.poll_result() is .Some(.Ok(text)) && text == "OK"
+        assert input.value() == "aOK" && input.raw_text() == "***" && result.text_len == 3
+        input.queue_edit(.SelectAll)
+        input.queue_edit(.ImeCommit("é中"))
+        let commit = input.apply_pending_edits(face, settings, mut clip, editor_letters)?
+        assert commit.text_len == 2 && input.value() == "é中" && input.raw_text() == "**"
+        input.clear()
+        assert input.value() == "" && input.raw_text() == ""
+        input.queue_edit(.Insert("a"))
+        let cleared = input.apply_pending_edits(face, settings, mut clip, editor_letters)?
+        assert cleared.text_len == 1 && input.value() == "a" && input.raw_text() == "*"
+    }
+}

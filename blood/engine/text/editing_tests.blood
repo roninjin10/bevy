@@ -7,13 +7,14 @@ test "editable text applies filtered edits atomically with scalar limits and rev
         let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
         let face = FontFace.parse(bytes)?
         let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let clipboard = bevy.clipboard.Clipboard.new()
         let input = EditableText.new("AéB")
         input.max_characters = .Some(3)
         input.queue_edit(.Left(true))
         input.queue_edit(.Left(true))
         input.queue_edit(.Insert("Q1"))
         input.queue_edit(.Insert("abc"))
-        let block = input.apply_pending_edits(face, settings, editor_letters)?
+        let block = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert input.value() == "AéB" && input.selected_text() == "éB"
         assert block.text_len == 4 && input.selection().anchor.index == 4 && input.selection().focus.index == 1
         input.queue_edit(.SelectAllIfCollapsed)
@@ -21,11 +22,11 @@ test "editable text applies filtered edits atomically with scalar limits and rev
         input.queue_edit(.Backspace)
         input.queue_edit(.TextStart(false))
         input.queue_edit(.Delete)
-        let final_block = input.apply_pending_edits(face, settings, editor_letters)?
+        let final_block = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert final_block.text_len == 2 && input.value() == "é" && input.selection().focus.index == 0
         input.queue_edit(.Insert("ignored"))
         input.clear()
-        let empty = input.apply_pending_edits(face, settings, editor_letters)?
+        let empty = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert input.value().is_empty() && empty.text_len == 0 && input.pending_edits.is_empty()
     }
 }
@@ -35,23 +36,24 @@ test "editable text tracks IME preedit independently of entered text and rejects
         let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
         let face = FontFace.parse(bytes)?
         let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let clipboard = bevy.clipboard.Clipboard.new()
         let input = EditableText.new("ab")
         input.max_characters = .Some(3)
         input.queue_edit(.Left(false))
         input.queue_edit(.ImeSetCompose("e", .None))
-        let pre = input.apply_pending_edits(face, settings, editor_letters)?
+        let pre = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert input.value() == "ab" && input.raw_text() == "aeb" && input.selection().cursor_hidden
         assert pre.text_len == 3 && input.is_composing()
         input.queue_edit(.ImeSetCompose("éé", .Some(ImeCursor { anchor: 4, focus: 0 })))
-        let update = input.apply_pending_edits(face, settings, editor_letters)?
+        let update = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert input.value() == "ab" && input.raw_text() == "aééb" && !input.selection().cursor_hidden
         assert update.text_len == 6 && input.selected_text() == "éé"
         input.queue_edit(.ImeCommit("é"))
-        let result = input.apply_pending_edits(face, settings, editor_letters)?
+        let result = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert !input.is_composing() && input.value() == "aéb" && result.text_len == 4
         input.queue_edit(.ImeSetCompose("1", .None))
         input.queue_edit(.ImeCommit("1"))
-        let done = input.apply_pending_edits(face, settings, editor_letters)?
+        let done = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert done.text_len == 4 && input.value() == "aéb" && input.selection().focus.index == 3
     }
 }
@@ -61,32 +63,95 @@ test "editable text scroll includes the final caret and explicit scroll persists
         let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
         let face = FontFace.parse(bytes)?
         let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let clipboard = bevy.clipboard.Clipboard.new()
         let input = EditableText.new("A long line of text that can be scrolled horizontally.")
         input.viewport.size = bevy.math.Vec2.splat(40.0)
-        let first = input.apply_pending_edits(face, settings, editor_letters)?
+        let first = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         let reveal = input.viewport.offset.x
         assert reveal > first.full_size.x - 40.0
         input.queue_edit(.ScrollBy(bevy.math.Vec2.new(-1000.0, 0.0)))
-        let left = input.apply_pending_edits(face, settings, editor_letters)?
+        let left = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert left.size == first.size && input.viewport.offset.x == 0.0
         input.queue_edit(.ScrollBy(bevy.math.Vec2.new(1000.0, 0.0)))
-        let right = input.apply_pending_edits(face, settings, editor_letters)?
+        let right = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert right.size == first.size && input.viewport.offset.x == reveal
         input.queue_edit(.TextStart(false))
         input.queue_edit(.ScrollTo(bevy.math.Vec2.new(54.0, 0.0)))
-        let scrolled = input.apply_pending_edits(face, settings, editor_letters)?
+        let scrolled = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert scrolled.size == first.size && input.viewport.offset.x == 14.0
         input.queue_edit(.TextStart(false))
         input.max_characters = .Some(18446744073709551615u64)
         input.queue_edit(.Right(true))
         input.queue_edit(.Insert("B"))
-        let changed = input.apply_pending_edits(face, settings, editor_letters)?
+        let changed = input.apply_pending_edits(face, settings, mut clipboard, editor_letters)?
         assert changed.size == first.size && input.viewport.offset.x == 0.0 && input.value().starts_with("B")
         input.clear()
         input.queue_edit(.Insert("a\nb\nc\nd"))
         input.queue_edit(.TextStart(false))
         input.queue_edit(.ScrollByLines(1.5))
-        let lines = input.apply_pending_edits(face, settings, accept_all)?
+        let lines = input.apply_pending_edits(face, settings, mut clipboard, accept_all)?
         assert lines.lines.len() == 4 && input.viewport.offset.y == 36.0
+    }
+}
+
+test "editable text clipboard keeps a failed cut intact and applies synchronous pastes in order" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let input = EditableText.new("café")
+        let clip = bevy.clipboard.Clipboard.new()
+        let busy = bevy.clipboard.Clipboard.unavailable(.ClipboardOccupied)
+        input.queue_edit(.Left(true))
+        input.queue_edit(.Cut)
+        let before = input.apply_pending_edits(face, settings, mut busy, accept_all)?
+        assert before.text_len == 5 && input.selected_text() == "é" && input.value() == "café"
+        input.queue_edit(.Cut)
+        input.queue_edit(.Paste)
+        input.queue_edit(.Paste)
+        input.queue_edit(.Insert("!"))
+        let after = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert after.text_len == 8 && input.value() == "caféé!"
+        clip.set_text("1")?
+        input.queue_edit(.SelectAll)
+        input.queue_edit(.Paste)
+        input.queue_edit(.Copy)
+        let checked = input.apply_pending_edits(face, settings, mut clip, editor_letters)?
+        let read = clip.fetch_text()
+        assert checked.text_len == 8 && read.poll_result() is .Some(.Ok(text)) && text == "caféé!"
+    }
+}
+
+test "editable text clipboard suspends later edits behind a paste and clear discards stale responses" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let input = EditableText.new("a")
+        let clip = bevy.clipboard.Clipboard.deferred()
+        input.queue_edit(.Paste)
+        input.queue_edit(.Insert("c"))
+        input.queue_edit(.Paste)
+        input.queue_edit(.Insert("d"))
+        let waiting = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        let .Some(first) = input.paste_request() else { assert false; return }
+        assert waiting.text_len == 1 && input.pending_edits.len() == 3
+        let again = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert again.text_len == 1 && input.paste_request() == .Some(first)
+        assert input.resolve_paste(first, .Ok("b"))
+        let second_frame = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        let .Some(second) = input.paste_request() else { assert false; return }
+        assert second_frame.text_len == 3 && input.value() == "abc"
+        assert !input.resolve_paste(first, .Ok("duplicate"))
+        assert input.resolve_paste(second, .Err(.ContentNotAvailable))
+        input.queue_edit(.Paste)
+        let third_frame = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        let .Some(third) = input.paste_request() else { assert false; return }
+        assert third_frame.text_len == 4 && input.value() == "abcd"
+        input.clear()
+        assert !input.resolve_paste(third, .Ok("ignored"))
+        input.queue_edit(.Insert("new"))
+        let cleared = input.apply_pending_edits(face, settings, mut clip, accept_all)?
+        assert cleared.text_len == 3 && input.value() == "new"
     }
 }

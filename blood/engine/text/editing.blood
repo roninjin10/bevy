@@ -6,7 +6,7 @@ pub struct ImeCursor { pub anchor: u64, pub focus: u64 }
 pub fn accept_all(_: u32) -> bool { true }
 
 pub enum TextEdit {
-    Insert(str), Backspace, Delete,
+    Copy, Cut, Paste, Insert(str), Backspace, Delete,
     Left(bool), Right(bool), TextStart(bool), TextEnd(bool),
     Up(bool), Down(bool), LineStart(bool), LineEnd(bool), HardLineStart(bool), HardLineEnd(bool),
     MoveToPoint(bevy.math.Vec2), ExtendSelectionToPoint(bevy.math.Vec2),
@@ -16,7 +16,9 @@ pub enum TextEdit {
 }
 
 pub struct EditableText {
+    priv pending_paste: Option<bevy.clipboard.ClipboardRead> = .None
     priv preferred_x: Option<f32> = .None
+    priv masked: Option<Masked> = .None
     priv buffer: str = ""
     priv state: SelectionState = SelectionState { anchor: TextCursor { index: 0 }, focus: TextCursor { index: 0 } }
     pub viewport: TextViewport = TextViewport {}
@@ -41,8 +43,13 @@ pub fn EditableText.is_composing(input: EditableText) -> bool { input.state.comp
 pub fn EditableText.selection(input: EditableText) -> view SelectionState from { input } { input.state }
 
 pub fn EditableText.clear(mut input: EditableText) {
+    if input.masked.take() is .Some(masked) {
+        masked.entered = ""
+        input.masked = .Some(move masked)
+    }
     input.buffer = ""
     input.pending_edits.clear()
+    input.pending_paste = .None
     input.state.compose = .None
     input.state.cursor_hidden = false
     input.state.focus = TextCursor { index: 0 }
@@ -69,6 +76,7 @@ priv fn splice(text: str, range: ByteRange, replacement: str) -> str from {} {
 }
 
 pub fn EditableText.value(input: EditableText) -> str from {} {
+    if input.masked is .Some(masked) { return masked.entered.clone() }
     if input.state.compose is .Some(range) { return splice(input.buffer, range, "") }
     input.buffer.clone()
 }
@@ -170,6 +178,13 @@ priv fn SelectionState.replaced(mut state: SelectionState, range: ByteRange, n: 
 priv fn EditableText.replace_range(
     mut input: EditableText, range: ByteRange, text: str, affinity: Affinity
 ) {
+    if input.masked.take() is .Some(masked) {
+        let glyphs = replace_masked(mut masked, range, text)
+        input.buffer = splice(input.buffer, range, glyphs)
+        input.masked = .Some(move masked)
+        input.state.go(TextCursor { index: range.start + glyphs.len(), affinity }, false)
+        return
+    }
     input.buffer = splice(input.buffer, range, text)
     input.state.replaced(range, text.len())
     input.state.go(TextCursor { index: range.start + text.len(), affinity }, false)
@@ -183,14 +198,72 @@ priv fn EditableText.clear_compose(mut input: EditableText) -> bool {
 }
 
 @derive(Copy)
-priv enum EditEffect { Reveal, Reshape, KeepViewport }
+priv enum EditEffect { Reveal, Reshape, KeepViewport, Waiting }
+
+pub fn EditableText.paste_request(input: EditableText) -> Option<u64> {
+    if input.pending_paste is .Some(read) { return read.request() }
+    .None
+}
+
+pub fn EditableText.resolve_paste(
+    mut input: EditableText, id: u64, move result: Result<str, bevy.clipboard.ClipboardError>
+) -> bool {
+    let .Some(read) = input.pending_paste.take() else { return false }
+    let accepted = read.resolve(id, move result)
+    input.pending_paste = .Some(move read)
+    accepted
+}
+
+priv fn EditableText.poll_paste(
+    mut input: EditableText, move read: bevy.clipboard.ClipboardRead, filter: (u32) -> bool
+) -> EditEffect {
+    let .Some(result) = read.poll_result() else {
+        input.pending_paste = .Some(move read)
+        return .Waiting
+    }
+    let .Ok(text) = result else { return .KeepViewport }
+    if !input.accepts(text, filter, false) { return .KeepViewport }
+    input.insert_text(text)
+    .Reshape
+}
+
+priv fn EditableText.insert_text(mut input: EditableText, text: str) {
+    input.preferred_x = .None
+    let selection = input.state.range()
+    let newline = text.ends_with("\n") || text.ends_with("\r") || text.ends_with("\u{2028}") || text.ends_with("\u{2029}")
+    input.replace_range(selection, text, if newline { .Downstream } else { .Upstream })
+}
 
 priv fn EditableText.apply(
-    mut input: EditableText, edit: TextEdit, block: ShapedText, filter: (u32) -> bool
+    mut input: EditableText, edit: TextEdit, block: ShapedText,
+    mut clipboard: bevy.clipboard.Clipboard, filter: (u32) -> bool
 ) -> EditEffect {
     let range = input.state.range()
     let previous = input.preferred_x.take()
     match edit {
+        .Paste => {
+            input.preferred_x = previous
+            return input.poll_paste(clipboard.fetch_text(), filter)
+        },
+        .Copy | .Cut => {
+            if input.masked.is_some() {
+                if edit is .Cut && range.start != range.end {
+                    input.replace_range(range, "", .Upstream)
+                    return .Reshape
+                }
+                input.preferred_x = previous
+                return .KeepViewport
+            }
+            if range.start != range.end {
+                let written = try clipboard.set_text(input.selected_text().to_owned())
+                if edit is .Cut && written.is_ok() {
+                    input.replace_range(range, "", .Upstream)
+                    return .Reshape
+                }
+            }
+            input.preferred_x = previous
+            return if edit is .Copy { .KeepViewport } else { .Reveal }
+        },
         .ScrollByLines(_) | .ScrollTo(_) | .ScrollBy(_) => {
             input.preferred_x = previous
             let extent = block.full_size.max(block.cursor_rect(input.state.focus, block.reveal_advance).max)
@@ -247,6 +320,7 @@ priv fn EditableText.apply(
             return .Reshape
         },
         .ImeSetCompose(text, cursor) => {
+            if input.masked.is_some() { return .KeepViewport }
             if text.is_empty() { return if input.clear_compose() { .Reshape } else { .Reveal } }
             let old = input.state.compose ?? range
             input.buffer = splice(input.buffer, old, text)
@@ -258,12 +332,10 @@ priv fn EditableText.apply(
             return .Reshape
         },
         .Insert(text) | .ImeCommit(text) => {
-            let commit = edit is .ImeCommit(_)
+            let commit = edit is .ImeCommit(_) && input.masked.is_none()
             let cleared = commit && input.clear_compose()
             if !input.accepts(text, filter, commit) { return if cleared { .Reshape } else { .Reveal } }
-            let selection = input.state.range()
-            let newline = text.ends_with("\n") || text.ends_with("\r") || text.ends_with("\u{2028}") || text.ends_with("\u{2029}")
-            input.replace_range(selection, text, if newline { .Downstream } else { .Upstream })
+            input.insert_text(text)
             return .Reshape
         }
     }
@@ -271,12 +343,23 @@ priv fn EditableText.apply(
 }
 
 pub fn EditableText.apply_pending_edits(
-    mut input: EditableText, face: FontFace, settings: SimpleText, filter: (u32) -> bool
+    mut input: EditableText, face: FontFace, settings: SimpleText,
+    mut clipboard: bevy.clipboard.Clipboard, filter: (u32) -> bool
 ) -> ShapedText from {} fails { RasterError } {
     let block = face.layout_simple(input.buffer, settings)?
     let edits = std.mem.take(mut input.pending_edits)
-    for edit in edits {
-        let effect = input.apply(edit, block, filter)
+    let i = 0u64
+    while input.pending_paste.is_some() || i < edits.len() {
+        let effect = if input.pending_paste.take() is .Some(read) {
+            input.poll_paste(move read, filter)
+        } else {
+            i += 1
+            input.apply(edits[i - 1], block, mut clipboard, filter)
+        }
+        if effect is .Waiting {
+            input.pending_edits = edits.slice(i, edits.len())
+            break
+        }
         if effect is .KeepViewport { continue }
         if effect is .Reshape {
             block = face.layout_simple(input.buffer, settings)?
