@@ -1,0 +1,89 @@
+namespace bevy.world_serialization
+
+test "world builder extracts disabled and empty entities and keeps resources separate" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let first = w.spawn_empty()?
+    let second = w.spawn_typed([.LinkValue(Link { target: first }), .Local("local")])?
+    assert w.set_disabled(second, true)
+    let owner = w.insert_typed_resource(.FocusValue(Focus { target: second }))?
+    assert w.insert_typed(owner, .Local("on resource"))?
+    let _ = w.insert_resource("other", .Local("unreflected"))?
+    w.clear_trackers()
+    let scene = DynamicWorld.from_world_with(w, r)?
+    assert scene.entities.len() == 2 && scene.resources.len() == 1
+    assert scene.entities[0].entity == second && scene.entities[1].entity == first
+    assert scene.entities[1].components.is_empty()
+    let fields = scene.entities[0].components
+    assert fields.len() == 2 && fields[0].represents<Link>() && fields[1].represents<str>()
+    let .Some(key) = w.typed_id(bevy.reflect.TypeId.of<Link>()) else { assert false; return }
+    assert !w.is_changed(second, key)
+    assert w.despawn(second)
+    assert bevy.reflect.from_reflect<str>(fields[1]) == .Some("local")
+    assert bevy.reflect.from_reflect<Focus>(scene.resources[0]) is .Some(f) && f.target == second
+}
+
+test "world builder filters apply at first extraction and empty rows can be removed and extracted again" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = w.spawn_typed([.Local("a")])?
+    let b = w.spawn_typed([.Local("b"), .LinkValue(Link { target: a })])?
+    let c = w.spawn_typed([.Local("c"), .LinkValue(Link { target: b })])?
+    let owner = w.insert_typed_resource(.FocusValue(Focus { target: b }))?
+    let builder = DynamicWorldBuilder.from_world(w, r)
+    builder.deny_all()
+    builder.component_filter.allow<Link>()
+    builder.extract_entities([a, b, owner, b])?
+    builder.extract_resources()?
+    builder.remove_empty_entities()
+    builder.allow_all()
+    builder.extract_entities([a, b, c])?
+    builder.extract_resources()?
+    builder.deny_all()
+    builder.extract_resources()?
+    let scene = builder.build()
+    assert scene.entities.len() == 3 && scene.resources.len() == 1
+    assert scene.entities[0].entity == c && scene.entities[0].components.len() == 2
+    assert scene.entities[1].entity == b && scene.entities[1].components.len() == 1
+    assert scene.entities[1].components[0].represents<Link>()
+    assert scene.entities[2].entity == a && scene.entities[2].components[0].represents<str>()
+}
+
+test "world builder round trip preserves links across worlds and prunes absent resources" {
+    let src = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = src.spawn_empty()?
+    let b = src.spawn_typed([.LinkValue(Link { target: a }), .Local("ignored on import")])?
+    assert src.insert_typed(a, .LinkValue(Link { target: b }))?
+    let _ = src.insert_typed_resource(.FocusValue(Focus { target: b }))?
+    let scene = DynamicWorld.from_world_with(src, r)?
+    let dst = bevy.ecs.World.new<Objects>()?
+    let _ = dst.spawn_empty()?
+    let _ = dst.spawn_empty()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    scene.write_to_world_with(mut dst, mut table, r)?
+    let .Some(x) = table.lookup(a) else { assert false; return }
+    let .Some(y) = table.lookup(b) else { assert false; return }
+    assert x != a && y != b && x != y
+    let link = bevy.reflect.TypeId.of<Link>()
+    assert dst.get_typed(x, link) is .Some(.LinkValue(v)) && v.target == y
+    assert dst.get_typed(y, link) is .Some(.LinkValue(v)) && v.target == x
+    assert dst.get_typed(y, bevy.reflect.TypeId.of<str>()).is_none()
+    let focus = bevy.reflect.TypeId.of<Focus>()
+    assert dst.take_typed_resource(focus) is .Some(.FocusValue(f)) && f.target == y
+    let again = DynamicWorld.from_world_with(dst, r)?
+    assert again.resources.is_empty() && again.entities.len() == 4
+}
+
+test "world builder rejects stale entities and ignores untyped columns" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let raw = w.spawn(.Local("raw"))?
+    let stale = w.spawn_empty()?
+    assert w.despawn(stale)
+    let builder = DynamicWorldBuilder.from_world(w, r)
+    builder.extract_entity(raw)?
+    assert (try builder.extract_entity(stale)) is .Err(.Storage(.NotSpawned))
+    let scene = builder.build()
+    assert scene.entities.len() == 1 && scene.entities[0].components.is_empty()
+}

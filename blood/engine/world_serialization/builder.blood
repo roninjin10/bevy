@@ -1,0 +1,108 @@
+namespace bevy.world_serialization
+
+/// Filters apply at extraction time. The borrowed world stays unchanged
+/// throughout a build, while each snapshot owns its reflected values.
+pub struct DynamicWorldBuilder<B> {
+    priv world: view bevy.ecs.World<B>
+    priv registry: view bevy.ecs.ComponentRegistry<B>
+    pub component_filter: WorldFilter
+    pub resource_filter: WorldFilter
+    priv entities: Map<bevy.ecs.Entity, DynamicEntity>
+    priv resources: Map<u64, bevy.reflect.DynamicValue>
+}
+
+pub fn DynamicWorldBuilder.from_world<B>(
+    world: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>
+) -> DynamicWorldBuilder<B> from { world, registry } {
+    DynamicWorldBuilder {
+        world, registry, component_filter: WorldFilter.new(), resource_filter: WorldFilter.new(),
+        entities: Map.new(), resources: Map.new()
+    }
+}
+
+pub fn DynamicWorldBuilder.allow_all<B>(mut b: DynamicWorldBuilder<B>) {
+    b.component_filter = WorldFilter.allow_all()
+    b.resource_filter = WorldFilter.allow_all()
+}
+
+pub fn DynamicWorldBuilder.deny_all<B>(mut b: DynamicWorldBuilder<B>) {
+    b.component_filter = WorldFilter.deny_all()
+    b.resource_filter = WorldFilter.deny_all()
+}
+
+pub fn DynamicWorldBuilder.remove_empty_entities<B>(mut b: DynamicWorldBuilder<B>) {
+    b.entities.retain { _, row => !row.components.is_empty() }
+}
+
+pub fn DynamicWorldBuilder.extract_entity<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut b: DynamicWorldBuilder<B>, id: bevy.ecs.Entity
+) fails { bevy.ecs.ReflectComponentError } {
+    if b.entities.contains(id) || b.world.is_resource_entity(id) { return }
+    let .Some(loc) = b.world.location(id) else { fail .Storage(.NotSpawned) }
+    let row = DynamicEntity { entity: id }
+    for key in b.world.archetype_components(loc.archetype) {
+        let .Some(ty) = b.world.component_type_id(key) else { continue }
+        if b.component_filter.is_denied_by_id(ty) { continue }
+        let .Some(c) = b.registry.get(ty) else { continue }
+        if c.reflect(b.world, id)? is .Some(value) { row.components.push(move value) }
+    }
+    b.entities.insert(id, move row)
+}
+
+pub fn DynamicWorldBuilder.extract_entities<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut b: DynamicWorldBuilder<B>, ids: [bevy.ecs.Entity]
+) fails { bevy.ecs.ReflectComponentError } {
+    for id in ids { b.extract_entity(id)? }
+}
+
+pub fn DynamicWorldBuilder.extract_resources<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut b: DynamicWorldBuilder<B>
+) fails { bevy.ecs.ReflectComponentError } {
+    collect_resources(b.world, b.registry, b.resource_filter, mut b.resources)?
+}
+
+priv fn collect_resources<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    world: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>, filter: WorldFilter,
+    mut resources: Map<u64, bevy.reflect.DynamicValue>
+) fails { bevy.ecs.ReflectComponentError } {
+    for owner in world.typed_resource_entities() {
+        let .Some(key) = world.resource_component_id(owner) else { continue }
+        if resources.contains(key.index) { continue }
+        let .Some(ty) = world.component_type_id(key) else { continue }
+        if filter.is_denied_by_id(ty) { continue }
+        let .Some(c) = registry.get(ty) else { continue }
+        if !c.resource { continue }
+        if c.reflect(world, owner)? is .Some(value) { resources.insert(key.index, move value) }
+    }
+}
+
+// Bevy builds from ordered maps. Sort the compact ID arrays only at the
+// boundary so duplicate checks and filtering stay independent of order.
+priv fn drain_sorted<K: std.Eq + std.Hash + std.Ord + std.Clone, V: std.Storable>(
+    mut entries: Map<K, V>, mut values: Vec<V>
+) {
+    let keys = entries.keys()
+    keys.sort()
+    values.reserve(keys.len())
+    for key in keys {
+        let .Some(value) = entries.remove(key) else { assert false; continue }
+        values.push(move value)
+    }
+}
+
+/// Drain extracted values, keeping the original world and filters available.
+pub fn DynamicWorldBuilder.build<B>(mut b: DynamicWorldBuilder<B>) -> DynamicWorld from {} {
+    let scene = DynamicWorld {}
+    drain_sorted(mut b.entities, mut scene.entities)
+    drain_sorted(mut b.resources, mut scene.resources)
+    move scene
+}
+
+pub fn DynamicWorld.from_world_with<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    world: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>
+) -> DynamicWorld from {} fails { bevy.ecs.ReflectComponentError } {
+    let builder = DynamicWorldBuilder.from_world(world, registry)
+    for i in 0..world.archetype_count() { builder.extract_entities(world.archetype_entities(i))? }
+    builder.extract_resources()?
+    builder.build()
+}

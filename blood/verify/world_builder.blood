@@ -1,0 +1,101 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct ExportRare { n: u32 }
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct ExportNormal { n: u32 }
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct ExportLocal { n: u32 }
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct ExportLimit { n: u32 }
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct ExportOffset { n: u32 }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum ExportData {
+    @bevy.ecs.ComponentSet(sparse)
+    Rare(ExportRare)
+    Normal(ExportNormal)
+    @bevy.ecs.ReflectComponents(ignore_clone)
+    Local(ExportLocal)
+    @bevy.ecs.ComponentSet(resource)
+    Limit(ExportLimit)
+    @bevy.ecs.ComponentSet(resource)
+    Offset(ExportOffset)
+}
+
+priv fn export_values(values: [bevy.reflect.DynamicValue]) -> str from {} fails { VerificationError } {
+    let s = ""
+    for v in values {
+        let .Some(field) = v.field("n") else { fail .WorldBuilderMismatch }
+        let .Some(n) = bevy.reflect.from_reflect<u32>(field) else { fail .WorldBuilderMismatch }
+        let tag = if v.represents<ExportRare>() { "R" }
+            else if v.represents<ExportNormal>() { "N" }
+            else if v.represents<ExportLocal>() { "L" }
+            else if v.represents<ExportLimit>() { "M" }
+            else if v.represents<ExportOffset>() { "O" }
+            else { fail .WorldBuilderMismatch }
+        s = "$s$tag$n"
+    }
+    move s
+}
+
+priv fn export_snapshot(scene: bevy.world_serialization.DynamicWorld) -> str from {} fails { VerificationError } {
+    let resources = export_values(scene.resources)?
+    let s = "r$resources"
+    for row in scene.entities {
+        let values = export_values(row.components)?
+        s = "$s ${row.entity.to_bits()}=$values"
+    }
+    move s
+}
+
+priv fn world_builder_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.ReflectComponentError
+} {
+    let r = bevy.ecs.ComponentRegistry.new<ExportData>()?
+    let .Some(local) = r.get(bevy.reflect.TypeId.of<ExportLocal>()) else { fail .WorldBuilderMismatch }
+    let .Some(offset) = r.get(bevy.reflect.TypeId.of<ExportOffset>()) else { fail .WorldBuilderMismatch }
+    for i: u32 in 0..256 {
+        let w = bevy.ecs.World.new<ExportData>()?
+        if i & 1 != 0 { let _ = local.register_component(mut w)? }
+        if i & 2 != 0 { let _ = offset.register_component(mut w)? }
+        let a = w.spawn_typed([.Rare(ExportRare { n: i }), .Normal(ExportNormal { n: i + 10 }), .Local(ExportLocal { n: i + 20 })])?
+        let b = w.spawn_typed([.Rare(ExportRare { n: i + 1 }), .Normal(ExportNormal { n: i + 11 })])?
+        if !w.set_disabled(b, true) { fail .WorldBuilderMismatch }
+        let c = w.spawn_empty()?
+        if i & 2 != 0 { let _ = w.insert_typed_resource(.Offset(ExportOffset { n: i + 30 }))? }
+        let _ = w.insert_typed_resource(.Limit(ExportLimit { n: i + 40 }))?
+        if i & 2 == 0 { let _ = w.insert_typed_resource(.Offset(ExportOffset { n: i + 30 }))? }
+        let key = offset.register_component(mut w)?
+        let .Some(owner) = w.resource_entity_by_id(key) else { fail .WorldBuilderMismatch }
+        if i & 4 != 0 { let _ = w.take_typed_resource(offset.id) }
+        if i & 8 != 0 { let _ = w.take_typed(a, bevy.reflect.TypeId.of<ExportNormal>()) }
+        out.push(export_snapshot(bevy.world_serialization.DynamicWorld.from_world_with(w, r)?)?)
+        let builder = bevy.world_serialization.DynamicWorldBuilder.from_world(w, r)
+        if i & 16 != 0 {
+            builder.deny_all()
+            builder.component_filter.allow<ExportRare>()
+            builder.resource_filter.allow<ExportLimit>()
+        }
+        if i & 32 != 0 {
+            builder.component_filter.deny<ExportLocal>()
+            builder.resource_filter.deny<ExportLimit>()
+        }
+        builder.extract_entities([a, c, a, owner])?
+        builder.extract_resources()?
+        if i & 64 != 0 { builder.remove_empty_entities() }
+        if i & 128 != 0 { builder.allow_all() }
+        builder.extract_entity(b)?
+        builder.extract_entity(a)?
+        builder.extract_resources()?
+        out.push(export_snapshot(builder.build())?)
+    }
+}
+
+priv fn world_builder(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "world builder", 512, .WorldBuilderMismatch, { mut out =>
+        let result: Option<()> = try world_builder_samples(mut out)
+        result
+    })?
+}

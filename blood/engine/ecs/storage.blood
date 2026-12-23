@@ -32,6 +32,7 @@ pub struct Stored<B> {
 }
 
 priv struct Registration<B> {
+    typed_slot: Option<u64> = .None
     kind: StorageType
     resource: bool = false
     owner: Option<Entity> = .None
@@ -131,10 +132,18 @@ priv fn intern_archetype<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u
     index
 }
 
-priv fn insert_sorted_key(mut keys: Vec<ComponentId>, key: ComponentId) {
+// Bevy lists table components first, then sparse components. Both groups
+// are sorted by world-local component ID, independent of insertion order.
+priv fn insert_sorted_key<B>(s: Storage<B>, mut keys: Vec<ComponentId>, key: ComponentId) {
+    let kind = s.registry[key.index].kind
     keys.push(key)
     let i = keys.len() - 1
-    while i > 0 && keys[i - 1].index > key.index {
+    while i > 0 {
+        let prev = keys[i - 1]
+        let before = s.registry[prev.index].kind
+        if before == kind {
+            if prev.index <= key.index { break }
+        } else if before == .Table { break }
         keys.swap(i - 1, i)
         i -= 1
     }
@@ -147,7 +156,7 @@ priv fn Storage.destination<B>(mut s: Storage<B>, source: u64, key: ComponentId)
     if keys.contains(key) {
         keys.retain { k => k != key }
     } else {
-        insert_sorted_key(mut keys, key)
+        insert_sorted_key(s, mut keys, key)
     }
     let dest = intern_archetype(mut s, move keys)
     s.archetypes[source].edges.insert(key, dest)
@@ -333,10 +342,10 @@ priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(Component
     for item in prepared {
         let (key, _) = item
         if w.storage.registry[key.index].resource && !keys.contains(IS_RESOURCE) {
-            insert_sorted_key(mut keys, IS_RESOURCE)
+            insert_sorted_key(w.storage, mut keys, IS_RESOURCE)
             marker = .Some(key)
         }
-        if !keys.contains(key) { insert_sorted_key(mut keys, key) }
+        if !keys.contains(key) { insert_sorted_key(w.storage, mut keys, key) }
     }
     if keys.len() != w.storage.archetypes[old].keys.len() {
         let dest = intern_archetype(mut w.storage, move keys)
@@ -427,4 +436,18 @@ priv fn map_component<B: std.Storable>(
         if last != loc.table_row { w.storage.tables[loc.table].columns[i].cells.swap(last, loc.table_row) }
     }
     true
+}
+
+pub fn World.archetype_count<B>(w: World<B>) -> u64 { w.storage.archetypes.len() }
+
+pub fn World.archetype_entities<B>(w: World<B>, index: u64) -> [Entity] from { w }
+    requires index < w.archetype_count()
+{
+    w.storage.archetypes[index].ids
+}
+
+pub fn World.archetype_components<B>(w: World<B>, index: u64) -> [ComponentId] from { w }
+    requires index < w.archetype_count()
+{
+    w.storage.archetypes[index].keys
 }
