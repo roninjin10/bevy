@@ -108,3 +108,64 @@ test "dynamic world distinguishes unknown types and missing component or resourc
     assert table.len() == 1
 }
 
+
+test "mapped lifecycle publishes completed inserts before import failure and skips in-place patches" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let a = bevy.ecs.Entity.new(54, 1)?
+    let b = bevy.ecs.Entity.new(54, 2)?
+    let ty = bevy.reflect.TypeId.of<Link>()
+    let .Some(link) = r.get(ty) else { assert false; return }
+    let key = link.register_component(mut w)?
+    let _ = w.observe_lifecycle(.Add, [], [key])?
+    let _ = w.observe_lifecycle(.Insert, [], [key])?
+    let scene = DynamicWorld {
+        entities: [
+            DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(Link { target: b })?, bevy.reflect.DynamicValue.structure()] },
+            DynamicEntity { entity: b }
+        ]
+    }
+    let events: Vec<bevy.ecs.Lifecycle> = []
+    for i in 0..2 {
+        let result = try scene.write_to_world_observed(mut w, mut table, r, { event, _, world =>
+            events.push(event.kind)
+            assert i == 0
+            assert world.get_typed(event.entity, ty) is .Some(.LinkValue(l)) && world.contains(l.target) && l.target != event.entity
+        })
+        assert result is .Err(.NoRepresentedType(.Struct))
+    }
+    assert events.len() == 2 && events[0] == .Add && events[1] == .Insert
+}
+
+test "mapped lifecycle dispatches concrete world and resource inserts with remapped targets" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = bevy.ecs.Entity.new(99, 1)?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let scene = DynamicWorld {
+        entities: [DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(Link { target: a })?] }]
+        resources: [bevy.reflect.to_dynamic(Focus { target: a })?]
+    }
+    let ty = bevy.reflect.TypeId.of<Link>()
+    let resource = bevy.reflect.TypeId.of<Focus>()
+    let .Some(link) = r.get(ty) else { assert false; return }
+    let .Some(focus) = r.get(resource) else { assert false; return }
+    let key = link.register_component(mut w)?
+    let res = focus.register_component(mut w)?
+    let _ = w.observe_lifecycle(.Insert, [], [key, res])?
+    let seen: Vec<bevy.ecs.Entity> = []
+    scene.write_to_world_observed(mut w, mut table, r, { event, _, world =>
+        seen.push(event.entity)
+        if seen.len() == 1 { assert world.get_typed(event.entity, ty) is .Some(.LinkValue(l)) && l.target == event.entity }
+        else { assert world.get_typed(event.entity, resource) is .Some(.FocusValue(f)) && f.target == seen[0] }
+    })?
+    assert seen.len() == 2
+    let asset = WorldAsset.from_dynamic_world<Objects>(scene, r)?
+    let copies = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    asset.write_to_world_observed(mut w, mut copies, r, { event, _, world =>
+        seen.push(event.entity)
+        assert world.get_typed(event.entity, ty) is .Some(.LinkValue(l)) && l.target == event.entity
+    })?
+    assert seen.len() == 3 && seen[2] != seen[0]
+}

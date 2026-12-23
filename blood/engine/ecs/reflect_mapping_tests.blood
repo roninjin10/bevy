@@ -92,3 +92,30 @@ test "mapped reflection shares unresolved references across mutable and immutabl
     assert joint.get(w, id) is .Some(.Edge(j)) && j.start == id && j.end == dead && j.source == a
     assert !w.is_added(id, key) && w.is_changed(id, key)
 }
+
+test "mapped lifecycle observes immutable replacement before and after mapping in a bundle" {
+    let r = ComponentRegistry.new<JointData>()?
+    ComponentRegistry.register_bundle<JointData, JointBundle>(mut r)?
+    let .Some(bundle) = r.bundle_by_path("bevy.ecs.JointBundle") else { assert false; return }
+    let .Some(pin) = r.by_path("bevy.ecs.Pin") else { assert false; return }
+    let w = World.new<JointData>()?
+    let id = w.spawn_empty()?
+    let next = w.spawn_empty()?
+    let key = pin.register_component(mut w)?
+    assert pin.insert(mut w, id, bevy.reflect.to_dynamic(Pin { target: id })?)?
+    let _ = w.observe_lifecycle(.Discard, [id], [key])?
+    let _ = w.observe_lifecycle(.Insert, [id], [key])?
+    let a = Entity.new(123, 0)?
+    let mapper = EntityMapper.pair(a, next)
+    let src = bevy.reflect.to_dynamic(JointBundle {
+        joint: Joint { start: a, end: a, source: a }, pin: Pin { target: a }, name: "link"
+    })?
+    let events: Vec<Lifecycle> = []
+    bundle.apply_or_insert_mapped_observed(mut w, id, src, r, mut mapper, { event, keys, world =>
+        events.push(event.kind)
+        assert keys.len() == 1 && keys[0] == key
+        let expected = if event.kind == .Discard { id } else { next }
+        assert pin.get(world, id) is .Some(.Fixed(p)) && p.target == expected
+    })?
+    assert events.len() == 2 && events[0] == .Discard && events[1] == .Insert
+}

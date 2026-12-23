@@ -1,0 +1,74 @@
+namespace parity
+
+priv fn mapped_label(id: bevy.ecs.Entity, x: bevy.ecs.Entity, y: bevy.ecs.Entity) -> str from {} {
+    if id == x { "a" } else if id == y { "b" } else { "x" }
+}
+
+priv fn mapped_state(w: bevy.ecs.World<RigData>, x: bevy.ecs.Entity, y: bevy.ecs.Entity) -> str from {} {
+    let a = if w.get_typed(x, bevy.reflect.TypeId.of<Joint>()) is .Some(.Edge(v)) { mapped_label(v.start, x, y) } else { "-" }
+    let b = if w.get_typed(x, bevy.reflect.TypeId.of<Pin>()) is .Some(.Fixed(v)) { mapped_label(v.target, x, y) } else { "-" }
+    "$a$b"
+}
+
+priv fn record_mapped(mut trace: str, e: bevy.ecs.LifecycleEvent, w: bevy.ecs.World<RigData>, x: bevy.ecs.Entity, y: bevy.ecs.Entity) {
+    assert e.entity == x
+    let tag = match e.kind { .Add => "A", .Insert => "I", .Discard => "D", _ => "?" }
+    trace = "$trace$tag${mapped_state(w, x, y)}"
+}
+
+priv fn mapped_lifecycle_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.reflect.ReflectCloneError,
+    bevy.world_serialization.WorldInstanceSpawnError
+} {
+    let registry = bevy.ecs.ComponentRegistry.new<RigData>()?
+    let outside = bevy.ecs.Entity.new(999, 0)?
+    for i in 0..256 {
+        let src = bevy.ecs.World.new<RigData>()?
+        let w = bevy.ecs.World.new<RigData>()?
+        let a = src.spawn_empty()?
+        let b = src.spawn_empty()?
+        let x = w.spawn_empty()?
+        let y = w.spawn_empty()?
+        let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        table.insert(a, x)
+        table.insert(b, y)
+        if i & 2 != 0 { let _ = w.insert_typed(x, .Edge(Joint { start: x, end: x, source: x }))? }
+        if i & 4 != 0 { let _ = w.insert_typed(x, .Fixed(Pin { target: y }))? }
+        w.register_components()?
+        let .Some(edge_key) = w.typed_id(bevy.reflect.TypeId.of<Joint>()) else { fail .MappedLifecycleMismatch }
+        let .Some(pin_key) = w.typed_id(bevy.reflect.TypeId.of<Pin>()) else { fail .MappedLifecycleMismatch }
+        let kinds: Vec<bevy.ecs.Lifecycle> = [.Add, .Insert, .Discard]
+        for kind in kinds { let _ = w.observe_lifecycle(kind, [], [edge_key, pin_key])? }
+        let row = bevy.world_serialization.DynamicEntity { entity: a }
+        if i & 64 == 0 {
+            let start = if i & 8 != 0 { outside } else if i & 32 == 0 { b } else { a }
+            let edge = Joint { start, end: a, source: a }
+            let _ = src.insert_typed(a, .Edge(edge))?
+            row.components.push(bevy.reflect.to_dynamic(edge)?)
+        }
+        if i & 128 == 0 {
+            let target = if i & 16 != 0 { outside } else if i & 32 == 0 { a } else { b }
+            let pin = Pin { target }
+            let _ = src.insert_typed(a, .Fixed(pin))?
+            row.components.push(bevy.reflect.to_dynamic(pin)?)
+        }
+        let scene = bevy.world_serialization.DynamicWorld { entities: [move row, bevy.world_serialization.DynamicEntity { entity: b }] }
+        let asset = bevy.world_serialization.WorldAsset.new(move src)
+        for _ in 0..2 {
+            let trace = ""
+            if i & 1 == 0 {
+                scene.write_to_world_observed(mut w, mut table, registry, { e, _, world => record_mapped(mut trace, e, world, x, y) })?
+            } else {
+                asset.write_to_world_observed(mut w, mut table, registry, { e, _, world => record_mapped(mut trace, e, world, x, y) })?
+            }
+            out.push("${mapped_state(w, x, y)} $trace|${table.len()}")
+        }
+    }
+}
+
+priv fn mapped_lifecycle(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "mapped world lifecycle", 512, .MappedLifecycleMismatch, { mut out =>
+        let result: Option<()> = try mapped_lifecycle_samples(mut out)
+        result
+    })?
+}
