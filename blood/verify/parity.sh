@@ -6,7 +6,7 @@ rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
 cargo build --quiet --manifest-path verify/ecs/Cargo.toml --bins --target-dir verify/ecs/target
-for suite in world app messages input geometry transform hierarchy state dependent color spaces models curves easing splines nurbs storage; do
+for suite in world app messages input geometry transform hierarchy state dependent color spaces models curves easing splines nurbs storage queries; do
     "verify/ecs/target/debug/$suite" > ".blood/reference/$suite.bin"
 done
 blood run parity.main

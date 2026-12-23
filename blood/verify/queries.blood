@@ -1,0 +1,90 @@
+namespace parity
+
+priv const QUERY_BYTES: u64 = 512 * 184
+
+priv fn queries(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.QueryError
+} {
+    assert data.len() == QUERY_BYTES
+    let w = bevy.ecs.World.new<i32>()?
+    let x = w.register_component("position", .Table)?
+    let v = w.register_component("velocity", .SparseSet)?
+    let frozen = w.register_component("frozen", .Table)?
+    let entities: Vec<bevy.ecs.Entity> = []
+    for _ in 0..16 { entities.push(w.spawn_empty()?) }
+    let integrate = bevy.ecs.Query { filter: .Without(frozen) }
+    let filters = [
+        bevy.ecs.Query { filter: .With(x) },
+        bevy.ecs.Query { filter: .All([.With(x), .Without(v)]) },
+        bevy.ecs.Query { filter: .All([.With(x), .With(v), .Without(frozen)]) },
+        bevy.ecs.Query { filter: .Or([.Added(v), .Changed(x)]) },
+        bevy.ecs.Query { filter: .All([.Changed(v), .With(x)]) },
+        bevy.ecs.Query { filter: .Added(x), visibility: .AllowDisabled },
+        bevy.ecs.Query { filter: .Without(frozen), visibility: .OnlyDisabled },
+        bevy.ecs.Query { filter: .All([.Or([.With(frozen), .Changed(v)]), .Without(x)]) },
+        bevy.ecs.Query { filter: .Or([.Changed(x), .All([.With(v), .Without(frozen)])]) },
+        bevy.ecs.Query { filter: .With(v), visibility: .AllowDisabled },
+    ]
+    for frame in 0..512 {
+        w.clear_trackers()
+        let at = frame * 184
+        for i in 0..8 {
+            let offset = at + i * 6
+            let id = entities[data[offset + 1].to_u64()]
+            let value = std.bytes.load_u32_le(data, offset + 2).to_i32()
+            match data[offset] {
+                0 | 1 => { let _ = w.insert_component(id, x, value)? },
+                2 | 3 => { let _ = w.insert_component(id, v, value)? },
+                4 => { let _ = w.take_component(id, x) },
+                5 => { let _ = w.take_component(id, v) },
+                6 => { let _ = w.insert_component(id, frozen, 0)? },
+                7 => { let _ = w.take_component(id, frozen) },
+                8 => { assert w.set_disabled(id, true) },
+                9 => { assert w.set_disabled(id, false) },
+                _ => { assert false },
+            }
+        }
+        let order: Vec<u32> = []
+        w.join_mut(integrate, x, v, { move id, p, velocity => order.push(id.index); p + velocity })?
+        for j in 0..16 {
+            let actual: u32 = if j < order.len() { order[j] } else { 0 }
+            let expected = data[at + 168 + j].to_u32()
+            if actual != expected {
+                std.sys.Stdio.eprintln("query frame $frame join row $j expected $expected actual $actual")
+                fail .QueryMismatch
+            }
+        }
+        for i in 0..filters.len() {
+            let mask: u32 = 0
+            w.visit(filters[i], { move id => mask = mask | (1u32 << id.index); true })
+            let expected = std.bytes.load_u32_le(data, at + 48 + 4 * i)
+            if mask != expected {
+                std.sys.Stdio.eprintln("query frame $frame filter $i expected $expected actual $mask")
+                fail .QueryMismatch
+            }
+        }
+        for i in 0..entities.len() {
+            let p = match w.find_component(entities[i], x) {
+                .Some(cell) => cell.value,
+                .None => std.i32.MIN,
+            }
+            let expected = std.bytes.load_u32_le(data, at + 88 + i * 4).to_i32()
+            if p != expected {
+                std.sys.Stdio.eprintln("query frame $frame position $i expected $expected actual $p")
+                fail .QueryMismatch
+            }
+        }
+        for k in 0..2 {
+            let removed = w.removed(if k == 0 { x } else { v })
+            assert removed.len() <= 8
+            for i in 0..8 {
+                let actual: u32 = if i < removed.len() { removed[i].index } else { 0 }
+                let expected = data[at + 152 + 8 * k + i].to_u32()
+                if actual != expected {
+                    std.sys.Stdio.eprintln("query frame $frame removal $k row $i expected $expected actual $actual")
+                    fail .QueryMismatch
+                }
+            }
+        }
+    }
+}

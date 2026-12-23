@@ -1,0 +1,172 @@
+namespace bevy.ecs
+
+test "removed components report removals, reinsertion and recursive despawn in order" {
+    let w = World.new<u8>()?
+    let k = w.register_component("k", .Table)?
+    let marker = w.register_component("m", .SparseSet)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    w.add_child(a, b)?
+    assert w.insert_component(a, k, 3)?
+    assert w.insert_component(b, k, 4)?
+    assert w.insert_component(b, marker, 1)?
+    assert !w.insert_component(a, k, 8)?
+    assert w.removed(k).is_empty()
+    assert w.take_component(b, k) == .Some(4)
+    assert w.take_component(b, k).is_none()
+    assert w.insert_component(b, k, 9)?
+    assert w.removed(k) == [b]
+    let reader = w.removal_cursor(k)
+    let previous = w.tick
+    w.clear_trackers()
+    assert w.last_change_tick == previous
+    assert w.tick.value == previous.value + 1
+    assert w.removed(k).is_empty()
+    assert reader.read_next(w) == .Some(b)
+    assert w.despawn(a)
+    assert w.removed(k) == [a, b]
+    assert w.removed(marker) == [b]
+    assert reader.read_next(w) == .Some(a)
+    assert reader.read_next(w) == .Some(b)
+    assert reader.read_next(w).is_none()
+    let late = w.removal_cursor(k)
+    w.clear_trackers()
+    assert late.missed(w) == 1
+    assert late.read_next(w) == .Some(a)
+    w.clear_trackers()
+    assert late.read_next(w).is_none()
+    assert late.missed(w) == 0
+}
+
+test "clearing trackers distinguishes additions from changes and handles tick wrap" {
+    let w = World.new<i32>()?
+    let x = w.register_component("x", .SparseSet)?
+    let id = w.spawn_empty()?
+    assert !w.is_added(id, x)
+    assert w.insert_component(id, x, 7)?
+    assert w.is_added(id, x) && w.is_changed(id, x)
+    w.clear_trackers()
+    assert !w.is_changed(id, x) && !w.is_added(id, x)
+    assert !w.insert_component(id, x, 7)?
+    assert w.is_changed(id, x) && !w.is_added(id, x)
+    w.tick = Tick { value: std.u32.MAX }
+    w.clear_trackers()
+    assert w.tick.value == 0
+    assert !w.is_changed(id, x)
+    assert w.modify_component(id, x, { mut n, _ => n += 1 })
+    assert w.is_changed(id, x) && !w.is_added(id, x)
+    assert w.take_component(id, x) == .Some(8)
+    assert !w.is_changed(id, x)
+    assert w.insert_component(id, x, 1)?
+    assert w.is_added(id, x)
+}
+
+test "compound queries combine dense and sparse conditions and exclude disabled by default" {
+    let w = World.new<i32>()?
+    let x = w.register_component("x", .Table)?
+    let y = w.register_component("y", .SparseSet)?
+    let z = w.register_component("z", .Table)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    let d = w.spawn_empty()?
+    for id in [a, b, c, d] { assert w.insert_component(id, x, 1)? }
+    for id in [a, d] { assert w.insert_component(id, y, 2)? }
+    assert w.insert_component(b, z, 4)?
+    assert w.set_disabled(d, true)
+    let q = Query { filter: .All([.With(x), .Or([.With(y), .With(z)])]) }
+    let found = w.query(q)
+    assert found.len() == 2 && found.contains(a) && found.contains(b)
+    assert (try w.single(q)) is .Err(.MultipleEntities)
+    assert w.single(Query { filter: .All([.With(x), .Without(y), .Without(z)]) })? == c
+    assert w.single(Query { filter: .With(y) })? == a
+    q.visibility = .OnlyDisabled
+    assert w.single(q)? == d
+    q.visibility = .AllowDisabled
+    assert w.query(q).len() == 3
+    assert w.query(Query { filter: .Or([]) }).is_empty()
+    assert (try w.single(Query { filter: .All([.With(x), .Without(x)]) })) is .Err(.NoEntities)
+    assert w.query(Query {}).len() == 4
+}
+
+test "query windows evaluate change predicates per entity even within a shared table" {
+    let w = World.new<i32>()?
+    let x = w.register_component("x", .Table)?
+    let flag = w.register_component("flag", .SparseSet)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    for id in [a, b] { assert w.insert_component(id, x, 0)? }
+    let last = w.tick
+    w.clear_trackers()
+    assert !w.insert_component(a, x, 3)?
+    assert w.insert_component(b, flag, 1)?
+    let q = Query { filter: .Or([.Changed(x), .Added(flag)]) }
+    assert w.query(q).len() == 2
+    assert w.single(Query { filter: .Changed(x) })? == a
+    assert w.single(Query { filter: .Added(flag) })? == b
+    assert w.query(Query { filter: .Added(x) }).is_empty()
+    w.clear_trackers()
+    assert w.query(q).is_empty()
+    q.since = .Some(last)
+    assert w.query(q).len() == 2
+    assert !w.insert_component(b, x, 9)?
+    assert w.single(Query { filter: .All([.Changed(x), .With(flag)]) })? == b
+}
+
+test "mutable component joins update matching rows and reject aliased writes" {
+    let w = World.new<i32>()?
+    let pos = w.register_component("pos", .Table)?
+    let vel = w.register_component("vel", .SparseSet)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    for id in [a, b, c] { assert w.insert_component(id, pos, 1)? }
+    for id in [a, c] { assert w.insert_component(id, vel, 3)? }
+    assert w.set_disabled(c, true)
+    w.clear_trackers()
+    assert (try w.join_mut(Query {}, pos, pos, { move _, _, _ => assert false; 0 })) is .Err(.AliasedAccess)
+    w.join_mut(Query {}, pos, vel, { move _, p, v => p + v })?
+    assert w.component(a, pos)?.value == 4
+    assert w.component(b, pos)?.value == 1
+    assert w.component(c, pos)?.value == 1
+    assert w.single(Query { filter: .Changed(pos) })? == a
+    assert w.query(Query { filter: .Changed(vel) }).is_empty()
+    w.join_mut(Query { visibility: .OnlyDisabled }, vel, pos, { move _, v, p => v - p })?
+    assert w.component(c, vel)?.value == 2
+}
+
+@derive(Eq)
+priv enum Record { Name(str), Count(u64) }
+
+test "a heterogeneous join borrows owned strings and returns an independent value" {
+    let w = World.new<Record>()?
+    let name = w.register_component("name", .Table)?
+    let count = w.register_component("count", .Table)?
+    let id = w.spawn_empty()?
+    assert w.insert_component(id, name, .Name("Bevy"))?
+    assert w.insert_component(id, count, .Count(3))?
+    w.join_mut(Query {}, name, count, { move _, a, b =>
+        let .Name(s) = a else { assert false; return Record.Name("") }
+        let .Count(n) = b else { assert false; return Record.Name("") }
+        Record.Name("$s $n")
+    })?
+    assert w.take_component(id, name) == .Some(.Name("Bevy 3"))
+    assert w.take_component(id, count) == .Some(.Count(3))
+}
+
+test "sparse join follows archetype order even with a dense filter" {
+    let w = World.new<i32>()?
+    let x = w.register_component("x", .Table)?
+    let y = w.register_component("y", .SparseSet)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    for id in [a, b, c] { assert w.insert_component(id, x, 0)? }
+    for id in [c, b] { assert w.insert_component(id, y, 1)? }
+    let order: Vec<Entity> = []
+    w.join_mut(Query { filter: .With(x) }, x, y, { move id, left, right =>
+        order.push(id)
+        left + right
+    })?
+    assert order == [c, b]
+}

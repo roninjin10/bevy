@@ -1,0 +1,171 @@
+namespace bevy.ecs
+
+pub enum Filter {
+    With(ComponentId), Without(ComponentId), Added(ComponentId), Changed(ComponentId),
+    All(Vec<Filter>), Or(Vec<Filter>)
+}
+
+pub struct Query {
+    pub filter: Filter = .All([])
+    pub visibility: Visibility = .Default
+    pub since: Option<Tick> = .None
+}
+
+@derive(Copy, Eq)
+pub enum QueryError { NoEntities, MultipleEntities, AliasedAccess }
+
+@derive(Copy, Eq)
+priv enum Selection { All, None, CheckTicks }
+
+priv fn Filter.dense<B>(filter: Filter, w: World<B>) -> bool {
+    match filter {
+        .With(k) | .Without(k) | .Added(k) | .Changed(k) => w.storage_type(k) == .Some(.Table),
+        .All(filters) | .Or(filters) => {
+            for f in filters { if !f.dense(w) { return false } }
+            true
+        },
+    }
+}
+
+priv fn select(keep: bool) -> Selection {
+    if keep { .All } else { .None }
+}
+
+// Resolve structural filters once for a whole table or archetype. Only change
+// filters whose outcome still matters require per-entity evaluation.
+priv fn Filter.resolve<B>(filter: Filter, w: World<B>, arch: u64, id: Option<Entity>, since: Tick) -> Selection {
+    match filter {
+        .With(key) => select(w.storage.archetypes[arch].keys.contains(key)),
+        .Without(key) => select(!w.storage.archetypes[arch].keys.contains(key)),
+        .Added(key) | .Changed(key) => {
+            if !w.storage.archetypes[arch].keys.contains(key) { return .None }
+            let .Some(entity) = id else { return .CheckTicks }
+            let .Some(cell) = w.find_component(entity, key) else { return .None }
+            let tick = if filter is .Added(_) { cell.added } else { cell.changed }
+            select(tick.newer_than(since, w.tick))
+        },
+        .All(filters) => {
+            let decision = Selection.All
+            for f in filters {
+                match f.resolve(w, arch, id, since) {
+                    .None => { return .None },
+                    .CheckTicks => { decision = .CheckTicks },
+                    .All => {},
+                }
+            }
+            decision
+        },
+        .Or(filters) => {
+            let decision = Selection.None
+            for f in filters {
+                match f.resolve(w, arch, id, since) {
+                    .All => { return .All },
+                    .CheckTicks => { decision = .CheckTicks },
+                    .None => {},
+                }
+            }
+            decision
+        },
+    }
+}
+
+@derive(Copy)
+priv struct Scan {
+    dense: bool
+    since: Tick
+    group: u64 = 0
+    row: u64 = 0
+    selection: Selection = .None
+}
+
+priv fn Query.scan<B>(q: Query, w: World<B>, required: [ComponentId]) -> Scan {
+    let dense = q.filter.dense(w)
+    for key in required {
+        if w.storage_type(key) != .Some(.Table) { dense = false }
+    }
+    Scan { dense, since: q.since ?? w.last_change_tick }
+}
+
+priv fn Query.selection<B>(q: Query, w: World<B>, arch: u64, required: [ComponentId], since: Tick) -> Selection {
+    let disabled = w.storage.tables[w.storage.archetypes[arch].table].disabled
+    match q.visibility {
+        .Default => { if disabled && w.contains(w.default_filters) { return .None } },
+        .OnlyDisabled => { if !disabled { return .None } },
+        .AllowDisabled => {},
+    }
+    for k in required {
+        if !w.storage.archetypes[arch].keys.contains(k) { return .None }
+    }
+    q.filter.resolve(w, arch, .None, since)
+}
+
+// The cursor holds indices, never a borrow across a component write. A dense
+// scan can use any member's archetype because only table components participate.
+priv fn Scan.next<B>(mut scan: Scan, w: World<B>, q: Query, required: [ComponentId]) -> Option<Entity> {
+    let n = if scan.dense { w.storage.tables.len() } else { w.storage.archetypes.len() }
+    while scan.group < n {
+        let ids: view Vec<Entity> = if scan.dense {
+            w.storage.tables[scan.group].ids
+        } else { w.storage.archetypes[scan.group].ids }
+        if scan.row < ids.len() {
+            let id = ids[scan.row]
+            let arch = w.storage.locations[id.index.to_u64()].archetype
+            if scan.row == 0 { scan.selection = q.selection(w, arch, required, scan.since) }
+            if scan.selection != .None {
+                scan.row += 1
+                if scan.selection == .All || q.filter.resolve(w, arch, .Some(id), scan.since) == .All {
+                    return .Some(id)
+                }
+                continue
+            }
+        }
+        scan.row = 0
+        scan.group += 1
+    }
+    .None
+}
+
+/// Visit matches without allocating. Returning false stops iteration.
+pub fn World.visit<B>(w: World<B>, q: Query, visit: (move Entity) -> bool from {}) {
+    let scan = q.scan(w, [])
+    while scan.next(w, q, []) is .Some(id) {
+        if !visit(move id) { break }
+    }
+}
+
+pub fn World.query<B>(w: World<B>, q: Query) -> Vec<Entity> {
+    let ids: Vec<Entity> = []
+    w.visit(q, { move id => ids.push(id); true })
+    move ids
+}
+
+pub fn World.single<B>(w: World<B>, q: Query) -> Entity fails { QueryError } {
+    let result: Option<Entity> = .None
+    let multiple = false
+    w.visit(q, { move id =>
+        multiple = result.is_some()
+        result = .Some(id)
+        !multiple
+    })
+    if multiple { fail .MultipleEntities }
+    let .Some(id) = result else { fail .NoEntities }
+    id
+}
+
+/// Read both columns before committing the replacement. The closure returns
+/// an owned result and cannot retain a borrow into either column.
+pub fn World.join_mut<B: std.Storable>(
+    mut w: World<B>, q: Query, write: ComponentId, read: ComponentId,
+    f: (move Entity, view B, view B) -> B from {}
+) fails { QueryError } {
+    if write == read { fail .AliasedAccess }
+    let columns = [write, read]
+    let scan = q.scan(w, columns)
+    while scan.next(w, q, columns) is .Some(id) {
+        let .Some(left) = w.find_component(id, write) else { continue }
+        let .Some(right) = w.find_component(id, read) else { continue }
+        let key = id
+        let value = f(move key, left.value, right.value)
+        let _ = put_component(mut w.storage, id, write, move value, w.tick)
+    }
+}

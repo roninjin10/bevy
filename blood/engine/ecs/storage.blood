@@ -32,6 +32,7 @@ pub struct Stored<B> {
 priv struct Registration<B> {
     kind: StorageType
     sparse: Map<Entity, Stored<B>>
+    removed: Messages<Entity>
 }
 
 priv struct Column<B> {
@@ -67,7 +68,7 @@ priv fn new_storage<B>() -> Storage<B> {
         names: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
         tables: [], by_dense: Map.new(), locations: []
     }
-    for _ in 0..3 { s.registry.push(Registration { kind: .Table, sparse: Map.new() }) }
+    for _ in 0..3 { s.registry.push(Registration { kind: .Table, sparse: Map.new(), removed: Messages.new() }) }
     s.tables.push(Table { ids: [], columns: [] })
     s.by_dense.insert([], 0)
     s.archetypes.push(Archetype { keys: [], ids: [], table: 0, edges: Map.new() })
@@ -90,7 +91,7 @@ pub fn World.register_component<B>(mut w: World<B>, name: str, kind: StorageType
         return key
     }
     let key = ComponentId { index: w.storage.registry.len() }
-    w.storage.registry.push(Registration { kind, sparse: Map.new() })
+    w.storage.registry.push(Registration { kind, sparse: Map.new(), removed: Messages.new() })
     w.storage.names.insert_str_view(name, key)
     key
 }
@@ -231,6 +232,7 @@ priv fn drop_row<B>(mut s: Storage<B>, id: Entity) {
     s.unlink_table(loc)
     for col in mut s.tables[loc.table].columns { let _ = pop_row(mut col.cells, loc.table_row) }
     for key in s.archetypes[loc.archetype].keys {
+        let _ = s.registry[key.index].removed.write(id)
         if s.registry[key.index].kind == .SparseSet { let _ = s.registry[key.index].sparse.remove(id) }
     }
 }
@@ -240,16 +242,19 @@ pub fn World.has_component<B>(w: World<B>, id: Entity, key: ComponentId) -> bool
     w.storage.archetypes[loc.archetype].keys.contains(key)
 }
 
+pub fn World.find_component<B>(w: World<B>, id: Entity, key: ComponentId) -> Option<view Stored<B>> from { w } {
+    let .Some(loc) = w.location(id) else { return .None }
+    let .Some(kind) = w.storage_type(key) else { return .None }
+    if kind == .SparseSet { return w.storage.registry[key.index].sparse.get_view(id) }
+    let .Some(column) = column_index(w.storage.tables[loc.table], key) else { return .None }
+    w.storage.tables[loc.table].columns[column].cells.get_view(loc.table_row)
+}
+
 pub fn World.component<B>(w: World<B>, id: Entity, key: ComponentId) -> view Stored<B> from { w } fails { ComponentError } {
-    let .Some(loc) = w.location(id) else { fail .NotSpawned }
-    let .Some(kind) = w.storage_type(key) else { fail .UnknownComponent }
-    if kind == .SparseSet {
-        let .Some(cell) = w.storage.registry[key.index].sparse.get_view(id) else { fail .MissingComponent }
-        return cell
-    }
-    let .Some(column) = column_index(w.storage.tables[loc.table], key) else { fail .MissingComponent }
-    let .Some(cell) = w.storage.tables[loc.table].columns[column].cells.get_view(loc.table_row) else { fail .MissingComponent }
-    cell
+    if w.find_component(id, key) is .Some(cell) { return cell }
+    if !w.contains(id) { fail .NotSpawned }
+    if w.storage_type(key).is_none() { fail .UnknownComponent }
+    fail .MissingComponent
 }
 
 priv fn put_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move value: B, tick: Tick) -> bool {
@@ -288,6 +293,7 @@ pub fn World.insert_component<B>(mut w: World<B>, id: Entity, key: ComponentId, 
 priv fn remove_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> Option<B> {
     let loc = s.locations[id.index.to_u64()]
     if !s.archetypes[loc.archetype].keys.contains(key) { return .None }
+    let _ = s.registry[key.index].removed.write(id)
     let item = s.transition(id, key)
     if s.registry[key.index].kind == .SparseSet { item = s.registry[key.index].sparse.remove(id) }
     match move item { .Some(cell) => .Some(move cell.value), .None => .None }
@@ -299,6 +305,8 @@ pub fn World.take_component<B>(mut w: World<B>, id: Entity, key: ComponentId) ->
 }
 
 priv fn toggle_marker<B>(mut s: Storage<B>, id: Entity, key: ComponentId) {
+    let loc = s.locations[id.index.to_u64()]
+    if s.archetypes[loc.archetype].keys.contains(key) { let _ = s.registry[key.index].removed.write(id) }
     let _ = s.transition(id, key)
 }
 
