@@ -1,0 +1,44 @@
+namespace bevy.camera
+
+test "camera window events trigger only matching targets and rescale physical viewport on DPI change" {
+    let w = bevy.ecs.World.new<u32>()?
+    let primary = w.spawn_empty()?
+    let other = w.spawn_empty()?
+    w.insert_window(primary, [.Window(bevy.window.Window {}), .PrimaryWindow])?
+    w.insert_window(other, [.Window(bevy.window.Window {})])?
+    let c = Camera { viewport: .Some(Viewport {
+        physical_position: bevy.math.UVec2 { x: 10, y: 20 },
+        physical_size: bevy.math.UVec2 { x: 300, y: 160 }
+    }) }
+    let projection = OrthographicProjection.default_2d()
+    let messages = bevy.window.WindowMessages.new()
+    let changes = WindowChanges.new(messages)
+    changes.collect(messages)
+    assert changes.update_camera(w, .Primary, mut c, mut projection, CameraChange { added: true })?
+    assert c.logical_viewport_size() == .Some(bevy.math.Vec2.new(300.0, 160.0))
+    let _ = messages.raw.write(.WindowCreated(bevy.window.WindowCreated { window: other }))
+    let _ = messages.raw.write(.WindowResized(bevy.window.WindowResized { window: other, width: 900.0, height: 600.0 }))
+    messages.send_typed_window_events(mut w)
+    changes.collect(messages)
+    assert !changes.update_camera(w, .Primary, mut c, mut projection, CameraChange {})?
+    assert w.modify_window(primary, { mut win => win.resolution.set_scale_factor(2.0) })
+    let _ = messages.raw.write(.WindowScaleFactorChanged(bevy.window.WindowScaleFactorChanged { window: primary, scale_factor: 2.0 }))
+    messages.send_typed_window_events(mut w)
+    changes.collect(messages)
+    assert changes.update_camera(w, .Primary, mut c, mut projection, CameraChange {})?
+    assert c.viewport is .Some(v) && v.physical_position == bevy.math.UVec2 { x: 20, y: 40 }
+    assert c.physical_viewport_size() == .Some(bevy.math.UVec2 { x: 600, y: 320 })
+    assert c.logical_viewport_size() == .Some(bevy.math.Vec2.new(300.0, 160.0))
+    changes.collect(messages)
+    assert !changes.update_camera(w, .Primary, mut c, mut projection, CameraChange {})?
+    c.viewport = .None
+    assert changes.update_camera(w, .Entity(primary), mut c, mut projection, CameraChange {})?
+    assert projection.area.size() == bevy.math.Vec2.new(640.0, 360.0)
+    c.sub_camera_view = .Some(top_left())
+    assert changes.update_camera(w, .Primary, mut c, mut projection, CameraChange {})?
+    assert c.clip_from_view() == projection.get_clip_from_view_for_sub(top_left())
+    assert w.despawn(primary)
+    assert !changes.update_camera(w, .Primary, mut c, mut projection, CameraChange { added: true })?
+    let status = try changes.update_camera(w, .Entity(primary), mut c, mut projection, CameraChange { projection_changed: true })
+    assert status is .Err(.Window(id)) && id == primary
+}

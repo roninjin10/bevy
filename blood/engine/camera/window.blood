@@ -1,0 +1,55 @@
+namespace bevy.camera
+
+@derive(Copy)
+pub struct CameraChange { pub added: bool = false, pub projection_changed: bool = false }
+
+@derive(Copy, Eq)
+pub enum MissingRenderTargetInfoError { Window(bevy.ecs.Entity) }
+
+pub struct WindowChanges {
+    priv created: bevy.ecs.MessageCursor<bevy.window.WindowCreated>
+    priv resized: bevy.ecs.MessageCursor<bevy.window.WindowResized>
+    priv scaled: bevy.ecs.MessageCursor<bevy.window.WindowScaleFactorChanged>
+    priv changed: Set<bevy.ecs.Entity>
+    priv scale_changed: Set<bevy.ecs.Entity>
+}
+
+pub fn WindowChanges.new(messages: bevy.window.WindowMessages) -> WindowChanges {
+    WindowChanges {
+        created: messages.created.cursor(), resized: messages.resized.cursor(), scaled: messages.scale_changed.cursor(),
+        changed: Set.new(), scale_changed: Set.new()
+    }
+}
+
+/// Read each message once per frame, then reuse the change sets across all cameras.
+pub fn WindowChanges.collect(mut changes: WindowChanges, messages: bevy.window.WindowMessages) {
+    changes.changed.clear()
+    changes.scale_changed.clear()
+    while changes.created.read_next(messages.created) is .Some(e) { let _ = changes.changed.insert(e.window) }
+    while changes.resized.read_next(messages.resized) is .Some(e) { let _ = changes.changed.insert(e.window) }
+    while changes.scaled.read_next(messages.scale_changed) is .Some(e) {
+        let _ = changes.changed.insert(e.window)
+        let _ = changes.scale_changed.insert(e.window)
+    }
+}
+
+pub fn WindowChanges.update_camera<B, P: CameraProjection>(
+    changes: WindowChanges, w: bevy.ecs.World<B>, target: bevy.window.WindowRef,
+    mut c: Camera, mut projection: P, dirty: CameraChange
+) -> bool fails { MissingRenderTargetInfoError } {
+    let size: Option<bevy.math.UVec2> = if c.viewport is .Some(v) { .Some(v.physical_size) } else { .None }
+    let primary: Option<bevy.ecs.Entity> = if target == .Primary { w.primary_window() } else { .None }
+    if target.normalize(primary) is .Some(reference) {
+        let id = reference.entity()
+        if changes.changed.contains(id) || dirty.added || dirty.projection_changed ||
+            c.computed.old_viewport_size != size || c.computed.old_sub_camera_view != c.sub_camera_view {
+            let .Some(window) = w.window(id) else { fail .Window(id) }
+            let info = RenderTargetInfo { physical_size: window.physical_size(), scale_factor: window.scale_factor() }
+            c.update_target(mut projection, info, changes.scale_changed.contains(id))
+            return true
+        }
+    }
+    c.computed.old_viewport_size = size
+    c.computed.old_sub_camera_view = c.sub_camera_view
+    false
+}

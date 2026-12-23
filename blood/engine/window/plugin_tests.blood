@@ -1,0 +1,79 @@
+namespace bevy.window
+
+@derive(Copy, Eq)
+priv enum System { First, Events, Input, Close, Exit, OnExit }
+
+priv fn window_systems() -> WindowSystems<System> {
+    WindowSystems { first: .First, events: .Events, close: .Close, exit: .Exit }
+}
+
+test "window plugin installs a primary window and closes it one frame after a request" {
+    let app = bevy.app.App.new<System>()
+    let w = bevy.ecs.World.new<u32>()?
+    app.add_system_in_set(.Last, ON_APP_EXIT, .OnExit)?
+    app.add_system_in_set(.PreUpdate, INPUT_SYSTEMS, .Input)?
+    let plugin = WindowPlugin { primary_cursor_options: .Some(CursorOptions { visible: false }) }
+    let runtime = plugin.build(mut app, mut w, window_systems())?
+    let .Some(id) = w.primary_window() else { assert false; return }
+    assert w.cursor_options(id) is .Some(cursor) && !cursor.visible
+    assert w.display_target(id) == .Some(DisplayTarget {})
+    let _ = runtime.messages.raw.write(.WindowCloseRequested(WindowCloseRequested { window: id }))
+    let calls: Vec<System> = []
+    for frame in 0..2 {
+        calls.clear()
+        app.update(.FixedTimesteps(0), { system, _ =>
+            calls.push(system)
+            match system {
+                .First => w.update_message_group(mut runtime.messages),
+                .Events => runtime.messages.send_typed_window_events(mut w),
+                .Close => if (try runtime.close_when_requested(mut w)) is .Err(_) { return .Err(.SystemFailed) },
+                .Exit => assert runtime.should_exit(w) == (frame == 1),
+                .Input => assert runtime.messages.close_requested.len() == 1,
+                .OnExit => assert w.contains(id) == (frame == 0),
+            }
+            .Ok(())
+        })?
+        assert calls == [.First, .Events, .Input, .Close, .Exit, .OnExit]
+        assert w.has_component(id, bevy.ecs.CLOSING_WINDOW) == (frame == 0)
+    }
+}
+
+test "window plugin exit conditions distinguish primary, secondary and headless windows" {
+    let w = bevy.ecs.World.new<u32>()?
+    let id = w.spawn_empty()?
+    w.insert_window(id, [.Window(Window {})])?
+    assert ExitCondition.OnPrimaryClosed.should_exit(w)
+    assert !ExitCondition.OnAllClosed.should_exit(w) && !ExitCondition.DontExit.should_exit(w)
+    let app = bevy.app.App.new<System>()
+    let p = WindowPlugin { primary_window: .None, exit_condition: .DontExit, close_when_requested: false }
+    let runtime = p.build(mut app, mut w, window_systems())?
+    assert w.primary_window().is_none()
+    let log: Vec<System> = []
+    app.update(.FixedTimesteps(0), { system, _ => log.push(system); .Ok(()) })?
+    assert log == [.First, .Events]
+    assert w.despawn(id) && ExitCondition.OnAllClosed.should_exit(w) && !runtime.should_exit(w)
+}
+
+test "window messages stay readable across rendered frames without a fixed update" {
+    let app = bevy.app.App.new<System>()
+    app.add_time()?
+    let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+    let plugin = WindowPlugin {}
+    let runtime = plugin.build(mut app, mut w, window_systems())?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let _ = runtime.messages.raw.write(.RequestRedraw(RequestRedraw {}))
+    let steps = [0u32, 0, 0, 2, 0, 1, 0]
+    for i in 0..steps.len() {
+        game.update(.FixedTimesteps(steps[i]), { _, _ => .Ok(true) }, { call, mut world, mut _ =>
+            match call.system {
+                .First => world.update_message_group(mut runtime.messages),
+                .Events => runtime.messages.send_typed_window_events(mut world),
+                .Close => if (try runtime.close_when_requested(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) },
+                .Exit => runtime.exit_on_close(mut world, { status => status }),
+                _ => {},
+            }
+            .Ok(())
+        })?
+        assert runtime.messages.redraw.len() == (if i < 6 { 1u64 } else { 0u64 })
+    }
+}

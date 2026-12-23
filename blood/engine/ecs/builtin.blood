@@ -1,0 +1,100 @@
+namespace bevy.ecs
+
+// The compiler specializes the bundle walk for each family. A large window
+// never increases the size of a transform or visibility insertion.
+priv trait BuiltinComponent {
+    fn builtin_id(v: Self) -> ComponentId
+    fn required_columns(v: Self) -> Vec<Self>
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick)
+}
+
+priv fn is_builtin(key: ComponentId) -> bool {
+    key.index >= TRANSFORM.index && key.index < RESERVED_KEYS
+}
+
+priv struct BuiltinColumns {
+    spatial: SpatialColumns
+    windows: WindowColumns
+}
+
+priv fn new_builtin_columns() -> BuiltinColumns {
+    BuiltinColumns { spatial: new_spatial_columns(), windows: new_window_columns() }
+}
+
+priv fn builtin_tick(s: BuiltinColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if is_window_key(key) { return window_tick(s.windows, id, key, added) }
+    if is_spatial(key) { return spatial_tick(s.spatial, id, key, added) }
+    .None
+}
+
+priv fn clear_builtin(mut s: BuiltinColumns, id: Entity, key: ComponentId) {
+    if is_window_key(key) { clear_window(mut s.windows, id, key) }
+    else if is_spatial(key) { clear_spatial(mut s.spatial, id, key) }
+}
+
+priv fn column_value<T: std.Copy>(column: Map<Entity, Stored<T>>, id: Entity) -> Option<T> {
+    let .Some(cell) = column.get_view(id) else { return .None }
+    .Some(cell.value.clone())
+}
+
+priv fn column_tick<T>(column: Map<Entity, Stored<T>>, id: Entity, added: bool) -> Option<Tick> {
+    let .Some(cell) = column.get_view(id) else { return .None }
+    .Some(if added { cell.added } else { cell.changed })
+}
+
+priv fn put_builtin_value<T>(mut column: Map<Entity, Stored<T>>, id: Entity, move value: T, now: Tick) {
+    let added = column_tick(column, id, true) ?? now
+    column.insert(id, Stored { value: move value, added, changed: now })
+}
+
+priv fn insert_builtin<B, T: BuiltinComponent + std.Clone + std.Storable>(
+    mut w: World<B>, id: Entity, values: [T],
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let prepared: Vec<(ComponentId, T)> = []
+    let added: Vec<ComponentId> = []
+    let replaced: Vec<ComponentId> = []
+    for value in values {
+        let key = value.builtin_id()
+        if added.contains(key) || replaced.contains(key) { fail .DuplicateType }
+        if w.has_component(id, key) { replaced.push(key) } else { added.push(key) }
+        prepared.push((key, value.clone()))
+    }
+    for value in values {
+        for required in value.required_columns() {
+            let key = required.builtin_id()
+            if !w.has_component(id, key) && !added.contains(key) {
+                prepared.push((key, required.clone()))
+                added.push(key)
+            }
+        }
+    }
+    let plan = plan_bundle(mut w, id, prepared)
+    let old = plan.old
+    let dest = plan.dest
+    lifecycle(w, .Discard, id, replaced, .Some(old), .Some(dest), dispatch)
+    if dest != old { let _ = migrate_row(mut w.storage, id, dest, .Discard) }
+    for pair in move prepared {
+        let (_, value) = move pair
+        BuiltinComponent.set_column<T>(move value, mut w.storage.builtins, id, w.tick)
+    }
+    lifecycle(w, .Add, id, added, .Some(old), .Some(dest), dispatch)
+    added.append_move(move replaced)
+    lifecycle(w, .Insert, id, added, .Some(old), .Some(dest), dispatch)
+}
+
+priv fn remove_builtin<B>(
+    mut w: World<B>, id: Entity, key: ComponentId,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> bool {
+    if !w.has_component(id, key) { return false }
+    let old = w.storage.locations[id.index.to_u64()].archetype
+    let dest = component_destination(mut w.storage, old, key)
+    for kind in [Lifecycle.Discard, Lifecycle.Remove] {
+        lifecycle(w, kind, id, [key], .Some(old), .Some(dest), dispatch)
+    }
+    clear_builtin(mut w.storage.builtins, id, key)
+    toggle_marker(mut w.storage, id, key)
+    true
+}

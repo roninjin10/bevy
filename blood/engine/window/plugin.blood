@@ -1,0 +1,85 @@
+namespace bevy.window
+
+pub const WINDOW_EVENTS: str = "bevy.window.WindowEventSystems"
+pub const INPUT_SYSTEMS: str = "bevy.input.InputSystems"
+pub const CLOSE_REQUESTS: str = "bevy.window.close_when_requested"
+pub const EXIT_SYSTEMS: str = "bevy.window.ExitSystems"
+pub const ON_APP_EXIT: str = "bevy.app.OnAppExitSystems"
+
+@derive(Copy, Eq)
+pub enum ExitCondition { OnPrimaryClosed, OnAllClosed, DontExit }
+
+pub fn ExitCondition.should_exit<B>(condition: ExitCondition, w: bevy.ecs.World<B>) -> bool {
+    if condition == .DontExit { return false }
+    let filter = if condition == .OnPrimaryClosed {
+        bevy.ecs.Filter.All([.With(bevy.ecs.WINDOW), .With(bevy.ecs.PRIMARY_WINDOW)])
+    } else { bevy.ecs.Filter.With(bevy.ecs.WINDOW) }
+    w.query(bevy.ecs.Query { filter: move filter }).is_empty()
+}
+
+pub struct WindowPlugin {
+    pub primary_window: Option<Window> = .Some(Window {})
+    pub primary_cursor_options: Option<CursorOptions> = .Some(CursorOptions {})
+    pub primary_display_target: Option<DisplayTarget> = .Some(DisplayTarget {})
+    pub exit_condition: ExitCondition = .OnAllClosed
+    pub close_when_requested: bool = true
+}
+
+@derive(Copy)
+pub struct WindowSystems<S> { pub first: S, pub events: S, pub close: S, pub exit: S }
+
+pub struct WindowRuntime {
+    pub messages: WindowMessages
+    priv close_reader: bevy.ecs.MessageCursor<WindowCloseRequested>
+    priv exit_condition: ExitCondition
+}
+
+priv fn order_window_systems<S>(mut a: bevy.app.App<S>) fails { bevy.app.AppError } {
+    a.order_sets(.PreUpdate, WINDOW_EVENTS, INPUT_SYSTEMS)?
+    a.order_sets(.Last, CLOSE_REQUESTS, EXIT_SYSTEMS)?
+    a.order_sets(.Last, EXIT_SYSTEMS, ON_APP_EXIT)?
+}
+
+pub fn WindowPlugin.build<S: std.Copy, B>(
+    move plugin: WindowPlugin, mut app: bevy.app.App<S>, mut w: bevy.ecs.World<B>, move systems: WindowSystems<S>
+) -> WindowRuntime from {} fails { bevy.app.AppError, bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let WindowPlugin { primary_window, primary_cursor_options, primary_display_target, exit_condition, close_when_requested } = move plugin
+    app.add_plugin("bevy.window", { mut a => try order_window_systems(mut a) })?
+    let WindowSystems { first, events, close, exit } = move systems
+    app.add_system(.First, move first)
+    app.add_system_in_set(.PreUpdate, WINDOW_EVENTS, move events)?
+    if exit_condition != .DontExit { app.add_system_in_set(.Last, EXIT_SYSTEMS, move exit)? }
+    if close_when_requested { app.add_system_in_set(.Last, CLOSE_REQUESTS, move close)? }
+    if primary_window is .Some(win) {
+        let id = w.spawn_empty()?
+        let columns: Vec<bevy.ecs.WindowComponent> = [.Window(win.clone()), .PrimaryWindow]
+        if primary_cursor_options is .Some(cursor) { columns.push(.CursorOptions(cursor)) }
+        if primary_display_target is .Some(display) { columns.push(.DisplayTarget(display)) }
+        w.insert_window(id, columns)?
+    }
+    let messages = WindowMessages.new()
+    let close_reader = messages.close_requested.cursor()
+    WindowRuntime { messages: move messages, close_reader, exit_condition }
+}
+
+/// Despawn the previous batch before marking new close requests. A repeated
+/// request for an entity that just disappeared is harmless.
+pub fn WindowRuntime.close_when_requested<B>(
+    mut runtime: WindowRuntime, mut w: bevy.ecs.World<B>
+) fails { bevy.ecs.ComponentError } {
+    let closing = w.query(bevy.ecs.Query { filter: .With(bevy.ecs.CLOSING_WINDOW) })
+    for id in closing { let _ = w.despawn(id) }
+    while runtime.close_reader.read_next(runtime.messages.close_requested) is .Some(request) {
+        if w.contains(request.window) { w.insert_window(request.window, [.ClosingWindow])? }
+    }
+}
+
+pub fn WindowRuntime.should_exit<B>(runtime: WindowRuntime, w: bevy.ecs.World<B>) -> bool {
+    runtime.exit_condition.should_exit(w)
+}
+
+pub fn WindowRuntime.exit_on_close<B>(
+    runtime: WindowRuntime, mut w: bevy.ecs.World<B>, encode: (bevy.app.AppExit) -> B from {}
+) {
+    if runtime.should_exit(w) { let _ = w.write_message(bevy.app.APP_EXIT, encode(bevy.app.AppExit.success())) }
+}

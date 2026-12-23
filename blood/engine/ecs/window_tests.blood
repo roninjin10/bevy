@@ -1,0 +1,50 @@
+namespace bevy.ecs
+
+test "window insertion requires display and cursor columns without resetting explicit values" {
+    let w = World.new<u32>()?
+    let id = w.spawn_empty()?
+    let hidden = bevy.window.CursorOptions { visible: false }
+    w.insert_window(id, [.CursorOptions(hidden)])?
+    w.clear_trackers()
+    w.insert_window(id, [.Window(bevy.window.Window { title: "Tools" }), .PrimaryWindow])?
+    assert w.cursor_options(id) == .Some(hidden) && !w.is_changed(id, CURSOR_OPTIONS)
+    assert w.display_target(id) == .Some(bevy.window.DisplayTarget {}) && w.is_added(id, DISPLAY_TARGET)
+    assert w.window(id) is .Some(win) && win.title == "Tools"
+    assert w.primary_window() == .Some(id)
+    assert w.query(Query { filter: .All([.With(WINDOW), .With(PRIMARY_WINDOW)]) }) == [id]
+    w.clear_trackers()
+    assert w.modify_window(id, { mut win => win.resolution.set_scale_factor(2.0) })
+    assert w.is_changed(id, WINDOW) && !w.is_added(id, WINDOW)
+    assert w.window(id) is .Some(updated) && updated.width() == 640.0
+    assert w.remove_window_component(id, DISPLAY_TARGET)
+    assert w.removed(DISPLAY_TARGET) == [id]
+    w.insert_window(id, [.Window(bevy.window.Window {}), .DisplayTarget(bevy.window.DisplayTarget { hdr: true })])?
+    assert w.display_target(id) is .Some(display) && display.hdr
+    assert w.despawn(id)
+    assert w.window(id).is_none() && w.display_target(id).is_none() && w.cursor_options(id).is_none()
+    assert w.primary_window().is_none()
+    assert (try w.insert_window(id, [.PrimaryWindow])) is .Err(.NotSpawned)
+}
+
+test "window observers see bundle state on both sides of changes and reject duplicates atomically" {
+    let w = World.new<u32>()?
+    let id = w.spawn_empty()?
+    let _ = w.observe_lifecycle(.Add, [], [WINDOW])?
+    let _ = w.observe_lifecycle(.Discard, [], [WINDOW])?
+    let _ = w.observe_lifecycle(.Remove, [], [WINDOW])?
+    let log: Vec<Lifecycle> = []
+    w.insert_window_observed(id, [.Window(bevy.window.Window {})], { ev, keys, world =>
+        assert keys[0] == WINDOW && world.window(id).is_some()
+        assert world.cursor_options(id).is_some() && world.display_target(id).is_some()
+        log.push(ev.kind)
+    })?
+    assert (try w.insert_window(id, [.ClosingWindow, .ClosingWindow])) is .Err(.DuplicateType)
+    assert !w.has_component(id, CLOSING_WINDOW)
+    assert w.remove_window_component_observed(id, WINDOW, { ev, keys, world =>
+        assert keys.len() == 1 && keys[0] == WINDOW && world.window(id).is_some()
+        log.push(ev.kind)
+    })
+    assert log == [.Add, .Discard, .Remove]
+    assert !w.remove_window_component(id, WINDOW)
+    assert w.cursor_options(id).is_some() && w.display_target(id).is_some()
+}

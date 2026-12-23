@@ -1,0 +1,88 @@
+namespace parity
+
+@derive(Copy)
+priv enum WindowStep { First, Events, Close, Exit }
+
+priv fn send_window_input(
+    mut messages: bevy.window.WindowMessages, i: u64, frame: u64, a: bevy.ecs.Entity, b: bevy.ecs.Entity
+) {
+    let window = if (i + frame) % 3 == 0 { b } else { a }
+    if frame % 4 == 2 { let _ = messages.raw.write(.CursorLeft(bevy.window.CursorLeft { window })) }
+    let x = if frame == 4 { 1500.0 } else { (frame * 4 + i).to_f64() + 0.125 }
+    let y = (frame * 3).to_f64() + 0.75
+    let pos = bevy.math.DVec2.new(x, y)
+    let _ = messages.raw.write(.CursorMoved(bevy.window.RawCursorMoved { window, physical_position: pos }))
+    if frame % 5 == 3 {
+        let _ = messages.raw.write(.CursorMoved(bevy.window.RawCursorMoved {
+            window, physical_position: bevy.math.DVec2.new(x + 1.0, y + 1.0)
+        }))
+    }
+    if frame == 6 || frame == 10 {
+        let target = if (frame == 6) == (i & 8 == 0) { a } else { b }
+        let _ = messages.raw.write(.WindowCloseRequested(bevy.window.WindowCloseRequested { window: target }))
+    }
+    if frame == 12 && i & 32 != 0 {
+        let _ = messages.raw.write(.WindowCloseRequested(bevy.window.WindowCloseRequested { window: a }))
+    }
+}
+
+priv fn window_app_cases(mut out: Vec<str>) fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.app.AppError, bevy.time.TimeError
+} {
+    for i in 0..128 {
+        let app = bevy.app.App.new<WindowStep>()
+        if i >= 64 { app.add_time()? }
+        let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+        let primary = bevy.window.Window {}
+        primary.resolution.set_scale_factor(1.0 + (i % 7).to_f32() * 0.25)
+        let plugin = bevy.window.WindowPlugin {
+            primary_window: .Some(move primary), close_when_requested: i & 4 == 0,
+            exit_condition: match i % 3 { 0 => .OnPrimaryClosed, 1 => .OnAllClosed, _ => .DontExit }
+        }
+        let runtime = plugin.build(mut app, mut w, bevy.window.WindowSystems<WindowStep> {
+            first: .First, events: .Events, close: .Close, exit: .Exit
+        })?
+        let .Some(a) = w.primary_window() else { return }
+        let b = w.spawn_empty()?
+        w.insert_window(b, [.Window(bevy.window.Window {})])?
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        let reader = runtime.messages.cursor_moved.cursor()
+        for frame in 0..16 {
+            send_window_input(mut runtime.messages, i, frame, a, b)
+            if frame == 7 && i & 16 != 0 { let _ = game.world.remove_window_component(a, bevy.ecs.CLOSING_WINDOW) }
+            let steps = [0u32, 0, 0, 2, 0, 1, 0, 1]
+            game.update(.FixedTimesteps(if i >= 64 { steps[frame % 8] } else { 0 }), { _, _ => .Ok(true) }, { call, mut world, mut _ =>
+                match call.system {
+                    .First => world.update_message_group(mut runtime.messages),
+                    .Events => runtime.messages.send_typed_window_events(mut world),
+                    .Close => if (try runtime.close_when_requested(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) },
+                    .Exit => runtime.exit_on_close(mut world, { status => status }),
+                }
+                .Ok(())
+            })?
+            let row = ""
+            for id in [a, b] {
+                let exists = bit(game.world.window(id).is_some())
+                let closing = bit(game.world.has_component(id, bevy.ecs.CLOSING_WINDOW))
+                let options = bit(game.world.cursor_options(id).is_some())
+                let cursor = bit(game.world.window(id) is .Some(win) && win.cursor_position().is_some())
+                row.push("$exists$closing$options$cursor ")
+            }
+            let exit = bit(game.should_exit({ status => status }).is_some())
+            let moves = runtime.messages.cursor_moved
+            row.push("$exit ${moves.len()} ${runtime.messages.cursor_left.len()} ${runtime.messages.close_requested.len()}")
+            while reader.read_next(moves) is .Some(e) {
+                let delta = if e.delta is .Some(d) { d.x.to_bits() } else { std.u32.MAX }
+                row.push(" ${bit(e.window == a)}:${e.position.x.to_bits()}:${e.position.y.to_bits()}:$delta")
+            }
+            out.push(move row)
+        }
+    }
+}
+
+priv fn window_app(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "window app", 2048, .WindowAppMismatch, { mut out =>
+        let result: Option<()> = try window_app_cases(mut out)
+        result
+    })?
+}

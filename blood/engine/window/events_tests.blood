@@ -1,0 +1,61 @@
+namespace bevy.window
+
+test "window events deliver raw moves once and retain per-window cursor history" {
+    let w = bevy.ecs.World.new<u32>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let absent = w.spawn_empty()?
+    w.insert_window(a, [.Window(Window { resolution: WindowResolution.new(100, 100).with_scale_factor_override(2.0) })])?
+    w.insert_window(b, [.Window(Window {})])?
+    w.clear_trackers()
+    let events = WindowMessages.new()
+    let reader = events.cursor_moved.cursor()
+    let raw = events.raw.cursor()
+    for id in [absent, a, b, a] {
+        let x = events.raw.len().to_f64() * 4.0
+        let _ = events.raw.write(.CursorMoved(RawCursorMoved { window: id, physical_position: bevy.math.DVec2.new(x, 12.0) }))
+    }
+    events.send_typed_window_events(mut w)
+    events.send_typed_window_events(mut w)
+    assert raw.unread(events.raw) == 4 && reader.unread(events.cursor_moved) == 3
+    let .Some(first) = reader.read_next(events.cursor_moved) else { assert false; return }
+    assert first.window == a && first.position == bevy.math.Vec2.new(2.0, 6.0) && first.delta.is_none()
+    let .Some(second) = reader.read_next(events.cursor_moved) else { assert false; return }
+    assert second.window == b && second.position == bevy.math.Vec2.new(8.0, 12.0) && second.delta.is_none()
+    let .Some(third) = reader.read_next(events.cursor_moved) else { assert false; return }
+    assert third.window == a && third.delta == .Some(bevy.math.Vec2.new(4.0, 0.0))
+    assert w.is_changed(a, bevy.ecs.WINDOW) && w.is_changed(b, bevy.ecs.WINDOW)
+    assert w.window(a) is .Some(win) && win.cursor_position() == .Some(third.position)
+    assert w.modify_window(a, { mut window => assert window.internal.take_cursor_position_request().is_none() })
+    events.rotate_messages()
+    let _ = events.raw.write(.CursorLeft(CursorLeft { window: a }))
+    let _ = events.raw.write(.CursorLeft(CursorLeft { window: absent }))
+    events.send_typed_window_events(mut w)
+    assert w.window(a) is .Some(left) && left.cursor_position().is_none()
+    assert events.cursor_left.len() == 2
+    let _ = events.raw.write(.CursorMoved(RawCursorMoved { window: a, physical_position: bevy.math.DVec2.new(150.0, 5.0) }))
+    events.send_typed_window_events(mut w)
+    assert reader.read_next(events.cursor_moved) is .Some(outside) && outside.delta.is_none() && outside.position.x == 75.0
+    assert w.window(a) is .Some(clipped) && clipped.cursor_position().is_none()
+    events.rotate_messages()
+    assert events.cursor_moved.len() == 1 && raw.missed(events.raw) == 4
+}
+
+test "window events retain payloads and preserve the raw stream for independent readers" {
+    let w = bevy.ecs.World.new<u32>()?
+    let e = w.spawn_empty()?
+    let events = WindowMessages.new()
+    let _ = events.raw.write(.WindowCreated(WindowCreated { window: e }))
+    let _ = events.raw.write(.WindowResized(WindowResized { window: e, width: 100.0, height: 200.0 }))
+    let _ = events.raw.write(.Ime(.Commit { window: e, value: "入力" }))
+    let _ = events.raw.write(.AppLifecycle(.WillSuspend))
+    events.send_typed_window_events(mut w)
+    assert events.created.len() == 1 && events.resized.len() == 1
+    let reader = events.ime.cursor()
+    assert reader.read_next(events.ime) is .Some(.Commit { window, value }) && window == e && value == "入力"
+    assert AppLifecycle.WillSuspend.is_active() && !AppLifecycle.Suspended.is_active()
+    assert AppLifecycle.WillResume.is_active() && !AppLifecycle.Idle.is_active()
+    events.rotate_messages()
+    events.rotate_messages()
+    assert events.ime.len() == 0 && events.raw.len() == 0 && events.lifecycle.len() == 0
+}
