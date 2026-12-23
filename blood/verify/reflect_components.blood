@@ -1,0 +1,119 @@
+namespace parity
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+priv struct Stats {
+    label: str
+    values: Vec<u32>
+    @bevy.reflect.GetTypeRegistration(ignore)
+    @bevy.reflect.FromReflect(ignore)
+    cache: u32
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+priv struct Badge { rank: u32 }
+
+@derive(bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum ReflectedGame {
+    Player(Stats)
+    @bevy.ecs.ComponentSet(sparse)
+    Medal(Badge)
+}
+
+priv fn reflect_row(
+    w: bevy.ecs.World<ReflectedGame>, id: bevy.ecs.Entity, registry: bevy.ecs.ComponentRegistry<ReflectedGame>
+) -> str fails { VerificationError } {
+    let .Some(stats) = registry.by_path("parity.Stats") else { fail .ReflectComponentMismatch }
+    let .Some(badge) = registry.by_path("parity.Badge") else { fail .ReflectComponentMismatch }
+    let left = if stats.get(w, id) is .Some(.Player(s)) {
+        let .Some(k) = w.typed_id(stats.id) else { fail .ReflectComponentMismatch }
+        let .Some(cell) = w.find_component(id, k) else { fail .ReflectComponentMismatch }
+        let label = s.label
+        let x = s.values[0]
+        let y = s.values[1]
+        let cache = s.cache
+        let added = cell.added.value
+        let changed = cell.changed.value
+        "$label $x $y $cache $added $changed"
+    } else { "-" }
+    let right = if badge.get(w, id) is .Some(.Medal(v)) {
+        let .Some(k) = w.typed_id(badge.id) else { fail .ReflectComponentMismatch }
+        let .Some(cell) = w.find_component(id, k) else { fail .ReflectComponentMismatch }
+        let rank = v.rank
+        let added = cell.added.value
+        let changed = cell.changed.value
+        "$rank $added $changed"
+    } else { "-" }
+    "$left|$right"
+}
+
+priv fn component_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.ReflectComponentError, bevy.ecs.EntityError, bevy.ecs.ComponentError
+} {
+    let registry = bevy.ecs.ComponentRegistry.new<ReflectedGame>()?
+    let .Some(stats) = registry.by_path("parity.Stats") else { fail .ReflectComponentMismatch }
+    let .Some(badge) = registry.by_path("parity.Badge") else { fail .ReflectComponentMismatch }
+    let left = bevy.ecs.World.new<ReflectedGame>()?
+    let right = bevy.ecs.World.new<ReflectedGame>()?
+    let p = stats.register_component(mut left)?
+    let m = badge.register_component(mut left)?
+    assert badge.register_component(mut right)? == p && stats.register_component(mut right)? == m
+    for i: u32 in 0..64 {
+        left.clear_trackers()
+        right.clear_trackers()
+        let a = left.spawn_typed([.Player(Stats { label: "seed$i", values: [i, 2 * i], cache: 42 })])?
+        let b = right.spawn_empty()?
+        for stage in 0..6 {
+            match stage {
+                0 => {},
+                1 => {
+                    let sparse = bevy.reflect.DynamicValue.structure()
+                    sparse.insert_field("rank", number_node(i + 50))
+                    assert badge.insert(mut left, a, sparse)?
+                    stats.copy_to(left, mut right, a, b)?
+                    badge.copy_to(left, mut right, a, b)?
+                },
+                2 => {
+                    right.clear_trackers()
+                    let data = bevy.reflect.DynamicValue.structure()
+                    data.insert_field("values", bevy.reflect.DynamicValue.list([number_node(99), number_node(i + 3)]))
+                    data.insert_field("label", bevy.reflect.DynamicValue.scalar(.Text("new$i")))
+                    data.insert_field("cache", number_node(777))
+                    assert !stats.insert(mut right, b, data)?
+                },
+                3 => {
+                    if i % 2 == 0 { badge.remove(mut left, a) } else { stats.remove(mut left, a) }
+                },
+                4 => {
+                    let .Some(.Player(taken)) = stats.take(mut right, b) else { fail .ReflectComponentMismatch }
+                    assert taken.label == "new$i" && !stats.contains(right, b)
+                    assert stats.take(mut right, b).is_none()
+                },
+                _ => badge.remove(mut right, b),
+            }
+            let l = reflect_row(left, a, registry)?
+            let r = reflect_row(right, b, registry)?
+            out.push("$l;$r")
+        }
+        assert left.despawn(a) && right.despawn(b)
+    }
+}
+
+priv fn reflect_components(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .ReflectComponentMismatch }
+    let rows = text.split("\n")
+    let out: Vec<str> = []
+    let result: Option<()> = try component_samples(mut out)
+    if result.is_none() {
+        let offset = out.len()
+        std.sys.Stdio.eprintln("component conversion failed at snapshot $offset")
+        fail .ReflectComponentMismatch
+    }
+    assert out.len() == 384 && rows.len() == 385
+    for i in 0..out.len() {
+        let want = rows[i]
+        let got = out[i]
+        if got == want { continue }
+        std.sys.Stdio.eprintln("reflected component row $i expected '$want' got '$got'")
+        fail .ReflectComponentMismatch
+    }
+}

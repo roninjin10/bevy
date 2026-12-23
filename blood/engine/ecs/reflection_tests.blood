@@ -1,0 +1,102 @@
+namespace bevy.ecs
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+@bevy.reflect.TypePath(module: "scene")
+priv struct Player {
+    name: str
+    scores: Vec<u32>
+    @bevy.reflect.GetTypeRegistration(ignore)
+    @bevy.reflect.FromReflect(ignore)
+    cache: u32
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+priv struct Rank { level: u32 }
+
+@derive(ComponentSet, ReflectComponents)
+priv enum SceneData {
+    Actor(Player)
+    @ComponentSet(sparse)
+    Level(Rank)
+    Label(str)
+}
+
+test "reflected ECS resolves registered payloads by name and separates dependencies" {
+    let registry = ComponentRegistry.new<SceneData>()?
+    let .Some(player) = registry.by_path("scene.Player") else { assert false; return }
+    assert player.id == bevy.reflect.TypeId.of<Player>()
+    assert registry.get(bevy.reflect.TypeId.of<u32>()).is_none()
+    assert registry.types.contains(bevy.reflect.TypeId.of<Vec<u32>>())
+    assert registry.by_path("scene.Actor").is_none()
+    let w = World.new<SceneData>()?
+    let a = player.register_component(mut w)?
+    assert player.register_component(mut w)? == a
+    let .Some(rank) = registry.get(bevy.reflect.TypeId.of<Rank>()) else { assert false; return }
+    let b = rank.register_component(mut w)?
+    assert a != b && w.storage_type(b) == .Some(.SparseSet)
+}
+
+test "reflected ECS inserts structural data and reads a snapshot without marking a change" {
+    let registry = ComponentRegistry.new<SceneData>()?
+    let .Some(player) = registry.by_path("scene.Player") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let e = w.spawn_empty()?
+    let data = bevy.reflect.DynamicValue.structure()
+    data.insert_field("name", bevy.reflect.DynamicValue.scalar(.Text("Ada")))
+    assert !player.contains(w, e) && player.reflect(w, e)?.is_none()
+    assert (try player.insert(mut w, e, data)) is .Err(.Construction(_))
+    assert !player.contains(w, e)
+    data.insert_field("scores", bevy.reflect.DynamicValue.list([bevy.reflect.DynamicValue.scalar(.U32(9))]))
+    assert player.insert(mut w, e, data)?
+    assert player.contains(w, e)
+    let key = player.register_component(mut w)?
+    w.clear_trackers()
+    let .Some(snapshot) = player.reflect(w, e)? else { assert false; return }
+    assert snapshot.represents<Player>()
+    assert snapshot.reflect_path("scores[0]")?.as_scalar() is .Some(.U32(9))
+    snapshot.modify_path("name", { mut v => v = bevy.reflect.DynamicValue.scalar(.Text("Jo")) })?
+    assert player.get(w, e) is .Some(.Actor(p)) && p.name == "Ada"
+    assert !w.is_changed(e, key)
+    assert !player.insert(mut w, e, snapshot)?
+    assert w.is_changed(e, key) && !w.is_added(e, key)
+    assert player.take(mut w, e) is .Some(.Actor(taken)) && taken.name == "Jo"
+    assert player.take(mut w, e).is_none() && !player.contains(w, e)
+    assert w.removed(key).len() == 1
+}
+
+test "reflected ECS copy resolves the destination world key and rebuilds ignored fields" {
+    let registry = ComponentRegistry.new<SceneData>()?
+    let .Some(player) = registry.by_path("scene.Player") else { assert false; return }
+    let a = World.new<SceneData>()?
+    let b = World.new<SceneData>()?
+    let _ = b.register_component("other", .Table)?
+    let source = a.spawn_typed([.Actor(Player { name: "J", scores: [1, 2], cache: 43 })])?
+    let dest = b.spawn_empty()?
+    player.copy_to(a, mut b, source, dest)?
+    assert player.get(a, source) is .Some(.Actor(p)) && p.cache == 43
+    assert player.get(b, dest) is .Some(.Actor(q)) && q.cache == 0 && q.scores[1] == 2
+    player.remove(mut b, dest)
+    player.remove(mut b, dest)
+    assert !player.contains(b, dest) && player.contains(a, source)
+    assert a.despawn(source)
+    assert (try player.copy_to(a, mut b, source, dest)) is .Err(.MissingComponent)
+}
+
+test "reflected ECS registration allocates only the requested type and honors registration order" {
+    let registry = ComponentRegistry.new<SceneData>()?
+    let .Some(player) = registry.by_path("scene.Player") else { assert false; return }
+    let .Some(rank) = registry.get(bevy.reflect.TypeId.of<Rank>()) else { assert false; return }
+    let left = World.new<SceneData>()?
+    let right = World.new<SceneData>()?
+    let a = player.register_component(mut left)?
+    let b = rank.register_component(mut right)?
+    assert a == b && left.typed_id(rank.id).is_none() && right.typed_id(player.id).is_none()
+    let x = right.spawn_empty()?
+    let data = bevy.reflect.to_dynamic(Rank { level: 4 })?
+    assert rank.insert(mut right, x, data)?
+    assert right.typed_id(player.id).is_none()
+    assert player.register_component(mut right)? != a
+    let _ = right.insert_typed(x, .Actor(Player { name: "M", scores: [], cache: 7 }))?
+    assert rank.get(right, x) is .Some(.Level(r)) && r.level == 4
+    assert player.get(right, x) is .Some(.Actor(actor)) && actor.cache == 7
+}

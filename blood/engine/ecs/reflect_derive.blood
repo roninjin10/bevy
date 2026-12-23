@@ -1,0 +1,73 @@
+namespace bevy.ecs
+
+/// Generate per-payload operations on the same enum slots as ComponentSet.
+/// Reflection exposes the component itself, without the storage enum tag.
+@deriver(bevy.ecs.derive_reflect_components, uses: [
+    bevy.reflect.TypeRegistry.register, bevy.reflect.to_dynamic,
+    bevy.ecs.component_value, bevy.ecs.invalid_component_slot
+])
+pub trait ReflectComponents {
+    fn register_types(mut types: bevy.reflect.TypeRegistry)
+    fn snapshot(value: Self) -> bevy.reflect.DynamicValue from {} fails { bevy.reflect.ReflectCloneError }
+    fn build(slot: u64, source: bevy.reflect.DynamicValue) -> Self from {} fails { ReflectComponentError }
+}
+
+pub fn component_value<T: bevy.reflect.FromReflect>(source: bevy.reflect.DynamicValue) -> T from {} fails { ReflectComponentError } {
+    match (try bevy.reflect.FromReflect.reconstruct<T>(source)) {
+        .Ok(value) => move value,
+        .Err(err) => fail .Construction(move err),
+    }
+}
+
+pub fn invalid_component_slot() -> ReflectComponentError { .UnknownType }
+
+pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let register: Vec<std.meta.Expr> = []
+    let read: Vec<std.meta.MatchArm> = []
+    let build: Vec<std.meta.MatchArm> = []
+    let variants = s.variants()
+    if variants.is_empty() { return .Refuse { field: "", reason: "expected an enum of component types" } }
+    for v in variants {
+        if !v.positional || v.fields.len() != 1 {
+            return .Refuse { field: v.name.clone(), reason: "a component variant takes one positional payload" }
+        }
+        let field = v.fields[0]
+        let registry = std.meta.param(mut b, 0)
+        register.push(std.meta.push_expr(mut b, .Call {
+            callee: s.uses[0], has_member: false, member: "", type_args: [field.ty],
+            args: [std.meta.inout_arg(registry)]
+        }))
+
+        let pattern = std.meta.variant_bind_pat(mut b, s.target, v.name, "field", v.fields)
+        let payload = std.meta.local(mut b, "field".concat(field.name))
+        let converted = component_call(mut b, s.uses[1], field.ty, payload)
+        read.push(std.meta.arm(mut b, pattern, converted))
+
+        let slot = std.meta.push_pat(mut b, .U64 { value: build.len() })
+        let source = std.meta.param(mut b, 1)
+        let value = component_call(mut b, s.uses[2], field.ty, source)
+        let variant = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: field.name.clone(), value }])
+        build.push(std.meta.arm(mut b, slot, variant))
+    }
+    let unknown = std.meta.wild_pat(mut b)
+    let error_value = std.meta.fn_call(mut b, s.uses[3], [])
+    let failure = std.meta.push_expr(mut b, .Fail { value: error_value })
+    build.push(std.meta.arm(mut b, unknown, failure))
+    let param = std.meta.param(mut b, 0)
+    let init = std.meta.block_stmts(mut b, register)
+    let snapshot = std.meta.match_expr(mut b, param, read)
+    let factory = std.meta.match_expr(mut b, param, build)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "register_types", overflow: .Default, body: init },
+        std.meta.ImplFn { name: "snapshot", overflow: .Default, body: snapshot },
+        std.meta.ImplFn { name: "build", overflow: .Default, body: factory }
+    ])
+}
+
+priv fn component_call(mut b: std.meta.Builder, callee: std.meta.Def, ty: std.meta.Ty, source: std.meta.Expr) -> std.meta.Expr {
+    let value = std.meta.push_expr(mut b, .Call {
+        callee, has_member: false, member: "", type_args: [ty], args: [std.meta.read_arg(source)]
+    })
+    std.meta.push_expr(mut b, .Propagate { value })
+}

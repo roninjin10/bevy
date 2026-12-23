@@ -1,0 +1,97 @@
+namespace bevy.ecs
+
+pub enum ReflectComponentError {
+    MissingComponent
+    UnknownType
+    Construction(bevy.reflect.FromReflectError)
+    CloneFailed(bevy.reflect.ReflectCloneError)
+    Storage(ComponentError)
+}
+
+pub struct ReflectComponent<B> {
+    pub id: bevy.reflect.TypeId
+    priv slot: u64
+}
+
+pub struct ComponentRegistry<B> {
+    pub types: bevy.reflect.TypeRegistry
+    priv components: Map<bevy.reflect.TypeId, ReflectComponent<B>>
+}
+
+pub fn ComponentRegistry.new<B: ComponentSet + ReflectComponents>() -> ComponentRegistry<B> fails { ComponentError } {
+    let types = bevy.reflect.TypeRegistry.empty()
+    let components = Map.new<bevy.reflect.TypeId, ReflectComponent<B>>()
+    let descriptors = ComponentSet.descriptors<B>()
+    for i in 0..descriptors.len() {
+        let id = descriptors[i].id
+        if components.contains(id) { fail .DuplicateType }
+        components.insert(id.clone(), ReflectComponent { id: id.clone(), slot: i })
+    }
+    ReflectComponents.register_types<B>(mut types)
+    ComponentRegistry { types: move types, components: move components }
+}
+
+pub fn ComponentRegistry.get<B>(r: ComponentRegistry<B>, id: bevy.reflect.TypeId) -> Option<view ReflectComponent<B>> from { r } {
+    r.components.get_view(id)
+}
+
+pub fn ComponentRegistry.by_path<B>(r: ComponentRegistry<B>, path: str) -> Option<view ReflectComponent<B>> from { r } {
+    let .Some(entry) = r.types.get_with_type_path(path) else { return .None }
+    r.get(entry.id)
+}
+
+pub fn ReflectComponent.register_component<B: ComponentSet>(c: ReflectComponent<B>, mut w: World<B>) -> ComponentId fails { ComponentError } {
+    ensure_bindings(mut w)?
+    register_slot(mut w, c.slot)?
+}
+
+pub fn ReflectComponent.get<B: ComponentSet>(c: ReflectComponent<B>, w: World<B>, id: Entity) -> Option<view B> from { w } {
+    let .Some(value) = w.get_typed(id, c.id) else { return .None }
+    if ComponentSet.slot<B>(value) != c.slot { return .None }
+    .Some(value)
+}
+
+pub fn ReflectComponent.contains<B: ComponentSet>(c: ReflectComponent<B>, w: World<B>, id: Entity) -> bool {
+    c.get(w, id).is_some()
+}
+
+pub fn ReflectComponent.reflect<B: ComponentSet + ReflectComponents>(
+    c: ReflectComponent<B>, w: World<B>, id: Entity
+) -> Option<bevy.reflect.DynamicValue> from {} fails { ReflectComponentError } {
+    let .Some(value) = c.get(w, id) else { return .None }
+    match (try ReflectComponents.snapshot<B>(value)) {
+        .Ok(data) => .Some(move data),
+        .Err(err) => fail .CloneFailed(move err),
+    }
+}
+
+pub fn ReflectComponent.insert<B: ComponentSet + ReflectComponents>(
+    c: ReflectComponent<B>, mut w: World<B>, id: Entity, source: bevy.reflect.DynamicValue
+) -> bool fails { ReflectComponentError } {
+    if !w.contains(id) { fail .Storage(.NotSpawned) }
+    let value = ReflectComponents.build<B>(c.slot, source)?
+    let key = match (try c.register_component(mut w)) {
+        .Ok(k) => k,
+        .Err(err) => fail .Storage(err),
+    }
+    match (try w.insert_component(id, key, move value)) {
+        .Ok(added) => added,
+        .Err(err) => fail .Storage(err),
+    }
+}
+
+pub fn ReflectComponent.take<B: ComponentSet>(c: ReflectComponent<B>, mut w: World<B>, id: Entity) -> Option<B> {
+    if !c.contains(w, id) { return .None }
+    w.take_typed(id, c.id)
+}
+
+pub fn ReflectComponent.remove<B: ComponentSet>(c: ReflectComponent<B>, mut w: World<B>, id: Entity) {
+    let _ = c.take(mut w, id)
+}
+
+pub fn ReflectComponent.copy_to<B: ComponentSet + ReflectComponents>(
+    c: ReflectComponent<B>, source: World<B>, mut dest: World<B>, from_id: Entity, to_id: Entity
+) fails { ReflectComponentError } {
+    let .Some(data) = c.reflect(source, from_id)? else { fail .MissingComponent }
+    let _ = c.insert(mut dest, to_id, data)?
+}

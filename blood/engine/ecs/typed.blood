@@ -52,25 +52,47 @@ pub fn derive_component_set(s: std.meta.Schema) -> std.meta.DerivePlan {
     ])
 }
 
-/// Resolve component types once per world. The hot insertion path only
-/// looks up a generated integer slot. Type names can be aliases, so
-/// registration uses canonical identity independently of named columns.
-pub fn World.register_components<B: ComponentSet>(mut w: World<B>) fails { ComponentError } {
+@derive(Copy)
+priv struct ComponentBinding {
+    storage: StorageType
+    key: Option<ComponentId> = .None
+}
+
+// Slots follow the enum declaration. Component IDs follow the order a
+// world actually registers them, which can differ between worlds.
+priv fn ensure_bindings<B: ComponentSet>(mut w: World<B>) fails { ComponentError } {
     if !w.storage.typed.is_empty() { return }
     let types = ComponentSet.descriptors<B>()
-    let seen = Set.new<bevy.reflect.TypeId>()
-    for desc in types {
-        if !seen.insert(desc.id.clone()) { fail .DuplicateType }
-    }
+    let bindings = Map.new<bevy.reflect.TypeId, ComponentBinding>()
     for desc in move types {
         let ComponentDescriptor { id, storage } = move desc
-        let key = register_column(mut w.storage, storage)
-        w.storage.typed.insert(move id, key)
+        if bindings.contains(id) { fail .DuplicateType }
+        bindings.insert(move id, ComponentBinding { storage })
     }
+    w.storage.typed = move bindings
+}
+
+priv fn register_slot<B>(mut w: World<B>, slot: u64) -> ComponentId fails { ComponentError } {
+    let slots = w.storage.typed.values_view()
+    if slot >= slots.len() { fail .UnknownComponent }
+    if slots[slot].key is .Some(key) { return key }
+    let kind = slots[slot].storage
+    let key = register_column(mut w.storage, kind)
+    let bindings = w.storage.typed.values_view_mut()
+    bindings[slot].key = .Some(key)
+    key
+}
+
+pub fn World.register_components<B: ComponentSet>(mut w: World<B>) fails { ComponentError } {
+    if w.storage.fully_registered { return }
+    ensure_bindings(mut w)?
+    for i in 0..w.storage.typed.len() { let _ = register_slot(mut w, i)? }
+    w.storage.fully_registered = true
 }
 
 pub fn World.typed_id<B: ComponentSet>(w: World<B>, ty: bevy.reflect.TypeId) -> Option<ComponentId> {
-    w.storage.typed.lookup(ty)
+    let .Some(binding) = w.storage.typed.get_view(ty) else { return .None }
+    binding.key
 }
 
 pub fn World.insert_typed<B: ComponentSet>(mut w: World<B>, id: Entity, move value: B) -> bool fails { ComponentError } {
@@ -96,7 +118,8 @@ priv fn typed_key<B: ComponentSet>(w: World<B>, value: B) -> ComponentId fails {
     let slots = w.storage.typed.values_view()
     let i = ComponentSet.slot<B>(value)
     if i >= slots.len() { fail .UnknownComponent }
-    slots[i]
+    let .Some(key) = slots[i].key else { fail .UnknownComponent }
+    key
 }
 
 // Validate the entire bundle before reserving an entity, mutating a
