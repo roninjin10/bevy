@@ -1,0 +1,163 @@
+namespace bevy.reflect
+
+priv fn sample_tree() -> DynamicValue {
+    let root = DynamicValue.structure()
+    let settings = DynamicValue.structure()
+    let layer = DynamicValue.structure()
+    layer.insert_field("opacity", DynamicValue.scalar(.U32(60)))
+    layer.insert_field("hue", DynamicValue.scalar(.U32(12)))
+    layer.insert_field("opacity", DynamicValue.scalar(.U32(90)))
+    settings.insert_field("layers", DynamicValue.list([move layer]))
+    root.insert_field("settings", move settings)
+    root.insert_field("point", DynamicValue.tuple_struct([DynamicValue.scalar(.I32(-3))]))
+    root.insert_field("coords", DynamicValue.tuple([DynamicValue.array([DynamicValue.scalar(.Bool(true))])]))
+    move root
+}
+
+test "reflection path reads borrow values and preserve field order on replacement" {
+    let root = sample_tree()
+    let parsed = ParsedPath.parse("#0.layers[0]#0")?
+    let a = parsed.element(root)?
+    let b = root.reflect_path("settings.layers[0].opacity")?
+    assert a.as_scalar() is .Some(.U32(90))
+    assert b.as_scalar() is .Some(.U32(90))
+    assert root.reflect_path("point.0")?.as_scalar() is .Some(.I32(-3))
+    assert root.reflect_path("coords.0[0]")?.as_scalar() is .Some(.Bool(true))
+    assert root.reflect_path("")?.kind() == .Struct
+}
+
+test "raw path reads return the first access error before any later parse error" {
+    let root = sample_tree()
+    if (try root.reflect_path("settings.missing..")) is .Err(.InvalidAccess(err)) {
+        assert err.part.offset == .Some(9)
+        assert err.part.access == .Field("missing")
+        assert err.kind == .MissingField(.Struct)
+    } else { assert false }
+    assert (try root.reflect_path("settings..")) is .Err(.ParseError(_))
+    if (try root.reflect_path("point[1]")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .IncompatibleTypes { expected: .List, actual: .TupleStruct }
+    } else { assert false }
+    let manual = ParsedPath {}
+    manual.push(.FieldIndex(10))
+    if (try manual.element(root)) is .Err(.InvalidAccess(err)) {
+        assert err.part.offset.is_none() && err.kind == .MissingField(.Struct)
+    } else { assert false }
+}
+
+test "enum reflection requires the active variant to support each access" {
+    let fields = DynamicValue.structure()
+    fields.insert_field("item", DynamicValue.scalar(.U8(3)))
+    let named = DynamicValue.struct_variant("Named", 1, move fields)
+    let tuple = DynamicValue.tuple_variant("Pair", 2, [DynamicValue.scalar(.I32(7)), DynamicValue.scalar(.I32(9))])
+    let unit = DynamicValue.unit_variant("Empty", 0)
+    assert named.reflect_path("item")?.as_scalar() is .Some(.U8(3))
+    assert named.reflect_path("#0")?.as_scalar() is .Some(.U8(3))
+    assert tuple.reflect_path("1")?.as_scalar() is .Some(.I32(9))
+    if (try unit.reflect_path(".x")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .IncompatibleEnumVariantTypes { expected: .Struct, actual: .Unit }
+    } else { assert false }
+    if (try named.reflect_path(".0")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .IncompatibleEnumVariantTypes { expected: .Tuple, actual: .Struct }
+    } else { assert false }
+    if (try tuple.reflect_path("#0")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .IncompatibleEnumVariantTypes { expected: .Struct, actual: .Tuple }
+    } else { assert false }
+    if (try tuple.reflect_path(".4")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .MissingField(.Enum)
+    } else { assert false }
+}
+
+test "quoted keys select strings or convert to the map's integer type" {
+    let values = DynamicValue.map(.I8)
+    values.insert_key("-128", DynamicValue.scalar(.U32(1)))?
+    values.insert_key("+1", DynamicValue.scalar(.U32(2)))?
+    values.insert_key("001", DynamicValue.scalar(.U32(3)))?
+    assert values.len() == 2
+    assert values.reflect_path("[\"-128\"]")?.as_scalar() is .Some(.U32(1))
+    assert values.reflect_path("[\"1\"]")?.as_scalar() is .Some(.U32(3))
+    if (try values.reflect_path("[\"128\"]")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .InvalidKey(.Some("i8"))
+    } else { assert false }
+    if (try values.reflect_path("[\"2\"]")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .MissingField(.Map)
+    } else { assert false }
+    let map = DynamicValue.map(.Text)
+    map.insert_key("a\"b", move values)?
+    assert map.reflect_path("[\"a\\\"b\"][\"+01\"]")?.as_scalar() is .Some(.U32(3))
+    if (try map.reflect_path("[0]")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .IncompatibleTypes { expected: .List, actual: .Map }
+    } else { assert false }
+}
+
+test "sets yield the typed element and distinguish unknown key information" {
+    let members = DynamicValue.set(.U16)
+    members.insert_member("42")?
+    members.insert_member("0042")?
+    assert members.len() == 1
+    assert members.reflect_path("[\"+42\"]")?.as_scalar() is .Some(.U16(42))
+    let missing = DynamicValue.map(.Unknown)
+    if (try missing.reflect_path("[\"a\"]")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .InvalidKey(.None)
+    } else { assert false }
+    let opaque = DynamicValue.map(.Unsupported("bool"))
+    if (try opaque.reflect_path("[\"true\"]")) is .Err(.InvalidAccess(err)) {
+        assert err.kind == .InvalidKey(.Some("bool"))
+    } else { assert false }
+}
+
+test "mutable paths update only the selected branch and restore parents on error" {
+    let root = sample_tree()
+    let path = ParsedPath.parse("settings.layers[0]#0")?
+    path.modify(mut root, { mut target => target = DynamicValue.scalar(.U32(3)) })?
+    assert path.element(root)?.as_scalar() is .Some(.U32(3))
+    assert root.reflect_path("settings.layers[0].hue")?.as_scalar() is .Some(.U32(12))
+    let edits: u64 = 0
+    for bad in ["settings.layers[0].missing", "settings.layers[0].", "settings.layers[0]#3"] {
+        assert (try root.modify_path(bad, { mut _ => edits += 1 })) is .Err(_)
+        assert path.element(root)?.as_scalar() is .Some(.U32(3))
+    }
+    assert edits == 0
+    root.modify_path("coords.0[0]", { mut target => target = DynamicValue.scalar(.Bool(false)) })?
+    assert root.reflect_path("coords.0[0]")?.as_scalar() is .Some(.Bool(false))
+    root.modify_path("", { mut target => target = DynamicValue.scalar(.Text("new root")) })?
+    assert root.as_scalar() is .Some(.Text("new root"))
+}
+
+test "mutable paths may update maps but may never edit a set member" {
+    let set = DynamicValue.set(.Text)
+    set.insert_member("hi")?
+    let map = DynamicValue.map(.U8)
+    map.insert_key("3", move set)?
+    let result = try map.modify_path("[\"03\"][\"hi\"]", { mut target => target = DynamicValue.scalar(.Text("changed")) })
+    if result is .Err(.InvalidAccess(err)) {
+        assert err.kind == .MutableSetAccess && err.part.offset == .Some(7)
+    } else { assert false }
+    assert map.reflect_path("[\"+3\"][\"hi\"]")?.as_scalar() is .Some(.Text("hi"))
+    map.modify_path("[\"3\"]", { mut target => target = DynamicValue.scalar(.U16(9)) })?
+    assert map.reflect_path("[\"3\"]")?.as_scalar() is .Some(.U16(9))
+}
+
+test "reflection errors identify failing access and omit offsets on manual paths" {
+    let manual = ParsedPath {}
+    manual.push(.Field("absent"))
+    if (try manual.element(sample_tree())) is .Err(problem) {
+        assert problem.describe("") == "Error accessing element with `.absent` access: The struct accessed doesn't have an `absent` field"
+    } else { assert false }
+}
+
+test "integer membership respects each key width and leaves the set unchanged on overflow" {
+    let kinds = [KeyType.U8, KeyType.U16, KeyType.U32, KeyType.U64, KeyType.I8, KeyType.I16, KeyType.I32, KeyType.I64]
+    let largest = ["255", "65535", "4294967295", "18446744073709551615", "127", "32767", "2147483647", "9223372036854775807"]
+    let invalid = ["256", "65536", "4294967296", "18446744073709551616", "128", "32768", "2147483648", "9223372036854775808"]
+    let lowest = ["0", "0", "0", "0", "-128", "-32768", "-2147483648", "-9223372036854775808"]
+    for i in 0..kinds.len() {
+        let set = DynamicValue.set(kinds[i].clone())
+        set.insert_member(largest[i])?
+        set.insert_member(lowest[i])?
+        assert (try set.insert_member(invalid[i])) is .Err(.InvalidKey(_))
+        assert set.len() == 2
+        let path = ParsedPath {}
+        path.push(.Key(largest[i].clone()))
+        assert path.element(set)?.kind() == .Opaque
+    }
+}

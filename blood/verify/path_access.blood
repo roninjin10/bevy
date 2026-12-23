@@ -1,0 +1,64 @@
+namespace parity
+
+priv fn number_node(n: u32) -> bevy.reflect.DynamicValue {
+    bevy.reflect.DynamicValue.scalar(.U32(n))
+}
+
+priv fn path_root() -> bevy.reflect.DynamicValue fails { bevy.reflect.AccessErrorKind } {
+    let root = bevy.reflect.DynamicValue.structure()
+    let point = bevy.reflect.DynamicValue.tuple_struct([number_node(2), number_node(3)])
+    root.insert_field("tuple", bevy.reflect.DynamicValue.tuple([number_node(1), move point]))
+    let named = bevy.reflect.DynamicValue.structure()
+    named.insert_field("x", number_node(6))
+    named.insert_field("y", number_node(7))
+    root.insert_field("items", bevy.reflect.DynamicValue.list([
+        bevy.reflect.DynamicValue.unit_variant("Unit", 0),
+        bevy.reflect.DynamicValue.tuple_variant("Pair", 1, [number_node(4), number_node(5)]),
+        bevy.reflect.DynamicValue.struct_variant("Named", 2, move named)
+    ]))
+    root.insert_field("pair", bevy.reflect.DynamicValue.array([number_node(8), number_node(9)]))
+    let map = bevy.reflect.DynamicValue.map(.I8)
+    map.insert_key("-128", number_node(10))?
+    map.insert_key("2", number_node(11))?
+    root.insert_field("map", move map)
+    let names = bevy.reflect.DynamicValue.map(.Text)
+    names.insert_key("a.b", number_node(12))?
+    names.insert_key("雪", number_node(13))?
+    root.insert_field("names", move names)
+    let members = bevy.reflect.DynamicValue.set(.U32)
+    members.insert_member("14")?
+    root.insert_field("set", move members)
+    root.insert_field("value", number_node(15))
+    move root
+}
+
+priv fn inspect_node(value: bevy.reflect.DynamicValue) -> str from {} {
+    if value.as_scalar() is .Some(.U32(n)) { return "$n" }
+    std.Name.name(value.kind())
+}
+
+priv fn path_access(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .AccessPathMismatch }
+    let .Ok(root) = try path_root() else { fail .AccessPathMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 457
+    for i in 0..456 {
+        let parts = rows[i].split("\t")
+        assert parts.len() == 3
+        let path = parts[0]
+        let read = match (try root.reflect_path(path)) {
+            .Ok(value) => inspect_node(value),
+            .Err(problem) => problem.describe(path),
+        }
+        let write = ""
+        let result = try root.modify_path(path, { mut value =>
+            if value.as_scalar() is .Some(.U32(n)) { value = number_node(n + 100) }
+            write = inspect_node(value)
+        })
+        if result is .Err(problem) { write = problem.describe(path) }
+        if read == parts[1] && write == parts[2] { continue }
+        let want = rows[i]
+        std.sys.Stdio.eprintln("reflection access row $i expected $want got $path $read $write")
+        fail .AccessPathMismatch
+    }
+}

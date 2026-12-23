@@ -1,0 +1,147 @@
+namespace bevy.reflect
+
+@derive(Eq)
+pub enum AccessErrorKind {
+    MissingField(ReflectKind)
+    MutableSetAccess
+    InvalidKey(Option<str>)
+    IncompatibleEnumVariantTypes { expected: VariantType, actual: VariantType }
+    IncompatibleTypes { expected: ReflectKind, actual: ReflectKind }
+}
+
+@derive(Eq)
+pub struct AccessError { pub kind: AccessErrorKind, pub part: OffsetAccess }
+
+@derive(Eq)
+pub enum ReflectPathError { InvalidAccess(AccessError), ParseError(PathParseError), InvalidDowncast }
+
+@derive(Copy, Eq)
+priv enum ModeOfAccess { Read, Write }
+
+priv fn child_index(value: DynamicValue, access: Access, mode: ModeOfAccess) -> u64 fails { AccessErrorKind } {
+    let actual = value.kind()
+    if value.shape is .Enum(variant) {
+        let expected: Option<VariantType> = match access {
+            .Field(_) | .FieldIndex(_) => .Some(.Struct),
+            .TupleIndex(_) => .Some(.Tuple),
+            _ => .None,
+        }
+        if expected is .Some(kind) && kind != variant.kind {
+            fail .IncompatibleEnumVariantTypes { expected: kind, actual: variant.kind }
+        }
+    }
+    let index = match access {
+        .Field(name) => {
+            let found = match value.shape {
+                .Struct(names) => names.lookup(name),
+                .Enum(variant) => variant.names.lookup(name),
+                _ => fail .IncompatibleTypes { expected: .Struct, actual },
+            }
+            let .Some(i) = found else { fail .MissingField(actual) }
+            i
+        },
+        .FieldIndex(i) => {
+            if actual != .Struct && actual != .Enum { fail .IncompatibleTypes { expected: .Struct, actual } }
+            i
+        },
+        .TupleIndex(i) => {
+            if actual != .TupleStruct && actual != .Tuple && actual != .Enum {
+                fail .IncompatibleTypes { expected: .Tuple, actual }
+            }
+            i
+        },
+        .ListIndex(i) => {
+            if actual != .Array && actual != .List { fail .IncompatibleTypes { expected: .List, actual } }
+            i
+        },
+        .Key(raw) => {
+            if actual == .Set && mode == .Write { fail .MutableSetAccess }
+            let found = match value.shape {
+                .Map(keys) | .Set(keys) => keys.indices.lookup(parse_key(keys, raw)?),
+                _ => fail .IncompatibleTypes { expected: .Map, actual },
+            }
+            let .Some(i) = found else { fail .MissingField(actual) }
+            i
+        },
+    }
+    if index >= value.children.len() { fail .MissingField(actual) }
+    index
+}
+
+priv fn resolve_index(value: DynamicValue, part: OffsetAccess, mode: ModeOfAccess) -> u64 fails { ReflectPathError } {
+    match (try child_index(value, part.access, mode)) {
+        .Ok(i) => i,
+        .Err(kind) => fail .InvalidAccess(AccessError { kind: move kind, part: part.clone() }),
+    }
+}
+
+/// Raw paths parse one step at a time. Compiled paths borrow each access
+/// directly, retaining offsets and only copying a step on failure.
+@derive(Copy)
+priv struct Steps {
+    input: view str
+    parts: [OffsetAccess]
+    at: u64 = 0
+}
+
+priv fn Steps.next(mut steps: Steps, value: DynamicValue, mode: ModeOfAccess) -> Option<u64> fails { ReflectPathError } {
+    if steps.at < steps.parts.len() {
+        let i = steps.at
+        steps.at += 1
+        return .Some(resolve_index(value, steps.parts[i], mode)?)
+    }
+    if steps.at >= steps.input.len() { return .None }
+    let part = match (try next_part(steps.input, mut steps.at)) {
+        .Ok(next) => move next,
+        .Err(reason) => fail .ParseError(move reason),
+    }
+    .Some(resolve_index(value, part, mode)?)
+}
+
+pub fn ParsedPath.element(path: ParsedPath, root: DynamicValue) -> view DynamicValue from { root } fails { ReflectPathError } {
+    let steps = Steps { input: "", parts: path.parts.view_of() }
+    let value: view DynamicValue = root
+    while steps.next(value, .Read)? is .Some(i) { value = value.children[i] }
+    value
+}
+
+pub fn DynamicValue.reflect_path(root: DynamicValue, input: str) -> view DynamicValue from { root } fails { ReflectPathError } {
+    let steps = Steps { input, parts: [] }
+    let value: view DynamicValue = root
+    while steps.next(value, .Read)? is .Some(i) { value = value.children[i] }
+    value
+}
+
+// Move the chosen child out of its parent instead of cloning a subtree.
+// Unwind the same frames on a bad path, leaving the original tree intact.
+priv struct Parent { value: DynamicValue, index: u64 }
+
+priv fn descend(mut value: DynamicValue, move steps: Steps, mut parents: Vec<Parent>) fails { ReflectPathError } {
+    while steps.next(value, .Write)? is .Some(i) {
+        let child = std.mem.replace(mut value.children[i], DynamicValue.tuple([]))
+        let parent = std.mem.replace(mut value, move child)
+        parents.push(Parent { value: move parent, index: i })
+    }
+}
+
+priv fn edit_steps(
+    mut root: DynamicValue, move steps: Steps, edit: (mut DynamicValue) -> () from {}
+) fails { ReflectPathError } {
+    let parents: Vec<Parent> = []
+    let result = try descend(mut root, move steps, mut parents)
+    if result is .Ok(_) { edit(mut root) }
+    while parents.try_pop() is .Some(frame) {
+        let Parent { value, index } = move frame
+        let child = std.mem.replace(mut root, move value)
+        root.children[index] = move child
+    }
+    if move result is .Err(problem) { fail move problem }
+}
+
+pub fn ParsedPath.modify(path: ParsedPath, mut root: DynamicValue, edit: (mut DynamicValue) -> () from {}) fails { ReflectPathError } {
+    edit_steps(mut root, Steps { input: "", parts: path.parts.view_of() }, edit)?
+}
+
+pub fn DynamicValue.modify_path(mut root: DynamicValue, input: str, edit: (mut DynamicValue) -> () from {}) fails { ReflectPathError } {
+    edit_steps(mut root, Steps { input, parts: [] }, edit)?
+}
