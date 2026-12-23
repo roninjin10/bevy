@@ -1,0 +1,73 @@
+namespace bevy.mesh
+
+test "morph targets and names distinguish absent, empty and populated columns independently" {
+    let mesh = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    assert !mesh.has_morph_targets()?
+    assert mesh.morph_targets()?.is_none()
+    assert (try mesh.try_morph_targets()) is .Err(.NotFound)
+    assert mesh.morph_target_names()?.is_none()
+    mesh.set_morph_target_names(["smile", "目", "smile"])?
+    assert !mesh.has_morph_targets()?
+    mesh.set_morph_targets([])?
+    assert mesh.has_morph_targets()? && mesh.try_morph_targets()?.is_empty()
+    let old = mesh.clone()
+    mesh.set_morph_target_names([])?
+    let attr = MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.Z)
+    mesh.set_morph_targets([attr, attr])?
+    assert mesh.try_morph_targets()?.len() == 2
+    assert mesh.morph_target_names()? is .Some(names) && names.len() == 0
+    assert old.try_morph_targets()?.len() == 0
+    assert old.morph_target_names()? is .Some(original) && original[1] == "目" && original[2] == original[0]
+}
+
+test "morph extraction transfers both columns and rejects all subsequent reads and writes" {
+    for present in [false, true] {
+        let mesh = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+        if present {
+            mesh.set_morph_targets([MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.Z)])?
+            mesh.set_morph_target_names(["blink"])?
+        }
+        let gpu = mesh.take_gpu_data()?
+        assert gpu.has_morph_targets()? == present
+        assert gpu.morph_target_names()?.is_some() == present
+        if present {
+            assert gpu.try_morph_targets()?[0].tangent == bevy.math.Z
+            assert gpu.morph_target_names()? is .Some(names) && names[0] == "blink"
+        }
+        assert (try mesh.set_morph_targets([])) is .Err(.ExtractedToRenderWorld)
+        assert (try mesh.set_morph_target_names([])) is .Err(.ExtractedToRenderWorld)
+        assert (try mesh.has_morph_targets()) is .Err(.ExtractedToRenderWorld)
+        assert (try mesh.try_morph_targets()) is .Err(.ExtractedToRenderWorld)
+        assert (try mesh.morph_target_names()) is .Err(.ExtractedToRenderWorld)
+    }
+}
+
+test "morph attributes encode nine components and three explicit alignment lanes" {
+    let a = MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.Z)
+    assert a.pad_a == 0.0 && a.pad_b == 0.0 && a.pad_c == 0.0
+    a.pad_b = -0.0
+    a.pad_c = 3.5
+    let bytes = MorphAttributes.encode([a, a])
+    assert bytes.len() == 96
+    for offset in [0u64, 48] {
+        assert read_float(bytes, offset) == 1.0
+        assert read_float(bytes, offset + 20) == 1.0
+        assert read_float(bytes, offset + 28).to_bits() == 0x80000000
+        assert read_float(bytes, offset + 40) == 1.0
+        assert read_float(bytes, offset + 44) == 3.5
+    }
+}
+
+test "morph weights accept 256 unrestricted values but report the exact excessive count" {
+    let weights: Vec<f32> = []
+    for i in 0..256 { weights.push(i.to_f32()) }
+    let id = bevy.asset.AssetId.default_id<Mesh>()
+    let pose = MorphWeights.new(weights.clone(), .Some(id))?
+    assert pose.first_mesh() == .Some(id)
+    pose.weights_mut({ values => values[255] = -4.0 })
+    assert pose.weights()[255] == -4.0 && pose.weights()[254] == 254.0
+    weights.push(1.0)
+    assert (try MorphWeights.new(move weights, .None)) is .Err(.TooManyTargets { target_count }) && target_count == 257
+    let empty = MorphWeights.new([], .None)?
+    assert empty.first_mesh().is_none() && empty.weights().len() == 0
+}

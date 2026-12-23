@@ -1,0 +1,144 @@
+namespace bevy.pbr
+
+@derive(Copy, Eq)
+pub enum MorphBinding { Uniform, Storage }
+
+@derive(Copy, Eq)
+pub struct MorphTargetRange { pub start: u32, pub vertex_count: u32 }
+
+@derive(Copy, Eq)
+pub struct GpuMorphDescriptor {
+    pub current_weights_offset: u32
+    pub prev_weights_offset: u32
+    pub targets_offset: u32
+    pub vertex_count: u32
+    pub weight_count: u32
+}
+
+@derive(Copy)
+priv struct Span { start: u32, count: u32 }
+
+priv struct Frame {
+    values: Vec<f32> = []
+    spans: Map<bevy.ecs.Entity, Span>
+}
+
+priv fn new_frame() -> Frame { Frame { spans: Map.new() } }
+
+/// CPU side of Bevy's double-buffered morph extraction. Both paths keep
+/// offsets in floats internally. Uniform bindings expose byte offsets.
+pub struct MorphBuffers {
+    priv binding: MorphBinding
+    priv now: Frame
+    priv prev: Frame
+    priv slots: Map<bevy.ecs.Entity, u32>
+    priv free: Vec<u32> = []
+    priv records: Vec<GpuMorphDescriptor> = []
+}
+
+pub fn MorphBuffers.new(binding: MorphBinding) -> MorphBuffers {
+    MorphBuffers { binding, now: new_frame(), prev: new_frame(), slots: Map.new() }
+}
+
+pub fn MorphBuffers.current(buffers: MorphBuffers) -> [f32] from { buffers } { buffers.now.values[..] }
+pub fn MorphBuffers.previous(buffers: MorphBuffers) -> [f32] from { buffers } { buffers.prev.values[..] }
+pub fn MorphBuffers.descriptors(buffers: MorphBuffers) -> [GpuMorphDescriptor] from { buffers } { buffers.records[..] }
+
+pub fn MorphBuffers.uniform_index(buffers: MorphBuffers, id: bevy.ecs.Entity) -> Option<u32> {
+    if buffers.binding != .Uniform { return .None }
+    .Some(buffers.now.spans.lookup(id)?.start * 4)
+}
+
+pub fn MorphBuffers.previous_uniform_index(buffers: MorphBuffers, id: bevy.ecs.Entity) -> Option<u32> {
+    if buffers.binding != .Uniform { return .None }
+    .Some(buffers.prev.spans.lookup(id)?.start * 4)
+}
+
+pub fn MorphBuffers.descriptor_index(buffers: MorphBuffers, id: bevy.ecs.Entity) -> Option<u32> {
+    buffers.slots.lookup(id)
+}
+
+pub fn MorphBuffers.extract<B>(mut buffers: MorphBuffers, w: bevy.ecs.World<B>) {
+    std.mem.swap(mut buffers.now, mut buffers.prev)
+    buffers.now.values.clear()
+    buffers.now.spans.clear()
+    w.visit_visible_morphs({ id, weights =>
+        let start = buffers.now.values.len().to_u32()
+        let count = if buffers.binding == .Uniform { bevy.mesh.MAX_MORPH_WEIGHTS } else { weights.len() }
+        for i in 0..count { buffers.now.values.push(if i < weights.len() { weights[i] } else { 0.0 }) }
+        buffers.now.spans.insert(id, Span { start, count: count.to_u32() })
+    })
+}
+
+priv fn store_descriptor(mut buffers: MorphBuffers, id: bevy.ecs.Entity, value: GpuMorphDescriptor) {
+    if buffers.slots.lookup(id) is .Some(index) {
+        buffers.records[index.to_u64()] = value
+    } else if (try buffers.free.pop()) is .Ok(index) {
+        buffers.records[index.to_u64()] = value
+        buffers.slots.insert(id, index)
+    } else {
+        buffers.slots.insert(id, buffers.records.len().to_u32())
+        buffers.records.push(value)
+    }
+}
+
+/// Resolve mesh allocations after extraction. An unavailable allocation
+/// skips the write but doesn't invalidate a visible instance's slot.
+pub fn MorphBuffers.prepare(
+    mut buffers: MorphBuffers, resolve: (bevy.ecs.Entity) -> Option<MorphTargetRange> from {}
+) {
+    if buffers.binding != .Storage { return }
+    let ids = buffers.now.spans.keys_view()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Some(targets) = resolve(id) else { continue }
+        let span = buffers.now.spans.values_view()[i]
+        let prev = if buffers.prev.spans.lookup(id) is .Some(old) { old.start } else { std.u32.MAX }
+        store_descriptor(mut buffers, id, GpuMorphDescriptor {
+            current_weights_offset: span.start, prev_weights_offset: prev,
+            targets_offset: targets.start, vertex_count: targets.vertex_count, weight_count: span.count
+        })
+    }
+    // Retire slots after assigning this frame so an entity entering the
+    // view cannot claim a slot retired in the same pass.
+    let i = buffers.slots.len()
+    while i > 0 {
+        i -= 1
+        let id = buffers.slots.keys_view()[i]
+        if !buffers.now.spans.contains(id) && buffers.slots.remove(id) is .Some(index) {
+            buffers.free.push(index)
+        }
+    }
+}
+
+pub struct MorphUpload {
+    pub weights: Vec<u8>
+    pub descriptors: Option<Vec<u8>> = .None
+}
+
+/// Prepare queue data without depending on the host's struct layout.
+pub fn MorphBuffers.upload_data(mut buffers: MorphBuffers) -> Option<MorphUpload> from {} {
+    if buffers.now.values.is_empty() { return .None }
+    let weights = std.bytes.Bytes.new()
+    for v in buffers.now.values { weights.push_u32_le(v.to_bits()) }
+    let upload = MorphUpload { weights: weights.into_vec() }
+    if buffers.binding == .Storage {
+        // A bound storage buffer must have a nonzero size, even when no
+        // mesh has completed allocation yet. Reserve the dummy slot once.
+        if buffers.records.is_empty() {
+            buffers.records.push(GpuMorphDescriptor {
+                current_weights_offset: 0, prev_weights_offset: 0, targets_offset: 0, vertex_count: 0, weight_count: 0
+            })
+        }
+        let out = std.bytes.Bytes.new()
+        for record in buffers.records {
+            out.push_u32_le(record.current_weights_offset)
+            out.push_u32_le(record.prev_weights_offset)
+            out.push_u32_le(record.targets_offset)
+            out.push_u32_le(record.vertex_count)
+            out.push_u32_le(record.weight_count)
+        }
+        upload.descriptors = .Some(out.into_vec())
+    }
+    .Some(move upload)
+}

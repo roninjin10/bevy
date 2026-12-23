@@ -1,0 +1,117 @@
+namespace parity
+
+priv fn morph_case(data: [u8], mut at: u64, i: u64) -> bool fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    if i % 3 != 0 {
+        let attrs: Vec<bevy.mesh.MorphAttributes> = []
+        for j in 0..(i % 13) {
+            let attr = bevy.mesh.MorphAttributes.new(
+                bevy.math.Vec3.new(i.to_f32(), j.to_f32(), -0.0), bevy.math.Vec3.new(0.0, -1.0, 0.0),
+                bevy.math.Vec3.new(-2.0, (i * j).to_f32() / 16.0, 0.25)
+            )
+            if j % 3 == 2 { attr.pad_b = -3.5 }
+            attrs.push(attr)
+        }
+        mesh.set_morph_targets(move attrs)?
+    }
+    if i % 4 != 0 {
+        let labels: Vec<str> = ["raise", "", "目", "raise"]
+        let names: Vec<str> = []
+        for j in 0..(i % 5) { names.push(labels[j].clone()) }
+        mesh.set_morph_target_names(move names)?
+    }
+    let gpu = mesh.take_gpu_data()?
+    if !((try mesh.set_morph_targets([])) is .Err(.ExtractedToRenderWorld)) { return false }
+    if !((try mesh.morph_target_names()) is .Err(.ExtractedToRenderWorld)) { return false }
+    if at >= data.len() || (data[at] == 1) != gpu.has_morph_targets()? { return false }
+    at += 1
+    if gpu.morph_targets()? is .Some(attrs) {
+        if !match_pixels(data, mut at, attrs.len().to_u8(), bevy.mesh.MorphAttributes.encode(attrs[..])) { return false }
+    }
+    if at >= data.len() { return false }
+    let name_count = data[at]
+    at += 1
+    if gpu.morph_target_names()? is .Some(names) {
+        if name_count.to_u64() != names.len() { return false }
+        for name in names[..] {
+            if at >= data.len() { return false }
+            let end = at + 1 + data[at].to_u64()
+            if end > data.len() { return false }
+            let .Ok(actual) = try std.text.from_utf8_slice(data[at+1..end]) else { return false }
+            if actual != name { return false }
+            at = end
+        }
+    } else if name_count != 255 { return false }
+    let w: Vec<f32> = []
+    for j in 0..(i % 270) { w.push(j.to_f32() / 32.0 - 2.0) }
+    let first: Option<bevy.asset.AssetId<bevy.mesh.Mesh>> = if i % 2 == 0 {
+        .Some(bevy.asset.AssetId.default_id<bevy.mesh.Mesh>())
+    } else { .None }
+    match (try bevy.mesh.MorphWeights.new(move w, first)) {
+        .Ok(pose) => {
+            pose.weights_mut({ values => if values.len() > 0 { values[values.len() - 1] = -0.0 } })
+            let bytes = bevy.mesh.VertexAttributeValues.encode<f32>(pose.weights()[..])
+            match_pixels(data, mut at, if pose.first_mesh().is_some() { 1 } else { 0 }, bytes.bytes())
+        },
+        .Err(.TooManyTargets { target_count }) => {
+            if at + 5 > data.len() || data[at] != 2 || std.bytes.load_u32_le(data, at + 1).to_u64() != target_count { return false }
+            at += 5
+            true
+        },
+        .Err(_) => false
+    }
+}
+
+priv fn morph_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() < 12 || std.bytes.load_u32_le(data, 0) != bevy.mesh.MAX_TEXTURE_WIDTH ||
+        std.bytes.load_u32_le(data, 4).to_u64() != bevy.mesh.MAX_MORPH_WEIGHTS ||
+        std.bytes.load_u32_le(data, 8) != bevy.mesh.MORPH_COMPONENT_COUNT { fail .MorphMismatch }
+    let at: u64 = 12
+    for i in 0..1024 {
+        let .Ok(true) = try morph_case(data, mut at, i) else {
+            std.sys.Stdio.write_out("Morph case $i failed at byte $at\n")?
+            fail .MorphMismatch
+        }
+    }
+    let matches: Option<bool> = try compare_morph_entities(data, mut at)
+    if matches != .Some(true) { fail .MorphMismatch }
+    if at != data.len() { fail .MorphMismatch }
+}
+
+priv fn compare_morph_entities(
+    data: [u8], mut at: u64
+) -> bool fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.mesh.MorphBuildError } {
+    let w = bevy.ecs.World.new<u8>()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let actor = w.spawn_empty()?
+    let primitive = w.spawn_empty()?
+    for i in 0..512 {
+        if i & 1 == 0 {
+            meshes.insert_morph_weights(mut w, actor, [i.to_f32(), -1.0], .None)?
+        } else { let _ = meshes.remove_morph_weights(mut w, actor) }
+        let _ = w.set_disabled(actor, i & 2 == 0)
+        let _ = w.set_disabled(primitive, i & 4 == 0)
+        let v = if i & 8 == 0 { bevy.camera.ViewVisibility.hidden() } else { bevy.camera.ViewVisibility.visible() }
+        w.insert_spatial(primitive, [.ViewVisibility(v)])?
+        if i & 16 == 0 {
+            w.insert_mesh_morph_weights(primitive, .Reference(actor))?
+        } else {
+            let weights: Vec<f32> = []
+            for _ in 0..(i % 301) { weights.push(0.25) }
+            w.insert_mesh_morph_weights(primitive, .Value { weights: move weights })?
+        }
+        if at + 4 > data.len() { return false }
+        let count = std.bytes.load_u32_le(data, at)
+        at += 4
+        let seen = false
+        let ok = true
+        w.visit_visible_morphs({ id, values =>
+            ok = !seen && id == primitive && count.to_u64() == values.len() &&
+                match_payload(data, mut at, bevy.mesh.VertexAttributeValues.encode<f32>(values).bytes())
+            seen = true
+        })
+        if !ok || seen == (count == std.u32.MAX) { return false }
+    }
+    true
+}

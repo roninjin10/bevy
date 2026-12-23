@@ -1,0 +1,115 @@
+namespace bevy.pbr
+
+priv fn primitive(mut w: bevy.ecs.World<u8>, move weights: Vec<f32>) -> bevy.ecs.Entity fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError
+} {
+    let id = w.spawn_empty()?
+    w.insert_spatial(id, [.ViewVisibility(bevy.camera.ViewVisibility.visible())])?
+    w.insert_mesh_morph_weights(id, .Value { weights: move weights })?
+    id
+}
+
+test "morph uniforms store aligned byte indices, truncate long arrays and reset history after one frame" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = primitive(mut w, [0.5, -0.25])?
+    let many: Vec<f32> = []
+    for i in 0..300 { many.push(i.to_f32()) }
+    let b = primitive(mut w, move many)?
+    let buffers = MorphBuffers.new(.Uniform)
+    buffers.extract(w)
+    assert buffers.current().len() == 512 && buffers.previous().is_empty()
+    assert buffers.current()[0] == 0.5 && buffers.current()[1] == -0.25
+    for i in 2..256 { assert buffers.current()[i] == 0.0 }
+    assert buffers.current()[511] == 255.0
+    assert buffers.uniform_index(a) == .Some(0) && buffers.uniform_index(b) == .Some(1024)
+    assert buffers.previous_uniform_index(a).is_none()
+    assert buffers.descriptor_index(b).is_none()
+    assert w.despawn(a)
+    buffers.extract(w)
+    assert buffers.previous().len() == 512 && buffers.previous()[0] == 0.5
+    assert buffers.current().len() == 256 && buffers.current()[1] == 1.0
+    assert buffers.previous_uniform_index(a) == .Some(0)
+    assert buffers.previous_uniform_index(b) == .Some(1024)
+    assert buffers.uniform_index(b) == .Some(0)
+    buffers.extract(w)
+    assert buffers.previous_uniform_index(a).is_none()
+}
+
+test "morph storage offsets count floats and descriptors keep their slots until the entity disappears" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = primitive(mut w, [2.0, -4.0])?
+    let b = primitive(mut w, [0.0, 1.0, 0.5])?
+    let buffers = MorphBuffers.new(.Storage)
+    buffers.extract(w)
+    assert buffers.uniform_index(a).is_none() && buffers.current().len() == 5
+    let range_info = MorphTargetRange { start: 77, vertex_count: 12 }
+    buffers.prepare({ _ => .Some(range_info) })
+    let .Some(slot_a) = buffers.descriptor_index(a) else { assert false; return }
+    let .Some(slot_b) = buffers.descriptor_index(b) else { assert false; return }
+    assert slot_a != slot_b
+    let expected = GpuMorphDescriptor {
+        current_weights_offset: 2, prev_weights_offset: std.u32.MAX,
+        targets_offset: 77, vertex_count: 12, weight_count: 3
+    }
+    assert buffers.descriptors()[slot_b.to_u64()] == expected
+    assert w.despawn(a)
+    buffers.extract(w)
+    buffers.prepare({ _ => .Some(range_info) })
+    expected.current_weights_offset = 0
+    expected.prev_weights_offset = 2
+    assert buffers.descriptors()[slot_b.to_u64()] == expected
+    assert buffers.descriptor_index(a).is_none()
+    assert buffers.previous()[2] == buffers.current()[0]
+    let c = primitive(mut w, [])?
+    buffers.extract(w)
+    buffers.prepare({ _ => .Some(range_info) })
+    assert buffers.descriptor_index(c) == .Some(slot_a)
+    assert buffers.descriptors()[slot_a.to_u64()].weight_count == 0
+    assert buffers.descriptors()[slot_a.to_u64()].prev_weights_offset == std.u32.MAX
+    assert buffers.descriptors().len() == 2
+}
+
+test "morph descriptors skip unresolved mesh ranges without retiring visible entities" {
+    let w = bevy.ecs.World.new<u8>()?
+    let id = primitive(mut w, [1.0])?
+    let buffers = MorphBuffers.new(.Storage)
+    buffers.extract(w)
+    buffers.prepare({ _ => .None })
+    assert buffers.descriptor_index(id).is_none()
+    buffers.prepare({ _ => .Some(MorphTargetRange { start: 1, vertex_count: 4 }) })
+    let old = buffers.descriptor_index(id)
+    assert old.is_some()
+    buffers.extract(w)
+    buffers.prepare({ _ => .None })
+    assert buffers.descriptor_index(id) == old
+    assert w.set_disabled(id, true)
+    buffers.extract(w)
+    buffers.prepare({ _ => .None })
+    assert buffers.current().is_empty() && buffers.descriptor_index(id).is_none()
+}
+
+test "morph upload skips empty frames, reserves an empty descriptor and packs records in shader order" {
+    let w = bevy.ecs.World.new<u8>()?
+    let storage = MorphBuffers.new(.Storage)
+    assert storage.upload_data().is_none()
+    let id = primitive(mut w, [-0.0, 3.5])?
+    storage.extract(w)
+    let .Some(first) = storage.upload_data() else { assert false; return }
+    assert first.weights.len() == 8 && std.bytes.load_u32_le(first.weights, 0) == 0x80000000
+    assert first.descriptors is .Some(dummy) && dummy == Vec.zeroed_u8(20)
+    storage.prepare({ _ => .Some(MorphTargetRange { start: 24, vertex_count: 8 }) })
+    assert storage.descriptor_index(id) == .Some(1)
+    let .Some(second) = storage.upload_data() else { assert false; return }
+    let .Some(bytes) = second.descriptors else { assert false; return }
+    assert bytes.len() == 40
+    assert std.bytes.load_u32_le(bytes, 20) == 0
+    assert std.bytes.load_u32_le(bytes, 24) == std.u32.MAX
+    assert std.bytes.load_u32_le(bytes, 28) == 24
+    assert std.bytes.load_u32_le(bytes, 32) == 8
+    assert std.bytes.load_u32_le(bytes, 36) == 2
+    let uniform = MorphBuffers.new(.Uniform)
+    uniform.extract(w)
+    uniform.prepare({ _ => .Some(MorphTargetRange { start: 24, vertex_count: 8 }) })
+    let .Some(third) = uniform.upload_data() else { assert false; return }
+    assert third.weights.len() == 1024 && third.descriptors.is_none()
+}

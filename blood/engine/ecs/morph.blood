@@ -1,0 +1,93 @@
+namespace bevy.ecs
+
+pub const MORPH_WEIGHTS: ComponentId = ComponentId { index: 42 }
+pub const MESH_MORPH_WEIGHTS: ComponentId = ComponentId { index: 43 }
+
+priv enum MorphComponent { Pose(bevy.mesh.MorphWeights), Primitive(bevy.mesh.MeshMorphWeights) }
+
+impl BuiltinComponent for MorphComponent {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v { .Pose(_) => MORPH_WEIGHTS, .Primitive(_) => MESH_MORPH_WEIGHTS }
+    }
+    fn required_columns(_: Self) -> Vec<Self> { [] }
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Pose(pose) => put_builtin_value(mut columns.meshes.morph, id, move pose, now),
+            .Primitive(weights) => put_builtin_value(mut columns.meshes.mesh_morph, id, move weights, now)
+        }
+    }
+}
+
+pub fn World.morph_weights<B>(w: World<B>, id: Entity) -> Option<view bevy.mesh.MorphWeights> from { w } {
+    let .Some(cell) = w.storage.builtins.meshes.morph.get_view(id) else { return .None }
+    .Some(cell.value)
+}
+
+pub fn World.mesh_morph_weights<B>(w: World<B>, id: Entity) -> Option<view bevy.mesh.MeshMorphWeights> from { w } {
+    let .Some(cell) = w.storage.builtins.meshes.mesh_morph.get_view(id) else { return .None }
+    .Some(cell.value)
+}
+
+/// A reference always names a MorphWeights component. It never follows
+/// another MeshMorphWeights, even if the entity has both components.
+pub fn World.resolve_morph_weights<B>(w: World<B>, id: Entity) -> Option<view Vec<f32>> from { w } {
+    let .Some(source) = w.mesh_morph_weights(id) else { return .None }
+    match source {
+        .Value { weights } => .Some(weights),
+        .Reference(actor) => {
+            if w.contains(w.default_filters) && w.is_disabled(actor) { return .None }
+            let .Some(pose) = w.morph_weights(actor) else { return .None }
+            .Some(pose.weights())
+        }
+    }
+}
+
+pub fn World.edit_morph_weights<B>(mut w: World<B>, id: Entity, edit: (mut [f32]) -> () from {}) -> bool {
+    let .Some(i) = w.storage.builtins.meshes.morph.index_of_opt(id) else { return false }
+    let cells = w.storage.builtins.meshes.morph.values_view_mut()
+    cells[i].value.weights_mut(edit)
+    cells[i].changed = w.tick
+    true
+}
+
+pub fn World.insert_mesh_morph_weights<B>(
+    mut w: World<B>, id: Entity, move weights: bevy.mesh.MeshMorphWeights
+) fails { ComponentError } {
+    insert_builtin(mut w, id, [MorphComponent.Primitive(move weights)], { _, _, _ => })?
+}
+
+pub fn World.remove_mesh_morph_weights<B>(mut w: World<B>, id: Entity) -> bool {
+    remove_builtin(mut w, id, MESH_MORPH_WEIGHTS, { _, _, _ => })
+}
+
+pub fn Meshes.insert_morph_weights<B>(
+    mut meshes: Meshes, mut w: World<B>, id: Entity, move weights: Vec<f32>,
+    move first: Option<bevy.asset.Handle<bevy.mesh.Mesh>>
+) fails { ComponentError, bevy.mesh.MorphBuildError } {
+    let asset: Option<bevy.asset.AssetId<bevy.mesh.Mesh>> = if first is .Some(h) { .Some(h.id()) } else { .None }
+    {
+        errdefer { match move first { .Some(h) => h.release(), .None => {} } }
+        let pose = bevy.mesh.MorphWeights.new(move weights, asset)?
+        insert_builtin(mut w, id, [MorphComponent.Pose(move pose)], { _, _, _ => })?
+    }
+    let slot = MeshSlot { id, key: MORPH_WEIGHTS }
+    match move first {
+        .Some(h) => store_mesh_owner(mut meshes, slot, .Geometry(move h)),
+        .None => drop_mesh(mut meshes, slot)
+    }
+}
+
+pub fn Meshes.remove_morph_weights<B>(mut meshes: Meshes, mut w: World<B>, id: Entity) -> bool {
+    let removed = remove_builtin(mut w, id, MORPH_WEIGHTS, { _, _, _ => })
+    drop_mesh(mut meshes, MeshSlot { id, key: MORPH_WEIGHTS })
+    removed
+}
+
+pub fn World.visit_visible_morphs<B>(w: World<B>, visit: (Entity, [f32]) -> () from {}) {
+    w.visit(Query { filter: .All([.With(VIEW_VISIBILITY), .With(MESH_MORPH_WEIGHTS)]) }, { move id =>
+        if w.view_visibility(id) is .Some(v) && v.get() && w.resolve_morph_weights(id) is .Some(weights) {
+            visit(id, weights[..])
+        }
+        true
+    })
+}

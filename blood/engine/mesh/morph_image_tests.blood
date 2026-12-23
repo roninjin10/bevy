@@ -1,0 +1,45 @@
+namespace bevy.mesh
+
+test "morph image layout minimizes per-layer waste with the narrowest tie break" {
+    assert morph_extent(1, 256)? == bevy.image.Extent3d.new(1, 9, 256)
+    assert morph_extent(227, 2)? == bevy.image.Extent3d.new(1, 2043, 2)
+    assert morph_extent(228, 1)? == bevy.image.Extent3d.new(2, 1026, 1)
+    assert morph_extent(2048, 1)? == bevy.image.Extent3d.new(9, 2048, 1)
+    assert morph_extent(466033, 1)? == bevy.image.Extent3d.new(2048, 2048, 1)
+    assert (try morph_extent(466034, 1)) is .Err(.TooManyAttributes { vertex_count: 466034, component_count: 4194306 })
+    assert (try morph_extent(466034, 257)) is .Err(.TooManyTargets { target_count: 257 })
+}
+
+test "morph image uses tightly packed deltas, skips pad lanes and clears the end of every layer" {
+    let a = MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.Z)
+    a.pad_a = 4.0
+    a.pad_b = -1.0
+    a.pad_c = 8.0
+    let targets: Vec<MorphAttributes> = []
+    for _ in 0..2053 { targets.push(a) }
+    a.position.x = -2.0
+    for _ in 0..2053 { targets.push(a) }
+    let image = morph_target_image(targets, 2053)?
+    let desc = image.texture_descriptor
+    assert desc.size == bevy.image.Extent3d.new(17, 1087, 2)
+    assert desc.dimension == .D3 && desc.format == .R32Float
+    assert desc.usage == bevy.image.TextureUsages { copy_dst: true, texture_binding: true }
+    let .Some(data) = image.data else { assert false; return }
+    let layer: u64 = 17 * 1087 * 4
+    assert data.len() == layer * 2
+    for i in 0..2 {
+        let at = layer * i
+        assert read_float(data, at) == (if i == 0 { 1.0 } else { -2.0 })
+        assert read_float(data, at + 12) == 0.0 && read_float(data, at + 16) == 1.0
+        assert read_float(data, at + 32) == 1.0
+        assert read_float(data, at + layer - 12) == 1.0
+        assert read_float(data, at + layer - 8) == 0.0 && read_float(data, at + layer - 4) == 0.0
+    }
+}
+
+test "morph image rejects empty and ragged layers before allocating storage" {
+    let a = MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.Z)
+    assert (try morph_target_image([a], 0)) is .Err(.InvalidLayerSize)
+    assert (try morph_target_image([], 1)) is .Err(.InvalidLayerSize)
+    assert (try morph_target_image([a, a, a], 2)) is .Err(.InvalidLayerSize)
+}

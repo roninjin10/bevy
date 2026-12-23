@@ -1,0 +1,56 @@
+namespace bevy.mesh
+
+/// Find the smallest rectangle that fits all nine floats per vertex.
+/// Bevy breaks ties by picking the narrowest row.
+pub fn morph_extent(vertex_count: u64, target_count: u64) -> bevy.image.Extent3d fails { MorphBuildError } {
+    if target_count > MAX_MORPH_WEIGHTS { fail .TooManyTargets { target_count } }
+    if vertex_count == 0 || target_count == 0 { fail .InvalidLayerSize }
+    let max = MAX_TEXTURE_WIDTH.to_u64()
+    let n = vertex_count.checked_mul(MORPH_COMPONENT_COUNT.to_u64()) catch {
+        std.Overflow { .. } => fail .TooManyAttributes { vertex_count, component_count: std.u64.MAX }
+    }
+    if n > max * max { fail .TooManyAttributes { vertex_count, component_count: n } }
+    let width = (n + max - 1) / max
+    let best = bevy.image.Extent3d.new(0, 0, target_count.to_u32())
+    let area = max * max + 1
+    while width <= max {
+        let height = (n + width - 1) / width
+        if width * height < area {
+            area = width * height
+            best.width = width.to_u32()
+            best.height = height.to_u32()
+            if area == n { break }
+        }
+        width += 1
+    }
+    best
+}
+
+/// CPU upload data for devices that use a 3D texture in place of storage buffers.
+/// Only the end of a layer is padded. The alignment lanes in the host record
+/// must never appear in this texture.
+pub fn morph_target_image(targets: [MorphAttributes], vertex_count: u64) -> bevy.image.Image from {} fails { MorphBuildError } {
+    if vertex_count == 0 || targets.len() % vertex_count != 0 { fail .InvalidLayerSize }
+    let layers = targets.len() / vertex_count
+    let size = morph_extent(vertex_count, layers)?
+    let stride = size.width.to_u64() * size.height.to_u64() * 4
+    let data = Vec.zeroed_u8(stride * layers)
+    for layer in 0..layers {
+        let at = layer * stride
+        for i in 0..vertex_count {
+            let attr = targets[layer * vertex_count + i]
+            for v in [attr.position, attr.normal, attr.tangent] {
+                let lane = data.slice_mut(at, at + 12)
+                VertexElement.write_vertex<bevy.math.Vec3>(v, mut lane)
+                at += 12
+            }
+        }
+    }
+    bevy.image.Image {
+        data: .Some(move data),
+        texture_descriptor: bevy.image.TextureDescriptor {
+            label: .Some("morph target image"), size, dimension: .D3, format: .R32Float,
+            usage: bevy.image.TextureUsages { copy_dst: true, texture_binding: true }
+        }
+    }
+}

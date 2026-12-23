@@ -1,0 +1,118 @@
+namespace bevy.ecs
+
+test "morph references resolve live entity weights without chaining through a primitive" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let actor = w.spawn_empty()?
+    let primitive = w.spawn_empty()?
+    w.insert_mesh_morph_weights(primitive, .Reference(actor))?
+    assert w.is_added(primitive, MESH_MORPH_WEIGHTS)
+    assert w.resolve_morph_weights(primitive).is_none()
+    w.insert_mesh_morph_weights(actor, .Value { weights: [8.0] })?
+    assert w.resolve_morph_weights(primitive).is_none()
+    meshes.insert_morph_weights(mut w, actor, [0.5, -1.0], .None)?
+    assert w.is_added(actor, MORPH_WEIGHTS)
+    assert w.resolve_morph_weights(primitive) is .Some(values) && values[1] == -1.0
+    w.clear_trackers()
+    assert w.edit_morph_weights(actor, { v => v[1] = 2.0 })
+    assert w.is_changed(actor, MORPH_WEIGHTS) && !w.is_added(actor, MORPH_WEIGHTS)
+    assert !w.is_changed(primitive, MESH_MORPH_WEIGHTS)
+    assert w.resolve_morph_weights(primitive) is .Some(edited) && edited[1] == 2.0
+    assert !w.edit_morph_weights(primitive, { _ => assert false })
+    assert w.despawn(actor)
+    assert w.resolve_morph_weights(primitive).is_none()
+    let next = w.spawn_empty()?
+    meshes.insert_morph_weights(mut w, next, [], .None)?
+    assert w.resolve_morph_weights(primitive).is_none()
+    let .Some(old) = w.mesh_morph_weights(primitive) else { assert false; return }
+    let reference = old.to_owned()
+    let mapper = EntityMapper.pair(actor, next)
+    map_entities(mut reference, mut mapper)
+    w.insert_mesh_morph_weights(primitive, move reference)?
+    assert w.resolve_morph_weights(primitive) is .Some(empty) && empty.len() == 0
+    assert meshes.remove_morph_weights(mut w, next)
+    assert w.resolve_morph_weights(primitive).is_none()
+    let many: Vec<f32> = []
+    for _ in 0..300 { many.push(0.25) }
+    w.insert_mesh_morph_weights(primitive, .Value { weights: move many })?
+    assert w.resolve_morph_weights(primitive) is .Some(local) && local.len() == 300
+    assert w.remove_mesh_morph_weights(primitive) && !w.remove_mesh_morph_weights(primitive)
+    assert w.resolve_morph_weights(primitive).is_none()
+}
+
+test "morph first mesh handles survive failed updates and retire on replacement, removal or despawn" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let id = w.spawn_empty()?
+    let h = assets.add(bounds_mesh()?)
+    let key = h.id()
+    meshes.insert_morph_weights(mut w, id, [1.0], .Some(move h))?
+    let many: Vec<f32> = []
+    for _ in 0..257 { many.push(0.0) }
+    w.clear_trackers()
+    let rejected = try { meshes.insert_morph_weights(mut w, id, move many, .Some(assets.add(bounds_mesh()?)))?; false } catch {
+        bevy.mesh.MorphBuildError.TooManyTargets { target_count } => { target_count == 257 },
+        _ => ?
+    }
+    assert rejected
+    assert !w.is_changed(id, MORPH_WEIGHTS)
+    assert w.morph_weights(id) is .Some(pose) && pose.first_mesh() == .Some(key)
+    assets.track()
+    assert assets.len() == 1 && assets.get(key).is_some()
+    meshes.insert_morph_weights(mut w, id, [2.0], .None)?
+    assets.track()
+    assert assets.is_empty() && w.is_changed(id, MORPH_WEIGHTS)
+    meshes.insert_morph_weights(mut w, id, [], .Some(assets.add(bounds_mesh()?)))?
+    assert meshes.remove_morph_weights(mut w, id)
+    assets.track()
+    assert assets.is_empty()
+    meshes.insert_morph_weights(mut w, id, [], .Some(assets.add(bounds_mesh()?)))?
+    assert w.despawn(id)
+    let dead = try { meshes.insert_morph_weights(mut w, id, [], .Some(assets.add(bounds_mesh()?)))?; false } catch {
+        ComponentError.NotSpawned => { true },
+        _ => ?
+    }
+    assert dead
+    meshes.track(w)
+    assets.track()
+    assert assets.is_empty()
+}
+
+test "morph extraction filters disabled actors but direct component reads remain available" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let actor = w.spawn_empty()?
+    let id = w.spawn_empty()?
+    w.insert_mesh_morph_weights(id, .Reference(actor))?
+    meshes.insert_morph_weights(mut w, actor, [3.0], .None)?
+    assert w.set_disabled(actor, true)
+    assert w.morph_weights(actor).is_some()
+    assert w.resolve_morph_weights(id).is_none()
+    assert w.set_disabled(actor, false)
+    assert w.resolve_morph_weights(id) is .Some(values) && values[0] == 3.0
+}
+
+test "morph extraction visits visible enabled primitives and retains empty local arrays" {
+    let w = World.new<u8>()?
+    let id = w.spawn_empty()?
+    w.insert_mesh_morph_weights(id, .Value { weights: [] })?
+    let visits: u64 = 0
+    w.visit_visible_morphs({ _, _ => visits += 1 })
+    w.insert_spatial(id, [.ViewVisibility(bevy.camera.ViewVisibility.hidden())])?
+    w.visit_visible_morphs({ _, _ => visits += 1 })
+    assert visits == 0
+    w.insert_spatial(id, [.ViewVisibility(bevy.camera.ViewVisibility.visible())])?
+    w.visit_visible_morphs({ entity, weights =>
+        assert id == entity && weights.len() == 0
+        visits += 1
+    })
+    assert visits == 1
+    assert w.set_disabled(id, true)
+    w.visit_visible_morphs({ _, _ => visits += 1 })
+    assert visits == 1
+}
