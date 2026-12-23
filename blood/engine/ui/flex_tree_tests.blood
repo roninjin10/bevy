@@ -1,0 +1,151 @@
+namespace bevy.ui
+
+test "UI flex tree resolves physical insets and gaps, stretches children through ghosts and updates on resize" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(300.0, 100.0), scale_factor: 2.0 }
+    let panel = FlexStyle {
+        width: AxisStyle { preferred: .Percent(100.0) }, height: AxisStyle { preferred: .Percent(100.0) },
+        padding: UiRect.all(.Px(9.0)), border: UiRect.all(.Px(1.0)), gap: Val2.px(5.0, 0.0)
+    }
+    let root = world.spawn(UiNode { flex: .Some(move panel) })?
+    let a = world.spawn(UiNode { flex: .Some(FlexStyle { width: AxisStyle { preferred: .Px(40.0) } }) })?
+    let holder = world.spawn(UiNode { ghost: true })?
+    let b = world.spawn(UiNode { flex: .Some(FlexStyle { grow: 1.0 }) })?
+    let fixed = world.spawn(UiNode { fixed: true, flex: .Some(FlexStyle {
+        width: AxisStyle { preferred: .Percent(50.0) }, height: AxisStyle { preferred: .Px(10.0) }
+    }) })?
+    world.add_child(root, a)?
+    world.add_child(root, holder)?
+    world.add_child(holder, b)?
+    world.add_child(root, fixed)?
+    assert compute_flex_layout(mut world, ctx, { _, mut _ => 0.0 }) == 4
+    assert compute_flex_layout(mut world, ctx, { _, mut _ => 0.0 }) == 0
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(root)?.computed.content_box().size() == bevy.math.Vec2.new(260.0, 60.0)
+    assert world.get(a)?.computed.size == bevy.math.Vec2.new(80.0, 60.0)
+    assert world.get(b)?.computed.size == bevy.math.Vec2.new(170.0, 60.0)
+    assert world.get(b)?.global.affine.translation == bevy.math.Vec2.new(195.0, 50.0)
+    assert world.get(fixed)?.computed.size == bevy.math.Vec2.new(150.0, 20.0)
+    ctx.physical_size.x = 340.0
+    assert compute_flex_layout(mut world, ctx, { _, mut _ => 0.0 }) == 3
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(b)?.computed.size.x == 210.0
+    assert world.get(fixed)?.computed.size.x == 170.0
+}
+
+test "UI flex tree shrink wraps intrinsic content with logical constraints, margins and aspect ratio" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(400.0, 300.0) }
+    let panel = FlexStyle {
+        direction: .Column, gap: Val2.px(0.0, 5.0), align_items: .Center,
+        padding: UiRect.all(.Px(5.0)), margin: UiRect.left(.Px(7.0))
+    }
+    let root = w.spawn(UiNode { flex: .Some(move panel) })?
+    let text = w.spawn(UiNode { flex: .Some(FlexStyle {
+        intrinsic: bevy.math.Vec2.new(80.0, 12.0), margin: UiRect.vertical(.Px(2.0)),
+        padding: UiRect.horizontal(.Px(4.0)), width: AxisStyle { max: .Px(84.0) }
+    }) })?
+    let image = w.spawn(UiNode { flex: .Some(FlexStyle {
+        width: AxisStyle { preferred: .Px(30.0) }, aspect_ratio: .Some(1.5), box_sizing: .ContentBox,
+        border: UiRect.all(.Px(2.0))
+    }) })?
+    w.add_child(root, text)?
+    w.add_child(root, image)?
+    let _ = compute_flex_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(root)?.computed.size == bevy.math.Vec2.new(94.0, 55.0)
+    assert w.get(text)?.computed.size == bevy.math.Vec2.new(84.0, 12.0)
+    assert w.get(image)?.computed.size == bevy.math.Vec2.new(34.0, 24.0)
+    assert w.get(image)?.global.affine.translation == bevy.math.Vec2.new(54.0, 38.0)
+    assert w.modify(image, { mut n, _ => n.style.display_none = true })
+    let _ = compute_flex_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(root)?.computed.size == bevy.math.Vec2.new(94.0, 26.0)
+    assert w.get(image)?.computed.is_empty()
+}
+
+test "UI flex tree calculates overflow from unshrinkable descendants and permits smooth unrounded layout" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { scale_factor: 1.5 }
+    let root = w.spawn(UiNode {
+        style: NodeGeometry { overflow: Overflow { x: .Scroll }, scroll: bevy.math.Vec2.new(100.0, 0.0) },
+        flex: .Some(FlexStyle {
+            width: AxisStyle { preferred: .Px(80.0) }, height: AxisStyle { preferred: .Px(30.0) }, scrollbar_width: 4.0
+        })
+    })?
+    let item = w.spawn(UiNode { use_rounding: .Some(false), flex: .Some(FlexStyle {
+        width: AxisStyle { preferred: .Px(120.25) }, shrink: 0.0
+    }) })?
+    w.add_child(root, item)?
+    let _ = compute_flex_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(root)?.computed.scrollbar_size == bevy.math.Vec2.new(0.0, 6.0)
+    assert w.get(root)?.computed.scroll_position == bevy.math.Vec2.new(60.0, 0.0)
+    assert w.get(item)?.computed.size == bevy.math.Vec2.new(180.375, 39.0)
+}
+
+test "UI flex tree propagates visible overflow to a scroll ancestor and stops at a clipping boundary" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext {}
+    let scroller = w.spawn(UiNode {
+        style: NodeGeometry { overflow: Overflow { x: .Scroll }, scroll: bevy.math.Vec2.new(100.0, 0.0) },
+        flex: .Some(FlexStyle {
+            width: AxisStyle { preferred: .Px(100.0) }, height: AxisStyle { preferred: .Px(50.0) },
+            padding: UiRect.horizontal(.Px(4.0))
+        })
+    })?
+    let fixed_size = FlexStyle {
+        width: AxisStyle { preferred: .Px(60.0) }, height: AxisStyle { preferred: .Px(40.0) },
+        border: UiRect.left(.Px(2.0)), padding: UiRect.left(.Px(1.0)), shrink: 0.0
+    }
+    let middle = w.spawn(UiNode { flex: .Some(move fixed_size) })?
+    let inner = w.spawn(UiNode { flex: .Some(FlexStyle {
+        width: AxisStyle { preferred: .Px(150.0) }, shrink: 0.0
+    }) })?
+    w.add_child(scroller, middle)?
+    w.add_child(middle, inner)?
+    let _ = compute_flex_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(middle)?.computed.content_size.x == 151.0
+    assert w.get(scroller)?.computed.content_size.x == 157.0
+    assert w.get(scroller)?.computed.scroll_position.x == 57.0
+    assert w.modify(middle, { mut n, _ => n.style.overflow.x = .Clip })
+    let _ = compute_flex_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(scroller)?.computed.content_size.x == 68.0
+    assert w.get(scroller)?.computed.scroll_position.x == 0.0
+}
+
+test "UI flex tree emits pointer hits after a scale and viewport change without manual layout boxes" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window, [.PrimaryWindow])?
+    let camera = w.spawn_empty()?
+    let cameras = [pick_camera(camera, window)]
+    let root = w.spawn(UiNode { flex: .Some(FlexStyle {
+        width: AxisStyle { preferred: .Percent(100.0) }, height: AxisStyle { preferred: .Percent(100.0) },
+        justify: .Center, align_items: .Center
+    }) })?
+    let field = w.spawn(UiNode { flex: .Some(FlexStyle {
+        intrinsic: bevy.math.Vec2.new(40.0, 14.0), padding: UiRect.all(.Px(2.0))
+    }) })?
+    w.add_child(root, field)?
+    w.insert_spatial(field, [.InheritedVisibility(bevy.camera.InheritedVisibility { visible: true })])?
+    let state = bevy.picking.PickingState.new()
+    state.pointers.push(ui_mouse(window, 50.0, 37.5))
+    let stack = UiStack.new()
+    let settings = UiFrameSettings {}
+    stack.update_and_pick(mut w, cameras, settings, mut state, { _, mut _ => 0.0 })
+    state.update_hover(mut w)?
+    assert state.hover.hit(.Mouse, field).is_some()
+    assert w.get(field)?.computed.size == bevy.math.Vec2.new(48.0, 22.0)
+    assert w.get(field)?.computed.content_box().size() == bevy.math.Vec2.new(40.0, 14.0)
+    cameras[0].camera.viewport = .None
+    settings.ui_scale = 1.5
+    state.begin_frame()
+    stack.update_and_pick(mut w, cameras, settings, mut state, { _, mut _ => 0.0 })
+    state.update_hover(mut w)?
+    assert state.hover.hit(.Mouse, field).is_none()
+    assert w.get(field)?.global.affine.translation == bevy.math.Vec2.new(150.0, 100.0)
+    assert w.get(field)?.computed.size == bevy.math.Vec2.new(52.0, 26.0)
+}
