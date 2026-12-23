@@ -4,12 +4,14 @@ namespace bevy_metal
 pub linear struct GpuImage {
     priv handle: Object
     priv owner: Object
+    priv sampler: Object
     priv color_view: Option<Object>
     priv info: bevy.render.GpuImageInfo
 }
 
 pub fn GpuImage.release(move image: GpuImage) needs { Metal } {
-    let GpuImage { handle, color_view, .. } = move image
+    let GpuImage { handle, color_view, sampler, .. } = move image
+    Metal.release(sampler)
     if color_view is .Some(v) { Metal.release(v) }
     Metal.release(handle)
 }
@@ -77,9 +79,11 @@ pub fn Device.create_image(
     let prep = bevy.render.prepare_image(image, .None, plugin)
     let handle = allocate_texture(d, prep.info.texture_descriptor)?
     errdefer { Metal.release(handle) }
+    let sampler = make_sampler(d, prep.info.sampler)?
+    errdefer { Metal.release(sampler) }
     write_pixels(handle, image)?
     let color_view = color_view_for(handle, prep.info)?
-    GpuImage { handle, color_view, owner: d.device, info: move prep.info }
+    GpuImage { handle, color_view, sampler, owner: d.device, info: move prep.info }
 }
 
 priv fn copy_texture(
@@ -101,6 +105,9 @@ pub fn Device.update_image(
 ) -> bevy.render.TextureAction needs { Metal } fails { MetalError } {
     if d.device.ptr != gpu.owner.ptr { fail .WrongDevice }
     let prep = bevy.render.prepare_image(image, .Some(gpu.info.clone()), plugin)
+    let changed = prep.info.sampler != gpu.info.sampler
+    let sampler = if changed { make_sampler(d, prep.info.sampler)? } else { gpu.sampler }
+    errdefer { if changed { Metal.release(sampler) } }
     if prep.action == .Reuse {
         if prep.reuse_view {
             write_pixels(gpu.handle, image)?
@@ -126,6 +133,10 @@ pub fn Device.update_image(
         gpu.color_view = new_view
         Metal.release(gpu.handle)
         gpu.handle = handle
+    }
+    if changed {
+        Metal.release(gpu.sampler)
+        gpu.sampler = sampler
     }
     gpu.info = move prep.info
     prep.action

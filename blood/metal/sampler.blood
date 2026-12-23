@@ -1,0 +1,32 @@
+namespace bevy_metal
+
+priv fn address(mode: bevy.image.ImageAddressMode, border: Option<bevy.image.ImageSamplerBorderColor>) -> u64 {
+    match mode {
+        .ClampToEdge => 0, .Repeat => 2, .MirrorRepeat => 3,
+        .ClampToBorder => if border == .Some(.Zero) { 4 } else { 5 }
+    }
+}
+
+priv fn make_sampler(
+    d: Device, config: bevy.image.ImageSamplerDescriptor
+) -> Object needs { Metal } fails { MetalError } {
+    if config.compare.is_some() || config.anisotropy_clamp == 0 || config.anisotropy_clamp > 16 ||
+        !(config.lod_min_clamp >= 0.0 && config.lod_max_clamp >= config.lod_min_clamp) { fail .InvalidSampler }
+    if config.anisotropy_clamp > 1 && (config.min_filter != .Linear ||
+        config.mag_filter != .Linear || config.mipmap_filter != .Linear) { fail .InvalidSampler }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let .Some(desc) = Metal.new_object(Metal.sampler_class()) else { fail .Allocation }
+    defer { Metal.release(desc) }
+    Metal.min_filter(desc, if config.min_filter == .Linear { 1 } else { 0 })
+    Metal.mag_filter(desc, if config.mag_filter == .Linear { 1 } else { 0 })
+    Metal.mip_filter(desc, if config.mipmap_filter == .Linear { 2 } else { 1 })
+    Metal.u_mode(desc, address(config.address_mode_u, config.border_color))
+    Metal.v_mode(desc, address(config.address_mode_v, config.border_color))
+    Metal.border(desc, match config.border_color { .Some(.OpaqueBlack) => 1, .Some(.OpaqueWhite) => 2, _ => 0 })
+    Metal.min_lod(desc, config.lod_min_clamp)
+    Metal.max_lod(desc, config.lod_max_clamp)
+    Metal.anisotropy(desc, config.anisotropy_clamp.to_u64())
+    let .Some(state) = Metal.sampler(d.device, desc) else { fail .InvalidSampler }
+    state
+}

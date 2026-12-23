@@ -1,0 +1,156 @@
+namespace bevy_metal
+
+priv fn upload_quad(d: Device) -> GpuMesh needs { Metal } fails { MetalError } {
+    let .Ok(mesh) = try bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(2.0, 2.0)) else { fail .InvalidMesh }
+    let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+    d.upload_mesh(mesh, mut layouts)?
+}
+
+@target(os: "macos")
+test "2D color material samples transformed UVs and masks alpha at the cutoff" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(8, 8, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let swatch = bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [255, 0, 0, 128, 0, 255, 0, 127], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+        let source = d.create_image(swatch, plugin)?
+        defer { source.release() }
+        let quad = upload_quad(d)?
+        defer { quad.release() }
+        let material = bevy.sprite_render.ColorMaterial.from_texture(bevy.image.transparent_image_handle())
+        defer { material.release() }
+        material.alpha_mode = .Mask(128.0 / 255.0)
+        material.uv_transform.x.x = -1.0
+        material.uv_transform.translation.x = 1.0
+        let pipeline = d.color_pipeline(.Rgba8Unorm, material.alpha_mode)?
+        defer { pipeline.release() }
+        d.clear_texture(mut target, 0, 0, ClearColor { blue: 1.0 })?
+        d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+        let pixels = target.read(0, 0)?
+        assert pixels[..4] == [0u8, 0, 255, 255]
+        assert pixels[252..] == [255u8, 0, 0, 255]
+        material.alpha_mode = .Opaque
+        d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+        assert target.read(0, 0)?[..4] == [0u8, 255, 0, 255]
+        material.alpha_mode = .Blend
+        assert (try d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)) is .Err(.InvalidTarget)
+        let blend = d.color_pipeline(.Rgba8Unorm, .Blend)?
+        defer { blend.release() }
+        d.clear_texture(mut target, 0, 0, ClearColor { blue: 1.0 })?
+        d.draw_material(mut target, blend, quad, MeshDraw {}, material, source)?
+        let mixed = target.read(0, 0)?
+        assert mixed[..4] == [0u8, 127, 128, 255]
+        assert mixed[252..] == [128u8, 0, 127, 255]
+    }
+}
+
+@target(os: "macos")
+test "material sampling updates address modes and filters without recreating a texture" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let image = bevy.image.Image.new_target_texture(1, 1, .Rgba8Unorm, .None)?
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let swatch = bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [255, 0, 0, 255, 0, 255, 0, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+        let source = d.create_image(swatch, plugin)?
+        defer { source.release() }
+        let quad = upload_quad(d)?
+        defer { quad.release() }
+        let material = bevy.sprite_render.ColorMaterial.from_texture(bevy.image.transparent_image_handle())
+        defer { material.release() }
+        material.alpha_mode = .Opaque
+        material.uv_transform.x.x = 0.0
+        material.uv_transform.translation.x = 0.5
+        let pipeline = d.color_pipeline(.Rgba8Unorm, material.alpha_mode)?
+        defer { pipeline.release() }
+        d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+        assert target.read(0, 0)? == [128u8, 128, 0, 255]
+        material.uv_transform.translation.x = 1.25
+        swatch.data = .None
+        let config = bevy.image.ImageSamplerDescriptor.nearest()
+        config.border_color = .Some(.OpaqueWhite)
+        let modes = [bevy.image.ImageAddressMode.Repeat, bevy.image.ImageAddressMode.MirrorRepeat,
+            bevy.image.ImageAddressMode.ClampToEdge, bevy.image.ImageAddressMode.ClampToBorder]
+        let want = [[255u8, 0, 0, 255], [0u8, 255, 0, 255], [0u8, 255, 0, 255], [255u8, 255, 255, 255]]
+        for i in 0..modes.len() {
+            config.address_mode_u = modes[i]
+            swatch.sampler = .Descriptor(config.clone())
+            assert d.update_image(mut source, swatch, plugin)? == .Reuse
+            d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+            assert target.read(0, 0)? == want[i][..]
+        }
+        config.anisotropy_clamp = 2
+        swatch.sampler = .Descriptor(config.clone())
+        assert (try d.update_image(mut source, swatch, plugin)) is .Err(.InvalidSampler)
+        d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+        assert target.read(0, 0)? == want[3][..]
+    }
+}
+
+@target(os: "macos")
+test "solid color materials ignore the fallback pixels and combine with vertex tint" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let image = bevy.image.Image.new_target_texture(4, 4, .Bgra8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let source = d.create_image(bevy.image.Image.transparent(), plugin)?
+        defer { source.release() }
+        let quad = upload_quad(d)?
+        defer { quad.release() }
+        let material = bevy.sprite_render.ColorMaterial.from_color(.LinearRgba(
+            bevy.color.LinearRgba { red: 1.0, green: 0.4, blue: 0.2, alpha: 0.5 }
+        ))
+        defer { material.release() }
+        let pipeline = d.color_pipeline(.Bgra8Unorm, .Blend)?
+        defer { pipeline.release() }
+        let params = MeshDraw { tint: bevy.math.Vec4.new(0.4, 1.0, 1.0, 1.0) }
+        d.draw_material(mut target, pipeline, quad, params, material, source)?
+        let pixels = target.read(0, 0)?
+        for i in 0..16 {
+            assert pixels[i * 4..i * 4 + 4] == [26u8, 51, 51, 128]
+        }
+    }
+}
+
+@target(os: "macos")
+test "color material sampler clamps the mip level and reads sRGB texels in linear space" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(2, 2, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let swatch = bevy.image.Image.default_uninit()
+        swatch.texture_descriptor.size = bevy.image.Extent3d.new(2, 2, 1)
+        swatch.texture_descriptor.mip_level_count = 2
+        swatch.data = .Some([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 128, 128, 128, 255])
+        swatch.sampler = .Descriptor(bevy.image.ImageSamplerDescriptor { lod_min_clamp: 1.0, lod_max_clamp: 1.0 })
+        let source = d.create_image(swatch, plugin)?
+        defer { source.release() }
+        let quad = upload_quad(d)?
+        defer { quad.release() }
+        let material = bevy.sprite_render.ColorMaterial.from_texture(bevy.image.transparent_image_handle())
+        defer { material.release() }
+        let pipeline = d.color_pipeline(.Rgba8Unorm, material.alpha_mode)?
+        defer { pipeline.release() }
+        d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+        let first = target.read(0, 0)?
+        assert first[..4] == [55u8, 55, 55, 255]
+        swatch.sampler = .Default
+        swatch.data = .None
+        assert d.update_image(mut source, swatch, plugin)? == .Reuse
+        d.draw_material(mut target, pipeline, quad, MeshDraw {}, material, source)?
+        assert target.read(0, 0)?[..4] == [255u8, 0, 0, 255]
+    }
+}

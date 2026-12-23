@@ -95,6 +95,21 @@ done > .blood/reference/view_types.rs
     echo 'Some(metadata) }'
 } > .blood/reference/mesh_metadata.rs
 
+# Compile ColorMaterial's own flag calculation and encase record without
+# instantiating a renderer. Remove only derive helper attributes.
+color_source=../crates/bevy_sprite_render/src/mesh2d/color_material.rs
+{
+    echo '#[derive(Clone, Copy, Default)]'
+    sed -n '/^pub enum AlphaMode2d {/,/^}/p' ../crates/bevy_sprite_render/src/mesh2d/material.rs
+    sed -n '/^pub struct ColorMaterial {/,/^}/p' "$color_source" | sed '/^    #/d'
+    sed -n '/^impl Default for ColorMaterial {/,/^}/p; /^impl From<Color> for ColorMaterial {/,/^}/p; /^bitflags::bitflags! {/,/^}/p; /^impl ColorMaterialFlags {/,/^}/p' "$color_source"
+    echo '#[derive(ShaderType)]'
+    sed -n '/^pub struct ColorMaterialUniform {/,/^}/p' "$color_source"
+    echo 'impl ColorMaterial { fn uniform(&self) -> ColorMaterialUniform {'
+    sed -n '/^        let mut flags = ColorMaterialFlags::NONE;/,/^    }$/p' "$color_source"
+    echo '}'
+} > .blood/reference/color_material_types.rs
+
 # Reuse the clear-color and MSAA decisions from the two render systems.
 {
     echo '{'
@@ -138,7 +153,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

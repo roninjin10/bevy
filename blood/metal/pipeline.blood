@@ -1,8 +1,11 @@
 namespace bevy_metal
 
+@derive(Copy, Eq)
+priv enum PipelineKind { Mesh, Mesh3d, Color, Blend }
+
 pub linear struct MeshPipeline {
     priv state: Object
-    priv depth_enabled: bool
+    priv kind: PipelineKind
     priv owner: Object
     priv format: bevy.image.TextureFormat
 }
@@ -37,12 +40,12 @@ priv fn compile_library(d: Device, source: str) -> Object needs { Metal } fails 
     library
 }
 
-priv fn mesh_shader() -> str {
+priv fn mesh_shader(kind: PipelineKind) -> str {
     std.text.join([
         "#include <metal_stdlib>",
         "using namespace metal;",
-        "struct Params { float4x4 clip_from_local; float4 tint; uint stride; uint position; uint color; };",
-        "struct Vertex { float4 position [[position]]; float4 color; };",
+        "struct Params { float4x4 clip_from_local; float4 tint; uint stride; uint position; uint color; uint uv; };",
+        "struct Vertex { float4 position [[position]]; float4 color; float2 uv; };",
         "vertex Vertex vs(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]]) {",
         "  uint i = id * p.stride + p.position;",
         "  Vertex out;",
@@ -52,32 +55,39 @@ priv fn mesh_shader() -> str {
         "    i = id * p.stride + p.color;",
         "    out.color *= float4(v[i], v[i+1], v[i+2], v[i+3]);",
         "  }",
+        "  out.uv = float2(0);",
+        "  if (p.uv != 0xffffffffu) {",
+        "    i = id * p.stride + p.uv;",
+        "    out.uv = float2(v[i], v[i+1]);",
+        "  }",
         "  return out;",
         "}",
-        "fragment float4 fs(Vertex in [[stage_in]]) { return in.color; }"
+        if kind == .Color || kind == .Blend { color_fragment() } else {
+            "fragment float4 fs(Vertex in [[stage_in]]) { return in.color; }"
+        }
     ], "\n")
 }
 
 pub fn Device.mesh_pipeline(
     d: Device, format: bevy.image.TextureFormat
 ) -> MeshPipeline needs { Metal } fails { MetalError } {
-    make_pipeline(d, format, false)?
+    make_pipeline(d, format, .Mesh)?
 }
 
 pub fn Device.mesh_pipeline_3d(
     d: Device, format: bevy.image.TextureFormat
 ) -> MeshPipeline needs { Metal } fails { MetalError } {
-    make_pipeline(d, format, true)?
+    make_pipeline(d, format, .Mesh3d)?
 }
 
 priv fn make_pipeline(
-    d: Device, format: bevy.image.TextureFormat, depth_enabled: bool
+    d: Device, format: bevy.image.TextureFormat, kind: PipelineKind
 ) -> MeshPipeline needs { Metal } fails { MetalError } {
     let tag = metal_format(format)?
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
     let error_slot = [0u64]
-    let library = compile_library(d, mesh_shader())?
+    let library = compile_library(d, mesh_shader(kind))?
     defer { Metal.release(library) }
     let .Some(vs) = Metal.function(library, ns_string("vs")) else { fail .ShaderFunction }
     defer { Metal.release(vs) }
@@ -89,7 +99,15 @@ priv fn make_pipeline(
     Metal.fragment(desc, fs)
     let .Some(color) = Metal.attachment(Metal.attachments(desc), 0) else { fail .Pipeline("Missing color attachment") }
     Metal.pixel_format(color, tag)
-    if depth_enabled { Metal.depth_format(desc, DEPTH32_FLOAT) }
+    if kind == .Mesh3d { Metal.depth_format(desc, DEPTH32_FLOAT) }
+    if kind == .Blend {
+        // wgpu ALPHA_BLENDING uses source alpha for RGB and one for alpha.
+        Metal.blend(color, true)
+        Metal.src_rgb(color, 4)
+        Metal.src_alpha(color, 1)
+        Metal.dst_rgb(color, 5)
+        Metal.dst_alpha(color, 5)
+    }
     let .Some(state) = Metal.pipeline(d.device, desc, mut error_slot[..]) else { fail .Pipeline(error_description(error_slot[0])) }
-    MeshPipeline { state, owner: d.device, format, depth_enabled }
+    MeshPipeline { state, owner: d.device, format, kind }
 }

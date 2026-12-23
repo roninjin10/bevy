@@ -1,0 +1,56 @@
+namespace bevy_metal
+
+priv fn color_fragment() -> str {
+    let texture = bevy.sprite_render.TEXTURE
+    let mask = bevy.sprite_render.ALPHA_MODE_MASK
+    let reserved = mask | bevy.sprite_render.ALPHA_MODE_BLEND
+    std.text.join([
+        "struct Material { float4 color; float3x3 uv; uint flags; float cutoff; };",
+        "fragment float4 fs(Vertex in [[stage_in]], constant Material &m [[buffer(0)]],",
+        "                   texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {",
+        "  float4 result = m.color * in.color;",
+        "  float2 uv = (m.uv * float3(in.uv, 1)).xy;",
+        "  if ((m.flags & ${texture}u) != 0u) result *= tex.sample(s, uv);",
+        "  uint mode = m.flags & ${reserved}u;",
+        "  if (mode == 0u) result.a = 1.0f;",
+        "  if (mode == ${mask}u) {",
+        "    if (result.a >= m.cutoff) result.a = 1.0f;",
+        "    else discard_fragment();",
+        "  }",
+        "  return result;",
+        "}"
+    ], "\n")
+}
+
+priv fn color_kind(mode: bevy.sprite_render.AlphaMode2d) -> PipelineKind {
+    if mode == .Blend { .Blend } else { .Color }
+}
+
+pub fn Device.color_pipeline(
+    d: Device, format: bevy.image.TextureFormat, mode: bevy.sprite_render.AlphaMode2d
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    make_pipeline(d, format, color_kind(mode))?
+}
+
+/// The caller resolves the image handle, supplying a default image for untextured draws.
+pub fn Device.draw_material(
+    d: Device, mut target: GpuImage, pipeline: MeshPipeline, gpu: GpuMesh, params: MeshDraw,
+    material: bevy.sprite_render.ColorMaterial, source: GpuImage
+) needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    validate_draw(d, target, pipeline, gpu, color_kind(material.alpha_mode))?
+    if source.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if !source.info.texture_descriptor.usage.texture_binding ||
+        source.info.texture_descriptor.array_layer_count() != 1 { fail .InvalidTarget }
+    let .Ok(words) = try bevy.render.shader_words(material.uniform(), .Uniform) else { fail .InvalidLayout }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
+    Metal.bind_fragment(encoder, words, words.len() * 4, 0)
+    Metal.bind_texture(encoder, source.color_view ?? source.handle, 0)
+    Metal.bind_sampler(encoder, source.sampler, 0)
+    {
+        errdefer { Metal.end(encoder) }
+        encode_mesh(encoder, pipeline, gpu, params)?
+    }
+    submit(encoder, commands)?
+}
