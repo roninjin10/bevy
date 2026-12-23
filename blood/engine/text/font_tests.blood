@@ -1,0 +1,100 @@
+namespace bevy.text
+
+test "font loader registers TTF and OTF and keeps the original bytes until an actual face is requested" {
+    let loaders = bevy.asset.AssetLoaders.new<FontLoader>()
+    let slot = FontLoader.register(mut loaders)
+    for name in ["type.ttf", "type.otf"] {
+        let path = bevy.asset.AssetPath.parse(name)?
+        assert loaders.by_path(path) == .Some(slot)
+    }
+    assert loaders.by_path(bevy.asset.AssetPath.parse("type.woff2")?).is_none()
+    let .Some(loader) = loaders.get(slot) else { assert false; return }
+    let font = loader.load([1, 2, 3])
+    assert font.alias == "" && font.data == [1u8, 2, 3]
+    assert (try font.face()) is .Err(.Truncated)
+}
+
+test "font face reads the bundled Fira Mono subset cmap and shared horizontal metrics" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?.into_vec()
+        let font = Font.from_bytes(move bytes)
+        let face = font.face()?
+        assert face.units_per_em == 1000 && face.glyph_count == 98
+        assert face.ascent == 935 && face.descent == -265 && face.line_gap == 0
+        for c in 32..127 {
+            let id = face.glyph_id(c.to_u32())
+            assert id == (c - 29).to_u16()
+            let metric = face.horizontal(id).get()?
+            assert metric.advance == 600
+        }
+        assert face.glyph_id(0x2603) == 0 && face.glyph_id(0x110000) == 0
+        assert face.horizontal(48) is .Some(m) && m.bearing == 25
+        assert face.horizontal(98).is_none()
+        assert face.outline_data(3) is .Some(space) && space.len() == 0
+        assert face.outline_data(48) is .Some(m) && std.bytes.load_u16_be(m, 0) == 1
+    }
+}
+
+test "font face reads supplementary Unicode, long loca and CFF horizontal metrics" {
+    provide { std.sys.Host } {
+        let sans = Font.from_bytes(std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?.into_vec())
+        let face = sans.face()?
+        assert face.glyph_id(0x1f310) == 2388 && face.glyph_id(0xe9) == 413
+        assert face.horizontal(4) is .Some(a) && a.advance == 590 && a.bearing == -13
+        assert face.outline_data(413) is .Some(e) && std.bytes.load_u16_be(e, 0) == 65535
+        let serif = Font.from_bytes(std.sys.Fs.read_regular_bounded("../assets/fonts/EBGaramond12-Regular.otf", 524288)?.into_vec())
+        let cff = serif.face()?
+        assert cff.glyph_id(65) == 34 && cff.outline_data(34).is_none()
+        assert cff.horizontal(34) is .Some(a) && a.advance == 692 && a.bearing == -2
+    }
+}
+
+test "font face refuses truncated directories and invalid table ranges" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?.into_vec()
+        for i in 0..512 {
+            let result: Option<FontFace> = try FontFace.parse(bytes[..i])
+            assert result.is_none()
+        }
+        for i in 20..24 { bytes[i] = 255 }
+        assert (try FontFace.parse(bytes)) is .Err(.Truncated)
+    }
+}
+
+test "font cmap format four uses field-relative offsets, applies delta and preserves missing glyphs" {
+    let map: Vec<u8> = [
+        0,4, 0,38, 0,0, 0,4, 0,4, 0,1, 0,0,
+        0,67, 255,255, 0,0, 0,65, 255,255,
+        255,254, 0,1, 0,4, 0,0, 0,20, 0,0, 0,1
+    ]
+    assert segment_glyph(map, 64) == 0
+    assert segment_glyph(map, 65) == 18
+    assert segment_glyph(map, 66) == 0
+    assert segment_glyph(map, 67) == 65535
+    assert segment_glyph(map, 65535) == 0
+    map[28] = 255
+    assert segment_glyph(map, 65) == 0
+}
+
+test "font face rejects inconsistent metrics and nonmonotonic glyph offsets before reading outlines" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?.into_vec()
+        let n = std.bytes.load_u16_be(bytes, 4).to_u64()
+        let tables = Map.new<u32,u64>()
+        for i in 0..n {
+            let at = 12 + i * 16
+            tables.insert(std.bytes.load_u32_be(bytes, at), std.bytes.load_u32_be(bytes, at + 8).to_u64())
+        }
+        let loca = tables.lookup(0x6c6f6361).get()?
+        let hhea = tables.lookup(0x68686561).get()?
+        let cmap = tables.lookup(0x636d6170).get()?
+        bytes[loca] = 255
+        assert (try FontFace.parse(bytes)) is .Err(.InvalidLocation)
+        bytes[loca] = 0
+        bytes[hhea + 35] = 0
+        assert (try FontFace.parse(bytes)) is .Err(.InvalidMetrics)
+        bytes[hhea + 35] = 4
+        bytes[cmap + 2] = 255
+        assert (try FontFace.parse(bytes)) is .Err(.InvalidCmap)
+    }
+}

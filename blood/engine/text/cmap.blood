@@ -1,0 +1,82 @@
+namespace bevy.text
+
+/// Prefer a full Unicode map (format 12) over BMP-only segments (format 4).
+priv fn unicode_map(data: [u8]) -> [u8] from { data } fails { FontError } {
+    let count = std.bytes.load_u16_be(data, 2).to_u64()
+    if 4 + 8 * count > data.len() { fail .InvalidCmap }
+    let bmp = data[..0]
+    for i in 0..count {
+        let record = 4 + 8 * i
+        let platform = std.bytes.load_u16_be(data, record)
+        let encoding = std.bytes.load_u16_be(data, record + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let start = std.bytes.load_u32_be(data, record + 4).to_u64()
+        if start + 4 > data.len() { fail .InvalidCmap }
+        let format = std.bytes.load_u16_be(data, start)
+        if format == 12 {
+            if start + 16 > data.len() { fail .InvalidCmap }
+            let n = std.bytes.load_u32_be(data, start + 4).to_u64()
+            let groups = std.bytes.load_u32_be(data, start + 12).to_u64()
+            if n < 16 + 12 * groups || start + n > data.len() { fail .InvalidCmap }
+            return data[start..start + n]
+        }
+        if format == 4 && bmp.len() == 0 {
+            let n = std.bytes.load_u16_be(data, start + 2).to_u64()
+            if n < 16 || start + n > data.len() { fail .InvalidCmap }
+            let doubled = std.bytes.load_u16_be(data, start + 6).to_u64()
+            if doubled == 0 || doubled % 2 != 0 || 16 + doubled * 4 > n { fail .InvalidCmap }
+            bmp = data[start..start + n]
+        }
+    }
+    if bmp.len() == 0 { fail .InvalidCmap }
+    bmp
+}
+
+priv fn group_glyph(data: [u8], code: u32) -> u64 {
+    let lo = 0u64
+    let hi = std.bytes.load_u32_be(data, 12).to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = 16 + mid * 12
+        let begin = std.bytes.load_u32_be(data, at)
+        if code < begin { hi = mid }
+        else if code > std.bytes.load_u32_be(data, at + 4) { lo = mid + 1 }
+        else { return std.bytes.load_u32_be(data, at + 8).to_u64() + (code - begin).to_u64() }
+    }
+    0
+}
+
+priv fn segment_glyph(data: [u8], code: u32) -> u64 {
+    if code > 65535 { return 0 }
+    let stride = std.bytes.load_u16_be(data, 6).to_u64()
+    let lo = 0u64
+    let hi = stride / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if code > std.bytes.load_u16_be(data, 14 + mid * 2).to_u32() { lo = mid + 1 }
+        else { hi = mid }
+    }
+    if lo == stride / 2 { return 0 }
+    let at = 16 + stride + lo * 2
+    let start = std.bytes.load_u16_be(data, at).to_u32()
+    if code < start { return 0 }
+    let delta = std.bytes.load_u16_be(data, at + stride).to_u32()
+    let field = at + 2 * stride
+    let distance = std.bytes.load_u16_be(data, field).to_u64()
+    let base = code
+    if distance != 0 {
+        // The offset is relative to this segment's own idRangeOffset word.
+        let address = field + distance + 2 * (code - start).to_u64()
+        if address + 2 > data.len() { return 0 }
+        base = std.bytes.load_u16_be(data, address).to_u32()
+        if base == 0 { return 0 }
+    }
+    ((base + delta) & 65535).to_u64()
+}
+
+pub fn FontFace.glyph_id(face: FontFace, code: u32) -> u16 {
+    if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) { return 0 }
+    let id = if std.bytes.load_u16_be(face.map, 0) == 12 { group_glyph(face.map, code) }
+        else { segment_glyph(face.map, code) }
+    if id < face.glyph_count.to_u64() { id.to_u16() } else { 0 }
+}

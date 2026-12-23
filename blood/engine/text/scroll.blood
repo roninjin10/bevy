@@ -1,0 +1,113 @@
+namespace bevy.text
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TextLineYBounds { pub min: f32, pub max: f32 }
+
+pub fn TextLineYBounds.new(min: f32, max: f32) -> TextLineYBounds { TextLineYBounds { min, max } }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TextViewport {
+    pub offset: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+    pub size: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+}
+
+pub fn TextViewport.rect(v: TextViewport) -> bevy.math.Rect {
+    bevy.math.Rect { min: v.offset, max: v.offset.add(v.size) }
+}
+
+pub fn TextViewport.clamp_inside(mut v: TextViewport, content: bevy.math.Vec2) {
+    let zero = bevy.math.Vec2.splat(0.0)
+    v.offset = v.offset.max(zero).min(content.sub(v.size).max(zero))
+}
+
+pub fn TextViewport.scroll_by(mut v: TextViewport, displacement: bevy.math.Vec2, content: bevy.math.Vec2) {
+    v.offset = v.offset.add(displacement)
+    v.clamp_inside(content)
+}
+
+priv fn to_point(start: f32, length: f32, point: f32) -> f32 {
+    if point < start { return point }
+    if point > start + length { point - length } else { start }
+}
+
+pub fn TextViewport.scroll_to(mut v: TextViewport, point: bevy.math.Vec2, content: bevy.math.Vec2) {
+    v.offset.x = to_point(v.offset.x, v.size.x, point.x)
+    v.offset.y = to_point(v.offset.y, v.size.y, point.y)
+    v.clamp_inside(content)
+}
+
+/// Preserve the partial offset within the current line. Fractions use the
+/// interval to the next line in the direction of travel.
+pub fn TextViewport.scroll_by_lines(
+    mut v: TextViewport, amount: f32, content: bevy.math.Vec2, lines: [TextLineYBounds]
+) {
+    if lines.len() == 0 { return }
+    let last = lines.len() - 1
+    let extent = bevy.math.Vec2.new(content.x, lines[last].max)
+    v.clamp_inside(extent)
+    if amount == 0.0 { return }
+    let current = last
+    while current > 0 && lines[current].min > v.offset.y { current -= 1 }
+    let whole = amount.abs().floor().to_u64()
+    let fraction = amount.abs().fract()
+    if amount > 0.0 {
+        if whole > last - current { v.offset.y = (extent.y - v.size.y).max(0.0); return }
+        let target = current + whole
+        let start = lines[target].min
+        let end = if target < last { lines[target + 1].min } else { lines[target].max }
+        v.offset.y += start - lines[current].min + fraction * (end - start)
+    } else {
+        if whole > current { v.offset.y = 0.0; return }
+        let target = current - whole
+        let start = lines[target].min
+        let interval = if target == 0 { lines[0].max - start } else { start - lines[target - 1].min }
+        v.offset.y += start - lines[current].min - fraction * interval
+    }
+    v.clamp_inside(extent)
+}
+
+priv fn reveal_axis(start: f32, end: f32, lo: f32, hi: f32) -> f32 {
+    let available = end - start
+    let needed = hi - lo
+    if needed > available { return lo + (needed - available) / 2.0 }
+    if lo < start { return lo }
+    if hi > end { hi - available } else { start }
+}
+
+pub fn TextViewport.reveal_caret(
+    mut v: TextViewport, caret: bevy.math.Rect, content: bevy.math.Vec2,
+    caret_margin: bevy.math.Vec2, lines: [TextLineYBounds]
+) {
+    let zero = bevy.math.Vec2.splat(0.0)
+    let extent = content.max(caret.max.max(zero))
+    v.clamp_inside(extent)
+    let margin = caret_margin.max(zero).min(bevy.math.Vec2.splat(0.5)).mul(v.size)
+    let lo = v.offset.add(margin)
+    let hi = v.rect().max.sub(margin)
+    if lo.x <= caret.min.x && lo.y <= caret.min.y && hi.x >= caret.max.x && hi.y >= caret.max.y { return }
+    v.offset.x = reveal_axis(lo.x, hi.x, caret.min.x, caret.max.x) - margin.x
+    let y = reveal_axis(lo.y, hi.y, caret.min.y, caret.max.y) - margin.y
+    // Avoid bouncing between adjacent lines on subpixel rounding errors.
+    let epsilon = 0.001f32
+    if lines.len() == 0 || hi.y - lo.y < caret.height() {
+        v.offset.y = y
+    } else if y + epsilon < v.offset.y {
+        v.offset.y = 0.0
+        for line in lines { if line.min <= y { v.offset.y = line.min } }
+    } else if v.offset.y + epsilon < y {
+        v.offset.y = (extent.y - v.size.y).max(0.0)
+        for line in lines { if y <= line.min { v.offset.y = line.min; break } }
+    }
+    v.clamp_inside(extent)
+}
+
+pub fn scrollable_text_layout_width(
+    linebreak: LineBreak, layout_width: f32, viewport_width: f32, caret: Option<bevy.math.Rect>
+) -> f32 {
+    let width = match linebreak {
+        .NoWrap | .WordBoundary => layout_width.max(viewport_width),
+        .AnyCharacter | .WordOrCharacter => viewport_width,
+    }
+    if (linebreak == .NoWrap || viewport_width < width) && caret is .Some(r) { return width.max(r.max.x) }
+    width
+}

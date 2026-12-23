@@ -1,0 +1,121 @@
+namespace bevy.text
+
+priv const GLYPH_ATLAS_PADDING: u32 = 2
+
+@derive(Copy, Eq)
+pub enum TextError { MissingAtlasTexture, FailedToAddGlyph(u16), InvalidAtlasSize }
+
+@derive(Copy, Eq)
+pub struct GlyphAtlasLocation {
+    pub glyph_index: u64
+    pub offset: bevy.math.Vec2
+    pub is_alpha_mask: bool
+}
+
+@derive(Eq)
+pub struct GlyphAtlasInfo {
+    pub texture: bevy.asset.AssetId<bevy.image.Image>
+    pub rect: bevy.math.Rect
+    pub offset: bevy.math.Vec2
+    pub is_alpha_mask: bool
+}
+
+pub linear struct FontAtlas {
+    priv builder: bevy.image.DynamicTextureAtlasBuilder
+    priv locations: Map<GlyphCacheKey, GlyphAtlasLocation> = Map.new()
+    pub layout: bevy.image.TextureAtlasLayout
+    pub texture: bevy.asset.Handle<bevy.image.Image>
+}
+
+pub fn FontAtlas.new(
+    mut images: bevy.asset.Assets<bevy.image.Image>, size: bevy.math.UVec2, smoothing: FontSmoothing
+) -> FontAtlas from {} fails { TextError } {
+    let .Ok(builder) = try bevy.image.DynamicTextureAtlasBuilder.new(size, GLYPH_ATLAS_PADDING) else { fail .InvalidAtlasSize }
+    let extent = bevy.image.Extent3d.new(size.x, size.y, 1)
+    let .Ok(image) = try bevy.image.Image.new_fill(extent, .D2, [0u8,0,0,0], .Rgba8UnormSrgb,
+        bevy.asset.RenderAssetUsages {}) else { fail .InvalidAtlasSize }
+    if smoothing == .None { image.sampler = bevy.image.ImageSampler.nearest() }
+    FontAtlas { builder: move builder, layout: bevy.image.TextureAtlasLayout.new_empty(size), texture: images.add(move image) }
+}
+
+pub fn FontAtlas.deinit(move atlas: FontAtlas) {
+    let FontAtlas { texture, .. } = move atlas
+    texture.release()
+}
+
+pub fn FontAtlas.has_glyph(atlas: FontAtlas, key: GlyphCacheKey) -> bool { atlas.locations.contains(key) }
+pub fn FontAtlas.get_glyph_index(atlas: FontAtlas, key: GlyphCacheKey) -> Option<GlyphAtlasLocation> {
+    atlas.locations.lookup(key)
+}
+
+pub fn FontAtlas.info(atlas: FontAtlas, key: GlyphCacheKey) -> Option<GlyphAtlasInfo> {
+    let entry = atlas.get_glyph_index(key)?
+    let rect = atlas.layout.textures[entry.glyph_index]
+    .Some(GlyphAtlasInfo {
+        texture: atlas.texture.id(), rect: bevy.math.Rect { min: rect.min.as_vec2(), max: rect.max.as_vec2() },
+        offset: entry.offset, is_alpha_mask: entry.is_alpha_mask
+    })
+}
+
+pub fn FontAtlas.add_glyph(
+    mut atlas: FontAtlas, mut images: bevy.asset.Assets<bevy.image.Image>, key: GlyphCacheKey, raster: GlyphRaster
+) fails { TextError } {
+    let index = 0u64
+    let id = atlas.texture.id()
+    let .Ok(found) = try images.modify_on_success(id, { mut image =>
+        index = atlas.builder.add_texture(mut atlas.layout, raster.image, mut image)?
+    }) else { fail .FailedToAddGlyph(key.glyph_id) }
+    if !found { fail .MissingAtlasTexture }
+    atlas.locations.insert(key, GlyphAtlasLocation {
+        glyph_index: index, offset: raster.offset, is_alpha_mask: raster.is_alpha_mask
+    })
+}
+
+/// Pages for one face, style, size and smoothing mode.
+pub linear struct FontAtlases {
+    priv smoothing: FontSmoothing
+    priv pages: Vec<FontAtlas>
+}
+
+pub fn FontAtlases.new(smoothing: FontSmoothing) -> FontAtlases {
+    FontAtlases { smoothing, pages: Vec.new_linear() }
+}
+
+pub fn FontAtlases.deinit(move atlases: FontAtlases) {
+    let FontAtlases { pages, .. } = move atlases
+    for page in move pages { page.deinit() }
+}
+
+pub fn FontAtlases.len(atlases: FontAtlases) -> u64 { atlases.pages.len_linear() }
+
+pub fn FontAtlases.get(atlases: FontAtlases, key: GlyphCacheKey) -> Option<GlyphAtlasInfo> {
+    for page in atlases.pages.view_linear() {
+        if page.info(key) is .Some(info) { return .Some(info) }
+    }
+    .None
+}
+
+pub fn FontAtlases.cache(
+    mut atlases: FontAtlases, mut images: bevy.asset.Assets<bevy.image.Image>, key: GlyphCacheKey, raster: GlyphRaster
+) -> GlyphAtlasInfo fails { TextError } {
+    if atlases.get(key) is .Some(info) { return info }
+    for i in 0..atlases.len() {
+        if (try atlases.pages[i].add_glyph(mut images, key, raster)) is .Ok(_) {
+            let .Some(info) = atlases.pages.view_linear()[i].info(key) else { fail .FailedToAddGlyph(key.glyph_id) }
+            return info
+        }
+    }
+    let dim = raster.image.size()
+    let longest = if dim.x > dim.y { dim.x } else { dim.y }
+    let edge = 512u32
+    while edge - GLYPH_ATLAS_PADDING * 2 < longest {
+        if edge >= 32768 { fail .InvalidAtlasSize }
+        edge *= 2
+    }
+    let page = FontAtlas.new(mut images, bevy.math.UVec2.new(edge, edge), atlases.smoothing)?
+    errdefer { page.deinit() }
+    page.add_glyph(mut images, key, raster)?
+    let .Some(info) = page.info(key) else { fail .FailedToAddGlyph(key.glyph_id) }
+    atlases.pages.push_linear(move page)
+    info
+}

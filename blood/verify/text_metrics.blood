@@ -1,0 +1,53 @@
+namespace parity
+
+priv fn text_metrics(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 65536 * 27 { fail .TextMetricsMismatch }
+    for i in 0..65536 {
+        let bits = i.to_u32().wrapping_mul(2654435769)
+        let viewport = bevy.math.Vec2.new((bits & 4095).to_f32() * 0.25, ((bits >> 12) & 4095).to_f32() * 0.25)
+        let rem = bevy.text.RemSize { px: (bits >> 24).to_f32() / 8.0 }
+        let ctx = bevy.text.FontSizeCtx { viewport, rem }
+        let value = (i % 117).to_f32() / 7.0 - 4.0
+        let factor = (i % 19).to_f32() / 5.0 - 1.0
+        let size: bevy.text.FontSize = match i % 8 {
+            0 => .Px(value), 1 => .Vw(value), 2 => .Vh(value), 3 => .VMin(value),
+            4 => .VMax(value), 5 => .Rem(value), 6 => .Calc(i, 1.0), _ => bevy.text.FontSize.default()
+        }
+        let spacing = if (bits & 256) == 0 { bevy.text.LetterSpacing.Px(value) } else { bevy.text.LetterSpacing.Rem(value) }
+        let weight = bevy.text.FontWeight { value: i.to_u16() }
+        let offset = i * 27
+        let p = bevy.math.Vec2.new((i.to_f32() - 32768.0) / 32.0, ((bits % 4096).to_f32() - 2048.0) / 16.0)
+        let smoothing: bevy.text.FontSmoothing = if (bits & 8192) == 0 { .None } else { .AntiAliased }
+        let (glyph, origin) = bevy.text.GlyphCacheKey.new(i.to_u16(), p, smoothing)
+        let values = [origin.x, origin.y, glyph.subpixel_offset()]
+        if glyph.subpixel_bin != data[offset + 14] {
+            std.sys.Stdio.write_out("Glyph $i expected bin ${data[offset + 14]} got ${glyph.subpixel_bin}\n")?
+            fail .TextMetricsMismatch
+        }
+        for j in 0..3 {
+            let want = std.bytes.load_u32_le(data, offset + 15 + j * 4)
+            let got = values[j].to_bits()
+            if got != want {
+                std.sys.Stdio.write_out("Glyph $i field $j expected $want got $got\n")?
+                fail .TextMetricsMismatch
+            }
+        }
+        for field in 0..4 {
+            let got = if field == 3 { weight.clamp().value.to_u32() } else if field == 2 {
+                spacing.eval(rem).to_bits()
+            } else {
+                let unit = if field == 0 { size } else { size.scale(factor) }
+                unit.eval(ctx, { key, c =>
+                    assert key == i
+                    c.root_em(value) + c.vmin(1.25) - c.vmax(0.5)
+                }).to_bits()
+            }
+            let want = if field == 3 { std.bytes.load_u16_le(data, offset + 12).to_u32() }
+                else { std.bytes.load_u32_le(data, offset + field * 4) }
+            if got != want {
+                std.sys.Stdio.write_out("Text metrics $i field $field expected $want got $got\n")?
+                fail .TextMetricsMismatch
+            }
+        }
+    }
+}

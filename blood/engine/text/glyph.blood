@@ -1,0 +1,61 @@
+namespace bevy.text
+
+@derive(Copy, Eq, Hash, bevy.reflect.TypePath)
+pub enum FontSmoothing { None, AntiAliased }
+
+@derive(Copy, Eq, Hash, bevy.reflect.TypePath)
+pub enum FontHinting { Disabled, Enabled }
+
+@derive(Copy, Eq, Hash)
+pub struct GlyphCacheKey { pub glyph_id: u16, pub subpixel_bin: u8 }
+
+priv const BINS: f32 = 4.0
+
+pub fn GlyphCacheKey.new(
+    glyph_id: u16, position: bevy.math.Vec2, smoothing: FontSmoothing
+) -> (GlyphCacheKey, bevy.math.Vec2) {
+    let y = position.y.round()
+    if smoothing == .None {
+        return (GlyphCacheKey { glyph_id, subpixel_bin: 0 }, bevy.math.Vec2.new(position.x.round(), y))
+    }
+    let x = (position.x * BINS).round() / BINS
+    let whole = x.floor()
+    let subpixel_bin = ((x - whole) * BINS).to_u8()
+    (GlyphCacheKey { glyph_id, subpixel_bin }, bevy.math.Vec2.new(whole, y))
+}
+
+pub fn GlyphCacheKey.subpixel_offset(key: GlyphCacheKey) -> f32 { key.subpixel_bin.to_f32() / BINS }
+
+@derive(Copy, Eq)
+pub enum GlyphContent { Mask, Color, SubpixelMask }
+
+pub struct GlyphRaster {
+    pub image: bevy.image.Image
+    pub offset: bevy.math.Vec2
+    pub is_alpha_mask: bool
+}
+
+/// Convert a rasterizer's mask or RGBA bytes to Bevy's atlas source format.
+/// Placement is left bearing and distance above the baseline.
+pub fn GlyphRaster.new(
+    size: bevy.math.UVec2, placement: bevy.math.IVec2, content: GlyphContent, move data: Vec<u8>, smoothing: FontSmoothing
+) -> GlyphRaster fails { bevy.image.TextureAccessError } {
+    let extent = bevy.image.Extent3d.new(size.x, size.y, 1)
+    let mask = content == .Mask
+    let pixels = if mask {
+        let n = extent.pixel_count()?
+        if data.len() != n { fail .InvalidDataLength }
+        let bytes = Vec.zeroed_u8(n * 4)
+        for i in 0..n {
+            bytes[i * 4] = 255
+            bytes[i * 4 + 1] = 255
+            bytes[i * 4 + 2] = 255
+            bytes[i * 4 + 3] = if smoothing == .AntiAliased { data[i] } else if data[i] > 127 { 255 } else { 0 }
+        }
+        move bytes
+    } else { move data }
+    let usage = bevy.asset.RenderAssetUsages { render_world: false }
+    let image = bevy.image.Image.new(extent, .D2, move pixels, .Rgba8UnormSrgb, usage)?
+    let offset = bevy.math.Vec2.new(placement.x.to_f32(), -placement.y.to_f32())
+    GlyphRaster { image: move image, offset, is_alpha_mask: mask }
+}

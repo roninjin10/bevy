@@ -203,6 +203,29 @@ surface_source=../crates/bevy_render/src/view/window/mod.rs
     sed -n '/^struct NegotiatedSurface {/,/^}/p; /^impl NegotiatedSurface {/,/^}/p; /^const HDR_PREFERENCE:/,/^];/p; /^fn hdr_color_space(/,/^}/p; /^fn first_format_in(/,/^}/p; /^fn negotiate_color_space(/,/^}/p; /^fn supported_color_spaces(/,/^}/p; /^fn resolve_color_space(/,/^}/p; /^fn negotiate_surface_format(/,/^}/p; /^fn present_mode(/,/^}/p' "$surface_source"
 } > .blood/reference/surface_types.rs
 
+# Exercise the original font metrics without linking Parley's shaping engine.
+text_source=../crates/bevy_text/src/text.rs
+{
+    echo '#[derive(Copy, Clone)]'
+    sed -n '/^pub struct FontSizeCtx {/,/^}/p; /^impl FontSizeCtx {/,/^}/p; /^pub struct FontSizeCalc(/p; /^pub enum FontSize {/,/^}/p; /^impl FontSize {/,/^}/p; /^impl core::ops::Mul<f32> for FontSize {/,/^}/p; /^impl Default for FontSize {/,/^}/p' "$text_source"
+    sed -n '/^pub const DEFAULT_REM_SIZE_PX:/p; /^pub struct RemSize(/p; /^impl Default for RemSize {/,/^}/p; /^pub struct EmSize(/p; /^impl EmSize {/,/^}/p; /^pub struct FontWeight(/p; /^impl FontWeight {/,/^}/p; /^pub enum LetterSpacing {/,/^}/p; /^impl LetterSpacing {/,/^}/p' "$text_source"
+    echo '#[derive(Copy, Clone, Eq, PartialEq, Default)]'
+    sed -n '/^pub enum FontSmoothing {/,/^}/p' "$text_source"
+    echo '#[derive(Copy, Clone)]'
+    sed -n '/^pub struct GlyphCacheKey {/,/^}/p; /^impl GlyphCacheKey {/,/^}/p' ../crates/bevy_text/src/font_atlas.rs
+    sed -n '/^const SUBPIXEL_BINS:/p' ../crates/bevy_text/src/font_atlas.rs
+} > .blood/reference/text_types.rs
+
+# Keep the scroll and reveal algorithms intact. Only the Parley line adapter
+# is replaced by constructing the same visual line bounds in the fixture.
+{
+    echo '#[derive(Copy, Clone, Eq, PartialEq, Default)]'
+    sed -n '/^pub enum LineBreak {/,/^}/p' "$text_source"
+    sed -n '/^pub struct TextViewport {/,/^}/p; /^impl TextViewport {/,/^}/p' ../crates/bevy_text/src/scroll.rs
+    echo '#[derive(Copy, Clone)]'
+    sed -n '/^pub struct TextLineYBounds {/,/^}/p; /^pub fn scrollable_text_layout_width(/,/^}/p; /^fn scroll_to_axis(/,/^}/p; /^fn min_scroll_axis(/,/^}/p' ../crates/bevy_text/src/scroll.rs
+} > .blood/reference/text_scroll_types.rs
+
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
     cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \
@@ -235,7 +258,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback standard exposure grading view_uniforms surface image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback standard exposure grading view_uniforms surface text_metrics text_scroll image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

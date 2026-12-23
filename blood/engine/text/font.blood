@@ -1,0 +1,124 @@
+namespace bevy.text
+
+@derive(bevy.reflect.TypePath)
+pub struct Font { pub data: Vec<u8>, pub alias: str = "" }
+
+pub fn Font.from_bytes(move bytes: Vec<u8>) -> Font { Font { data: move bytes } }
+
+@derive(Copy)
+pub struct FontLoader {}
+
+pub fn FontLoader.register(mut loaders: bevy.asset.AssetLoaders<FontLoader>) -> bevy.asset.LoaderId {
+    loaders.register("bevy.text.FontLoader", ["ttf", "otf"], FontLoader {})
+}
+
+/// Bevy accepts font bytes at load time. Interpret the directory only when
+/// the caller requests a face. Views of a face borrow the backing asset.
+pub fn FontLoader.load(_: FontLoader, move bytes: Vec<u8>) -> Font { Font.from_bytes(move bytes) }
+pub fn Font.face(font: Font) -> FontFace from { font } fails { FontError } {
+    FontFace.parse(font.data)?
+}
+
+@derive(Copy, Eq)
+pub enum FontError { Truncated, UnsupportedFormat, MissingTable, InvalidMetrics, InvalidLocation, InvalidCmap }
+
+@derive(Copy, Eq)
+pub struct HorizontalMetric { pub advance: u16, pub bearing: i32 }
+
+pub struct FontFace {
+    pub units_per_em: u16
+    pub glyph_count: u16
+    pub ascent: i32
+    pub descent: i32
+    pub line_gap: i32
+    priv metrics: [u8]
+    priv long_metrics: u64
+    priv map: [u8]
+    priv loca: [u8]
+    priv long_offsets: bool
+    priv glyf: [u8]
+}
+
+priv fn signed_word(data: [u8], at: u64) -> i32 {
+    let n = std.bytes.load_u16_be(data, at).to_i32()
+    if n >= 32768 { n - 65536 } else { n }
+}
+
+priv fn location(data: [u8], long: bool, i: u64) -> u64 {
+    if long { std.bytes.load_u32_be(data, i * 4).to_u64() }
+    else { std.bytes.load_u16_be(data, i * 2).to_u64() * 2 }
+}
+
+pub fn FontFace.parse(data: [u8]) -> FontFace from { data } fails { FontError } {
+    if data.len() < 12 { fail .Truncated }
+    let signature = std.bytes.load_u32_be(data, 0)
+    if signature != 0x00010000 && signature != 0x4f54544f { fail .UnsupportedFormat }
+    let count = std.bytes.load_u16_be(data, 4).to_u64()
+    if 12 + 16 * count > data.len() { fail .Truncated }
+    let head = data[..0]
+    let maxp = data[..0]
+    let hhea = data[..0]
+    let hmtx = data[..0]
+    let cmap = data[..0]
+    let loca = data[..0]
+    let glyf = data[..0]
+    for i in 0..count {
+        let at = 12 + i * 16
+        let start = std.bytes.load_u32_be(data, at + 8).to_u64()
+        let end = start + std.bytes.load_u32_be(data, at + 12).to_u64()
+        if end > data.len() { fail .Truncated }
+        let table = data[start..end]
+        match std.bytes.load_u32_be(data, at) {
+            0x68656164 => head = table,
+            0x6d617870 => maxp = table,
+            0x68686561 => hhea = table,
+            0x686d7478 => hmtx = table,
+            0x636d6170 => cmap = table,
+            0x6c6f6361 => loca = table,
+            0x676c7966 => glyf = table,
+            _ => {},
+        }
+    }
+    if head.len() < 54 || maxp.len() < 6 || hhea.len() < 36 || cmap.len() < 4 { fail .MissingTable }
+    let em = std.bytes.load_u16_be(head, 18)
+    let glyphs = std.bytes.load_u16_be(maxp, 4)
+    let n = std.bytes.load_u16_be(hhea, 34).to_u64()
+    if em < 16 || em > 16384 || n == 0 || n > glyphs.to_u64() ||
+        (n + glyphs.to_u64()) * 2 > hmtx.len() { fail .InvalidMetrics }
+    let kind = std.bytes.load_u16_be(head, 50)
+    let long = kind == 1
+    if signature == 0x00010000 {
+        let end = glyphs.to_u64()
+        let stride = if long { 4u64 } else { 2u64 }
+        if kind > 1 || (end + 1) * stride > loca.len() { fail .InvalidLocation }
+        let previous = 0u64
+        for i in 0..(end + 1) {
+            let offset = location(loca, long, i)
+            if offset < previous || offset > glyf.len() { fail .InvalidLocation }
+            previous = offset
+        }
+    } else { loca = data[..0] }
+    FontFace {
+        units_per_em: em, glyph_count: glyphs, ascent: signed_word(hhea, 4), descent: signed_word(hhea, 6),
+        line_gap: signed_word(hhea, 8), metrics: hmtx, long_metrics: n, map: unicode_map(cmap)?,
+        loca, long_offsets: long, glyf
+    }
+}
+
+pub fn FontFace.outline_data(face: FontFace, id: u16) -> Option<[u8]> from { face } {
+    if id >= face.glyph_count || face.loca.len() == 0 { return .None }
+    let start = location(face.loca, face.long_offsets, id.to_u64())
+    let end = location(face.loca, face.long_offsets, id.to_u64() + 1)
+    .Some(face.glyf[start..end])
+}
+
+pub fn FontFace.horizontal(face: FontFace, id: u16) -> Option<HorizontalMetric> {
+    if id >= face.glyph_count { return .None }
+    let i = id.to_u64()
+    let count = face.long_metrics
+    let advance = if i < count { 4 * i } else { 4 * (count - 1) }
+    let bearing = if i < count { 4 * i + 2 } else { 4 * count + 2 * (i - count) }
+    .Some(HorizontalMetric {
+        advance: std.bytes.load_u16_be(face.metrics, advance), bearing: signed_word(face.metrics, bearing)
+    })
+}
