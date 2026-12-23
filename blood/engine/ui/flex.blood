@@ -1,0 +1,197 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum JustifyContent {
+    Normal, Start, StartSafe, End, EndSafe, FlexStart, FlexStartSafe, FlexEnd, FlexEndSafe,
+    Center, CenterSafe, Stretch, SpaceBetween, SpaceEvenly, SpaceAround
+}
+
+pub fn JustifyContent.is_safe(mode: JustifyContent) -> bool {
+    match mode {
+        .StartSafe | .EndSafe | .FlexStartSafe | .FlexEndSafe | .CenterSafe => true,
+        _ => false
+    }
+}
+
+pub fn JustifyContent.to_safe(mode: JustifyContent) -> JustifyContent {
+    match mode {
+        .Start => .StartSafe, .End => .EndSafe, .FlexStart => .FlexStartSafe,
+        .FlexEnd => .FlexEndSafe, .Center => .CenterSafe, _ => mode
+    }
+}
+
+pub fn JustifyContent.to_unsafe(mode: JustifyContent) -> JustifyContent {
+    match mode {
+        .StartSafe => .Start, .EndSafe => .End, .FlexStartSafe => .FlexStart,
+        .FlexEndSafe => .FlexEnd, .CenterSafe => .Center, _ => mode
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FlexPlacement { pub start: f32 = 0.0, pub size: f32 = 0.0 }
+
+/// Resolved border-box lengths. A missing margin is auto.
+@derive(Copy, Eq)
+pub struct FlexItem {
+    pub basis: f32
+    pub grow: f32 = 0.0
+    pub shrink: f32 = 1.0
+    pub min: f32 = 0.0
+    pub max: Option<f32> = .None
+    pub inset: f32 = 0.0
+    pub margin_start: Option<f32> = .Some(0.0)
+    pub margin_end: Option<f32> = .Some(0.0)
+}
+
+pub fn FlexItem.clamp(item: FlexItem, value: f32) -> f32 {
+    value.min(item.max ?? std.f32.INFINITY).max(item.min).max(item.inset).max(0.0)
+}
+
+priv fn FlexItem.margin(item: FlexItem) -> f32 { (item.margin_start ?? 0.0) + (item.margin_end ?? 0.0) }
+
+priv fn FlexItem.weight(item: FlexItem, growing: bool) -> f32 {
+    if growing { item.grow } else { (item.basis - item.inset) * item.shrink }
+}
+
+@derive(Copy, Eq)
+pub struct FlexLine {
+    pub extent: f32
+    pub gap: f32 = 0.0
+    pub reverse: bool = false
+    pub right_to_left: bool = false
+    pub justify: JustifyContent = .Normal
+}
+
+// Taffy distributes only normal floating-point free space.
+priv const MIN_NORMAL: f32 = 1.17549435e-38
+
+@derive(Copy)
+priv struct FlexTarget { size: f32, frozen: bool = false, violation: f32 = 0.0 }
+
+/// Freeze constrained items and redistribute only the outstanding space.
+/// Shrink factors are weighted by the inner flex basis.
+priv fn FlexLine.distribute(line: FlexLine, items: [FlexItem], gaps: f32) -> Vec<FlexTarget> from {} {
+    let targets: Vec<FlexTarget> = []
+    let hypothetical = 0.0f32
+    for item in items {
+        let size = item.clamp(item.basis)
+        targets.push(FlexTarget { size })
+        hypothetical += size + item.margin()
+    }
+    hypothetical += gaps
+    if hypothetical == line.extent { return move targets }
+    let growing = hypothetical < line.extent
+    let initial_used = 0.0f32
+    for i in 0..items.len() {
+        let item = items[i]
+        let size = targets[i].size
+        let frozen = (item.grow == 0.0 && item.shrink == 0.0)
+            || (growing && item.basis > size) || (!growing && item.basis < size)
+        targets[i].frozen = frozen
+        initial_used += (if frozen { size } else { item.basis }) + item.margin()
+    }
+    let initial = line.extent - (gaps + initial_used)
+    // At least one item freezes per pass.
+    for _ in 0..items.len() {
+        let used = 0.0f32
+        let factors = 0.0f32
+        let weights = 0.0f32
+        let active = false
+        for i in 0..items.len() {
+            let item = items[i]
+            if targets[i].frozen {
+                used += targets[i].size + item.margin()
+            } else {
+                active = true
+                used += item.basis + item.margin()
+                factors += if growing { item.grow } else { item.shrink }
+                weights += item.weight(growing)
+            }
+        }
+        if !active { break }
+        let free = line.extent - (gaps + used)
+        if factors < 1.0 {
+            let partial = initial * factors - gaps
+            free = if growing { partial.min(free) } else { partial.max(free) }
+        }
+        let violation = 0.0f32
+        for i in 0..items.len() {
+            if targets[i].frozen { continue }
+            let item = items[i]
+            let size = targets[i].size
+            if free.is_finite() && free.abs() >= MIN_NORMAL && weights > 0.0 {
+                size = item.basis + free * (item.weight(growing) / weights)
+            }
+            let limited = item.clamp(size)
+            targets[i].size = limited
+            targets[i].violation = limited - size
+            violation += limited - size
+        }
+        if violation == 0.0 { break }
+        for t in mut targets {
+            if (violation > 0.0 && t.violation > 0.0) || (violation < 0.0 && t.violation < 0.0) { t.frozen = true }
+        }
+    }
+    targets
+}
+
+@derive(Copy)
+pub struct Spacing { pub leading: f32 = 0.0, pub between: f32 = 0.0 }
+
+pub fn JustifyContent.spacing(mode: JustifyContent, count: u64, free: f32, reverse: bool) -> Spacing {
+    let align = if mode == .Normal { JustifyContent.FlexStart } else { mode }
+    if count <= 1 || free <= 0.0 {
+        align = match align {
+            .Stretch => .FlexStart, .SpaceBetween => .FlexStartSafe,
+            .SpaceAround | .SpaceEvenly => .CenterSafe, _ => align
+        }
+    }
+    if free <= 0.0 && align.is_safe() { return Spacing {} }
+    let n = count.to_f32()
+    match align.to_unsafe() {
+        .FlexStart => Spacing { leading: if reverse { free } else { 0.0 } },
+        .FlexEnd => Spacing { leading: if reverse { 0.0 } else { free } },
+        .End => Spacing { leading: free },
+        .Center => Spacing { leading: free * 0.5 },
+        .SpaceBetween => Spacing { between: free / (n - 1.0) },
+        .SpaceAround => Spacing { leading: free / n * 0.5, between: free / n },
+        .SpaceEvenly => Spacing { leading: free / (n + 1.0), between: free / (n + 1.0) },
+        _ => Spacing {}
+    }
+}
+
+pub fn FlexLine.resolve(line: FlexLine, items: [FlexItem]) -> Vec<FlexPlacement> from {} {
+    let output: Vec<FlexPlacement> = []
+    if items.is_empty() { return move output }
+    let gaps = (items.len() - 1).to_f32() * line.gap
+    let targets = line.distribute(items, gaps)
+    let auto = 0u64
+    let used = 0.0f32
+    for i in 0..items.len() {
+        let item = items[i]
+        if item.margin_start.is_none() { auto += 1 }
+        if item.margin_end.is_none() { auto += 1 }
+        used += targets[i].size + item.margin()
+        output.push(FlexPlacement { size: targets[i].size })
+    }
+    let free = line.extent - (used + gaps)
+    let margin = 0.0f32
+    if free > 0.0 && auto > 0 { margin = free / auto.to_f32(); free = 0.0 }
+    let space = line.justify.spacing(items.len(), free, line.reverse)
+    let cursor = if line.right_to_left { line.extent } else { 0.0f32 }
+    for j in 0..items.len() {
+        let i = if line.reverse { items.len() - j - 1 } else { j }
+        let offset = if j == 0 { space.leading } else { line.gap + space.between }
+        let start = items[i].margin_start ?? margin
+        let end = items[i].margin_end ?? margin
+        let advance = offset + (start + end) + targets[i].size
+        if line.right_to_left {
+            output[i].start = cursor - offset - end - targets[i].size
+            cursor -= advance
+        } else {
+            output[i].start = cursor + offset + start
+            cursor += advance
+        }
+    }
+    output
+}

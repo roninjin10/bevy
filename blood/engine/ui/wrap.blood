@@ -1,0 +1,177 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum FlexDirection { Row, Column, RowReverse, ColumnReverse }
+
+pub fn FlexDirection.row(dir: FlexDirection) -> bool { dir == .Row || dir == .RowReverse }
+pub fn FlexDirection.reverse(dir: FlexDirection) -> bool { dir == .RowReverse || dir == .ColumnReverse }
+
+pub fn FlexDirection.axes(dir: FlexDirection, v: bevy.math.Vec2) -> bevy.math.Vec2 {
+    if dir.row() { v } else { bevy.math.Vec2.new(v.y, v.x) }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum FlexWrap { NoWrap, Wrap, WrapReverse }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum AlignItems {
+    Normal, Start, StartSafe, End, EndSafe, FlexStart, FlexStartSafe, FlexEnd, FlexEndSafe,
+    Center, CenterSafe, Baseline, Stretch
+}
+
+pub fn AlignItems.is_safe(mode: AlignItems) -> bool {
+    match mode {
+        .StartSafe | .EndSafe | .FlexStartSafe | .FlexEndSafe | .CenterSafe => true,
+        _ => false
+    }
+}
+
+@derive(Copy, Eq)
+pub struct FlexCross {
+    pub size: Option<f32> = .None
+    pub intrinsic: f32 = 0.0
+    pub min: f32 = 0.0
+    pub max: Option<f32> = .None
+    pub margin_start: Option<f32> = .Some(0.0)
+    pub margin_end: Option<f32> = .Some(0.0)
+    pub align_self: Option<AlignItems> = .None
+    pub baseline: Option<f32> = .None
+}
+
+@derive(Eq)
+pub struct FlexChild { pub main: FlexItem, pub cross: FlexCross = FlexCross {} }
+
+@derive(Copy, Eq)
+pub struct FlexContainer {
+    pub size: bevy.math.Vec2
+    pub gap: bevy.math.Vec2 = ORIGIN
+    pub direction: FlexDirection = .Row
+    pub wrap: FlexWrap = .NoWrap
+    pub justify: JustifyContent = .Normal
+    pub align_items: AlignItems = .Normal
+    pub align_content: JustifyContent = .Normal
+    pub rtl: bool = false
+}
+
+@derive(Copy)
+priv struct Band {
+    start: u64
+    end: u64
+    cross: f32 = 0.0
+    ascent: f32 = 0.0
+    descent: f32 = 0.0
+}
+
+priv fn FlexCross.clamp(c: FlexCross, x: f32) -> f32 {
+    x.min(c.max ?? std.f32.INFINITY).max(c.min).max(0.0)
+}
+
+priv fn FlexContainer.collect(
+    c: FlexContainer, children: [FlexChild], extent: f32, gap: f32
+) -> Vec<Band> from {} {
+    let bands: Vec<Band> = []
+    let band = Band { start: 0, end: 0 }
+    let used = 0.0f32
+    for i in 0..children.len() {
+        let main = children[i].main
+        let outer = main.clamp(main.basis) + ((main.margin_start ?? 0.0) + (main.margin_end ?? 0.0))
+        if c.wrap != .NoWrap && band.start != i && used + gap + outer > extent {
+            bands.push(band)
+            band = Band { start: i, end: i }
+            used = 0.0
+        }
+        if i != band.start { used += gap }
+        used += outer
+        let cross = children[i].cross
+        let size = cross.clamp(cross.size ?? cross.intrinsic)
+        let before = cross.margin_start ?? 0.0
+        let after = cross.margin_end ?? 0.0
+        band.end += 1
+        band.cross = band.cross.max(size + (before + after))
+        if c.direction.row() && (cross.align_self ?? c.align_items) == .Baseline
+            && cross.margin_start.is_some() && cross.margin_end.is_some() {
+            let baseline = cross.baseline ?? size
+            band.ascent = band.ascent.max(before + baseline)
+            band.descent = band.descent.max(size + after - baseline)
+            band.cross = band.cross.max(band.ascent + band.descent)
+        }
+    }
+    if band.start != band.end { bands.push(band) }
+    bands
+}
+
+priv fn FlexContainer.place_cross(c: FlexContainer, cross: FlexCross, band: Band) -> FlexPlacement {
+    let align = cross.align_self ?? c.align_items
+    let margin = (cross.margin_start ?? 0.0) + (cross.margin_end ?? 0.0)
+    let auto = cross.margin_start.is_none() || cross.margin_end.is_none()
+    let stretch = !auto && (align == .Stretch || align == .Normal)
+    let size = cross.clamp(cross.size ?? (if stretch { band.cross - margin } else { cross.intrinsic }))
+    let free = band.cross - (size + margin)
+    let start = cross.margin_start ?? (if cross.margin_end.is_none() { free * 0.5 } else { free })
+    if auto { return FlexPlacement { start, size } }
+    if align.is_safe() && free < 0.0 { align = .Start }
+    let rtl = c.rtl && !c.direction.row()
+    let reverse = c.wrap == .WrapReverse
+    let offset = match align {
+        .Start | .StartSafe => if rtl { free } else { 0.0 },
+        .End | .EndSafe => if rtl { 0.0 } else { free },
+        .Center | .CenterSafe => free * 0.5,
+        .FlexEnd | .FlexEndSafe => if reverse != rtl { 0.0 } else { free },
+        .Baseline => {
+            if c.direction.row() {
+                let baseline = if reverse { band.cross - band.descent } else { band.ascent }
+                baseline - (start + (cross.baseline ?? size))
+            } else if reverse != (rtl && c.wrap == .NoWrap) { free } else { 0.0 }
+        },
+        _ => if reverse != rtl { free } else { 0.0 }
+    }
+    FlexPlacement { start: start + offset, size }
+}
+
+/// Children and output boxes remain in source order. Direction and
+/// wrapping only change physical positions.
+pub fn FlexContainer.arrange(c: FlexContainer, children: [FlexChild]) -> Vec<LayoutBox> from {} {
+    let boxes: Vec<LayoutBox> = []
+    if children.is_empty() { return move boxes }
+    let size = c.direction.axes(c.size)
+    let gap = c.direction.axes(c.gap)
+    let bands = c.collect(children, size.x, gap.x)
+    let align = if c.align_content == .Normal { JustifyContent.Stretch } else { c.align_content }
+    if c.wrap == .NoWrap { bands[0].cross = size.y }
+    let gaps = gap.y * (bands.len() - 1).to_f32()
+    let total = 0.0f32
+    for band in bands { total += band.cross }
+    if align == .Stretch && total + gaps < size.y {
+        let extra = (size.y - (total + gaps)) / bands.len().to_f32()
+        total = 0.0
+        for band in mut bands { band.cross += extra; total += band.cross }
+    }
+    let reverse = c.wrap == .WrapReverse
+    let spacing = align.spacing(bands.len(), size.y - total - gaps, reverse)
+    let line = FlexLine {
+        extent: size.x, gap: gap.x, reverse: c.direction.reverse(),
+        right_to_left: c.rtl && c.direction.row(), justify: c.justify
+    }
+    let main: Vec<FlexItem> = []
+    for child in children {
+        main.push(child.main)
+        boxes.push(LayoutBox {})
+    }
+    let cursor = 0.0f32
+    for j in 0..bands.len() {
+        let band = bands[if reverse { bands.len() - 1 - j } else { j }]
+        let offset = if j == 0 { spacing.leading } else { gap.y + spacing.between }
+        let top = cursor + offset
+        if c.rtl && !c.direction.row() { top = size.y - top - band.cross }
+        let positions = line.resolve(main[band.start..band.end])
+        for i in band.start..band.end {
+            let a = positions[i - band.start]
+            let b = c.place_cross(children[i].cross, band)
+            let dims = c.direction.axes(bevy.math.Vec2.new(a.size, b.size))
+            let location = c.direction.axes(bevy.math.Vec2.new(a.start, top + b.start))
+            boxes[i] = LayoutBox { location, size: dims, unrounded_size: dims }
+        }
+        cursor += band.cross + offset
+    }
+    boxes
+}

@@ -70,6 +70,8 @@ rotation=../crates/bevy_math/src/rotation2d.rs
     echo '(inherited_transform, physical_scroll_position) }'
 } > .blood/reference/ui_place.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin placement > .blood/reference/placement.bin
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin flex > .blood/reference/flex.bin
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin wrap > .blood/reference/wrap.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi
