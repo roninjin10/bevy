@@ -1,0 +1,75 @@
+namespace bevy.ecs
+
+@derive(Copy, Eq, Hash)
+pub struct NodeId { priv index: u64 }
+
+@derive(Copy, Eq)
+pub enum ScheduleError {
+    UnknownNode(NodeId), SelfDependency(NodeId), DependencyCycle(NodeId, NodeId),
+    DispatchFailed(NodeId), ApplyFailed, NotASet(NodeId), HierarchyCycle(NodeId, NodeId),
+    CrossDependency(NodeId, NodeId), OrderedOverlap(NodeId, NodeId)
+}
+
+@derive(Copy)
+priv struct Edge { target: u64, ignore_deferred: bool }
+
+priv struct Graph { outgoing: Vec<Vec<Edge>> }
+
+priv fn add_edge(mut graph: Graph, source: u64, target: u64, ignore: bool) {
+    for edge in mut graph.outgoing[source] {
+        if edge.target == target {
+            edge.ignore_deferred = edge.ignore_deferred || ignore
+            return
+        }
+    }
+    graph.outgoing[source].push(Edge { target, ignore_deferred: ignore })
+}
+
+@derive(Copy, Eq)
+priv enum Mark { Unseen, Active, Finished }
+
+@derive(Copy)
+priv struct Frame { vertex: u64, next: u64 = 0 }
+
+// Reverse postorder gives Bevy's depth-first ordering on acyclic graphs.
+// Keep the traversal stack off the call stack for generated schedules.
+priv fn sorted_nodes(graph: Graph, hierarchy: bool) -> Vec<u64> fails { ScheduleError } {
+    let marks: Vec<Mark> = []
+    let stack: Vec<Frame> = []
+    let order: Vec<u64> = []
+    for _ in graph.outgoing { marks.push(.Unseen) }
+    for offset in 0..marks.len() {
+        let start = marks.len() - 1 - offset
+        if marks[start] != .Unseen { continue }
+        stack.push(Frame { vertex: start })
+        marks[start] = .Active
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let frame = stack[top]
+            let source = frame.vertex
+            if frame.next == graph.outgoing[source].len() {
+                marks[source] = .Finished
+                order.push(source)
+                stack.truncate(top)
+                continue
+            }
+            let target = graph.outgoing[source][frame.next].target
+            stack[top].next += 1
+            match marks[target] {
+                .Finished => {},
+                .Active => {
+                    let from_node = NodeId { index: source }
+                    if hierarchy { fail .HierarchyCycle(from_node, NodeId { index: target }) }
+                    if source == target { fail .SelfDependency(from_node) }
+                    fail .DependencyCycle(from_node, NodeId { index: target })
+                },
+                .Unseen => {
+                    marks[target] = .Active
+                    stack.push(Frame { vertex: target })
+                },
+            }
+        }
+    }
+    order.reverse()
+    move order
+}

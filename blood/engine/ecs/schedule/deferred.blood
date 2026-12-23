@@ -1,0 +1,64 @@
+namespace bevy.ecs
+
+@derive(Copy)
+priv struct SyncState {
+    distance: u64 = 0
+    pending: bool = false
+    explicit: bool = false
+}
+
+priv fn unconditional_barrier<S>(s: Schedule<S>, groups: Groups, i: u64) -> bool {
+    if !(s.nodes[i].task is .ApplyDeferred) || !s.nodes[i].conditions.is_empty() { return false }
+    for set in groups.parents[i] {
+        if !s.nodes[set].conditions.is_empty() { return false }
+    }
+    true
+}
+
+// Track the longest count of required flushes along any dependency path.
+// Ignoring a barrier postpones it only until the next synchronizing edge.
+priv fn execution_order<S>(s: Schedule<S>, groups: Groups, graph: Graph) -> Vec<u64> fails { ScheduleError } {
+    let order = sorted_nodes(graph, false)?
+    if !s.auto_sync { return move order }
+    let state: Vec<SyncState> = []
+    let barriers: Map<u64, u64> = Map.new()
+    for i in 0..s.nodes.len() { state.push(SyncState { explicit: unconditional_barrier(s, groups, i) }) }
+    let needed = false
+    for i in order {
+        let current = state[i]
+        if current.explicit { barriers.insert(current.distance, i) }
+        let pending = !current.explicit && (current.pending || s.nodes[i].deferred)
+        for edge in graph.outgoing[i] {
+            let j = edge.target
+            let postpone = pending && edge.ignore_deferred && !s.nodes[j].exclusive
+            if postpone { state[j].pending = true }
+            let sync = (pending && !postpone) || state[j].explicit
+            let distance = if sync { current.distance + 1 } else { current.distance }
+            state[j].distance = std.num.max(state[j].distance, distance)
+            if sync { needed = true }
+        }
+    }
+    if !needed { return move order }
+
+    // Nodes appended after the user graph represent shared automatic barriers.
+    let result = Graph { outgoing: [] }
+    for _ in s.nodes { result.outgoing.push([]) }
+    for i in order {
+        for edge in graph.outgoing[i] {
+            let j = edge.target
+            let distance = state[j].distance
+            if state[i].distance == distance || s.nodes[j].task is .ApplyDeferred {
+                add_edge(mut result, i, j, false)
+                continue
+            }
+            let barrier = barriers.lookup(distance) ?? result.outgoing.len()
+            if barrier == result.outgoing.len() {
+                result.outgoing.push([])
+                barriers.insert(distance, barrier)
+            }
+            add_edge(mut result, i, barrier, false)
+            add_edge(mut result, barrier, j, false)
+        }
+    }
+    sorted_nodes(result, false)?
+}

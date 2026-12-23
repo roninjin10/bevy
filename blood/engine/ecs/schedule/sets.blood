@@ -1,0 +1,91 @@
+namespace bevy.ecs
+
+priv struct Groups {
+    parents: Vec<Vec<u64>>
+    members: Vec<Vec<u64>>
+    sets: Vec<u64>
+}
+
+priv fn collect_groups<S>(s: Schedule<S>) -> Groups fails { ScheduleError } {
+    let order = sorted_nodes(s.hierarchy, true)?
+    let groups = Groups { parents: [], members: [], sets: [] }
+    for _ in s.nodes {
+        groups.members.push([])
+        groups.parents.push([])
+    }
+    // Collect each ancestor once, including diamonds in the set hierarchy.
+    for i in order {
+        if s.nodes[i].task is .Set { groups.sets.push(i) }
+        for edge in s.hierarchy.outgoing[i] {
+            let j = edge.target
+            for k in 0..groups.parents[i].len() {
+                let parent = groups.parents[i][k]
+                if !groups.parents[j].contains(parent) { groups.parents[j].push(parent) }
+            }
+            if !groups.parents[j].contains(i) { groups.parents[j].push(i) }
+        }
+    }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].task is .Set { continue }
+        for parent in groups.parents[i] { groups.members[parent].push(i) }
+    }
+    move groups
+}
+
+priv fn validate_sets(deps: Graph, order: [u64], groups: Groups) fails { ScheduleError } {
+    for set in groups.sets {
+        let follows: Vec<bool> = []
+        let precedes: Vec<bool> = []
+        for i in 0..deps.outgoing.len() {
+            follows.push(i == set)
+            precedes.push(i == set)
+        }
+        for i in order {
+            if follows[i] {
+                for edge in deps.outgoing[i] { follows[edge.target] = true }
+            }
+        }
+        let n = order.len()
+        while n > 0 {
+            n -= 1
+            let i = order[n]
+            for edge in deps.outgoing[i] {
+                if precedes[edge.target] { precedes[i] = true }
+            }
+        }
+        for i in order {
+            if i == set || (!follows[i] && !precedes[i]) { continue }
+            let a = NodeId { index: set }
+            let b = NodeId { index: i }
+            if groups.parents[i].contains(set) || groups.parents[set].contains(i) {
+                fail .CrossDependency(a, b)
+            }
+            for member in groups.members[i] {
+                if groups.members[set].contains(member) { fail .OrderedOverlap(a, b) }
+            }
+        }
+    }
+}
+
+priv fn flatten_dependencies<S>(s: Schedule<S>, groups: Groups) -> Graph fails { ScheduleError } {
+    let order = sorted_nodes(s.dependencies, false)?
+    validate_sets(s.dependencies, order, groups)?
+    let flat = s.dependencies.clone()
+    for set in groups.sets {
+        let outgoing = std.mem.take(mut flat.outgoing[set])
+        for i in 0..flat.outgoing.len() {
+            let .Some(pos) = flat.outgoing[i].find_index({ e => e.target == set }) else { continue }
+            let ignore = flat.outgoing[i][pos].ignore_deferred
+            remove_edge(mut flat.outgoing[i], set)
+            if groups.members[set].is_empty() {
+                for e in outgoing { add_edge(mut flat, i, e.target, ignore && e.ignore_deferred) }
+            } else {
+                for m in groups.members[set] { add_edge(mut flat, i, m, ignore) }
+            }
+        }
+        for m in groups.members[set] {
+            for e in outgoing { add_edge(mut flat, m, e.target, e.ignore_deferred) }
+        }
+    }
+    move flat
+}

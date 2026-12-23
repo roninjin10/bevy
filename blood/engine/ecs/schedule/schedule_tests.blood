@@ -1,0 +1,209 @@
+namespace bevy.ecs
+
+priv fn trace(mut schedule: Schedule<u32>) -> Vec<u32> fails { ScheduleError } {
+    let calls: Vec<u32> = []
+    schedule.run({ event =>
+        match event {
+            .Run(_, code) => calls.push(code),
+            .Check(_, code) => calls.push(100 + code),
+            .ApplyDeferred => calls.push(255),
+        }
+        .Ok(true)
+    })?
+    move calls
+}
+
+test "dependencies order duplicate system registrations and rebuild after edits" {
+    let s = Schedule.new<u32>()
+    assert trace(mut s)?.is_empty()
+    let last = s.add_system(1)
+    let middle = s.add_system(2)
+    let first = s.add_system(1)
+    assert first != last
+    s.before(first, middle)?
+    s.after(last, middle)?
+    s.before(first, middle)?
+    assert trace(mut s)? == [1, 2, 1]
+    assert trace(mut s)? == [1, 2, 1]
+    let end = s.add_system(4)
+    s.after(end, last)?
+    assert trace(mut s)? == [1, 2, 1, 4]
+}
+
+test "cyclic schedules never dispatch and can be repaired" {
+    let s = Schedule.new<u32>()
+    let a = s.add_system(1)
+    let b = s.add_system(2)
+    let c = s.add_system(3)
+    s.chain([a, b, c])?
+    s.before(c, a)?
+    let calls: u64 = 0
+    let result = try s.run({ _ => calls += 1; .Ok(true) })
+    assert result is .Err(.DependencyCycle(_, _))
+    assert calls == 0
+    assert s.remove_dependency(c, a)
+    assert !s.remove_dependency(c, a)
+    assert trace(mut s)? == [1, 2, 3]
+    s.before(b, b)?
+    assert (try trace(mut s)) is .Err(.SelfDependency(_))
+}
+
+test "a failed dispatch stops successors and leaves the plan runnable" {
+    let s = Schedule.new<u32>()
+    let a = s.add_system(7)
+    let b = s.add_system(8)
+    s.before(a, b)?
+    let calls: Vec<u32> = []
+    let result = try s.run({ event =>
+        if event is .Run(node, value) {
+            calls.push(value)
+            if value == 7 { return .Err(.DispatchFailed(node)) }
+        }
+        .Ok(true)
+    })
+    let .Err(.DispatchFailed(node)) = result else { assert false; return }
+    assert node == a
+    assert calls == [7]
+    assert trace(mut s)? == [7, 8]
+}
+
+test "long dependency chains compile without recursive traversal" {
+    let s = Schedule.new<u32>()
+    let prev = s.add_system(0)
+    for i in 1..2048 {
+        let next = s.add_system(i.to_u32())
+        s.before(prev, next)?
+        prev = next
+    }
+    let result = trace(mut s)?
+    assert result.len() == 2048
+    for i in 0..2048 { assert result[i] == i.to_u32() }
+}
+
+test "nested sets expand dependency edges and bridge empty groups" {
+    let s = Schedule.new<u32>()
+    let end = s.add_system(4)
+    let start = s.add_system(1)
+    let a = s.add_system(2)
+    let b = s.add_system(3)
+    let outer = s.add_set()
+    let inner = s.add_set()
+    let empty = s.add_set()
+    s.in_set(inner, outer)?
+    s.in_set(a, inner)?
+    s.in_set(b, outer)?
+    s.before(a, b)?
+    s.chain([start, empty, outer, end])?
+    assert trace(mut s)? == [1, 2, 3, 4]
+    let added = s.add_system(5)
+    s.in_set(added, empty)?
+    assert trace(mut s)? == [1, 5, 2, 3, 4]
+    assert (try s.in_set(a, b)) is .Err(.NotASet(_))
+}
+
+test "schedule rejects hierarchy cycles, cross dependencies and ordered overlaps" {
+    let s = Schedule.new<u32>()
+    let outer = s.add_set()
+    let inner = s.add_set()
+    let sibling = s.add_set()
+    let child = s.add_system(1)
+    let bridge = s.add_system(2)
+    s.in_set(inner, outer)?
+    s.in_set(child, inner)?
+    s.in_set(child, sibling)?
+    s.chain([outer, bridge, child])?
+    assert (try trace(mut s)) is .Err(.CrossDependency(_, _))
+    assert s.remove_dependency(bridge, child)
+    s.before(bridge, sibling)?
+    assert (try trace(mut s)) is .Err(.OrderedOverlap(_, _))
+    assert s.remove_dependency(bridge, sibling)
+    s.in_set(outer, inner)?
+    assert (try trace(mut s)) is .Err(.HierarchyCycle(_, _))
+}
+
+test "set predicates run once while every system predicate runs even when blocked" {
+    let s = Schedule.new<u32>()
+    let set = s.add_set()
+    let first = s.add_system(1)
+    let second = s.add_system(2)
+    s.in_set(first, set)?
+    s.in_set(second, set)?
+    s.chain([first, second])?
+    s.run_if(set, 10)?
+    s.run_if(first, 11)?
+    s.run_if(first, 12)?
+    s.run_if(second, 13)?
+    let calls: Vec<u32> = []
+    for frame in 0..3 {
+        s.run({ event =>
+            match event {
+                .Run(_, id) => calls.push(id),
+                .Check(_, id) => {
+                    calls.push(id)
+                    if (frame == 0 && id == 10) || (frame == 1 && id == 11) { return .Ok(false) }
+                },
+                .ApplyDeferred => { assert false },
+            }
+            .Ok(true)
+        })?
+    }
+    assert calls == [10, 11, 12, 13, 10, 11, 12, 13, 2, 10, 11, 12, 1, 13, 2]
+}
+
+test "deferred effects cross ignored edges until the first synchronizing edge" {
+    let s = Schedule.new<u32>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_system(2)
+    let c = s.add_system(3)
+    s.before_ignore_deferred(a, b)?
+    s.before(b, c)?
+    assert trace(mut s)? == [1, 2, 255, 3]
+    s.set_auto_insert_apply_deferred(false)
+    assert trace(mut s)? == [1, 2, 3, 255]
+    s.set_apply_final_deferred(false)
+    assert trace(mut s)? == [1, 2, 3]
+    s.set_auto_insert_apply_deferred(true)
+    assert trace(mut s)? == [1, 2, 255, 3]
+}
+
+test "exclusive successors require synchronization and explicit barriers drain once" {
+    let s = Schedule.new<u32>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_exclusive_system(2)
+    let c = s.add_deferred_system(3)
+    let flush = s.add_apply_deferred()
+    let d = s.add_system(4)
+    s.chain_ignore_deferred([a, b, c, flush, d])?
+    assert trace(mut s)? == [1, 255, 2, 3, 255, 4]
+}
+
+test "competing writers share a barrier, subsequent writers form another" {
+    let s = Schedule.new<u32>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_deferred_system(2)
+    let c = s.add_deferred_system(3)
+    let d = s.add_system(4)
+    s.before_ignore_deferred(a, b)?
+    s.before(a, c)?
+    s.before(b, c)?
+    s.before(c, d)?
+    assert trace(mut s)? == [1, 2, 255, 3, 255, 4]
+}
+
+test "failed and suppressed final flushes can be applied later without replaying systems" {
+    let s = Schedule.new<u32>()
+    let _ = s.add_deferred_system(1)
+    s.set_apply_final_deferred(false)
+    assert trace(mut s)? == [1]
+    let calls: u64 = 0
+    let failed = try s.apply_deferred({ _ => .Err(.ApplyFailed) })
+    assert failed is .Err(.ApplyFailed)
+    for _ in 0..2 {
+        s.apply_deferred({ event =>
+            assert event is .ApplyDeferred
+            calls += 1
+            .Ok(true)
+        })?
+    }
+    assert calls == 1
+}

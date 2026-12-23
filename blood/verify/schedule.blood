@@ -1,0 +1,123 @@
+namespace parity
+
+priv fn make_schedule(kind: u8) -> bevy.ecs.Schedule<u8> fails { bevy.ecs.ScheduleError } {
+    let s = bevy.ecs.Schedule.new<u8>()
+    if kind == 8 {
+        for i in 10..13 { let _ = s.add_system(i.to_u8()) }
+        return move s
+    }
+    let first = s.add_deferred_system(1)
+    let read = if kind == 2 { s.add_exclusive_system(11) } else { s.add_system(10) }
+    let second = s.add_deferred_system(2)
+    let end = s.add_system(12)
+    match kind {
+        1 => {
+            s.before_ignore_deferred(first, read)?
+            s.chain([read, second, end])?
+        },
+        2 => s.chain_ignore_deferred([first, read, second, end])?,
+        3 => {
+            let begin = s.add_set()
+            let empty = s.add_set()
+            let outer = s.add_set()
+            let inner = s.add_set()
+            let finish = s.add_set()
+            s.chain([begin, empty, outer, finish])?
+            s.in_set(first, begin)?
+            s.in_set(inner, outer)?
+            s.in_set(read, inner)?
+            s.in_set(second, inner)?
+            s.before(read, second)?
+            s.in_set(end, finish)?
+            s.run_if(outer, 20)?
+            s.run_if(read, 21)?
+            s.run_if(read, 22)?
+            s.run_if(second, 23)?
+            s.run_if(first, 24)?
+        },
+        4 => {
+            let flush = s.add_apply_deferred()
+            s.chain_ignore_deferred([first, read, flush, second, end])?
+        },
+        _ => {
+            s.chain([first, read, second, end])?
+            if kind == 5 || kind == 6 {
+                s.set_auto_insert_apply_deferred(false)
+                s.set_apply_final_deferred(kind != 6)
+            }
+            if kind == 7 {
+                s.run_if(first, 20)?
+                s.run_if(read, 21)?
+                s.run_if(second, 22)?
+                s.run_if(end, 23)?
+            }
+        },
+    }
+    move s
+}
+
+priv fn schedule_graphs(data: [u8]) needs { std.sys.Stdio } fails { bevy.ecs.ScheduleError, VerificationError } {
+    let offset: u64 = 0
+    for k in 0..9 {
+        let kind = k.to_u8()
+        let s = make_schedule(kind)?
+        for frame in 0..32 {
+            assert data[offset] == kind && data[offset + 1] == frame.to_u8()
+            let len = data[offset + 2].to_u64()
+            offset += 3
+            let log: Vec<u8> = []
+            let bits: u8 = 0
+            let pending: u8 = 0
+            s.run({ event =>
+                match event {
+                    .Run(_, code) => {
+                        log.push(code)
+                        log.push(bits)
+                        if code == 1 || code == 2 { pending = pending | code }
+                    },
+                    .Check(_, code) => {
+                        log.push(code)
+                        log.push(bits)
+                        return .Ok((frame & (1u64 << (code - 20).to_u64())) == 0)
+                    },
+                    .ApplyDeferred => { bits = bits | pending; pending = 0 },
+                }
+                .Ok(true)
+            })?
+            log.push(30)
+            log.push(bits)
+            s.apply_deferred({ event =>
+                assert event is .ApplyDeferred
+                bits = bits | pending
+                .Ok(true)
+            })?
+            log.push(31)
+            log.push(bits)
+            if log.len() != len {
+                std.sys.Stdio.eprintln("schedule $kind frame $frame expected $len bytes actual ${log.len()}")
+                fail .ScheduleMismatch
+            }
+            // Unordered systems have no relative order guarantee. Check both
+            // executors visit precisely the same three systems once.
+            if kind == 8 {
+                assert len == 10
+                for code in 10..13 {
+                    let c = code.to_u8()
+                    assert log[0] == c || log[2] == c || log[4] == c
+                    assert data[offset] == c || data[offset + 2] == c || data[offset + 4] == c
+                }
+            }
+            for i in 0..len {
+                if kind == 8 && i < 6 && i % 2 == 0 { continue }
+                let expected = data[offset + i]
+                let actual = log[i]
+                if actual != expected {
+                    std.sys.Stdio.eprintln("schedule $kind frame $frame byte $i expected $expected actual $actual")
+                    fail .ScheduleMismatch
+                }
+            }
+            offset += len
+        }
+    }
+    assert offset == data.len()
+}

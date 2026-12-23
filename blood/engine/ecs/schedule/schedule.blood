@@ -1,0 +1,200 @@
+namespace bevy.ecs
+
+@derive(Copy)
+pub enum ScheduleEvent<S> { Run(NodeId, S), Check(NodeId, S), ApplyDeferred }
+
+@derive(Copy)
+priv enum Task<S> { System(S), Set, ApplyDeferred }
+
+priv struct Definition<S> {
+    task: Task<S>
+    conditions: Vec<S>
+    deferred: bool = false
+    exclusive: bool = false
+}
+
+priv struct Plan {
+    order: Vec<u64>
+    parents: Vec<Vec<u64>>
+}
+
+pub struct Schedule<S> {
+    priv nodes: Vec<Definition<S>>
+    priv hierarchy: Graph
+    priv dependencies: Graph
+    priv plan: Option<Plan> = .None
+    priv auto_sync: bool = true
+    priv final_sync: bool = true
+    priv pending: bool = false
+}
+
+pub fn Schedule.new<S>() -> Schedule<S> {
+    Schedule { nodes: [], hierarchy: Graph { outgoing: [] }, dependencies: Graph { outgoing: [] } }
+}
+
+priv fn Schedule.push_node<S>(mut s: Schedule<S>, move task: Task<S>) -> NodeId {
+    let id = NodeId { index: s.nodes.len() }
+    s.nodes.push(Definition { task: move task, conditions: [] })
+    s.hierarchy.outgoing.push([])
+    s.dependencies.outgoing.push([])
+    s.plan = .None
+    id
+}
+
+pub fn Schedule.add_system<S>(mut s: Schedule<S>, move system: S) -> NodeId {
+    s.push_node(.System(move system))
+}
+
+pub fn Schedule.add_deferred_system<S>(mut s: Schedule<S>, move system: S) -> NodeId {
+    let node = s.add_system(move system)
+    s.nodes[node.index].deferred = true
+    node
+}
+
+pub fn Schedule.add_exclusive_system<S>(mut s: Schedule<S>, move system: S) -> NodeId {
+    let node = s.add_system(move system)
+    s.nodes[node.index].exclusive = true
+    node
+}
+
+pub fn Schedule.add_apply_deferred<S>(mut s: Schedule<S>) -> NodeId {
+    let node = s.push_node(.ApplyDeferred)
+    s.nodes[node.index].exclusive = true
+    node
+}
+
+pub fn Schedule.set_auto_insert_apply_deferred<S>(mut s: Schedule<S>, enabled: bool) {
+    s.auto_sync = enabled
+    s.plan = .None
+}
+
+pub fn Schedule.set_apply_final_deferred<S>(mut s: Schedule<S>, enabled: bool) {
+    s.final_sync = enabled
+}
+
+pub fn Schedule.add_set<S>(mut s: Schedule<S>) -> NodeId {
+    s.push_node(.Set)
+}
+
+pub fn Schedule.in_set<S>(mut s: Schedule<S>, member: NodeId, parent: NodeId) fails { ScheduleError } {
+    s.validate(member)?
+    s.validate(parent)?
+    if !(s.nodes[parent.index].task is .Set) { fail .NotASet(parent) }
+    add_edge(mut s.hierarchy, parent.index, member.index, false)
+    s.plan = .None
+}
+
+pub fn Schedule.run_if<S>(mut s: Schedule<S>, node: NodeId, move condition: S) fails { ScheduleError } {
+    s.validate(node)?
+    s.nodes[node.index].conditions.push(move condition)
+    s.plan = .None
+}
+
+priv fn Schedule.validate<S>(s: Schedule<S>, node: NodeId) fails { ScheduleError } {
+    if node.index >= s.nodes.len() { fail .UnknownNode(node) }
+}
+
+pub fn Schedule.before<S>(mut s: Schedule<S>, source: NodeId, target: NodeId) fails { ScheduleError } {
+    s.dependency(source, target, false)?
+}
+
+pub fn Schedule.before_ignore_deferred<S>(mut s: Schedule<S>, source: NodeId, target: NodeId) fails { ScheduleError } {
+    s.dependency(source, target, true)?
+}
+
+priv fn Schedule.dependency<S>(mut s: Schedule<S>, source: NodeId, target: NodeId, ignore: bool) fails { ScheduleError } {
+    s.validate(source)?
+    s.validate(target)?
+    add_edge(mut s.dependencies, source.index, target.index, ignore)
+    s.plan = .None
+}
+
+pub fn Schedule.after<S>(mut s: Schedule<S>, target: NodeId, source: NodeId) fails { ScheduleError } {
+    s.before(source, target)?
+}
+
+pub fn Schedule.chain<S>(mut s: Schedule<S>, nodes: [NodeId]) fails { ScheduleError } {
+    for node in nodes { s.validate(node)? }
+    for i in 1..nodes.len() { s.before(nodes[i - 1], nodes[i])? }
+}
+
+pub fn Schedule.chain_ignore_deferred<S>(mut s: Schedule<S>, nodes: [NodeId]) fails { ScheduleError } {
+    for node in nodes { s.validate(node)? }
+    for i in 1..nodes.len() { s.before_ignore_deferred(nodes[i - 1], nodes[i])? }
+}
+
+priv fn remove_edge(mut edges: Vec<Edge>, id: u64) {
+    edges.retain { edge => edge.target != id }
+}
+
+pub fn Schedule.remove_dependency<S>(mut s: Schedule<S>, source: NodeId, target: NodeId) -> bool {
+    if source.index >= s.nodes.len() { return false }
+    let count = s.dependencies.outgoing[source.index].len()
+    remove_edge(mut s.dependencies.outgoing[source.index], target.index)
+    if count == s.dependencies.outgoing[source.index].len() { return false }
+    s.plan = .None
+    true
+}
+
+pub fn Schedule.initialize<S>(mut s: Schedule<S>) fails { ScheduleError } {
+    if s.plan.is_some() { return }
+    let groups = collect_groups(s)?
+    let flat = flatten_dependencies(s, groups)?
+    let order = execution_order(s, groups, flat)?
+    s.plan = .Some(Plan { order: move order, parents: move groups.parents })
+}
+
+priv fn Schedule.check_conditions<S: std.Copy>(
+    s: Schedule<S>, index: u64, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}
+) -> bool fails { ScheduleError } {
+    let enabled = true
+    for condition in s.nodes[index].conditions {
+        let result = dispatch(.Check(NodeId { index }, condition))?
+        enabled = enabled && result
+    }
+    enabled
+}
+
+priv fn flush<S>(mut pending: bool, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}) fails { ScheduleError } {
+    if !pending { return }
+    let _ = dispatch(.ApplyDeferred)?
+    pending = false
+}
+
+pub fn Schedule.apply_deferred<S>(mut s: Schedule<S>, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}) fails { ScheduleError } {
+    flush<S>(mut s.pending, dispatch)?
+}
+
+pub fn Schedule.run<S: std.Copy>(mut s: Schedule<S>, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}) fails { ScheduleError } {
+    s.initialize()?
+    let .Some(plan) = s.plan else { assert false; return }
+    let evaluated: Map<u64, bool> = Map.new()
+    for i in plan.order {
+        if i >= s.nodes.len() {
+            flush<S>(mut s.pending, dispatch)?
+            continue
+        }
+        if s.nodes[i].task is .Set { continue }
+        let enabled = true
+        for parent in plan.parents[i] {
+            if s.nodes[parent].conditions.is_empty() { continue }
+            let result = if evaluated.lookup(parent) is .Some(previous) { previous } else {
+                let pass = s.check_conditions(parent, dispatch)?
+                evaluated.insert(parent, pass)
+                pass
+            }
+            enabled = enabled && result
+        }
+        let allowed = s.check_conditions(i, dispatch)?
+        if !enabled || !allowed { continue }
+        match s.nodes[i].task {
+            .Set => {},
+            .ApplyDeferred => flush<S>(mut s.pending, dispatch)?,
+            .System(system) => {
+                if s.nodes[i].deferred { s.pending = true }
+                let _ = dispatch(.Run(NodeId { index: i }, system))?
+            },
+        }
+    }
+    if s.final_sync { flush<S>(mut s.pending, dispatch)? }
+}
