@@ -1,0 +1,162 @@
+namespace bevy.ui
+
+priv const ORIGIN: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct BorderRect {
+    pub min_inset: bevy.math.Vec2 = ORIGIN
+    pub max_inset: bevy.math.Vec2 = ORIGIN
+}
+
+pub fn BorderRect.new(left: f32, right: f32, top: f32, bottom: f32) -> BorderRect {
+    BorderRect { min_inset: bevy.math.Vec2.new(left, top), max_inset: bevy.math.Vec2.new(right, bottom) }
+}
+
+pub fn BorderRect.add(a: BorderRect, b: BorderRect) -> BorderRect {
+    BorderRect { min_inset: a.min_inset.add(b.min_inset), max_inset: a.max_inset.add(b.max_inset) }
+}
+
+pub fn BorderRect.inset(edges: BorderRect, rect: bevy.math.Rect) -> bevy.math.Rect {
+    bevy.math.Rect { min: rect.min.add(edges.min_inset), max: rect.max.sub(edges.max_inset) }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum OverflowAxis { Visible, Clip, Hidden, Scroll }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Overflow { pub x: OverflowAxis = .Visible, pub y: OverflowAxis = .Visible }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum VisualBox { BorderBox, PaddingBox, ContentBox }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct OverflowClipMargin { pub visual_box: VisualBox = .PaddingBox, pub margin: f32 = 0.0 }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ResolvedBorderRadius {
+    pub top_left: bevy.math.Vec2 = ORIGIN
+    pub top_right: bevy.math.Vec2 = ORIGIN
+    pub bottom_right: bevy.math.Vec2 = ORIGIN
+    pub bottom_left: bevy.math.Vec2 = ORIGIN
+}
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct ComputedNode {
+    pub size: bevy.math.Vec2 = ORIGIN
+    pub content_size: bevy.math.Vec2 = ORIGIN
+    pub scrollbar_size: bevy.math.Vec2 = ORIGIN
+    pub scroll_position: bevy.math.Vec2 = ORIGIN
+    pub unrounded_size: bevy.math.Vec2 = ORIGIN
+    pub outline_width: f32 = 0.0
+    pub outline_offset: f32 = 0.0
+    pub border_radius: ResolvedBorderRadius = ResolvedBorderRadius {}
+    pub border: BorderRect = BorderRect {}
+    pub padding: BorderRect = BorderRect {}
+    pub inverse_scale_factor: f32 = 1.0
+    pub em_size: bevy.text.EmSize = bevy.text.EmSize {}
+    pub rem_size: bevy.text.RemSize = bevy.text.RemSize {}
+}
+
+pub fn ComputedNode.is_empty(n: ComputedNode) -> bool { n.size.x <= 0.0 || n.size.y <= 0.0 }
+
+pub fn ComputedNode.content_inset(n: ComputedNode) -> BorderRect {
+    let result = n.border.add(n.padding)
+    result.max_inset = result.max_inset.add(n.scrollbar_size)
+    result
+}
+
+pub fn ComputedNode.border_box(n: ComputedNode) -> bevy.math.Rect {
+    bevy.math.Rect.from_center_size(ORIGIN, n.size)
+}
+
+pub fn ComputedNode.padding_box(n: ComputedNode) -> bevy.math.Rect { n.border.inset(n.border_box()) }
+pub fn ComputedNode.content_box(n: ComputedNode) -> bevy.math.Rect { n.content_inset().inset(n.border_box()) }
+
+pub fn ComputedNode.resolve_clip_rect(n: ComputedNode, overflow: Overflow, margin: OverflowClipMargin) -> bevy.math.Rect {
+    let edges = match margin.visual_box {
+        .BorderBox => BorderRect {}, .PaddingBox => n.border, .ContentBox => n.content_inset()
+    }
+    let clip = edges.inset(n.border_box().inflate(margin.margin.max(0.0) / n.inverse_scale_factor))
+    if overflow.x == .Visible { clip.min.x = -std.f32.INFINITY; clip.max.x = std.f32.INFINITY }
+    if overflow.y == .Visible { clip.min.y = -std.f32.INFINITY; clip.max.y = std.f32.INFINITY }
+    clip
+}
+
+pub fn ComputedNode.outlined_node_size(n: ComputedNode) -> bevy.math.Vec2 {
+    n.size.add(bevy.math.Vec2.splat(2.0 * (n.outline_offset + n.outline_width)))
+}
+
+priv fn outline_corner(r: bevy.math.Vec2, d: f32) -> bevy.math.Vec2 {
+    if r.x > 0.0 && r.y > 0.0 { r.add(bevy.math.Vec2.splat(d)) } else { ORIGIN }
+}
+
+pub fn ComputedNode.outline_radius(n: ComputedNode) -> ResolvedBorderRadius {
+    let d = n.outline_width + n.outline_offset
+    let r = n.border_radius
+    ResolvedBorderRadius {
+        top_left: outline_corner(r.top_left, d), top_right: outline_corner(r.top_right, d),
+        bottom_right: outline_corner(r.bottom_right, d), bottom_left: outline_corner(r.bottom_left, d)
+    }
+}
+
+pub fn ComputedNode.inner_radius(n: ComputedNode) -> ResolvedBorderRadius {
+    let r = n.border_radius
+    let a = n.border.min_inset
+    let b = n.border.max_inset
+    let limit = n.padding_box().half_size()
+    ResolvedBorderRadius {
+        top_left: r.top_left.sub(a).max(ORIGIN).min(limit),
+        top_right: r.top_right.sub(bevy.math.Vec2.new(b.x, a.y)).max(ORIGIN).min(limit),
+        bottom_right: r.bottom_right.sub(b).max(ORIGIN).min(limit),
+        bottom_left: r.bottom_left.sub(bevy.math.Vec2.new(a.x, b.y)).max(ORIGIN).min(limit)
+    }
+}
+
+pub fn ComputedNode.contains_point(n: ComputedNode, transform: bevy.math.Affine2, point: bevy.math.Vec2) -> bool {
+    let .Some(inverse) = transform.try_inverse() else { return false }
+    let p = inverse.transform_point(point)
+    let r = n.border_radius
+    let radius = if p.x < 0.0 {
+        if p.y < 0.0 { r.top_left } else { r.bottom_left }
+    } else {
+        if p.y < 0.0 { r.top_right } else { r.bottom_right }
+    }
+    let d = bevy.math.Vec2.new(p.x.abs(), p.y.abs()).sub(n.size.scale(0.5))
+    let inside = d.x.max(d.y) < 0.0
+    if !inside || radius.x <= 0.0 || radius.y <= 0.0 { return inside }
+    let q = d.add(radius)
+    q.x <= 0.0 || q.y <= 0.0 || q.div(radius).length_squared() < 1.0
+}
+
+pub fn ComputedNode.normalize_point(
+    n: ComputedNode, transform: bevy.math.Affine2, point: bevy.math.Vec2
+) -> Option<bevy.math.Vec2> {
+    if !(n.size.x > 0.0 && n.size.y > 0.0) { return .None }
+    .Some(transform.try_inverse()?.transform_point(point).div(n.size))
+}
+
+priv fn thumb(start: f32, content: f32, length: f32, scroll: f32) -> [f32; 2] {
+    if content <= length { return [start, start + length] }
+    let first = start + scroll * length / content
+    [first, first + length * length / content]
+}
+
+pub fn ComputedNode.horizontal_scrollbar(n: ComputedNode) -> Option<(bevy.math.Rect, [f32; 2])> {
+    if n.scrollbar_size.y <= 0.0 { return .None }
+    let area = n.content_box()
+    let gutter = bevy.math.Rect {
+        min: bevy.math.Vec2.new(area.min.x, area.max.y),
+        max: bevy.math.Vec2.new(area.max.x, area.max.y + n.scrollbar_size.y)
+    }
+    .Some((gutter, thumb(gutter.min.x, n.content_size.x, gutter.width(), n.scroll_position.x)))
+}
+
+pub fn ComputedNode.vertical_scrollbar(n: ComputedNode) -> Option<(bevy.math.Rect, [f32; 2])> {
+    if n.scrollbar_size.x <= 0.0 { return .None }
+    let area = n.content_box()
+    let gutter = bevy.math.Rect {
+        min: bevy.math.Vec2.new(area.max.x, area.min.y),
+        max: bevy.math.Vec2.new(area.max.x + n.scrollbar_size.x, area.max.y)
+    }
+    .Some((gutter, thumb(gutter.min.y, n.content_size.y, gutter.height(), n.scroll_position.y)))
+}

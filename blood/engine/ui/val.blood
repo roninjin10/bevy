@@ -1,0 +1,208 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum ValUnit { Px, Percent, Vw, Vh, VMin, VMax, Em, Rem }
+
+@derive(Copy, bevy.reflect.TypePath)
+pub enum Val {
+    Auto, Px(f32), Percent(f32), Vw(f32), Vh(f32), VMin(f32), VMax(f32), Em(f32), Rem(f32),
+    Calc(u64, f32), MinContent, MaxContent, FitContent, Stretch, Content
+}
+
+@derive(Copy, Eq)
+pub enum ValArithmeticError { NonEvaluable, IncompatibleUnits, Opaque }
+
+@derive(Copy, Eq)
+pub enum ValParseError { UnitMissing, ValueMissing, InvalidValue, InvalidUnit }
+
+pub const ZERO: Val = .Px(0.0)
+pub const MAX: Val = .Px(std.f32.MAX)
+
+pub fn ValUnit.all() -> [ValUnit; 8] { [.Px, .Percent, .Vw, .Vh, .VMin, .VMax, .Em, .Rem] }
+
+pub fn ValUnit.with_value(unit: ValUnit, x: f32) -> Val {
+    match unit {
+        .Px => .Px(x), .Percent => .Percent(x), .Vw => .Vw(x), .Vh => .Vh(x),
+        .VMin => .VMin(x), .VMax => .VMax(x), .Em => .Em(x), .Rem => .Rem(x)
+    }
+}
+
+pub fn ValUnit.parse(text: str) -> ValUnit fails { ValParseError } {
+    let s = text.trim()
+    let units = ValUnit.all()
+    let names = ["px", "%", "vw", "vh", "vmin", "vmax", "em", "rem"]
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(s, names[i]) { return units[i] }
+    }
+    fail .InvalidUnit
+}
+
+pub fn Val.parse(text: str) -> Val fails { ValParseError } {
+    let s = text.trim()
+    let names = ["auto", "min-content", "mincontent", "max-content", "maxcontent", "fit-content", "fitcontent", "stretch", "content"]
+    let values = [Val.Auto, .MinContent, .MinContent, .MaxContent, .MaxContent, .FitContent, .FitContent, .Stretch, .Content]
+    for i in 0..names.len() {
+        if std.text.eq_ignore_ascii_case(s, names[i]) { return values[i] }
+    }
+    let end = 0u64
+    while end < s.len() {
+        let c = s.byte(end)
+        if !(c >= 48 && c <= 57) && c != 46 && c != 43 && c != 45 { break }
+        end += 1
+    }
+    if end == s.len() { fail .UnitMissing }
+    if end == 0 { fail .ValueMissing }
+    let .Ok(number) = try std.num.parse_f64(s[0..end]) else { fail .InvalidValue }
+    ValUnit.parse(s[end..])?.with_value(number.to_f32())
+}
+
+pub fn Val.calc(key: u64) -> Val { .Calc(key, 1.0) }
+
+pub fn Val.is_keyword(v: Val) -> bool {
+    match v {
+        .Auto | .MinContent | .MaxContent | .FitContent | .Stretch | .Content => true,
+        _ => false
+    }
+}
+
+pub fn Val.unit_value(v: Val) -> (ValUnit, f32) fails { ValArithmeticError } {
+    match v {
+        .Px(x) => (.Px, x), .Percent(x) => (.Percent, x), .Vw(x) => (.Vw, x), .Vh(x) => (.Vh, x),
+        .VMin(x) => (.VMin, x), .VMax(x) => (.VMax, x), .Em(x) => (.Em, x), .Rem(x) => (.Rem, x),
+        .Calc(_, _) => { fail .Opaque },
+        _ => { fail .NonEvaluable }
+    }
+}
+
+pub fn Val.unit(v: Val) -> ValUnit fails { ValArithmeticError } { v.unit_value()?.0 }
+pub fn Val.value(v: Val) -> f32 fails { ValArithmeticError } { v.unit_value()?.1 }
+
+impl std.Eq for Val {
+    fn eq(a: Self, b: Self) -> bool {
+        match a {
+            .Auto => b is .Auto, .MinContent => b is .MinContent, .MaxContent => b is .MaxContent,
+            .FitContent => b is .FitContent, .Stretch => b is .Stretch, .Content => b is .Content,
+            .Calc(key, scale) => b is .Calc(other, factor) && key == other && scale == factor,
+            _ => {
+                let .Ok((u, x)) = try a.unit_value() else { return false }
+                let .Ok((v, y)) = try b.unit_value() else { return false }
+                x == y && (x == 0.0 || u == v)
+            }
+        }
+    }
+}
+
+pub fn Val.map_value(v: Val, f: (f32) -> f32) -> Val fails { ValArithmeticError } {
+    let (unit, x) = v.unit_value()?
+    unit.with_value(f(x))
+}
+
+priv fn combine(a: Val, b: Val, f: (f32, f32) -> f32) -> Val fails { ValArithmeticError } {
+    if a.is_keyword() || b.is_keyword() { fail .NonEvaluable }
+    let (u, x) = a.unit_value()?
+    let (v, y) = b.unit_value()?
+    if u != v { fail .IncompatibleUnits }
+    u.with_value(f(x, y))
+}
+
+pub fn Val.try_add(a: Val, b: Val) -> Val fails { ValArithmeticError } { combine(a, b, { x, y => x + y })? }
+pub fn Val.try_sub(a: Val, b: Val) -> Val fails { ValArithmeticError } { combine(a, b, { x, y => x - y })? }
+
+pub fn Val.try_mul(v: Val, factor: f32) -> Val fails { ValArithmeticError } {
+    if v is .Calc(key, scalar) { return .Calc(key, scalar * factor) }
+    v.map_value({ x => x * factor })?
+}
+
+pub fn Val.try_div(v: Val, divisor: f32) -> Val fails { ValArithmeticError } {
+    if v is .Calc(key, scalar) { return .Calc(key, scalar / divisor) }
+    v.map_value({ x => x / divisor })?
+}
+
+pub fn Val.scale(v: Val, factor: f32) -> Val {
+    let .Ok(scaled) = try v.try_mul(factor) else { return v }
+    scaled
+}
+
+pub fn Val.interpolate(a: Val, b: Val, t: f32) -> Val fails { ValArithmeticError } {
+    if a is .Calc(_, _) && a == b { return a }
+    combine(a, b, { x, y => x * (1.0 - t) + y * t })?
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ValContext {
+    pub scale_factor: f32 = 1.0
+    pub physical_size: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+    pub em_size: f32 = bevy.text.DEFAULT_REM_SIZE_PX
+    pub rem_size: f32 = bevy.text.DEFAULT_REM_SIZE_PX
+}
+
+@derive(Copy)
+pub struct CalcContext {
+    priv context: ValContext
+    priv basis: f32
+    priv used_percent: bool = false
+}
+
+pub fn CalcContext.percent(mut ctx: CalcContext, value: f32) -> f32 {
+    ctx.used_percent = true
+    ctx.basis * value / 100.0 / ctx.context.scale_factor
+}
+
+pub fn CalcContext.vw(ctx: CalcContext, value: f32) -> f32 {
+    ctx.context.physical_size.x * value / 100.0 / ctx.context.scale_factor
+}
+
+pub fn CalcContext.vh(ctx: CalcContext, value: f32) -> f32 {
+    ctx.context.physical_size.y * value / 100.0 / ctx.context.scale_factor
+}
+
+pub fn CalcContext.vmin(ctx: CalcContext, value: f32) -> f32 {
+    let size = ctx.context.physical_size
+    size.x.min(size.y) * value / 100.0 / ctx.context.scale_factor
+}
+
+pub fn CalcContext.vmax(ctx: CalcContext, value: f32) -> f32 {
+    let size = ctx.context.physical_size
+    size.x.max(size.y) * value / 100.0 / ctx.context.scale_factor
+}
+
+pub fn CalcContext.em(ctx: CalcContext, value: f32) -> f32 { ctx.context.em_size * value }
+pub fn CalcContext.rem(ctx: CalcContext, value: f32) -> f32 { ctx.context.rem_size * value }
+
+/// Evaluate an application calculation by key, following the same convention
+/// as FontSize. The second result records a dependency on the parent size.
+pub fn Val.resolve_tracked(
+    v: Val, context: ValContext, basis: f32, calculate: (u64, mut CalcContext) -> f32
+) -> (f32, bool) fails { ValArithmeticError } {
+    let size = context.physical_size
+    let result = match v {
+        .Px(x) => x * context.scale_factor,
+        .Percent(x) => { return (basis * x / 100.0, true) },
+        .Vw(x) => size.x * x / 100.0, .Vh(x) => size.y * x / 100.0,
+        .VMin(x) => size.x.min(size.y) * x / 100.0, .VMax(x) => size.x.max(size.y) * x / 100.0,
+        .Em(x) => x * context.em_size * context.scale_factor,
+        .Rem(x) => x * context.rem_size * context.scale_factor,
+        .Calc(key, scalar) => {
+            let ctx = CalcContext { context, basis }
+            let value = calculate(key, mut ctx) * context.scale_factor
+            let finite = if value.is_nan() { 0.0f32 } else { value.max(-16777216.0).min(16777216.0) }
+            return (finite * scalar, ctx.used_percent)
+        },
+        _ => { fail .NonEvaluable }
+    }
+    (result, false)
+}
+
+pub fn Val.resolve(
+    v: Val, context: ValContext, basis: f32, calculate: (u64, mut CalcContext) -> f32
+) -> f32 fails { ValArithmeticError } {
+    v.resolve_tracked(context, basis, calculate)?.0
+}
+
+pub fn Val.font_size(v: Val) -> bevy.text.FontSize {
+    match v {
+        .Px(x) => .Px(x), .Percent(x) => .Rem(x / 100.0), .Vw(x) => .Vw(x), .Vh(x) => .Vh(x),
+        .VMin(x) => .VMin(x), .VMax(x) => .VMax(x), .Rem(x) | .Em(x) => .Rem(x),
+        .Calc(key, scalar) => .Calc(key, scalar), _ => .Rem(1.0)
+    }
+}

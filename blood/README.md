@@ -326,6 +326,10 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [UI measurement](engine/ui/measurement.blood) resolves physical lengths, percentages, min/max constraints and known sizes. Editable fields use the advance of `0` for columns and the resolved line height for rows. The [comparison fixture](verify/ui/measure.rs) runs Bevy’s measurement methods with Taffy over 768 combinations.
 
+- [UI lengths](engine/ui/val.blood) support eight units, six sizing keywords, checked arithmetic, interpolation and application-defined calculations. [AxisStyle](engine/ui/style.blood) defers percentage-dependent calculations until a parent size is available. [UI geometry](engine/ui/geometry.blood) resolves inward offsets from nine anchors and circular or elliptical corners. The [reference comparison](verify/ui/lengths.rs) checks 6,912 pairs at three scales.
+
+- [ComputedNode](engine/ui/node.blood) computes the border, padding and content boxes, scrollbar gutters and thumbs, overflow clipping, outline and inner corner radii. Hit testing applies the inverse transform and excludes points on the perimeter.
+
 - [spawn_text2d](engine/sprite_render/text2d.blood) builds a world-space hierarchy from an existing layout. The root controls transforms, visibility and despawn. Adjacent glyphs with the same texture and section share one [instanced Metal draw](metal/slices.blood). Spaces contribute to layout without emitting quads. Styles support anchors, explicit bounds, run backgrounds, shadows, strikethroughs and underlines. Rebuild the hierarchy when its text changes.
 
 - [Desktop](metal/desktop.blood) installs `WindowPlugin` and `InputPlugin` on `App<DesktopSystem<S>>`. Standalone executables call `launch_application()` once before showing windows. Register application systems with `.User(system)`, call `desktop.update` on the main thread, check `game.should_exit`, then call `desktop.draw_2d` for the target window entity. [Tests](metal/desktop_tests.blood) cover native key delivery before Update, resize and presentation, run conditions and shutdown.

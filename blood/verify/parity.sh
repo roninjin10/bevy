@@ -35,6 +35,24 @@ measure=../crates/bevy_ui/src/measurement.rs
     sed -n '/^struct TextInputMeasure {/,/^}/p; /^impl crate::Measure for TextInputMeasure {/,/^}/p' ../crates/bevy_ui/src/widget/text_input_layout.rs
 } > .blood/reference/measure.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin measure > .blood/reference/measure.bin
+# Reuse the pinned implementations without Bevy's reflection derives.
+val=../crates/bevy_ui/src/val.rs
+geometry=../crates/bevy_ui/src/geometry.rs
+{
+    sed -n '/^pub struct ValContext {/,/^}/p' "$val"
+    echo '#[derive(Copy, Clone, Debug, PartialEq, Eq)]'
+    sed -n '/^pub enum ValUnit {/,/^}/p; /^impl ValUnit {/,/^}/p; /^impl core::str::FromStr for ValUnit {/,/^}/p' "$val"
+    echo '#[derive(Copy, Clone, Debug)]'
+    sed -n '/^pub enum Val {/,/^}/p; /^pub enum ValParseError {/,/^}/p; /^impl core::str::FromStr for Val {/,/^}/p; /^impl PartialEq for Val {/,/^}/p' "$val"
+    sed -n '/^pub enum ValArithmeticError {/,/^}/p' "$val" | sed '/#\[error/d'
+    sed -n '/^impl Val {/,/^}/p' "$val" | sed '/^    \/\/\//d; /^    pub fn calc(/,/^    }/d'
+    sed -n '/^pub fn resolve_calc(/,/^}/p; /^pub struct CalcContext/,/^}/p; /^impl CalcContext/,/^}/p' "$val"
+    for name in UiRect UiPosition CornerRadius; do
+        echo '#[derive(Copy, Clone)]'
+        sed -n "/^pub struct $name {/,/^}/p; /^impl $name {/,/^}/p" "$geometry"
+    done
+} > .blood/reference/lengths.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin lengths > .blood/reference/lengths.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

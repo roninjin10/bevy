@@ -1,0 +1,68 @@
+namespace bevy.ui
+
+test "UI lengths accept Bevy unit syntax and distinguish missing and malformed parts" {
+    let values: Vec<Val> = [.Px(3.0), .Percent(-1.0), .Vw(8.0), .Vh(1.0), .VMin(0.25), .VMax(-0.5), .Em(4.0), .Rem(1.25)]
+    let inputs = [" 3 pX ", "-1%", "8VW", "1. Vh", "+.25vmin", "-.5VMAX", "4 em", "1.25Rem"]
+    for i in 0..inputs.len() {
+        let v = Val.parse(inputs[i])?
+        assert v == values[i] && v.unit()? == ValUnit.all()[i]
+        assert v.unit()?.with_value(v.value()?) == v
+    }
+    let words = ["auto", "Min-Content", "maxcontent", "fit-content", "Stretch", "CONTENT"]
+    let keywords: Vec<Val> = [.Auto, .MinContent, .MaxContent, .FitContent, .Stretch, .Content]
+    for i in 0..words.len() {
+        let v = Val.parse(words[i])?
+        assert v == keywords[i] && v.is_keyword()
+        assert (try v.value()) is .Err(.NonEvaluable)
+        assert v.scale(2.0) == v
+    }
+    assert (try Val.parse("")) is .Err(.UnitMissing)
+    assert (try Val.parse("14")) is .Err(.UnitMissing)
+    assert (try Val.parse("px")) is .Err(.ValueMissing)
+    assert (try Val.parse("-.px")) is .Err(.InvalidValue)
+    assert (try Val.parse("1.0.0px")) is .Err(.InvalidValue)
+    assert (try Val.parse("3e2px")) is .Err(.InvalidUnit)
+}
+
+test "UI lengths equate zero across units but require matching units for arithmetic" {
+    for unit in ValUnit.all() {
+        let zero = unit.with_value(-0.0)
+        assert zero == Val.Px(0.0)
+        let v = unit.with_value(8.0)
+        assert v.try_add(v)? == unit.with_value(16.0)
+        assert v.try_sub(v)? == zero
+        assert v.try_mul(-2.0)? == unit.with_value(-16.0)
+        assert v.try_div(2.0)? == unit.with_value(4.0)
+        assert v.interpolate(unit.with_value(12.0), 0.5)? == unit.with_value(10.0)
+    }
+    assert (try Val.Px(0.0).try_add(.Rem(0.0))) is .Err(.IncompatibleUnits)
+    assert (try Val.calc(23).try_add(.Auto)) is .Err(.NonEvaluable)
+    assert (try Val.calc(23).try_sub(.Px(5.0))) is .Err(.Opaque)
+    assert Val.calc(23).try_div(2.0)? == Val.Calc(23, 0.5)
+    assert Val.calc(23).interpolate(.Calc(23, 1.0), 0.2)? == Val.calc(23)
+    assert (try Val.calc(23).interpolate(.Calc(24, 1.0), 0.3)) is .Err(.Opaque)
+}
+
+test "UI lengths resolve physical units and logical calc inputs, recording percentage use" {
+    let context = ValContext {
+        physical_size: bevy.math.Vec2.new(1000.0, 800.0), scale_factor: 2.0, em_size: 14.0, rem_size: 20.0
+    }
+    assert ZERO == Val.Rem(0.0) && MAX.value()?.is_finite() && MAX.value()? > 1e38
+    let expected = [10.0f32, 3.0, 50.0, 40.0, 40.0, 50.0, 140.0, 200.0]
+    for i in 0..expected.len() {
+        let v = ValUnit.all()[i].with_value(5.0)
+        assert v.resolve(context, 60.0, { _, mut _ => 0.0 })? == expected[i]
+    }
+    let opaque = Val.calc(7).scale(0.5)
+    let result = opaque.resolve_tracked(context, 60.0, { key, mut ctx =>
+        assert key == 7
+        ctx.percent(50.0) + ctx.vw(10.0) + ctx.vh(10.0) + ctx.vmin(1.0) + ctx.vmax(1.0) + ctx.rem(0.5) + ctx.em(1.0)
+    })?
+    assert result == (138.0f32, true)
+    assert opaque.resolve_tracked(context, 60.0, { _, mut _ => std.f32.INFINITY })? == (8388608.0f32, false)
+    assert opaque.resolve(context, 60.0, { _, mut _ => std.f32.NAN })? == 0.0
+    assert (try Val.Auto.resolve(context, 50.0, { _, mut _ => 1.0 })) is .Err(.NonEvaluable)
+    assert Val.Em(2.0).font_size() == bevy.text.FontSize.Rem(2.0)
+    assert Val.Percent(75.0).font_size() == bevy.text.FontSize.Rem(0.75)
+    assert opaque.font_size() == bevy.text.FontSize.Calc(7, 0.5)
+}
