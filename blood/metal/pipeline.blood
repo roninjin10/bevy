@@ -4,6 +4,7 @@ namespace bevy_metal
 priv enum PipelineKind { Mesh, Mesh3d, Standard, Shadowed, Color, Blend, Sprite, SpriteBlend }
 
 pub linear struct MeshPipeline {
+    priv blends: Option<TransparentStates> = .None
     priv shadows: Option<ShadowMaps> = .None
     priv shadows_ready: bool = false
     priv state: Object
@@ -13,7 +14,8 @@ pub linear struct MeshPipeline {
 }
 
 pub fn MeshPipeline.release(move pipeline: MeshPipeline) needs { Metal } {
-    let MeshPipeline { state, shadows, .. } = move pipeline
+    let MeshPipeline { state, shadows, blends, .. } = move pipeline
+    if blends is .Some(b) { release_blends(b) }
     if shadows is .Some(s) { release_maps(s) }
     Metal.release(state)
 }
@@ -95,7 +97,6 @@ priv fn build_pipeline(
     let tag = metal_format(format)?
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
-    let error_slot = [0u64]
     let source = match kind {
         .Sprite | .SpriteBlend => sprite_shader(),
         .Standard | .Shadowed => pbr_shader(kind == .Shadowed),
@@ -114,14 +115,17 @@ priv fn build_pipeline(
     let .Some(color) = Metal.attachment(Metal.attachments(desc), 0) else { fail .Pipeline("Missing color attachment") }
     Metal.pixel_format(color, tag)
     if depth_enabled { Metal.depth_format(desc, DEPTH32_FLOAT) }
-    if kind == .Blend || kind == .SpriteBlend {
-        // wgpu ALPHA_BLENDING uses source alpha for RGB and one for alpha.
-        Metal.blend(color, true)
-        Metal.src_rgb(color, 4)
-        Metal.src_alpha(color, 1)
-        Metal.dst_rgb(color, 5)
-        Metal.dst_alpha(color, 5)
-    }
+    if kind == .Blend || kind == .SpriteBlend { set_blend(color, 4) }
+    let state = compile_state(d, desc)?
+    errdefer { Metal.release(state) }
+    let blends: Option<TransparentStates> = if kind == .Standard || kind == .Shadowed {
+        .Some(build_blends(d, desc, color)?)
+    } else { .None }
+    MeshPipeline { state, owner: d.device, format, kind, blends }
+}
+
+priv fn compile_state(d: Device, desc: Object) -> Object needs { Metal } fails { MetalError } {
+    let error_slot = [0u64]
     let .Some(state) = Metal.pipeline(d.device, desc, mut error_slot[..]) else { fail .Pipeline(error_description(error_slot[0])) }
-    MeshPipeline { state, owner: d.device, format, kind }
+    state
 }

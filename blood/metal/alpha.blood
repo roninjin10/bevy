@@ -1,0 +1,53 @@
+namespace bevy_metal
+
+@derive(Copy)
+priv struct TransparentStates { straight: Object, premultiplied: Object, multiply: Object, read_only: Object }
+
+priv fn release_blends(b: TransparentStates) needs { Metal } {
+    Metal.release(b.straight)
+    Metal.release(b.premultiplied)
+    Metal.release(b.multiply)
+    Metal.release(b.read_only)
+}
+
+priv fn set_blend(color: Object, source: u64) needs { Metal } {
+    Metal.blend(color, true)
+    Metal.src_rgb(color, source)
+    Metal.src_alpha(color, 1)
+    Metal.dst_rgb(color, 5)
+    Metal.dst_alpha(color, 5)
+}
+
+/// Reuse the compiled vertex and fragment functions and specialize only
+/// the RGB source factor. All transparent variants use OVER for alpha.
+priv fn build_blends(d: Device, desc: Object, color: Object) -> TransparentStates needs { Metal } fails { MetalError } {
+    set_blend(color, 4)
+    let straight = compile_state(d, desc)?
+    errdefer { Metal.release(straight) }
+    Metal.src_rgb(color, 1)
+    let premultiplied = compile_state(d, desc)?
+    errdefer { Metal.release(premultiplied) }
+    Metal.src_rgb(color, 6)
+    let multiply = compile_state(d, desc)?
+    errdefer { Metal.release(multiply) }
+    let read_only = depth_state(d, false)?
+    TransparentStates { straight, premultiplied, multiply, read_only }
+}
+
+priv fn bind_alpha(
+    encoder: Object, pipeline: MeshPipeline, depth: ViewDepthTexture, mode: bevy.material.AlphaMode
+) needs { Metal } fails { MetalError } {
+    let .Some(blends) = pipeline.blends else { fail .InvalidTarget }
+    let state = match mode {
+        .Opaque | .Mask(_) | .AlphaToCoverage => {
+            Metal.bind_depth(encoder, depth.state)
+            Metal.bind_pipeline(encoder, pipeline.state)
+            return
+        },
+        .Blend => blends.straight,
+        .Add | .Premultiplied => blends.premultiplied,
+        .Multiply => blends.multiply
+    }
+    Metal.bind_pipeline(encoder, state)
+    Metal.bind_depth(encoder, blends.read_only)
+}

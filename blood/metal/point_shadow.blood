@@ -31,7 +31,7 @@ priv fn shadow_library(d: Device) -> Object needs { Metal } fails { MetalError }
         "  uint i = id * p.stride + p.position;",
         "  return p.clip * float4(v[i], v[i+1], v[i+2], 1);",
         "}",
-        "struct Mask { float3x3 transform; float alpha, cutoff; uint textured; };",
+        "struct Mask { float3x3 transform; float4 base; float cutoff; uint textured, premultiplied; };",
         "struct Vertex { float4 position [[position]]; float2 uv; };",
         "vertex Vertex masked(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]]) {",
         "  uint i = id * p.stride + p.position;",
@@ -43,9 +43,9 @@ priv fn shadow_library(d: Device) -> Object needs { Metal } fails { MetalError }
         "}",
         "fragment void fs(Vertex in [[stage_in]], constant Mask &m [[buffer(0)]],",
         "                 texture2d<float> base [[texture(0)]], sampler s [[sampler(0)]]) {",
-        "  float a = m.alpha;",
-        "  if (m.textured) a *= base.sample(s,(m.transform * float3(in.uv,1)).xy).a;",
-        "  if (a < m.cutoff) discard_fragment();",
+        "  float4 color = m.base;",
+        "  if (m.textured) color *= base.sample(s,(m.transform * float3(in.uv,1)).xy);",
+        "  if (m.premultiplied ? all(color < m.cutoff) : color.a < m.cutoff) discard_fragment();",
         "}"
     ], "\n"))?
 }
@@ -224,9 +224,10 @@ pub fn Device.draw_shadows(
 @derive(Copy, bevy.render.ShaderType)
 priv struct ShadowMask {
     transform: bevy.math.Mat3
-    alpha: f32
+    base: bevy.math.Vec4
     cutoff: f32
     textured: u32
+    premultiplied: u32
 }
 
 /// Match prepass_sample_color_and_alpha_discard. The prepass reads base
@@ -234,11 +235,15 @@ priv struct ShadowMask {
 priv fn bind_shadow_material(
     d: Device, encoder: Object, maps: ShadowMaps, gpu: GpuMesh,
     material: bevy.pbr.StandardMaterial, images: GpuImages
-) -> u32 needs { Metal } fails { MetalError } {
+) -> u32 needs { Metal, bevy.color.ColorMath } fails { MetalError } {
     bind_raster_state(encoder, material)
-    let .Mask(cutoff) = material.properties.alpha_mode else {
-        Metal.bind_pipeline(encoder, maps.pipeline)
-        return std.u32.MAX
+    let cutoff = match material.properties.alpha_mode {
+        .Opaque | .Multiply => {
+            Metal.bind_pipeline(encoder, maps.pipeline)
+            return std.u32.MAX
+        },
+        .Mask(value) => value,
+        .Blend | .Premultiplied | .Add | .AlphaToCoverage => 0.05f32
     }
     let id = material.texture(.BaseColor)
     let .Some(source) = images.get(id ?? bevy.asset.AssetId.default_id<bevy.image.Image>()) else { fail .MissingImage }
@@ -247,9 +252,11 @@ priv fn bind_shadow_material(
         gpu.uv1
     } else { gpu.uv }
     let uv = material.properties.uv_transform
+    let color = material.properties.base_color.to_linear()
     let mask = ShadowMask {
         transform: bevy.math.Mat3 { x: uv.x.extend(0.0), y: uv.y.extend(0.0), z: uv.translation.extend(1.0) },
-        alpha: material.properties.base_color.alpha(), cutoff,
+        base: bevy.math.Vec4.new(color.red, color.green, color.blue, color.alpha), cutoff,
+        premultiplied: if material.properties.alpha_mode == .Premultiplied { 1 } else { 0 },
         textured: if id.is_some() && index != std.u32.MAX { 1 } else { 0 }
     }
     let .Ok(words) = try bevy.render.shader_words(mask, .Uniform) else { fail .InvalidLayout }

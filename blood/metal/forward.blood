@@ -65,12 +65,12 @@ priv fn render_forward(
         errdefer { Metal.end(encoder) }
         bind_view_lights(d, encoder, lighting)?
     }
-    for entity in visible.get(bevy.mesh.MeshKind.Mesh3d.visibility_class()) {
-        let .Some(id) = w.mesh_id(entity, .Mesh3d) else { continue }
+    let range = bevy.render.ViewRangefinder3d.from_world_from_view(scene.world_from_view)
+    for item in move queue_forward(s, w, visible, range, mut report) {
+        let entity = item.entity
         let .Some(transform) = w.global_transform(entity) else { continue }
-        let .Some(key) = s.assignments.get(w, entity) else { report.missing_materials += 1; continue }
-        let .Some(material) = s.materials.get(key.id) else { report.missing_materials += 1; continue }
-        let .Some(mesh) = s.gpu.get(id) else { report.missing_meshes += 1; continue }
+        let .Some(material) = s.materials.get(item.material.id) else { continue }
+        let .Some(mesh) = s.gpu.get(item.geometry) else { continue }
         match (try encode_standard(d, s.target, s.depth, s.pipeline, mesh, transform, lighting, material, s.textures,
             encoder, clip_from_world, bevy.pbr.MeshFlags.extract(w, entity, transform, .None))) {
             .Ok(_) => { report.draws += 1 },
@@ -88,7 +88,7 @@ priv fn render_casters(
     d: Device, mut pipeline: MeshPipeline, w: bevy.ecs.World<bevy.gltf.SceneComponent>,
     meshes: GpuMeshes, assignments: bevy.pbr.MeshMaterials,
     materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, indices: bevy.pbr.ClusterIndices, points: u64
-) -> u64 needs { Metal } fails { MetalError } {
+) -> u64 needs { Metal, bevy.color.ColorMath } fails { MetalError } {
     let .Some(maps) = pipeline.shadows else { return 0 }
     let .Some(commands) = Metal.commands(d.queue) else { fail .CommandBuffer }
     let draws = 0u64
@@ -148,7 +148,7 @@ priv fn encode_casters(
     meshes: GpuMeshes, assignments: bevy.pbr.MeshMaterials,
     materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, encoder: Object,
     clip: bevy.math.Mat4, entities: [bevy.ecs.Entity]
-) -> u64 needs { Metal } fails { MetalError } {
+) -> u64 needs { Metal, bevy.color.ColorMath } fails { MetalError } {
     let draws = 0u64
     for entity in entities {
         let .Some(key) = assignments.get(w, entity) else { continue }
@@ -162,4 +162,44 @@ priv fn encode_casters(
         draws += 1
     }
     draws
+}
+
+priv struct ForwardItem {
+    entity: bevy.ecs.Entity
+    geometry: bevy.asset.AssetId<bevy.mesh.Mesh>
+    material: bevy.pbr.MeshMaterial3d
+    distance: bevy.math.FloatOrd = bevy.math.FloatOrd.new(0.0)
+}
+
+priv fn queue_forward(
+    s: Offscreen3d, w: bevy.ecs.World<bevy.gltf.SceneComponent>, visible: bevy.camera.VisibleEntities,
+    range: bevy.render.ViewRangefinder3d, mut report: ForwardReport
+) -> Vec<ForwardItem> from {} {
+    let opaque: Vec<ForwardItem> = []
+    let masked: Vec<ForwardItem> = []
+    let transparent: Vec<ForwardItem> = []
+    for entity in visible.get(bevy.mesh.MeshKind.Mesh3d.visibility_class()) {
+        let .Some(id) = w.mesh_id(entity, .Mesh3d) else { continue }
+        let .Some(transform) = w.global_transform(entity) else { continue }
+        let .Some(key) = s.assignments.get(w, entity) else { report.missing_materials += 1; continue }
+        let .Some(material) = s.materials.get(key.id) else { report.missing_materials += 1; continue }
+        let .Some(mesh) = s.gpu.get(id) else { report.missing_meshes += 1; continue }
+        let item = ForwardItem { entity, geometry: id, material: key }
+        match material.properties.alpha_mode {
+            .Opaque => opaque.push(item),
+            .Mask(_) | .AlphaToCoverage => masked.push(item),
+            .Blend | .Premultiplied | .Add | .Multiply => {
+                let sorting = bevy.render.TransparentSortingInfo3d.Sorted {
+                    mesh_center: transform.transform_point(mesh.mesh.aabb_center),
+                    depth_bias: material.properties.depth_bias
+                }
+                item.distance = bevy.math.FloatOrd.new(sorting.sort_distance(range))
+                transparent.push(item)
+            }
+        }
+    }
+    transparent.sort_by { a, b => a.distance.cmp(b.distance) }
+    for item in move masked { opaque.push(move item) }
+    for item in move transparent { opaque.push(move item) }
+    move opaque
 }
