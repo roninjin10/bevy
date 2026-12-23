@@ -1,0 +1,78 @@
+namespace parity
+
+priv fn meta_outcome(reason: bevy.asset.AssetLoadError) -> str {
+    match reason {
+        .MissingAssetLoader => "extension",
+        .MissingNamedLoader(_) => "named",
+        .AssetReaderError(_) => "read",
+        .DeserializeMeta(_) | .InvalidSettings(_) => "metadata",
+        .CannotLoadIgnoredAsset => "ignore",
+        .CannotLoadProcessedAsset => "process",
+        .AssetLoaderError(_) => "decode",
+        _ => "unexpected error",
+    }
+}
+
+priv fn meta_trial(
+    mut app: bevy.asset.MemoryAssetServer<u32, u32>, i: u64, path: bevy.asset.AssetPath, meta: str
+) -> str {
+    if !meta.is_empty() {
+        let bytes: Vec<u8> = []
+        bytes.push_str(meta)
+        assert (try app.source.insert(path.path, .Metadata, move bytes)) is .Ok(_)
+    }
+    if i % 2 == 0 { assert (try app.source.insert(path.path, .Asset, [i.to_u8()])) is .Ok(_) }
+    let h = app.load(path)
+    let id = h.id()
+    bevy.asset.MemoryAssetServer.update_typed<u32, u32, u16>(mut app, bevy.ecs.Tick { value: i.to_u32() }, { _, raw =>
+        let .Some(settings) = raw else { return .Ok(0) }
+        let .Some(.Unsigned(bias)) = settings.field("bias") else { return .Err("missing bias") }
+        if bias > 65535 { return .Err("bias out of range") }
+        .Ok(bias.to_u16())
+    }, { loader, _, bytes, bias =>
+        if bias == 77 { return .Err("fixture rejection") }
+        .Ok(bevy.asset.LoadedAsset { value: 100000 * loader + bias.to_u32() + bytes[0].to_u32() })
+    })
+    h.release()
+    if app.server.get(id) is .Some(value) { return "$value" }
+    let errors = app.server.failures.drain()
+    assert errors.len() == 1 && errors[0].id == id
+    meta_outcome(errors[0].error)
+}
+
+priv fn meta_loads(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .MetaLoadMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 386
+    let names = rows[0].split("\t")
+    let actual: Vec<str> = []
+    for mode in 0..3 {
+        let app = bevy.asset.MemoryAssetServer.new<u32, u32>(bevy.asset.MemorySource.new())
+        let _ = app.loaders.register(names[0], ["bin"], 1)
+        let _ = app.loaders.register(names[1], ["other"], 2)
+        if mode == 1 { app.meta_check = .Never }
+        if mode == 2 {
+            let paths = Set.new<bevy.asset.AssetPath>()
+            for i in 0..128 {
+                if i % 8 < 4 {
+                    let fields = rows[1 + mode * 128 + i].split("\t")
+                    let _ = paths.insert(bevy.asset.AssetPath { path: fields[0].clone() })
+                }
+            }
+            app.meta_check = .Paths(move paths)
+        }
+        for i in 0..128 {
+            let fields = rows[1 + mode * 128 + i].split("\t")
+            let path = bevy.asset.AssetPath { path: fields[0].clone() }
+            actual.push(meta_trial(mut app, i, path, fields[1]))
+        }
+        app.deinit()
+    }
+    for i in 0..actual.len() {
+        let fields = rows[i + 1].split("\t")
+        if fields[2] != actual[i] {
+            std.sys.Stdio.eprintln("metadata policy ${i / 128} case ${i % 128} expected ${fields[2]} got ${actual[i]}")
+            fail .MetaLoadMismatch
+        }
+    }
+}

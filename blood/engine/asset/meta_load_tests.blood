@@ -1,0 +1,111 @@
+namespace bevy.asset
+
+priv fn memory_meta(mut source: MemorySource, path: str, text: str) fails { MemoryError } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    source.insert(path, .Metadata, move bytes)?
+}
+
+test "an explicit loader and settings override the path extension" {
+    let path = AssetPath.parse("data.unknown")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [40])?
+    memory_meta(mut source, path.path, "(meta_format_version:\"1.0\",asset:Load(loader:\"demo::Add\",settings:(bias:2)))")?
+    let app = MemoryAssetServer.new<u64, u64>(move source)
+    let _ = app.loaders.register("demo::Add", ["plus"], 10)
+    let h = app.load(path)
+    MemoryAssetServer.update_typed<u64, u64, u64>(mut app, bevy.ecs.Tick { value: 1 }, { _, settings =>
+        let .Some(options) = settings else { return .Err("missing settings") }
+        let .Some(.Unsigned(bias)) = options.field("bias") else { return .Err("missing bias") }
+        .Ok(bias)
+    }, { loader, _, bytes, bias =>
+        .Ok(LoadedAsset { value: loader + bytes[0].to_u64() + bias })
+    })
+    if app.server.get(h.id()) is .Some(value) { assert value == 52 } else { assert false }
+    assert app.server.failures.len() == 0
+    h.release()
+    app.deinit()
+}
+
+test "path policy includes the asset source and normalizes path components" {
+    let path = AssetPath.parse("a/file.bin")?
+    let named = AssetPath.parse("pack://a/file.bin")?
+    let allowed = Set.new<AssetPath>()
+    let _ = allowed.insert(AssetPath.parse("pack://a/./file.bin")?)
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    memory_meta(mut source, path.path, "(asset:Ignore)")?
+    let other = MemorySource.new()
+    other.insert(path.path, .Asset, [2])?
+    memory_meta(mut other, path.path, "(asset:Ignore)")?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    app.sources.insert("pack", move other)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    app.meta_check = .Paths(move allowed)
+    let a = app.load(path)
+    let b = app.load(named)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert app.server.get(a.id()).is_some() && app.server.get(b.id()).is_none()
+    assert app.server.failures.len() == 1
+    app.meta_check = .Never
+    let retry = app.load(named)
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    if app.server.get(b.id()) is .Some(value) { assert value == 2 } else { assert false }
+    a.release()
+    b.release()
+    retry.release()
+    app.deinit()
+}
+
+test "invalid metadata never falls back to the extension loader" {
+    let path = AssetPath.parse("a.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [8])?
+    let app = MemoryAssetServer.new<u32, u32>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let calls: u64 = 0
+    for text in ["(asset:Ignore)", "(asset:Process(processor:\"p\"))", "(asset:Load(loader:\"binary\"))", "(asset:Load(loader:\"unknown\"))", "(meta_format_version:\"1.0\",asset:Load(loader:\"binary\",settings:42))", "(asset:"] {
+        let inserted = try memory_meta(mut app.source, path.path, text)
+        assert inserted is .Ok(_)
+        let h = app.load(path)
+        app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => calls += 1; .Ok(LoadedAsset { value: 1 }) })
+        assert app.server.failures.drain().len() == 1 && app.server.get(h.id()).is_none()
+        h.release()
+    }
+    assert calls == 0
+    app.deinit()
+}
+
+test "metadata selection remains fixed while the explicitly named loader is pending" {
+    let path = AssetPath.parse("deferred.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [2])?
+    memory_meta(mut source, path.path, "(asset:Load(loader:\"A\",settings:()),meta_format_version:\"1.0\")")?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("default", ["bin"], 0)
+    let _ = app.loaders.reserve("A", ["other"])
+    let h = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("early") })
+    assert app.server.events.len() == 0 && app.server.failures.len() == 0
+    let _ = app.loaders.register("A", ["other"], 4)
+    let _ = app.loaders.register("A", ["bin"], 6)
+    assert (try memory_meta(mut app.source, path.path, "(asset:Ignore)")) is .Ok(_)
+    app.update(bevy.ecs.Tick { value: 2 }, { loader, _, bytes => .Ok(LoadedAsset { value: loader + bytes[0] }) })
+    if app.server.get(h.id()) is .Some(value) { assert value == 6 } else { assert false }
+    h.release()
+    app.deinit()
+}
+
+test "invalid settings take precedence over an absent file" {
+    let path = AssetPath.parse("missing.bin")?
+    let source = MemorySource.new()
+    memory_meta(mut source, path.path, "(meta_format_version:\"1.0\",asset:Load(loader:\"binary\",settings:42))")?
+    let app = MemoryAssetServer.new<u32, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("not called") })
+    let errors = app.server.failures.drain()
+    assert errors.len() == 1 && errors[0].message == "expected unit loader settings"
+    h.release()
+    app.deinit()
+}

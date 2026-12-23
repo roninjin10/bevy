@@ -8,7 +8,7 @@ pub struct LoadedAsset<A> {
 priv struct PendingRead<A> {
     id: AssetId<A>
     path: AssetPath
-    loader: Option<LoaderId>
+    selection: Result<Selection, AssetLoadError>
 }
 
 /// Drive memory-backed loads on updates. The loader value can be an enum
@@ -16,6 +16,7 @@ priv struct PendingRead<A> {
 pub linear struct MemoryAssetServer<A, L> {
     pub server: AssetServer<A>
     pub loaders: AssetLoaders<L>
+    pub meta_check: AssetMetaCheck = .Always
     pub source: MemorySource
     pub sources: Map<str, MemorySource>
     priv pending: Vec<PendingRead<A>> = []
@@ -36,8 +37,8 @@ pub fn MemoryAssetServer.deinit<A, L>(move app: MemoryAssetServer<A, L>) {
 pub fn MemoryAssetServer.load<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath) -> Handle<A> {
     let (handle, start) = app.server.request(path)
     if start {
-        let loader = app.loaders.by_path(path)
-        app.pending.push(PendingRead { id: handle.id(), path: path.clone(), loader })
+        let selection = prepare_read(app, path)
+        app.pending.push(PendingRead { id: handle.id(), path: path.clone(), selection: move selection })
     }
     move handle
 }
@@ -47,30 +48,63 @@ priv fn memory_source<A, L>(app: MemoryAssetServer<A, L>, path: AssetPath) -> Op
     .Some(app.source)
 }
 
-priv fn decode_memory<A, L>(
+priv fn prepare_read<A, L>(app: MemoryAssetServer<A, L>, path: AssetPath) -> Result<Selection, AssetLoadError> {
+    if path.path.is_empty() { return .Err(.EmptyPath) }
+    if path.is_unapproved() { return .Err(.UnapprovedPath) }
+    let .Some(source) = memory_source(app, path) else { return .Err(.MissingAssetSource) }
+    select_loader(app.loaders, path, source, app.meta_check)
+}
+
+priv fn decode_memory<A, L, S>(
     app: MemoryAssetServer<A, L>, request: PendingRead<A>,
-    decode: (L, AssetPath, [u8]) -> Result<LoadedAsset<A>, str> from {}
-) -> Option<Result<LoadedAsset<A>, str>> {
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) -> Option<Result<LoadedAsset<A>, AssetLoadError>> {
+    let selected = match request.selection {
+        .Err(reason) => { return .Some(.Err(reason.clone())) },
+        .Ok(selection) => selection,
+    }
+    let .Some(loader) = app.loaders.get(selected.slot) else { return .None }
+    let settings = match selected.settings {
+        .Err(reason) => { return .Some(.Err(.DeserializeMeta(reason))) },
+        .Ok(raw) => match configure(loader, raw) {
+            .Err(message) => { return .Some(.Err(.InvalidSettings(move message))) },
+            .Ok(value) => move value,
+        },
+    }
     let path = request.path
-    if path.path.is_empty() { return .Some(.Err("empty path")) }
-    if path.is_unapproved() { return .Some(.Err("unapproved path")) }
-    let .Some(source) = memory_source(app, path) else { return .Some(.Err("missing source")) }
-    let .Some(id) = request.loader else { return .Some(.Err("missing loader")) }
-    let .Some(loader) = app.loaders.get(id) else { return .None }
-    let .Ok(bytes) = try source.bytes(path.path, .Asset) else { return .Some(.Err("asset not found")) }
-    .Some(decode(loader, path, bytes))
+    let .Some(source) = memory_source(app, path) else { return .Some(.Err(.MissingAssetSource)) }
+    let bytes = match (try source.bytes(path.path, .Asset)) {
+        .Err(reason) => { return .Some(.Err(.AssetReaderError(reason))) },
+        .Ok(data) => data,
+    }
+    match decode(loader, path, bytes, settings) {
+        .Ok(asset) => .Some(.Ok(move asset)),
+        .Err(message) => .Some(.Err(.AssetLoaderError(move message))),
+    }
 }
 
 pub fn MemoryAssetServer.update<A: std.Storable, L>(
     mut app: MemoryAssetServer<A, L>, tick: bevy.ecs.Tick,
     decode: (L, AssetPath, [u8]) -> Result<LoadedAsset<A>, str> from {}
 ) {
+    MemoryAssetServer.update_typed<A, L, ()>(mut app, tick, { _, settings =>
+        if settings is .Some(value) && !value.is_unit() { return .Err("expected unit loader settings") }
+        .Ok(())
+    }, { loader, path, bytes, _ => decode(loader, path, bytes) })
+}
+
+pub fn MemoryAssetServer.update_typed<A: std.Storable, L, S>(
+    mut app: MemoryAssetServer<A, L>, tick: bevy.ecs.Tick,
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) {
     let batch = std.mem.take(mut app.pending)
     for request in move batch {
         if app.server.states(request.id).is_none() { continue }
-        match decode_memory(app, request, decode) {
+        match decode_memory(app, request, configure, decode) {
             .None => app.pending.push(move request),
-            .Some(.Err(message)) => { let _ = app.server.fail_load(request.id, move message) },
+            .Some(.Err(reason)) => { let _ = report_failure(mut app.server, request.id, move reason) },
             .Some(.Ok(asset)) => {
                 let LoadedAsset { value, dependencies } = move asset
                 let _ = app.server.complete(request.id, move value, dependencies)

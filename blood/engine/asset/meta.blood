@@ -4,7 +4,7 @@ pub const META_FORMAT_VERSION: str = "1.0"
 
 @derive(Copy, Eq)
 pub enum MetaError {
-    InvalidRon(bevy.ron.ParseError), InvalidAction, MissingVersion, MissingSettings, InvalidProcessedInfo
+    InvalidUtf8, InvalidRon(bevy.ron.ParseError), InvalidAction, MissingVersion, MissingSettings, InvalidProcessedInfo
 }
 
 pub enum AssetActionMinimal { Load(str), Process(str), Ignore }
@@ -108,4 +108,74 @@ pub fn AssetMeta.parse(input: str) -> AssetMeta fails { MetaError } {
     let root = meta_document(input.clone())?
     let action = minimal_action(root)?
     read_meta(move root, move action)?
+}
+
+pub enum AssetMetaCheck { Always, Paths(Set<AssetPath>), Never }
+
+pub fn AssetMetaCheck.includes(check: AssetMetaCheck, path: AssetPath) -> bool {
+    match check {
+        .Always => true,
+        .Never => false,
+        .Paths(paths) => paths.contains(path),
+    }
+}
+
+/// Resolve the slot once. A reserved loader must keep its place and its
+/// settings even if the registry or metadata changes before it is ready.
+priv struct Selection {
+    slot: LoaderId
+    settings: Result<Option<bevy.ron.Value>, MetaError>
+}
+
+priv fn meta_failure(reason: MetaError) -> str {
+    match reason {
+        .InvalidUtf8 => "metadata must be UTF-8",
+        .InvalidRon(.Syntax(at)) => "invalid metadata syntax at byte $at",
+        .InvalidRon(.DepthLimit(at)) => "metadata nesting limit at byte $at",
+        .InvalidRon(.DuplicateField(at)) => "duplicate metadata field at byte $at",
+        .InvalidAction => "invalid asset action",
+        .MissingVersion => "missing or invalid metadata format version",
+        .MissingSettings => "missing asset settings",
+        .InvalidProcessedInfo => "invalid processed asset information",
+    }
+}
+
+priv fn select_loader<L>(
+    loaders: AssetLoaders<L>, path: AssetPath, source: MemorySource, check: AssetMetaCheck
+) -> Result<Selection, AssetLoadError> {
+    if check.includes(path) {
+        if (try source.bytes(path.path, .Metadata)) is .Ok(bytes) {
+            return select_from_meta(loaders, bytes)
+        }
+    }
+    let .Some(slot) = loaders.by_path(path) else { return .Err(.MissingAssetLoader) }
+    .Ok(Selection { slot, settings: .Ok(.None) })
+}
+
+priv fn select_from_meta<L>(loaders: AssetLoaders<L>, bytes: [u8]) -> Result<Selection, AssetLoadError> {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { return .Err(.DeserializeMeta(.InvalidUtf8)) }
+    let root = match (try meta_document(move text)) {
+        .Ok(value) => move value,
+        .Err(reason) => { return .Err(.DeserializeMeta(reason)) },
+    }
+    let action = match (try minimal_action(root)) {
+        .Ok(value) => move value,
+        .Err(reason) => { return .Err(.DeserializeMeta(reason)) },
+    }
+    let slot = match action {
+        .Ignore => { return .Err(.CannotLoadIgnoredAsset) },
+        .Process(_) => { return .Err(.CannotLoadProcessedAsset) },
+        .Load(name) => {
+            let .Some(id) = loaders.by_name(name) else { return .Err(.MissingNamedLoader(name.clone())) }
+            id
+        },
+    }
+    let settings: Result<Option<bevy.ron.Value>, MetaError> = match (try read_meta(move root, move action)) {
+        .Ok(meta) => {
+            let .Load(_, options) = move meta.asset else { return .Err(.DeserializeMeta(.InvalidAction)) }
+            .Ok(.Some(move options))
+        },
+        .Err(reason) => .Err(reason),
+    }
+    .Ok(Selection { slot, settings: move settings })
 }
