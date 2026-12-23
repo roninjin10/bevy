@@ -1,0 +1,97 @@
+namespace parity
+
+priv fn folder_error(reason: bevy.asset.AssetLoadError) -> str {
+    match reason {
+        .MissingAssetLoader => "loader",
+        .MissingNamedLoader(_) => "name",
+        .CannotLoadIgnoredAsset => "ignore",
+        .DeserializeMeta(_) => "meta",
+        .AssetLoaderError(_) => "decode",
+        .UnapprovedPath => "path",
+        _ => "other",
+    }
+}
+
+priv fn folder_files(mut source: bevy.asset.MemorySource, i: u64) -> bevy.asset.AssetPath fails { bevy.asset.MemoryError } {
+    let base = "scene$i"
+    let target = "$base/b.bundle"
+    let kind = i % 12
+    if kind != 0 {
+        source.insert("$base/dir/sub/a.bundle", .Asset, [(i % 100).to_u8()])?
+        source.insert(target, .Asset, [10])?
+        source.insert("$base/orphan.bundle", .Metadata, [0])?
+    }
+    let meta: Vec<u8> = []
+    match kind {
+        2 => source.insert("$base/m.unknown", .Asset, [1])?,
+        3 => meta.push_str("(asset:Load(loader:\"absent\",settings:()))"),
+        4 => meta.push_str("(asset:Ignore)"),
+        5 => meta.push_str("bad metadata"),
+        6 => source.insert(target, .Asset, [128])?,
+        7 => source.insert("$base/dir/c.bundle", .Asset, [20])?,
+        8 => source.insert("$base/dir/sub/nested/deep.bundle", .Asset, [25])?,
+        9 => source.insert("$base/dir/sub/second.bundle", .Asset, [30])?,
+        10 => source.insert("$base/dir/peer/d.bundle", .Asset, [35])?,
+        _ => {},
+    }
+    if !meta.is_empty() { source.insert(target, .Metadata, move meta)? }
+    bevy.asset.AssetPath { path: if kind == 11 { move target } else { move base } }
+}
+
+priv fn folder_summary(
+    app: bevy.asset.MemoryAssetServer<u32, u8>,
+    id: bevy.asset.AssetId<bevy.asset.LoadedFolder<u32>>
+) -> str {
+    if !app.folders.is_loaded_with_dependencies(id) { return "unresolved" }
+    let .Some(folder) = app.folders.get(id) else { return "absent" }
+    let paths: Vec<str> = []
+    for child in folder.ids {
+        let .Some(path) = app.server.get_path(child) else { return "unknown child" }
+        let .Some(value) = app.server.get(child) else { return "missing child" }
+        paths.push("${path.display()}=$value")
+    }
+    paths.sort()
+    let joined = std.text.join(paths, ",")
+    "ok:$joined"
+}
+
+priv fn folder_trial(mut app: bevy.asset.MemoryAssetServer<u32, u8>, path: bevy.asset.AssetPath, i: u64) -> str {
+    let h = app.load_folder(path)
+    let other = app.load_folder(path)
+    let id = h.id()
+    let same = id == other.id()
+    other.release()
+    decode_scene(mut app, i.to_u32() * 4)
+    let value = folder_summary(app, id)
+    h.release()
+    assert same
+    for failure in app.folders.failures.drain() { value = folder_error(failure.error) }
+    let child_failures: Vec<str> = []
+    for failure in app.server.failures.drain() { child_failures.push(folder_error(failure.error)) }
+    let errors = std.text.join(child_failures, ",")
+    for offset in 1..4 { decode_scene(mut app, (i * 4 + offset).to_u32()) }
+    assert app.folders.store.is_empty() && app.server.store.is_empty()
+    "$i\t$value\t$errors"
+}
+
+priv fn folder_loads(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .FolderMismatch }
+    let expected = text.split("\n")
+    assert expected.len() == 145
+    let actual: Vec<str> = []
+    let app = bevy.asset.MemoryAssetServer.new<u32, u8>(bevy.asset.MemorySource.new())
+    let _ = app.loaders.register("scene::Loader", ["bundle"], 1)
+    for i in 0..144 {
+        if (try folder_files(mut app.source, i)) is .Ok(path) {
+            actual.push(folder_trial(mut app, path, i))
+        }
+    }
+    app.deinit()
+    assert actual.len() == 144
+    for i in 0..144 {
+        if actual[i] != expected[i] {
+            std.sys.Stdio.eprintln("folder load $i expected ${expected[i]} got ${actual[i]}")
+            fail .FolderMismatch
+        }
+    }
+}

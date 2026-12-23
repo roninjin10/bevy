@@ -111,11 +111,16 @@ pub fn AssetServer.reserve_load<A>(mut server: AssetServer<A>) -> Handle<A> {
 
 /// The caller starts work only if the second result is true.
 pub fn AssetServer.request<A>(mut server: AssetServer<A>, path: AssetPath) -> (Handle<A>, bool) {
+    let (key, start) = request_index(mut server, path)
+    (make_strong<A>(server.store.drops, key, .Some(path.clone())), start)
+}
+
+priv fn request_index<A>(mut server: AssetServer<A>, path: AssetPath) -> (AssetIndex, bool) {
     let key = path_index(mut server, path)
     let states = server.loads.states(key) ?? LoadStates.uniform(.NotLoaded)
     let start = states.asset == .NotLoaded || states.asset is .Failed(_)
     if start { server.loads.start(key, .Loading) }
-    (make_strong<A>(server.store.drops, key, .Some(path.clone())), start)
+    (key, start)
 }
 
 pub fn AssetServer.complete<A>(mut server: AssetServer<A>, id: AssetId<A>, move value: A, dependencies: [AssetId<A>]) -> bool {
@@ -141,6 +146,11 @@ priv fn report_failure<A>(mut server: AssetServer<A>, id: AssetId<A>, move reaso
 }
 
 pub fn AssetServer.update<A: std.Storable>(mut server: AssetServer<A>, tick: bevy.ecs.Tick) {
+    apply_completions(mut server)
+    finish_update(mut server, tick, { _ => })
+}
+
+priv fn apply_completions<A: std.Storable>(mut server: AssetServer<A>) {
     server.events.update()
     server.failures.update()
     let completions = std.mem.take(mut server.completions)
@@ -159,10 +169,13 @@ pub fn AssetServer.update<A: std.Storable>(mut server: AssetServer<A>, tick: bev
             },
         }
     }
+}
+
+priv fn finish_update<A: std.Storable>(mut server: AssetServer<A>, tick: bevy.ecs.Tick, retire: (A) -> () from {}) {
     for key in server.loads.drain_ready() {
         let _ = server.events.write(.LoadedWithDependencies(.Index(key)))
     }
-    server.store.track()
+    track_with(mut server.store, retire)
     for event in server.store.events {
         if event is .Unused(.Index(key)) {
             server.loads.forget(key)

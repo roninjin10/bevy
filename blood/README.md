@@ -46,6 +46,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - `MemoryAssetServer.reload(path)` reads a live path again, including metadata. Failed reloads keep the last successful value. Decoder and label errors trigger Bevy’s fallback attempt. Paths without live handles are ignored. The verifier compares 192 initial and repeated loads across root and labeled paths, including event order, repeated failures and recovery.
 
+- [Folder loads](engine/asset/folder.blood) walk memory directories depth first. Repeated requests share a folder ID. Read its member IDs with `app.folders.get(handle.id())`. The folder retains each member until its own final release. Use `app.server.get_id_handle(id)` to retain a member independently. The verifier compares 144 recursive loads with Bevy, including empty folders, failed decodes and missing loaders. All files use one asset type.
+
 - [Labeled subassets](engine/asset/labels.blood) use the base file for decoding and preserve the requested label on the handle. Add a value or a nested loaded asset with `add_labeled_asset` or `add_loaded_labeled_asset`. Each group keeps its descendants in publication order. Bevy and Blood match on 160 traces of values, error details, event order and ID reuse. Subassets currently use the same value type as their parent.
 
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.

@@ -1,0 +1,109 @@
+namespace bevy.asset
+
+/// The folder owns one reference per ID. To keep a member after releasing
+/// the folder, obtain a handle with server.get_id_handle(id).
+@derive(Eq)
+pub struct LoadedFolder<A> { pub ids: Vec<AssetId<A>> }
+
+priv struct FolderRead<A> {
+    id: AssetId<LoadedFolder<A>>
+    source: Option<str>
+    files: Vec<str>
+    members: Vec<AssetId<A>> = []
+    waiting: Option<(AssetPath, Result<Selection, AssetLoadError>)> = .None
+}
+
+pub fn MemoryAssetServer.load_folder<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath) -> Handle<LoadedFolder<A>> {
+    let (handle, start) = app.folders.request(path)
+    if start {
+        let files: Vec<str> = []
+        if memory_source(app, path) is .Some(source) {
+            if source.is_directory(path.path) { files.push(path.path.clone()) }
+            app.folder_reads.push(FolderRead { id: handle.id(), source: path.source.clone(), files: move files })
+        }
+    }
+    move handle
+}
+
+priv fn release_members<A>(drops: DropQueue, ids: [AssetId<A>]) {
+    for id in ids {
+        if id is .Index(index) { release_index(drops, index) }
+    }
+}
+
+priv fn next_file<A, L>(app: MemoryAssetServer<A, L>, mut task: FolderRead<A>) -> Option<AssetPath> fails { AssetLoadError } {
+    while task.files.try_pop() is .Some(file) {
+        let local = AssetPath { source: task.source.clone(), path: move file }
+        let .Some(source) = memory_source(app, local) else { fail .MissingAssetSource }
+        if source.is_directory(local.path) {
+            let .Ok(entries) = try source.list(local.path) else { fail .AssetReaderError(.NotFound) }
+            entries.reverse()
+            for entry in move entries { task.files.push(move entry) }
+            continue
+        }
+        let .Ok(path) = try AssetPath.parse(local.path) else { fail .AssetReaderError(.InvalidPath) }
+        let child = path.with_source(task.source.clone())
+        app.unapproved_path_mode.validate_path(child, false)?
+        return .Some(move child)
+    }
+    .None
+}
+
+priv fn advance_folder<A: std.Storable, L, S>(
+    mut app: MemoryAssetServer<A, L>, mut task: FolderRead<A>,
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) -> bool fails { AssetLoadError } {
+    loop {
+        if task.waiting.is_none() {
+            let .Some(path) = next_file(app, mut task)? else { return true }
+            let selection = prepare_read(app, path)
+            if selection is .Err(.MissingNamedLoader(_)) { continue }
+            if selection is .Err(reason) { fail reason.clone() }
+            task.waiting = .Some((move path, move selection))
+        }
+        let .Some((path, selection)) = task.waiting.take() else { return false }
+        match decode_memory(app, path, selection, true, configure, decode) {
+            .Pending => {
+                task.waiting = .Some((move path, move selection))
+                return false
+            },
+            .Existing => task.members.push(.Index(path_index(mut app.server, path))),
+            .Ready(result) => {
+                if result is .Err(reason) && !(reason is .AssetLoaderError(_)) { fail reason.clone() }
+                let (key, _) = request_index(mut app.server, path)
+                task.members.push(.Index(key))
+                if result is .Err(reason) {
+                    let _ = report_failure(mut app.server, .Index(key), reason.clone())
+                    fail reason.clone()
+                }
+                let _ = publish_result(mut app.server, .Index(key), path, move result)
+            },
+        }
+    }
+}
+
+priv fn update_folders<A: std.Storable, L, S>(
+    mut app: MemoryAssetServer<A, L>,
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) {
+    let reads = std.mem.take(mut app.folder_reads)
+    for task in move reads {
+        if !app.folders.is_managed(task.id) {
+            release_members(app.server.store.drops, task.members)
+            continue
+        }
+        match (try advance_folder(mut app, mut task, configure, decode)) {
+            .Ok(false) => app.folder_reads.push(move task),
+            .Ok(true) => {
+                let ids = std.mem.take(mut task.members)
+                let _ = app.folders.complete(task.id, LoadedFolder { ids: move ids }, [])
+            },
+            .Err(reason) => {
+                release_members(app.server.store.drops, task.members)
+                let _ = report_failure(mut app.folders, task.id, reason.clone())
+            },
+        }
+    }
+}

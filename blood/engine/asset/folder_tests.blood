@@ -1,0 +1,115 @@
+namespace bevy.asset
+
+test "folder requests coalesce, traverse subdirectories first and hold every child until release" {
+    let path = AssetPath.parse("pack://trees")?
+    let oak = AssetPath.parse("pack://trees/summer/Oak.bin")?
+    let pine = AssetPath.parse("pack://trees/Pine.bin")?
+    let source = MemorySource.new()
+    source.insert(pine.path, .Asset, [8])?
+    source.insert(oak.path, .Asset, [1])?
+    source.insert("trees/metadata_only.bin", .Metadata, [0])?
+    source.insert("unrelated.bin", .Asset, [9])?
+    let app = MemoryAssetServer.new<u8, u8>(MemorySource.new())
+    app.sources.insert("pack", move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let first = app.load_folder(path)
+    let copy = app.load_folder(path)
+    let id = first.id()
+    assert copy.id() == id && app.folders.load_state(id) == .Loading
+    let visited: Vec<AssetPath> = []
+    app.update(bevy.ecs.Tick { value: 1 }, { _, file, bytes =>
+        visited.push(file.clone())
+        .Ok(LoadedAsset { value: bytes[0] })
+    })
+    assert visited == [oak.clone(), pine.clone()]
+    assert app.folders.is_loaded_with_dependencies(id)
+    assert app.folders.events.drain() == [AssetEvent.LoadedWithDependencies(id), .Added(id)]
+    if app.folders.get(id) is .Some(folder) {
+        assert folder.ids.len() == 2
+        assert app.server.get_path(folder.ids[0]) == .Some(oak.clone())
+        assert app.server.get_path(folder.ids[1]) == .Some(pine.clone())
+    } else { assert false }
+    first.release()
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("unnecessary read") })
+    assert app.server.store.len() == 2
+    let held = app.load(pine)
+    copy.release()
+    app.update(bevy.ecs.Tick { value: 3 }, { _, _, _ => .Err("duplicate read") })
+    assert app.folders.events.drain() == [AssetEvent.Unused(id), .Removed(id)]
+    assert app.server.store.len() == 1 && app.server.id_for_path(oak).is_none()
+    if app.server.get(held.id()) is .Some(value) { assert value == 8 } else { assert false }
+    held.release()
+    app.update(bevy.ecs.Tick { value: 4 }, { _, _, _ => .Err("unexpected") })
+    assert app.server.store.is_empty()
+    app.deinit()
+}
+
+test "a memory folder pointing to a file or nonexistent directory completes empty" {
+    let path = AssetPath.parse("only.bin")?
+    let missing = AssetPath.parse("absent")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let file = app.load_folder(path)
+    let absent = app.load_folder(missing)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("unexpected") })
+    for id in [file.id(), absent.id()] {
+        assert app.folders.is_loaded_with_dependencies(id)
+        if app.folders.get(id) is .Some(folder) { assert folder.ids.is_empty() } else { assert false }
+    }
+    assert app.server.store.is_empty()
+    file.release()
+    absent.release()
+    app.deinit()
+}
+
+test "reserved loaders suspend traversal without allocating an asset until bytes and settings are ready" {
+    let path = AssetPath.parse("world")?
+    let leaf = AssetPath.parse("world/dir/a.bin")?
+    let next = AssetPath.parse("world/b.bin")?
+    let source = MemorySource.new()
+    source.insert(leaf.path, .Asset, [1])?
+    source.insert(next.path, .Asset, [2])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.reserve("slow", ["bin"])
+    let h = app.load_folder(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("premature") })
+    assert app.folders.load_state(h.id()) == .Loading
+    assert app.server.id_for_path(leaf).is_none() && app.server.id_for_path(next).is_none()
+    let _ = app.loaders.register("new", ["bin"], 20)
+    let _ = app.loaders.register("slow", ["other"], 10)
+    let values: Vec<u8> = []
+    app.update(bevy.ecs.Tick { value: 2 }, { loader, _, bytes =>
+        values.push(loader + bytes[0])
+        .Ok(LoadedAsset { value: bytes[0] })
+    })
+    assert values == [11, 22]
+    assert app.folders.is_loaded_with_dependencies(h.id())
+    h.release()
+    app.deinit()
+}
+
+test "folder metadata failures stop before child allocation and retry without leaking previous siblings" {
+    let root = AssetPath.parse("scene")?
+    let path = AssetPath.parse("scene/b.bin")?
+    let source = MemorySource.new()
+    source.insert("scene/sub/a.bin", .Asset, [1])?
+    source.insert(path.path, .Asset, [2])?
+    memory_meta(mut source, path.path, "(asset:Load(loader:\"binary\"))")?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 0)
+    let h = app.load_folder(root)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert app.folders.load_state(h.id()) is .Failed(_)
+    assert app.server.store.is_empty() && app.server.failures.len() == 0
+    let errors = app.folders.failures.drain()
+    assert errors.len() == 1 && errors[0].error is .DeserializeMeta(_)
+    assert (try app.source.remove(path.path, .Metadata)) is .Ok(_)
+    let retry = app.load_folder(root)
+    assert retry.id() == h.id()
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert app.server.store.len() == 2 && app.folders.is_loaded_with_dependencies(h.id())
+    h.release()
+    retry.release()
+    app.deinit()
+}
