@@ -1,0 +1,95 @@
+namespace bevy.mesh
+
+priv fn arc_ids(start: u32, count: u32) -> Vec<u32> {
+    let ids = Vec.with_capacity<u32>(count.to_u64())
+    for i in 0..count.to_u64() { ids.push(start + i.to_u32()) }
+    move ids
+}
+
+priv fn radial_perimeter(b: RadialMeshBuilder) -> Vec<PerimeterSegment> from {} needs { bevy.math.Trigonometry } {
+    let n = b.resolution
+    let x = bevy.math.X.xy()
+    let y = bevy.math.Y.xy()
+    let nx = bevy.math.Vec2.new(-1.0, 0.0)
+    let ny = bevy.math.Vec2.new(0.0, -1.0)
+    match b.shape {
+        .Polygon(_) => [.Flat(polygon_loop(n.to_u64()))],
+        .Ellipse(_) => [.Smooth { first_normal: y, last_normal: y, indices: polygon_loop(n.to_u64()) }],
+        .Annulus(_) => {
+            let hole: Vec<u32> = [0]
+            let outer: Vec<u32> = []
+            for j in 0..n.to_u64() {
+                hole.push(2 * (n - 1 - j.to_u32()))
+                outer.push(2 * j.to_u32() + 1)
+            }
+            outer.push(1)
+            [
+                .Smooth { first_normal: ny, last_normal: ny, indices: move hole },
+                .Smooth { first_normal: y, last_normal: y, indices: move outer }
+            ]
+        },
+        .Capsule(_) => [
+            .Smooth { first_normal: x, last_normal: nx, indices: arc_ids(0, n) },
+            .Flat([n - 1, n]),
+            .Smooth { first_normal: nx, last_normal: x, indices: arc_ids(n, n) },
+            .Flat([2 * n - 1, 0])
+        ],
+        .Circular(shape) => {
+            let arc = match shape { .Sector(s) => s.arc, .Segment(s) => s.arc }
+            let (sin, cos) = bevy.math.Trigonometry.sin_cos(arc.half_angle)
+            [
+                .Flat([n, 0, 1]),
+                .Smooth {
+                    first_normal: bevy.math.Vec2.new(sin, cos),
+                    last_normal: bevy.math.Vec2.new(-sin, cos), indices: arc_ids(1, n)
+                }
+            ]
+        }
+    }
+}
+
+pub fn ExtrusionBuilder.from_radial(
+    b: ExtrusionBuilder, builder: RadialMeshBuilder
+) -> Mesh from {} needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    let cap = builder.build()?
+    b.build(cap, radial_perimeter(builder))?
+}
+
+priv fn ring_walls(
+    b: ExtrusionBuilder, outer: Mesh, inner: Mesh, move perimeter: Vec<PerimeterSegment>, move hole: Vec<PerimeterSegment>
+) -> Mesh from {} fails { MeshAccessError } {
+    let cap = Mesh.ring(outer, inner)?
+    let offset = outer.count_vertices()?.to_u32()
+    hole.reverse()
+    for part in move hole {
+        match move part {
+            .Flat(ids) => {
+                ids.reverse()
+                for id in mut ids { id += offset }
+                perimeter.push(.Flat(move ids))
+            },
+            .Smooth { indices, first_normal, last_normal } => {
+                indices.reverse()
+                for id in mut indices { id += offset }
+                perimeter.push(.Smooth {
+                    indices: move indices, first_normal: last_normal.scale(-1.0), last_normal: first_normal.scale(-1.0)
+                })
+            }
+        }
+    }
+    b.build(cap, perimeter)?
+}
+
+pub fn ExtrusionBuilder.ring<T: MeshBuilder + Extrudable>(
+    b: ExtrusionBuilder, outer: T, inner: T
+) -> Mesh from {} fails { MeshAccessError } {
+    ring_walls(b, Mesh.from_shape(outer)?, Mesh.from_shape(inner)?, outer.perimeter(), inner.perimeter())?
+}
+
+pub fn ExtrusionBuilder.radial_ring(
+    b: ExtrusionBuilder, outer: RadialMeshBuilder, inner: RadialMeshBuilder
+) -> Mesh from {} needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    let outside = outer.build()?
+    let inside = inner.build()?
+    ring_walls(b, outside, inside, radial_perimeter(outer), radial_perimeter(inner))?
+}

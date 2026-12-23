@@ -1,0 +1,174 @@
+namespace bevy.mesh
+
+@derive(Eq)
+pub enum PerimeterSegment {
+    Flat(Vec<u32>)
+    Smooth { first_normal: bevy.math.Vec2, last_normal: bevy.math.Vec2, indices: Vec<u32> }
+}
+
+pub trait Extrudable {
+    fn perimeter(shape: Self) -> Vec<PerimeterSegment> from {}
+}
+
+@derive(Copy, Eq)
+pub struct ExtrusionBuilder { pub half_depth: f32, pub segments: u32 = 1 }
+
+pub fn ExtrusionBuilder.new(depth: f32) -> ExtrusionBuilder { ExtrusionBuilder { half_depth: depth * 0.5 } }
+
+pub fn ExtrusionBuilder.from_shape<T: MeshBuilder + Extrudable>(
+    builder: ExtrusionBuilder, shape: T
+) -> Mesh from {} fails { MeshAccessError } {
+    builder.build(Mesh.from_shape(shape)?, shape.perimeter())?
+}
+
+impl Extrudable for bevy.shape.Rectangle {
+    fn perimeter(_: Self) -> Vec<PerimeterSegment> { [.Flat([0, 1, 2, 3, 0])] }
+}
+
+impl Extrudable for bevy.shape.Rhombus {
+    fn perimeter(_: Self) -> Vec<PerimeterSegment> { [.Flat([0, 1, 2, 3, 0])] }
+}
+
+impl Extrudable for bevy.shape.Triangle2d {
+    fn perimeter(shape: Self) -> Vec<PerimeterSegment> {
+        if shape.winding_order() == .CounterClockwise { [.Flat([0, 1, 2, 0])] } else { [.Flat([2, 1, 0, 2])] }
+    }
+}
+
+priv fn polygon_loop(count: u64) -> Vec<u32> {
+    let indices: Vec<u32> = []
+    for i in 0..count { indices.push(i.to_u32()) }
+    indices.push(0)
+    move indices
+}
+
+impl Extrudable for bevy.shape.ConvexPolygon {
+    fn perimeter(shape: Self) -> Vec<PerimeterSegment> { [.Flat(polygon_loop(shape.vertices().len()))] }
+}
+
+// Cap winding swaps the first two indices, unlike Mesh.invert_winding.
+priv fn rewind_cap<T>(mut values: Vec<T>) {
+    for i in 0..(values.len() / 3) { values.swap(3 * i, 3 * i + 1) }
+}
+
+priv fn back_cap(front: Mesh) -> Mesh from {} fails { MeshAccessError } {
+    let back = front.clone()
+    back.scale_by(bevy.math.Vec3.new(1.0, 1.0, -1.0))?
+    edit_column<bevy.math.Vec2>(mut back, ATTRIBUTE_UV_0.id, { uv => bevy.math.Vec2.new(uv.x + 0.5, uv.y) })
+    if back.remove_indices()? is .Some(buffer) {
+        let reversed = match move buffer {
+            .U16(values) => { rewind_cap(mut values); Indices.U16(move values) },
+            .U32(values) => { rewind_cap(mut values); Indices.U32(move values) }
+        }
+        back.insert_indices(move reversed)?
+    }
+    move back
+}
+
+priv fn perimeter_ids(part: PerimeterSegment) -> [u32] from { part } {
+    match part { .Flat(ids) => ids[..], .Smooth { indices, .. } => indices[..] }
+}
+
+priv fn check_perimeter(
+    perimeter: [PerimeterSegment], count: u64, layers: u64
+) fails { MeshAccessError } {
+    let width: u64 = 0
+    for part in perimeter {
+        let ids = perimeter_ids(part)
+        if ids.len() < 2 { fail .InvalidLength }
+        for index in ids { if index.to_u64() >= count { fail .BadIndices } }
+        width += if part is .Flat(_) { 2 * (ids.len() - 1) } else { ids.len() }
+    }
+    if width != 0 { check_grid(width, layers, count * 2)? }
+}
+
+priv fn cap_point(values: VertexAttributeValues, id: u32) -> bevy.math.Vec3 fails { MeshAccessError } {
+    let .Some(p) = values.get<bevy.math.Vec3>(id.to_u64()) else { fail .BadIndices }
+    p
+}
+
+priv fn flat_side(
+    mut wall: Surface, values: VertexAttributeValues, ids: [u32],
+    b: ExtrusionBuilder, start: f32, span: f32
+) fails { MeshAccessError } {
+    let width = span / (ids.len() - 1).to_f32()
+    let step = 2.0 * b.half_depth / b.segments.to_f32()
+    for i in 0..(ids.len() - 1) {
+        let a = cap_point(values, ids[i])?
+        let c = cap_point(values, ids[i + 1])?
+        let n = bevy.math.Vec3.new(c.y - a.y, a.x - c.x, 0.0).try_normalize() ?? bevy.math.ZERO
+        let u = start + width * i.to_f32()
+        for layer in 0..(b.segments.to_u64() + 1) {
+            let z = a.z - step * layer.to_f32()
+            let v = 0.5 + 0.5 * layer.to_f32() / b.segments.to_f32()
+            let j = wall.positions.len().to_u32()
+            surface_vertex(mut wall, a.xy().extend(z), n, u, v)
+            surface_vertex(mut wall, c.xy().extend(z), n, u + width, v)
+            if layer == b.segments.to_u64() { continue }
+            surface_triangle(mut wall, j, j + 2, j + 1)
+            surface_triangle(mut wall, j + 1, j + 2, j + 3)
+        }
+    }
+}
+
+priv fn smooth_side(
+    mut wall: Surface, values: VertexAttributeValues, part: PerimeterSegment,
+    b: ExtrusionBuilder, start: f32, span: f32
+) fails { MeshAccessError } {
+    let .Smooth { first_normal, last_normal, indices } = part else { return }
+    let width = span / (indices.len() - 1).to_f32()
+    let step = 2.0 * b.half_depth / b.segments.to_f32()
+    let layers = b.segments + 1
+    let base = wall.positions.len().to_u32()
+    let zero = bevy.math.ZERO.xy()
+    for i in 0..indices.len() {
+        let p = cap_point(values, indices[i])?
+        let last = i + 1 == indices.len()
+        let u = if last { start + span } else { start + width * i.to_f32() }
+        let n = if i == 0 { first_normal } else if last { last_normal } else {
+            let ab = p.xy().sub(cap_point(values, indices[i - 1])?.xy()).try_normalize() ?? zero
+            let bc = cap_point(values, indices[i + 1])?.xy().sub(p.xy()).try_normalize() ?? zero
+            let tangent = ab.add(bc)
+            bevy.math.Vec2.new(tangent.y, -tangent.x).try_normalize() ?? zero
+        }
+        for layer in 0..layers.to_u64() {
+            let z = p.z - step * layer.to_f32()
+            let v = 0.5 + 0.5 * layer.to_f32() / b.segments.to_f32()
+            surface_vertex(mut wall, p.xy().extend(z), n.extend(0.0), u, v)
+        }
+    }
+    for layer in 0..b.segments.to_u64() {
+        for column in 0..(indices.len() - 1) {
+            let j = base + layer.to_u32() + column.to_u32() * layers
+            surface_triangle(mut wall, j, j + 1, j + layers)
+            surface_triangle(mut wall, j + layers, j + 1, j + layers + 1)
+        }
+    }
+}
+
+pub fn ExtrusionBuilder.build(
+    b: ExtrusionBuilder, base: Mesh, perimeter: [PerimeterSegment]
+) -> Mesh from {} fails { MeshAccessError } {
+    if base.primitive_topology() != .TriangleList { fail .WrongTopology }
+    let front = base.clone()
+    front.translate_by(bevy.math.Vec3.new(0.0, 0.0, b.half_depth))?
+    edit_column<bevy.math.Vec2>(mut front, ATTRIBUTE_UV_0.id, { uv => uv.scale(0.5) })
+    let back = back_cap(front)?
+    if b.half_depth == 0.0 {
+        front.merge(back)?
+        return move front
+    }
+    if b.segments == 0 { fail .InvalidLength }
+    let values = position_values(front)?
+    check_perimeter(perimeter, values.len(), b.segments.to_u64() + 1)?
+    let wall = Surface {}
+    let span = 1.0 / perimeter.len().to_f32()
+    for i in 0..perimeter.len() {
+        let start = i.to_f32() * span
+        if perimeter[i] is .Flat(ids) { flat_side(mut wall, values, ids, b, start, span)? }
+        else { smooth_side(mut wall, values, perimeter[i], b, start, span)? }
+    }
+    front.merge(back)?
+    front.merge(finish_surface(move wall)?)?
+    move front
+}

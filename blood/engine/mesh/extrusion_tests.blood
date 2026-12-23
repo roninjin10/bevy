@@ -1,0 +1,102 @@
+namespace bevy.mesh
+
+test "flat extrusion mirrors and rewinds the back, partitions UVs and preserves cap sources" {
+    let shape = bevy.shape.Rectangle.new(2.0, 4.0)
+    let builder = ExtrusionBuilder.new(6.0)
+    builder.segments = 2
+    let mesh = builder.from_shape(shape)?
+    assert mesh.count_vertices()? == 32 && mesh.try_indices()?.len() == 60
+    let start: [u32; 18] = [0,1,2,0,2,3,5,4,6,6,4,7,8,10,9,9,10,11]
+    for i in 0..start.len() { assert mesh.try_indices()?.get(i) == .Some(start[i]) }
+    let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+    let n = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+    let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+    assert p.get<bevy.math.Vec3>(0) == .Some(bevy.math.Vec3.new(1.0, 2.0, 3.0))
+    assert p.get<bevy.math.Vec3>(4) == .Some(bevy.math.Vec3.new(1.0, 2.0, -3.0))
+    assert p.get<bevy.math.Vec3>(11) == .Some(bevy.math.Vec3.new(-1.0, 2.0, 0.0))
+    assert n.get<bevy.math.Vec3>(4) == .Some(bevy.math.Z.neg())
+    assert n.get<bevy.math.Vec3>(8) == .Some(bevy.math.Y)
+    assert uv.get<bevy.math.Vec2>(0) == .Some(bevy.math.Vec2.new(0.5, 0.0))
+    assert uv.get<bevy.math.Vec2>(4) == .Some(bevy.math.Vec2.new(1.0, 0.0))
+    assert uv.get<bevy.math.Vec2>(11) == .Some(bevy.math.Vec2.new(0.25, 0.75))
+    assert uv.get<bevy.math.Vec2>(31) == .Some(bevy.math.ONE.xy())
+}
+
+test "extrusion without depth keeps both faces and skips invalid wall parameters" {
+    let builder = ExtrusionBuilder { half_depth: 0.0, segments: 0 }
+    let shape = bevy.shape.Triangle2d.new(bevy.math.ZERO.xy(), bevy.math.Y.xy(), bevy.math.X.xy())
+    let flat = builder.from_shape(shape)?
+    assert flat.count_vertices()? == 6
+    assert flat.try_indices()? == .U32([2, 1, 0, 4, 5, 3])
+    builder.half_depth = 1.0
+    assert (try builder.from_shape(shape)) is .Err(.InvalidLength)
+    builder.segments = 1
+    let cap = Mesh.from_shape(shape)?
+    assert (try builder.build(cap, [.Flat([0, 4])])) is .Err(.BadIndices)
+    assert (try builder.build(cap, [.Flat([0])])) is .Err(.InvalidLength)
+    assert cap.count_vertices()? == 3 && cap.try_indices()? == .U32([2, 1, 0])
+    let line = Mesh.from_shape(bevy.shape.Segment2d.new(bevy.math.X.xy(), bevy.math.Y.xy()))?
+    assert (try builder.build(line, [])) is .Err(.WrongTopology)
+}
+
+test "smooth extrusion interpolates intermediate normals and keeps supplied endpoints" {
+    let shape = bevy.shape.Rectangle.new(2.0, 2.0)
+    let cap = Mesh.from_shape(shape)?
+    let mesh = ExtrusionBuilder.new(1.0).build(cap, [
+        .Smooth { first_normal: bevy.math.X.xy(), last_normal: bevy.math.Y.xy(), indices: [0, 1, 2] }
+    ])?
+    assert mesh.count_vertices()? == 14
+    let n = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+    assert n.get<bevy.math.Vec3>(8) == .Some(bevy.math.X)
+    assert n.get<bevy.math.Vec3>(13) == .Some(bevy.math.Y)
+    let mid = n.get<bevy.math.Vec3>(10).get()?
+    assert mid.x < 0.0 && mid.y > 0.0 && (mid.length() - 1.0).abs() < 0.000001
+    let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+    assert uv.get<bevy.math.Vec2>(11) == .Some(bevy.math.Vec2.new(0.5, 1.0))
+}
+
+test "extruded circles and regular polygons preserve smooth and sharp side normals respectively" {
+    provide { bevy.math.PortableTrig } {
+        let b = ExtrusionBuilder.new(2.0)
+        let smooth = b.from_radial(RadialMeshBuilder {
+            shape: .Ellipse(bevy.shape.Ellipse.new(1.0, 1.0)), resolution: 4
+        })?
+        let flat = b.from_radial(bevy.shape.RegularPolygon.new(1.0, 4).radial_builder())?
+        assert smooth.count_vertices()? == 18 && flat.count_vertices()? == 24
+        assert smooth.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(8) == .Some(bevy.math.Y)
+        assert smooth.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(16) == .Some(bevy.math.Y)
+        assert flat.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(8).get()?.x < -0.7
+    }
+}
+
+test "extruded annuli and nested rings reverse the boundary around the hole" {
+    provide { bevy.math.PortableTrig } {
+        let b = ExtrusionBuilder.new(1.0)
+        let annulus = b.from_radial(RadialMeshBuilder { shape: .Annulus(bevy.shape.Annulus {}), resolution: 4 })?
+        assert annulus.count_vertices()? == 40
+        let n = annulus.try_attribute(ATTRIBUTE_NORMAL.id)?
+        assert n.get<bevy.math.Vec3>(20) == .Some(bevy.math.Y.neg())
+        assert n.get<bevy.math.Vec3>(30) == .Some(bevy.math.Y)
+        let ring = b.ring(bevy.shape.Rectangle.new(2.0, 2.0), bevy.shape.Rectangle.new(1.0, 1.0))?
+        assert ring.count_vertices()? == 48
+        let inner = ring.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(32).get()?
+        assert inner == bevy.math.X.neg()
+    }
+}
+
+test "custom extrusion uses the translated cap height and preserves narrow indices" {
+    let cap = Mesh.from_shape(bevy.shape.Rectangle {})?
+    cap.translate_by(bevy.math.Z.scale(2.0))?
+    cap.compress_indices()?
+    let b = ExtrusionBuilder.new(1.0)
+    let mesh = b.build(cap, [
+        .Flat([0, 1]), .Smooth { first_normal: bevy.math.X.xy(), last_normal: bevy.math.Y.xy(), indices: [1, 2] }
+    ])?
+    assert mesh.try_indices()?.format() == .Uint16
+    let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+    assert p.get<bevy.math.Vec3>(8).get()?.z == 2.5
+    assert p.get<bevy.math.Vec3>(10).get()?.z == 1.5
+    assert p.get<bevy.math.Vec3>(12).get()?.z == 2.5
+    assert p.get<bevy.math.Vec3>(13).get()?.z == 1.5
+    assert cap.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0).get()?.z == 2.0
+}
