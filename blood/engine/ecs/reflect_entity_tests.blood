@@ -1,0 +1,111 @@
+namespace bevy.ecs
+
+test "entity reflection inserts by type identity and takes by full path with component priority" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, Player>(mut r)?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let data = bevy.reflect.to_dynamic(sample_member().member.player)?
+    w.insert_reflect(id, data, r)?
+    w.remove_reflect(id, "Player", r)?
+    assert w.take_reflect(id, "bevy.ecs.Missing", r)?.is_none()
+    let .Some(.Component(.Actor(p))) = w.take_reflect(id, "scene.Player", r)? else { assert false; return }
+    assert p.cache == 0 && p.name == "Ada"
+    assert w.take_reflect(id, "scene.Player", r)?.is_none()
+}
+
+test "entity reflection takes complete bundles and removes partial ones" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let data = bevy.reflect.to_dynamic(sample_member().member)?
+    w.insert_reflect(id, data, r)?
+    let .Some(.Bundle(values)) = w.take_reflect(id, "bevy.ecs.TeamMember", r)? else { assert false; return }
+    assert values.len() == 2 && values[0] is .Actor(_) && values[1] is .Level(_)
+    w.insert_bundle(id, move values)?
+    w.remove_reflect(id, "scene.Player", r)?
+    assert w.take_reflect(id, "bevy.ecs.TeamMember", r)?.is_none()
+    assert w.get_typed(id, bevy.reflect.TypeId.of<Rank>()).is_some()
+    w.remove_reflect(id, "bevy.ecs.TeamMember", r)?
+    assert w.location(id).get()?.archetype == 0
+}
+
+test "entity reflection rejects anonymous data, noncomponent dependencies and stale targets" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let untyped = bevy.reflect.DynamicValue.structure()
+    assert (try w.insert_reflect(id, untyped, r)) is .Err(.UnknownType)
+    assert (try w.insert_reflect(id, bevy.reflect.DynamicValue.scalar(.U32(7)), r)) is .Err(.UnknownType)
+    assert w.take_reflect(id, "u32", r)?.is_none()
+    assert w.despawn(id)
+    assert (try w.insert_reflect(id, untyped, r)) is .Err(.Storage(.NotSpawned))
+    assert (try w.take_reflect(id, "unknown", r)) is .Err(.NotSpawned)
+    assert (try w.remove_reflect(id, "unknown", r)) is .Err(.NotSpawned)
+}
+
+test "entity reflection commands follow FIFO and use the registry at flush" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let q = Commands.new<SceneData>()
+    let e = q.spawn_empty(mut w)?
+    q.insert_reflect(e, bevy.reflect.to_dynamic(sample_member().member)?)
+    let tail = Commands.new<SceneData>()
+    tail.remove_reflect(e, "scene.Player")
+    tail.insert_reflect(e, bevy.reflect.to_dynamic(Rank { level: 20 })?)
+    q.append(mut tail)
+    assert !w.contains(e) && tail.is_empty() && q.len() == 4
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    q.apply_with_registry(mut w, r)?
+    assert w.contains(e) && q.is_empty()
+    assert w.get_typed(e, bevy.reflect.TypeId.of<Player>()).is_none()
+    assert w.get_typed(e, bevy.reflect.TypeId.of<Rank>()) is .Some(.Level(level)) && level.level == 20
+    q.remove_reflect(e, "unknown")
+    q.remove_reflect(e, "bevy.ecs.TeamMember")
+    q.apply_with_registry(mut w, r)?
+    assert w.location(e).get()?.archetype == 0
+}
+
+test "entity reflection commands report the failing entity and keep the remaining queue" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let id = w.spawn_empty()?
+    let q = Commands.new<SceneData>()
+    q.insert_reflect(id, bevy.reflect.DynamicValue.structure())
+    q.insert_reflect(id, bevy.reflect.to_dynamic(Rank { level: 18 })?)
+    let .Err(first) = try q.apply_with_registry(mut w, r) else { assert false; return }
+    assert first == .Reflection(id, .UnknownType) && q.len() == 1
+    q.apply_with_registry(mut w, r)?
+    assert w.get_typed(id, bevy.reflect.TypeId.of<Rank>()) is .Some(.Level(level)) && level.level == 18
+    q.remove_reflect(id, "bevy.ecs.Rank")
+    let .Err(second) = try q.apply(mut w) else { assert false; return }
+    assert second == .Reflection(id, .MissingRegistry) && q.is_empty()
+    q.try_despawn(id)
+    q.insert_reflect(id, bevy.reflect.to_dynamic(Rank { level: 22 })?)
+    let .Err(last) = try q.apply_with_registry(mut w, r) else { assert false; return }
+    assert last == .EntityDespawned(id) && q.is_empty()
+}
+test "entity reflection commands preserve resource writes and reject malformed typed records" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let w = World.new<SceneData>()?
+    let q = Commands.new<SceneData>()
+    let id = w.spawn_empty()?
+    let broken = bevy.reflect.to_dynamic(Rank { level: 8 })?
+    broken.modify_path("level", { mut v => v = bevy.reflect.DynamicValue.scalar(.Text("invalid")) })?
+    q.insert_resource("label", .Label("before"))
+    q.insert_reflect(id, move broken)
+    q.insert_resource("label", .Label("after"))
+    q.insert_reflect(id, bevy.reflect.to_dynamic(Rank { level: 9 })?)
+    let .Err(err) = try q.apply_with_registry(mut w, r) else { assert false; return }
+    assert err == .Reflection(id, .InvalidValue) && q.len() == 2
+    assert w.resource("label")? is .Label("before")
+    assert w.get_typed(id, bevy.reflect.TypeId.of<Rank>()).is_none()
+    q.apply_with_registry(mut w, r)?
+    assert w.resource("label")? is .Label("after")
+    assert w.get_typed(id, bevy.reflect.TypeId.of<Rank>()) is .Some(.Level(rank)) && rank.level == 9
+    let reserved_id = q.spawn_empty(mut w)?
+    q.insert_reflect(reserved_id, bevy.reflect.to_dynamic(sample_member())?)
+    q.discard(mut w)
+    assert q.is_empty() && !reserved(w.entities, reserved_id)
+}

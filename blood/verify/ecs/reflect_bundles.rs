@@ -1,9 +1,11 @@
 use bevy_ecs::{
     prelude::*,
+    reflect::ReflectCommandExt,
     reflect::{ReflectBundle, ReflectComponentError},
     relationship::RelationshipHookMode,
+    world::CommandQueue,
 };
-use bevy_reflect::{Reflect, TypeRegistry};
+use bevy_reflect::{PartialReflect, Reflect, TypePath, TypeRegistry};
 use std::{
     any::TypeId,
     io::{self, Write},
@@ -87,7 +89,7 @@ fn main() -> io::Result<()> {
             w.entity_mut(id).insert(initial.core.lock);
         }
         let data = sample(i + 100);
-        for stage in 0..6 {
+        for stage in 0..10 {
             w.clear_trackers();
             let mut tag = String::from("ok");
             match stage {
@@ -142,6 +144,55 @@ fn main() -> io::Result<()> {
                             .unwrap();
                         tag = format!("taken {}", t.core.count.cache);
                     }
+                }
+                6 => {
+                    let types = AppTypeRegistry::default();
+                    w.insert_resource(types.clone());
+                    let mut queue = CommandQueue::default();
+                    let mut commands = Commands::new(&mut queue, &w);
+                    let mut entity = commands.entity(id);
+                    entity.insert_reflect(sample(i + 300).to_dynamic().unwrap());
+                    if i & 1 != 0 {
+                        entity.remove_reflect(Count::type_path());
+                    }
+                    entity.remove_reflect("unknown");
+                    types.write().register::<Unit>();
+                    queue.apply(&mut w);
+                }
+                7 => {
+                    if i & 2 != 0 {
+                        w.entity_mut(id).remove_reflect(Energy::type_path().into());
+                    }
+                    tag = match w.entity_mut(id).take_reflect(Unit::type_path().into()) {
+                        Some(v) => {
+                            let u = v.take::<Unit>().unwrap();
+                            format!("unit {}", u.core.count.value)
+                        }
+                        None => "none".into(),
+                    };
+                }
+                8 => {
+                    let mut entity = w.entity_mut(id);
+                    entity.insert_reflect(Box::new(Count {
+                        value: i + 400,
+                        cache: 88,
+                    }));
+                    if i & 4 != 0 {
+                        let c = entity
+                            .take_reflect(Count::type_path().into())
+                            .unwrap()
+                            .take::<Count>()
+                            .unwrap();
+                        tag = format!("count {} {}", c.value, c.cache);
+                    }
+                }
+                9 => {
+                    let mut queue = CommandQueue::default();
+                    let mut commands = Commands::new(&mut queue, &w);
+                    let mut entity = commands.entity(id);
+                    entity.remove_reflect(Unit::type_path());
+                    entity.insert_reflect(Box::new(Energy { value: i + 500 }));
+                    queue.apply(&mut w);
                 }
                 _ => unreachable!(),
             }

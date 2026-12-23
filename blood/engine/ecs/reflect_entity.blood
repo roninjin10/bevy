@@ -1,0 +1,84 @@
+namespace bevy.ecs
+
+/// Ownership of the actual values passes to the caller, including any
+/// ignored fields that would be lost in a dynamic snapshot.
+pub enum ReflectedTake<B> {
+    Component(B)
+    Bundle(Vec<B>)
+}
+
+pub fn World.insert_reflect<B: ComponentSet + ReflectComponents>(
+    mut w: World<B>, id: Entity, value: bevy.reflect.DynamicValue, registry: ComponentRegistry<B>
+) fails { ReflectComponentError } {
+    if !w.contains(id) { fail .Storage(.NotSpawned) }
+    let .Some(ty) = value.represented_type() else { fail .UnknownType }
+    if registry.get(ty.id) is .Some(component) {
+        let _ = component.insert(mut w, id, value)?
+        return
+    }
+    let .Some(bundle) = registry.bundle(ty.id) else { fail .UnknownType }
+    bundle.insert(mut w, id, value)?
+}
+
+pub fn World.take_reflect<B: ComponentSet>(
+    mut w: World<B>, id: Entity, path: str, registry: ComponentRegistry<B>
+) -> Option<ReflectedTake<B>> fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let .Some(ty) = registry.types.get_with_type_path(path) else { return .None }
+    if registry.get(ty.id) is .Some(component) {
+        let .Some(value) = component.take(mut w, id) else { return .None }
+        return .Some(.Component(move value))
+    }
+    let .Some(bundle) = registry.bundle(ty.id) else { return .None }
+    let .Some(values) = bundle.take(mut w, id)? else { return .None }
+    .Some(.Bundle(move values))
+}
+
+pub fn World.remove_reflect<B: ComponentSet>(
+    mut w: World<B>, id: Entity, path: str, registry: ComponentRegistry<B>
+) fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let .Some(ty) = registry.types.get_with_type_path(path) else { return }
+    if registry.get(ty.id) is .Some(component) { component.remove(mut w, id) }
+    else if registry.bundle(ty.id) is .Some(bundle) { bundle.remove(mut w, id)? }
+}
+
+@derive(Copy, Eq)
+pub enum ReflectionFailure { MissingRegistry, UnknownType, InvalidValue, Storage(ComponentError) }
+
+priv enum ReflectOperation { Insert(bevy.reflect.PackedValue), Remove(str) }
+
+pub fn Commands.insert_reflect<B>(mut queue: Commands<B>, id: Entity, move value: bevy.reflect.DynamicValue) {
+    queue.pending.push(.Reflect(id, .Insert(bevy.reflect.PackedValue.pack(move value))))
+}
+
+pub fn Commands.remove_reflect<B>(mut queue: Commands<B>, id: Entity, path: str) {
+    queue.pending.push(.Reflect(id, .Remove(path.clone())))
+}
+
+/// Look up the type at execution time, including registrations made after
+/// the command was queued. All command variants share one FIFO drain.
+pub fn Commands.apply_with_registry<B: ComponentSet + ReflectComponents>(
+    mut queue: Commands<B>, mut w: World<B>, registry: ComponentRegistry<B>
+) fails { CommandError } {
+    queue.pending.reverse()
+    defer { queue.pending.reverse() }
+    while drain_until_reflect(mut queue, mut w)? is .Some((id, op)) {
+        match move op {
+            .Insert(packed) => {
+                let value = packed.unpack()
+                match (try w.insert_reflect(id, value, registry)) {
+                    .Ok(_) => {},
+                    .Err(.UnknownType) => fail .Reflection(id, .UnknownType),
+                    .Err(.Storage(reason)) => fail .Reflection(id, .Storage(reason)),
+                    .Err(_) => fail .Reflection(id, .InvalidValue),
+                }
+            },
+            .Remove(path) => {
+                if (try w.remove_reflect(id, path, registry)) is .Err(reason) {
+                    fail .Reflection(id, .Storage(reason))
+                }
+            },
+        }
+    }
+}
