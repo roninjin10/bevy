@@ -1,0 +1,79 @@
+namespace bevy.mesh
+
+/// Each column has its own length. Update the typed elements in place without
+/// materializing a second vertex buffer or truncating to the shortest column.
+priv fn edit_column<T: VertexElement>(mut mesh: Mesh, id: u64, edit: (T) -> T from {}) {
+    let .Some(i) = column_index(mesh, id) else { return }
+    let layout = VertexElement.vertex_format<T>()
+    if mesh.columns[i].values.layout != layout { return }
+    let width = layout.size()
+    let count = mesh.columns[i].values.len()
+    for j in 0..count {
+        let part = mesh.columns[i].values.data.slice_mut(j * width, (j + 1) * width)
+        let result = edit(VertexElement.read_vertex<T>(part))
+        VertexElement.write_vertex<T>(result, mut part)
+    }
+}
+
+priv fn scaled_component(n: f32, inverse: f32) -> f32 {
+    if n == 0.0 { 0.0 } else { n * inverse }
+}
+
+priv fn infinite_component(v: f32) -> f32 {
+    if v.is_finite() || v.is_nan() { 0.0 } else if v < 0.0 { -1.0 } else { 1.0 }
+}
+
+/// A collapsed axis dominates the result only for nonzero components.
+priv fn scale_normal(normal: bevy.math.Vec3, inverse: bevy.math.Vec3) -> bevy.math.Vec3 {
+    let n = bevy.math.Vec3.new(
+        scaled_component(normal.x, inverse.x), scaled_component(normal.y, inverse.y), scaled_component(normal.z, inverse.z)
+    )
+    if !n.is_finite() {
+        n = bevy.math.Vec3.new(infinite_component(n.x), infinite_component(n.y), infinite_component(n.z))
+        return n.scale(1.0 / n.length())
+    }
+    n.try_normalize() ?? bevy.math.ZERO
+}
+
+priv fn edit_directions(
+    mut mesh: Mesh, normal: (bevy.math.Vec3) -> bevy.math.Vec3 from {}, tangent: (bevy.math.Vec3) -> bevy.math.Vec3 from {}
+) {
+    edit_column<bevy.math.Vec3>(mut mesh, ATTRIBUTE_NORMAL.id, normal)
+    edit_column<bevy.math.Vec4>(mut mesh, ATTRIBUTE_TANGENT.id, { v => tangent(v.xyz()).extend(v.w) })
+}
+
+priv fn inverse_scale(s: bevy.math.Vec3) -> bevy.math.Vec3 fails { MeshAccessError } {
+    if s.y * s.z == 0.0 && s.z * s.x == 0.0 && s.x * s.y == 0.0 { fail .InvalidScale }
+    bevy.math.Vec3.new(1.0 / s.x, 1.0 / s.y, 1.0 / s.z)
+}
+
+pub fn Mesh.transform_by(mut mesh: Mesh, t: bevy.transform.Transform) fails { MeshAccessError } {
+    check_access(mesh)?
+    let inverse = inverse_scale(t.scale)?
+    edit_column<bevy.math.Vec3>(mut mesh, ATTRIBUTE_POSITION.id, { v => t.transform_point(v) })
+    if t.rotation.is_near_identity() && t.scale.x == t.scale.y && t.scale.y == t.scale.z { return }
+    edit_directions(mut mesh, { n => t.rotation.apply(scale_normal(n, inverse)) },
+        { v => t.rotation.apply(v.mul(t.scale).try_normalize() ?? bevy.math.ZERO) })
+}
+
+pub fn Mesh.translate_by(mut mesh: Mesh, translation: bevy.math.Vec3) fails { MeshAccessError } {
+    if translation == bevy.math.ZERO { return }
+    check_access(mesh)?
+    edit_column<bevy.math.Vec3>(mut mesh, ATTRIBUTE_POSITION.id, { v => v.add(translation) })
+}
+
+pub fn Mesh.rotate_by(mut mesh: Mesh, rotation: bevy.math.Quat) fails { MeshAccessError } {
+    check_access(mesh)?
+    edit_column<bevy.math.Vec3>(mut mesh, ATTRIBUTE_POSITION.id, { v => rotation.apply(v) })
+    if rotation.is_near_identity() { return }
+    edit_directions(mut mesh, { n => rotation.apply(n.try_normalize() ?? bevy.math.ZERO) },
+        { v => rotation.apply(v.try_normalize() ?? bevy.math.ZERO) })
+}
+
+pub fn Mesh.scale_by(mut mesh: Mesh, scale: bevy.math.Vec3) fails { MeshAccessError } {
+    check_access(mesh)?
+    let inverse = inverse_scale(scale)?
+    edit_column<bevy.math.Vec3>(mut mesh, ATTRIBUTE_POSITION.id, { v => scale.mul(v) })
+    if scale.x == scale.y && scale.y == scale.z { return }
+    edit_directions(mut mesh, { n => scale_normal(n, inverse) }, { v => v.mul(scale).try_normalize() ?? bevy.math.ZERO })
+}

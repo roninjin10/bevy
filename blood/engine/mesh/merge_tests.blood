@@ -1,0 +1,60 @@
+namespace bevy.mesh
+
+test "mesh merge appends shared attributes and offsets only pairs of index buffers" {
+    let left = geometry_mesh(.TriangleList)?
+    let right = geometry_mesh(.TriangleList)?
+    left.insert_indices(.U16([1, 2, 3]))?
+    right.insert_indices(.U32([0, 1, 2]))?
+    right.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.Y]))?
+    left.merge(right)?
+    assert left.count_vertices()? == 8
+    assert !left.contains_attribute(ATTRIBUTE_NORMAL.id)?
+    assert left.try_indices()? == Indices.U16([1, 2, 3, 4, 5, 6])
+    assert right.try_indices()? == Indices.U32([0, 1, 2])
+    let plain = geometry_mesh(.TriangleList)?
+    plain.merge(right)?
+    assert plain.indices()?.is_none()
+    left.merge(plain)?
+    assert left.try_indices()?.len() == 6
+    assert left.count_vertices()? == 16
+}
+
+test "mesh merge uses shortest original column for offsets, promotes large indices and reports incompatible data" {
+    let left = geometry_mesh(.TriangleList)?
+    let right = geometry_mesh(.TriangleList)?
+    left.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.Y]))?
+    left.insert_indices(.U16([]))?
+    right.insert_indices(.U32([65534]))?
+    left.merge(right)?
+    assert left.try_indices()? == Indices.U32([65535])
+    assert left.count_vertices()? == 1
+    assert (try left.merge(geometry_mesh(.LineStrip)?)) is .Err(.WrongTopology)
+    let custom = MeshVertexAttribute { id: ATTRIBUTE_NORMAL.id, name: "custom", format: .Uint32 }
+    right.insert_attribute(custom, VertexAttributeValues.encode<u32>([42]))?
+    assert (try left.merge(right)) is .Err(.InvalidFormat)
+    assert left.try_attribute(ATTRIBUTE_POSITION.id)?.len() == 12
+    let _ = right.take_gpu_data()?
+    assert (try left.merge(right)) is .Err(.ExtractedToRenderWorld)
+}
+
+test "mesh merge duplicate vertices preserves first occurrence, signed zeros and attribute seams" {
+    let mesh = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    let zero = bevy.math.ZERO
+    let signed = bevy.math.Vec3.new(-0.0, 0.0, 0.0)
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([zero, signed, zero, signed, zero, zero]))?
+    let a = bevy.math.Vec2.new(0.0, 1.0)
+    let b = bevy.math.Vec2.new(1.0, 1.0)
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([a, a, b, a, a, b]))?
+    let before = mesh.create_packed_vertex_buffer_data()?
+    mesh.merge_duplicate_vertices()?
+    assert mesh.count_vertices()? == 3
+    assert mesh.try_indices()? == Indices.U32([0, 1, 2, 1, 0, 2])
+    assert (try mesh.merge_duplicate_vertices()) is .Err(.WrongIndexMode)
+    mesh.duplicate_vertices()?
+    assert mesh.create_packed_vertex_buffer_data()? == before
+    let empty = Mesh.new(.LineList, bevy.asset.RenderAssetUsages {})
+    empty.merge_duplicate_vertices()?
+    assert empty.try_indices()? == Indices.U32([])
+    let _ = empty.take_gpu_data()?
+    assert (try empty.merge_duplicate_vertices()) is .Err(.ExtractedToRenderWorld)
+}

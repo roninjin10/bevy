@@ -1,0 +1,46 @@
+namespace parity
+
+priv fn merge_input(i: u64, n: u64, format: bevy.mesh.VertexFormat) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    let attr = bevy.mesh.MeshVertexAttribute { name: "Test", id: 8, format }
+    let raw = Vec.zeroed_u8(format.size() * n)
+    for k in 0..raw.len() { raw[k] = ((i * 37 + k * 13) % 256).to_u8() }
+    mesh.insert_attribute(attr, bevy.mesh.VertexAttributeValues.from_bytes(format, move raw)?)?
+    let points: Vec<bevy.math.Vec3> = []
+    for j in 0..n { points.push(bevy.math.Vec3.new((j % 3).to_f32(), 0.0, -1.0)) }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>(points))?
+    move mesh
+}
+
+priv fn merge_bytes(i: u64, format: bevy.mesh.VertexFormat) -> Vec<u8> fails { bevy.mesh.MeshAccessError } {
+    let left = merge_input(i, i % 11 + 1, format)?
+    let right = merge_input(i, i / 11 % 9 + 1, format)?
+    if i % 2 == 0 { left.insert_indices(.U16([0, 0, 0]))? }
+    if i % 3 != 0 { right.insert_indices(.U32([0, 0, 0]))? }
+    let success = (try left.merge(right)) is .Ok(_)
+    let output: Vec<u8> = [if success { 1 } else { 0 }, left.try_attribute(bevy.mesh.ATTRIBUTE_POSITION.id)?.len().to_u8()]
+    if left.remove_indices()? is .Some(indices) { for b in indices.bytes() { output.push(b) } }
+    left.merge_duplicate_vertices()?
+    output.push(left.count_vertices()?.to_u8())
+    for b in left.try_indices()?.bytes() { output.push(b) }
+    for b in left.create_packed_vertex_buffer_data()? { output.push(b) }
+    move output
+}
+
+priv fn mesh_merge_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let formats = vertex_formats()
+    let at: u64 = 0
+    for i in 0..2048 {
+        let index = i % formats.len()
+        let .Ok(bytes) = try merge_bytes(i, formats[index]) else { fail .MeshMergeMismatch }
+        if at + bytes.len() > data.len() { fail .MeshMergeMismatch }
+        for j in 0..bytes.len() {
+            if bytes[j] != data[at + j] {
+                std.sys.Stdio.write_out("Mesh merge $i format $index at byte $j expected ${data[at+j]} and read ${bytes[j]}\n")?
+                fail .MeshMergeMismatch
+            }
+        }
+        at += bytes.len()
+    }
+    if at != data.len() { fail .MeshMergeMismatch }
+}

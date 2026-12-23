@@ -1,0 +1,76 @@
+namespace bevy.mesh
+
+priv fn frame_mesh() -> Mesh fails { MeshAccessError } {
+    let mesh = Mesh.new(.PointList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.ONE]))?
+    mesh.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.X.add(bevy.math.Y), bevy.math.Z, bevy.math.ZERO
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_TANGENT, VertexAttributeValues.encode<bevy.math.Vec4>([
+        bevy.math.X.sub(bevy.math.Y).extend(-1.0), bevy.math.ZERO.extend(1.0)
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([bevy.math.Vec2.new(0.25, 0.5)]))?
+    move mesh
+}
+
+test "mesh transform preserves perpendicular frames under anisotropic scaling and rotation" {
+    let t = bevy.transform.Transform {
+        scale: bevy.math.Vec3.new(2.0, -4.0, 3.0)
+        rotation: bevy.math.Quat { xyz: bevy.math.X, w: 0.0 }
+        translation: bevy.math.Y
+    }
+    let mesh = frame_mesh()?
+    mesh.transform_by(t)?
+    assert mesh.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.Vec3.new(2.0, 5.0, -3.0))
+    let n = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0).get()?
+    let tangent = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?.get<bevy.math.Vec4>(0).get()?
+    assert n == bevy.math.Vec3.new(2.0, 1.0, 0.0).try_normalize().get()?
+    assert tangent.xyz() == bevy.math.Vec3.new(1.0, -2.0, 0.0).try_normalize().get()?
+    assert tangent.w == -1.0 && n.dot(tangent.xyz()) == 0.0
+    assert mesh.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(0) == .Some(bevy.math.Vec2.new(0.25, 0.5))
+    let separate = frame_mesh()?
+    separate.scale_by(t.scale)?
+    separate.rotate_by(t.rotation)?
+    separate.translate_by(t.translation)?
+    assert separate.try_attribute(ATTRIBUTE_POSITION.id)? == mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+    assert separate.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(1) == .Some(bevy.math.Z.neg())
+}
+
+test "mesh transform handles collapsed axes and independent attribute lengths" {
+    let mesh = frame_mesh()?
+    mesh.scale_by(bevy.math.Vec3.new(0.0, -2.0, 3.0))?
+    let normals = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+    assert normals.get<bevy.math.Vec3>(0) == .Some(bevy.math.X)
+    assert normals.get<bevy.math.Vec3>(1) == .Some(bevy.math.Z)
+    assert normals.get<bevy.math.Vec3>(2) == .Some(bevy.math.ZERO)
+    let tangents = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+    assert tangents.get<bevy.math.Vec4>(0) == .Some(bevy.math.Y.extend(-1.0))
+    assert tangents.get<bevy.math.Vec4>(1) == .Some(bevy.math.ZERO.extend(1.0))
+}
+
+test "mesh transform skips directions on uniform scale or tiny rotations and honors extraction" {
+    let mesh = frame_mesh()?
+    let original = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0)
+    mesh.scale_by(bevy.math.ONE.scale(-2.0))?
+    mesh.rotate_by(bevy.math.Quat.axis_angle(bevy.math.Z, 0.001))?
+    assert mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0) == original
+    assert mesh.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0) != .Some(bevy.math.ONE.scale(-2.0))
+    let _ = mesh.take_gpu_data()?
+    mesh.translate_by(bevy.math.ZERO)?
+    assert (try mesh.translate_by(bevy.math.X)) is .Err(.ExtractedToRenderWorld)
+    assert (try mesh.rotate_by(bevy.math.Quat {})) is .Err(.ExtractedToRenderWorld)
+    assert (try mesh.scale_by(bevy.math.ONE)) is .Err(.ExtractedToRenderWorld)
+    assert (try mesh.transform_by(bevy.transform.Transform {})) is .Err(.ExtractedToRenderWorld)
+}
+
+test "mesh transform rejects more than one collapsed axis before mutation and skips absent columns" {
+    let mesh = frame_mesh()?
+    let before = mesh.create_packed_vertex_buffer_data()?
+    assert (try mesh.scale_by(bevy.math.X)) is .Err(.InvalidScale)
+    assert (try mesh.transform_by(bevy.transform.Transform { scale: bevy.math.ZERO })) is .Err(.InvalidScale)
+    assert mesh.create_packed_vertex_buffer_data()? == before
+    let _ = mesh.remove_attribute(ATTRIBUTE_POSITION.id)?
+    mesh.translate_by(bevy.math.Z)?
+    mesh.scale_by(bevy.math.Vec3.new(-0.0, 1.0, 1.0))?
+    assert mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.X.neg())
+}

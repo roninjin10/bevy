@@ -1,0 +1,64 @@
+namespace bevy.mesh
+
+// Bevy's merge accepts a subset of the formats supported by packing.
+priv fn can_merge(format: VertexFormat) -> bool {
+    match format {
+        .Float32 | .Float32x2 | .Float32x3 | .Float32x4 |
+        .Sint32 | .Sint32x2 | .Sint32x3 | .Sint32x4 |
+        .Uint32 | .Uint32x2 | .Uint32x3 | .Uint32x4 |
+        .Sint16x2 | .Snorm16x2 | .Uint16x2 | .Unorm16x2 |
+        .Sint16x4 | .Snorm16x4 | .Uint16x4 | .Unorm16x4 |
+        .Sint8x2 | .Snorm8x2 | .Uint8x2 | .Unorm8x2 |
+        .Sint8x4 | .Snorm8x4 | .Uint8x4 | .Unorm8x4 => true,
+        _ => false
+    }
+}
+
+/// Match Bevy's column order, including earlier appends when a later format fails.
+pub fn Mesh.merge(mut mesh: Mesh, other: Mesh) fails { MeshAccessError } {
+    if mesh.topology != other.topology { fail .WrongTopology }
+    let offset = mesh.count_vertices()?
+    check_access(other)?
+    for column in mut mesh.columns {
+        let .Some(i) = column_index(other, column.attribute.id) else { continue }
+        let incoming = other.columns[i].values
+        if incoming.layout != column.values.layout || !can_merge(incoming.layout) { fail .InvalidFormat }
+        column.values.data.reserve(incoming.data.len())
+        for byte in incoming.data { column.values.data.push(byte) }
+    }
+    let .Some(source) = other.index_data else { return }
+    let .Some(indices) = std.mem.replace(mut mesh.index_data, .None) else { return }
+    let extra = source.values()
+    for index in mut extra { index = ((index.to_u64() + offset) & 0xffffffff).to_u32() }
+    indices.extend(extra)
+    mesh.index_data = .Some(move indices)
+}
+
+/// Compare complete vertex records as bytes, preserving seams, NaN payloads
+/// and the sign bit of zero. The first encounter assigns the new index.
+pub fn Mesh.merge_duplicate_vertices(mut mesh: Mesh) fails { MeshAccessError } {
+    if mesh.indices()?.is_some() { fail .WrongIndexMode }
+    let count = mesh.count_vertices()?
+    let stride = mesh.get_vertex_size()?
+    let seen: Map<Vec<u8>, ()> = Map.new()
+    let indices = Vec.with_capacity<u32>(count)
+    let order: Vec<u32> = []
+    let key = Vec.zeroed_u8(stride)
+    for i in 0..count {
+        let at: u64 = 0
+        for column in mesh.columns {
+            let width = column.values.layout.size()
+            key.copy_from_slice(at, column.values.data, i * width, width)
+            at += width
+        }
+        if seen.index_of_opt(key) is .Some(index) {
+            indices.push(index.to_u32())
+        } else {
+            indices.push(order.len().to_u32())
+            order.push(i.to_u32())
+            seen.insert(std.mem.replace(mut key, Vec.zeroed_u8(stride)), ())
+        }
+    }
+    reorder_vertices(mut mesh, order)
+    mesh.index_data = .Some(.U32(move indices))
+}
