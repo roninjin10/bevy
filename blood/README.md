@@ -32,6 +32,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - The typed [asset server](engine/asset/server.blood) queues runtime additions and coalesces requests by path. A request returns a handle and a flag indicating whether the caller should load the data. Submit the result with `complete` or `fail_load`, then call `update` with the frame tick. The server publishes completion, failure and storage messages through the ECS. Callers retain dependency handles. The verifier checks 512 server updates against Bevy, including replacement and reacquisition before cleanup.
 
+- [Asset readers](engine/asset/reader.blood) support seeking, borrowed reads and appending the remaining bytes to a buffer. The verifier compares 4,096 operations against Bevy's slice and vector readers. A seek beyond the signed position range returns `InvalidInput` without changing the cursor.
+
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
