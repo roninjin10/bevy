@@ -74,6 +74,7 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin wrap > .blood/reference/wrap.bin
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin flex_tree > .blood/reference/flex_tree.bin
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin grid > .blood/reference/grid.bin
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin tracks > .blood/reference/tracks.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

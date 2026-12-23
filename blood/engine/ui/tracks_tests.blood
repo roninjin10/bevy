@@ -1,0 +1,190 @@
+namespace bevy.ui
+
+test "UI grid tracks repeat multi-track patterns and include all gutters" {
+    let group = RepeatedGridTrack.repeat_many(.AutoFill, [GridTrack.px(12.0), GridTrack.percent(10.0)])
+    let ctx = ValContext { scale_factor: 2.0 }
+    let pattern = [RepeatedGridTrack.single(GridTrack.px(5.0)), group]
+    let axis = GridAxis { size: .Some(100.0), gap: 5.0 }
+    let template = axis.expand(pattern, ctx, { _, mut _ => 0.0 })
+    assert template.count() == 5
+    assert template.at(0).min == GridBreadth.Fixed(10.0)
+    assert template.at(3).max == GridBreadth.Fixed(24.0)
+    assert template.at(4).max == GridBreadth.Fixed(10.0)
+    axis.size = .Some(96.0)
+    assert axis.expand(pattern, ctx, { _, mut _ => 0.0 }).count() == 3
+    axis.minimum_only = true
+    assert axis.expand(pattern, ctx, { _, mut _ => 0.0 }).count() == 5
+    axis.size = .None
+    assert axis.expand(pattern, ctx, { _, mut _ => 0.0 }).count() == 3
+}
+
+test "UI grid tracks discard invalid automatic repetitions and cap excessive tracks" {
+    let axis = GridAxis { size: .Some(100.0) }
+    let ctx = ValContext {}
+    let empty = RepeatedGridTrack.repeat_many(.Count(1), [])
+    let fixed = RepeatedGridTrack.px(.AutoFit, 10.0)
+    let flexible = RepeatedGridTrack.single(GridTrack.fr(1.0))
+    let many = RepeatedGridTrack.px(.Count(65535), 1.0)
+    let zero = RepeatedGridTrack.px(.AutoFill, 0.0)
+    assert axis.expand([fixed.clone(), empty], ctx, { _, mut _ => 0.0 }).count() == 0
+    assert axis.expand([fixed.clone(), flexible], ctx, { _, mut _ => 0.0 }).count() == 0
+    assert axis.expand([fixed.clone(), fixed], ctx, { _, mut _ => 0.0 }).count() == 0
+    assert axis.expand([many], ctx, { _, mut _ => 0.0 }).count() == 10000
+    assert axis.expand([zero], ctx, { _, mut _ => 0.0 }).count() == 10000
+}
+
+test "UI grid tracks use the larger definite bound for auto-fit and resolve units in context" {
+    let axis = GridAxis { size: .Some(200.0) }
+    let ctx = ValContext {
+        scale_factor: 1.5, em_size: 10.0, rem_size: 12.0,
+        physical_size: bevy.math.Vec2.new(120.0, 80.0)
+    }
+    let basis = GridTrack.minmax(.Em(2.0), .Px(3.0))
+    let group = RepeatedGridTrack.repeat_many(.AutoFit, [basis, GridTrack.minmax(.Rem(1.0), .Fraction(2.0))])
+    let template = axis.expand([group], ctx, { _, mut _ => 0.0 })
+    assert template.count() == 8 && template.at(7).auto_fit
+    assert template.at(0).min == GridBreadth.Fixed(30.0)
+    assert template.at(1).min == GridBreadth.Fixed(18.0) && template.at(1).max == GridBreadth.Fraction(2.0)
+    let other = RepeatedGridTrack.repeat_many(.Count(1), [
+        GridTrack.vmin(50.0), GridTrack.vmax(50.0), GridTrack.vw(25.0), GridTrack.vh(25.0),
+        GridTrack.calc(3), GridTrack.fit_content_percent(50.0), GridTrack.fit_content_px(2.0),
+        GridTrack.min_content(), GridTrack.max_content(), GridTrack.auto(), GridTrack.fr(1.0), GridTrack.flex(1.0)
+    ])
+    let t = axis.expand([other], ctx, { key, mut calc => key.to_f32() + calc.percent(30.0) })
+    assert t.at(0).min == GridBreadth.Fixed(40.0) && t.at(1).max == GridBreadth.Fixed(60.0)
+    assert t.at(2).min == GridBreadth.Fixed(30.0) && t.at(3).max == GridBreadth.Fixed(20.0)
+    assert t.at(4).min == GridBreadth.Fixed(64.5)
+    assert t.at(5).max == GridBreadth.FitContent(100.0) && t.at(6).max == GridBreadth.FitContent(3.0)
+    assert t.at(7).min == GridBreadth.MinContent && t.at(8).max == GridBreadth.MaxContent
+    assert t.at(9).max == GridBreadth.Auto && t.at(10).min == GridBreadth.Auto
+    assert t.at(11).min == GridBreadth.Fixed(0.0)
+}
+
+test "UI grid tracks freeze fractional minima before dividing the remaining space" {
+    let axis = GridAxis { size: .Some(210.0), gap: 5.0 }
+    let ctx = ValContext {}
+    let group = RepeatedGridTrack.repeat_many(.Count(1), [
+        GridTrack.minmax(.Px(90.0), .Fraction(1.0)), GridTrack.fr(2.0), GridTrack.px(10.0)
+    ])
+    let template = axis.expand([group], ctx, { _, mut _ => 0.0 })
+    let placed = axis.arrange(template, GridLines { start: 0, end: 3 }, [], [])
+    assert placed.extent == 210.0
+    assert placed.track(0) == FlexPlacement { start: 0.0, size: 90.0 }
+    assert placed.track(1) == FlexPlacement { start: 95.0, size: 100.0 }
+    assert placed.track(2) == FlexPlacement { start: 200.0, size: 10.0 }
+    assert placed.span(GridLines { start: 1, end: 3 }) == FlexPlacement { start: 95.0, size: 115.0 }
+}
+
+test "UI grid tracks cycle implicit sizes in both directions and mirror RTL coordinates" {
+    let axis = GridAxis { size: .Some(110.0), gap: 2.0, align: .End, reverse: true }
+    let ctx = ValContext {}
+    let t = axis.expand([RepeatedGridTrack.px(.Count(1), 4.0)], ctx, { _, mut _ => 0.0 })
+    let implicit = [
+        GridTrack.px(10.0).resolve(axis.size, ctx, { _, mut _ => 0.0 }),
+        GridTrack.px(20.0).resolve(axis.size, ctx, { _, mut _ => 0.0 })
+    ]
+    let placed = axis.arrange(t, GridLines { start: -3, end: 3 }, implicit, [])
+    assert placed.track(2).start == 0.0 && placed.track(2).size == 20.0
+    assert placed.track(1).start == 22.0 && placed.track(0).start == 34.0
+    assert placed.track(-1).size == 20.0 && placed.track(-3).start == 74.0
+    assert placed.span(GridLines { start: -1, end: 2 }) == FlexPlacement { start: 22.0, size: 38.0 }
+}
+
+test "UI grid tracks collapse auto-fit gaps, distribute alignment space and stretch auto maxima" {
+    let axis = GridAxis { size: .Some(125.0), gap: 5.0, align: .SpaceBetween }
+    let ctx = ValContext {}
+    let fit = axis.expand([RepeatedGridTrack.px(.AutoFit, 20.0)], ctx, { _, mut _ => 0.0 })
+    let cells = [
+        GridContribution { lines: GridLines { start: 0, end: 1 } },
+        GridContribution { lines: GridLines { start: 2, end: 3 } }
+    ]
+    let bounds = GridLines { start: 0, end: 5 }
+    let spaced = axis.arrange(fit, bounds, [], cells)
+    assert spaced.track(0).start == 0.0 && spaced.track(1).size == 0.0
+    assert spaced.track(2) == FlexPlacement { start: 105.0, size: 20.0 }
+    assert spaced.track(4) == FlexPlacement { start: 125.0, size: 0.0 }
+    axis.align = .Normal
+    let auto = axis.expand([RepeatedGridTrack.auto(.Count(2))], ctx, { _, mut _ => 0.0 })
+    let split = axis.arrange(auto, GridLines { start: 0, end: 2 }, [], [])
+    assert split.track(0).size == 60.0 && split.track(1).start == 65.0
+}
+
+test "UI grid tracks apply safe overflow fallback before reversing space distribution" {
+    let axis = GridAxis { size: .Some(44.0), reverse: true, align: .SpaceAround }
+    let group = RepeatedGridTrack.repeat_many(.Count(1), [GridTrack.px(15.0), GridTrack.px(40.0), GridTrack.px(50.0)])
+    let template = axis.expand([group], ValContext {}, { _, mut _ => 0.0 })
+    for mode in [JustifyContent.SpaceAround, JustifyContent.SpaceEvenly, JustifyContent.SpaceBetween, JustifyContent.CenterSafe] {
+        axis.align = mode
+        let tracks = axis.arrange(template, GridLines { start: 0, end: 3 }, [], [])
+        assert tracks.track(0).start == 29.0 && tracks.track(2).start == -61.0
+    }
+}
+
+test "UI grid tracks honor minimum, intrinsic and fit-content constraints before maximizing" {
+    let axis = GridAxis { size: .Some(300.0), align: .Start }
+    let group = RepeatedGridTrack.repeat_many(.Count(1), [
+        GridTrack.auto(), GridTrack.min_content(), GridTrack.max_content(),
+        GridTrack.fit_content_px(35.0), GridTrack.fit_content_px(5.0)
+    ])
+    let template = axis.expand([group], ValContext {}, { _, mut _ => 0.0 })
+    let items: Vec<GridContribution> = []
+    for i in 0..5 {
+        items.push(GridContribution {
+            lines: GridLines { start: i.to_i32(), end: i.to_i32() + 1 },
+            minimum: 20.0, min_content: 20.0, max_content: 60.0
+        })
+    }
+    let bounds = GridLines { start: 0, end: 5 }
+    let tracks = axis.arrange(template, bounds, [], items)
+    assert tracks.track(0).size == 60.0 && tracks.track(1).size == 20.0
+    assert tracks.track(2).size == 60.0 && tracks.track(3).size == 35.0 && tracks.track(4).size == 20.0
+    axis.size = .Some(100.0)
+    let small = axis.arrange(template, bounds, [], items)
+    assert small.track(0).size == 20.0 && small.track(2).size == 60.0 && small.track(3).size == 20.0
+}
+
+test "UI grid tracks batch overlapping contributions without dependence on source order" {
+    let axis = GridAxis { gap: 4.0 }
+    let template = axis.expand([RepeatedGridTrack.auto(.Count(3))], ValContext {}, { _, mut _ => 0.0 })
+    let a = GridContribution { lines: GridLines { start: 0, end: 2 }, minimum: 40.0, min_content: 40.0, max_content: 104.0 }
+    let b = GridContribution { lines: GridLines { start: 1, end: 3 }, minimum: 40.0, min_content: 40.0, max_content: 84.0 }
+    let bounds = GridLines { start: 0, end: 3 }
+    let direct = axis.arrange(template, bounds, [], [a, b])
+    let swapped = axis.arrange(template, bounds, [], [b, a])
+    assert direct.extent == 148.0 && direct.track(1).size == 50.0 && direct.track(2).size == 40.0
+    for i in 0..3 { assert direct.track(i.to_i32()) == swapped.track(i.to_i32()) }
+}
+
+test "UI grid tracks resolve intrinsic fractional widths from the largest required fraction" {
+    let axis = GridAxis { gap: 4.0 }
+    let group = RepeatedGridTrack.repeat_many(.Count(1), [GridTrack.fr(1.0), GridTrack.fr(2.0), GridTrack.px(10.0)])
+    let template = axis.expand([group], ValContext {}, { _, mut _ => 0.0 })
+    let items = [
+        GridContribution { lines: GridLines { start: 0, end: 1 }, minimum: 20.0, min_content: 20.0, max_content: 30.0 },
+        GridContribution { lines: GridLines { start: 1, end: 3 }, minimum: 0.0, min_content: 40.0, max_content: 94.0 }
+    ]
+    let tracks = axis.arrange(template, GridLines { start: 0, end: 3 }, [], items)
+    assert tracks.extent == 138.0 && tracks.track(0).size == 40.0 && tracks.track(1).size == 80.0
+}
+
+test "UI grid tracks grow unbounded columns first and maximize before computing fractions" {
+    let axis = GridAxis { align: .Start }
+    let ctx = ValContext {}
+    let group = RepeatedGridTrack.auto(.Count(3))
+    let template = axis.expand([group], ctx, { _, mut _ => 0.0 })
+    let bounds = GridLines { start: 0, end: 3 }
+    let items = [
+        GridContribution { lines: GridLines { start: 0, end: 1 }, minimum: 20.0, min_content: 20.0, max_content: 20.0 },
+        GridContribution { lines: GridLines { start: 0, end: 2 }, minimum: 86.0, min_content: 86.0, max_content: 86.0 }
+    ]
+    let placed = axis.arrange(template, bounds, [], items)
+    assert placed.track(0).size == 20.0 && placed.track(1).size == 66.0
+    let flex = RepeatedGridTrack.repeat_many(.Count(1), [GridTrack.flex(1.0), GridTrack.auto(), GridTrack.flex(2.0)])
+    let t = axis.expand([flex], ctx, { _, mut _ => 0.0 })
+    let measured = [
+        GridContribution { lines: GridLines { start: 1, end: 2 }, min_content: 9.0, max_content: 18.0 },
+        GridContribution { lines: GridLines { start: 0, end: 2 }, min_content: 43.0, max_content: 86.0 }
+    ]
+    let tracks = axis.arrange(t, bounds, [], measured)
+    assert tracks.extent == 222.0 && tracks.track(0).size == 68.0 && tracks.track(2).size == 136.0
+}

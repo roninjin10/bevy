@@ -1,0 +1,418 @@
+namespace bevy.ui
+
+@derive(Copy, Eq)
+pub struct GridContribution {
+    pub lines: GridLines
+    pub scrollable: bool = false
+    pub minimum: f32 = 0.0
+    pub min_content: f32 = 0.0
+    pub max_content: f32 = 0.0
+}
+
+pub struct GridTracks {
+    pub extent: f32
+    priv first: i32
+    priv reverse: bool
+    priv positions: Vec<FlexPlacement>
+}
+
+pub fn GridTracks.track(tracks: GridTracks, line: i32) -> FlexPlacement {
+    tracks.positions[(line - tracks.first).to_u64()]
+}
+
+pub fn GridTracks.span(tracks: GridTracks, lines: GridLines) -> FlexPlacement {
+    let first = tracks.track(if tracks.reverse { lines.end - 1 } else { lines.start })
+    let last = tracks.track(if tracks.reverse { lines.start } else { lines.end - 1 })
+    FlexPlacement { start: first.start, size: (last.start + last.size) - first.start }
+}
+
+@derive(Copy)
+priv struct TrackState {
+    style: ResolvedTrack
+    base: f32 = 0.0
+    limit: f32 = 0.0
+    gap: f32 = 0.0
+    collapsed: bool = false
+    unlimited: bool = true
+    growable: bool = false
+}
+
+priv fn grid_track_style(template: GridTemplate, implicit: [ResolvedTrack], line: i32) -> ResolvedTrack {
+    let count = template.count().to_i32()
+    if line >= 0 && line < count { return template.at(line.to_u64()) }
+    if implicit.is_empty() { return ResolvedTrack { min: .Auto, max: .Auto } }
+    let n = implicit.len()
+    let index = if line < 0 { (n - (-line).to_u64() % n) % n } else { (line - count).to_u64() % n }
+    implicit[index]
+}
+
+priv fn grid_occupied(line: i32, items: [GridContribution]) -> bool {
+    for item in items {
+        if line >= item.lines.start && line < item.lines.end { return true }
+    }
+    false
+}
+
+priv fn GridAxis.initialize(
+    axis: GridAxis, template: GridTemplate, bounds: GridLines, implicit: [ResolvedTrack], items: [GridContribution]
+) -> Vec<TrackState> from {} {
+    let states: Vec<TrackState> = []
+    let last: Option<u64> = .None
+    for i in 0..(bounds.end - bounds.start).to_u64() {
+        let line = bounds.start + i.to_i32()
+        let style = grid_track_style(template, implicit, line)
+        let t = TrackState { style }
+        if style.auto_fit && !grid_occupied(line, items) {
+            t.collapsed = true
+        } else {
+            if style.min is .Fixed(x) { t.base = x }
+            t.limit = if style.max is .Fixed(x) { t.base.max(x) } else { t.base }
+            if style.max is .Fixed(_) { t.unlimited = false }
+            if last is .Some(j) { states[j].gap = axis.gap }
+            last = .Some(i)
+        }
+        states.push(t)
+    }
+    move states
+}
+
+priv fn grid_used(states: [TrackState]) -> f32 {
+    let used = 0.0f32
+    for t in states {
+        used += t.base
+        used += t.gap
+    }
+    used
+}
+
+@derive(Copy)
+priv struct TrackShare {
+    index: u64
+    size: f32
+    weight: f32 = 1.0
+    limit: f32
+    fallback: Option<f32> = .None
+    increase: f32 = 0.0
+}
+
+// Each allocation either consumes the available budget or reaches a limit.
+// Taffy stops when the remaining space is within a hundredth of a pixel.
+priv fn allocate_tracks(mut shares: Vec<TrackShare>, available: f32) {
+    let left = available
+    for phase in 0..2 {
+        if phase == 1 {
+            for i in 0..shares.len() { shares[i].limit = shares[i].fallback ?? 0.0 }
+        }
+        for _ in 0..(shares.len() + 1) {
+            if left <= 0.01 { return }
+            let total = 0.0f32
+            let step = std.f32.INFINITY
+            for s in shares {
+                if s.weight > 0.0 && s.size + s.increase < s.limit {
+                    total += s.weight
+                    step = step.min((s.limit - s.size - s.increase) / s.weight)
+                }
+            }
+            if total <= 0.0 { break }
+            let unit = step.min(left / total)
+            for i in 0..shares.len() {
+                let s = shares[i]
+                let increment = unit * s.weight
+                if increment > 0.0 && s.size + s.increase + increment <= s.limit + 0.01 {
+                    shares[i].increase += increment
+                    left -= increment
+                }
+            }
+        }
+    }
+}
+
+priv fn TrackState.fit_limit(t: TrackState) -> f32 {
+    if t.style.max is .FitContent(x) { x } else { std.f32.INFINITY }
+}
+
+priv fn maximize_tracks(mut states: Vec<TrackState>, size: Option<f32>) {
+    let .Some(extent) = size else {
+        for i in 0..states.len() { states[i].base = states[i].limit }
+        return
+    }
+    let free = extent - grid_used(states)
+    if free <= 0.0 { return }
+    let shares: Vec<TrackShare> = []
+    for i in 0..states.len() {
+        let t = states[i]
+        let limit = t.limit.min(t.fit_limit())
+        if t.base < limit { shares.push(TrackShare { index: i, size: t.base, limit }) }
+    }
+    allocate_tracks(mut shares, free)
+    for s in shares { states[s.index].base += s.increase }
+}
+
+@derive(Copy)
+priv struct GridMeasure {
+    item: GridContribution
+    first: u64
+    end: u64
+    flex: bool
+    weight: f32
+    batch: u64
+}
+
+priv fn GridMeasure.prepare(
+    item: GridContribution, start: i32, states: [TrackState]
+) -> Option<GridMeasure> {
+    if item.lines.end <= item.lines.start || item.lines.start < start ||
+        item.lines.end > start + states.len().to_i32() { return .None }
+    let first = (item.lines.start - start).to_u64()
+    let end = (item.lines.end - start).to_u64()
+    let weight = 0.0f32
+    let flex = false
+    for i in first..end {
+        if states[i].style.max is .Fraction(x) {
+            weight += x
+            flex = true
+        }
+    }
+    .Some(GridMeasure { item, first, end, flex, weight, batch: if flex { states.len() + 1 } else { end - first } })
+}
+
+priv fn GridMeasure.single(m: GridMeasure, state: TrackState, intrinsic: bool) -> TrackState {
+    let t = state
+    let item = m.item
+    let upper = match t.style.max { .Fixed(x) | .FitContent(x) => x, _ => std.f32.INFINITY }
+    let required = match t.style.min {
+        .Auto => if intrinsic && !item.scrollable { item.minimum.max(item.min_content.min(upper)) } else { item.minimum },
+        .MinContent => item.min_content,
+        .MaxContent => item.max_content,
+        _ => 0.0f32
+    }
+    t.base = t.base.max(required)
+    let wanted = match t.style.max {
+        .FitContent(x) => item.max_content.min(x).max(if item.scrollable { 0.0 } else { item.min_content }),
+        .MinContent => item.min_content,
+        .MaxContent | .Auto => item.max_content,
+        _ => 0.0f32
+    }
+    if wanted > 0.0 { t.unlimited = false }
+    t.limit = t.limit.max(t.base).max(wanted)
+    t
+}
+
+@derive(Copy, Eq)
+priv enum SizingPass { Minimum, MinContent, Intrinsic, MaxContent, MinLimit, MaxLimit }
+
+priv fn SizingPass.limit(pass: SizingPass) -> bool { pass == .MinLimit || pass == .MaxLimit }
+
+priv fn SizingPass.accepts(pass: SizingPass, style: ResolvedTrack, has_max: bool) -> bool {
+    match pass {
+        .Minimum => !(style.min is .Fixed(_)),
+        .MinContent => style.min == .MinContent || style.min == .MaxContent,
+        .Intrinsic => if has_max { style.min == .MaxContent } else { style.min == .Auto && style.max != .MinContent },
+        .MaxContent => style.min == .MaxContent,
+        .MinLimit => !(style.max is .Fixed(_)),
+        .MaxLimit => style.max == .MaxContent || style.max == .Auto || style.max is .FitContent(_)
+    }
+}
+
+priv fn GridMeasure.plan(
+    m: GridMeasure, pass: SizingPass, intrinsic: bool, states: [TrackState], mut changes: Vec<f32>,
+    mut shares: Vec<TrackShare>
+) {
+    let used = 0.0f32
+    let frozen = 0.0f32
+    let has_max = false
+    let bound = 0.0f32
+    for i in m.first..m.end {
+        let t = states[i]
+        let gap = if i + 1 < m.end { t.gap } else { 0.0f32 }
+        let value = if pass.limit() { t.limit } else { t.base }
+        used += value + gap
+        frozen += gap
+        if !(t.style.max is .Fraction(_)) { frozen += value }
+        if t.style.min == .MaxContent { has_max = true }
+        bound += match t.style.max { .Fixed(x) | .FitContent(x) => x + gap, _ => std.f32.INFINITY }
+    }
+    let item = m.item
+    let amount = match pass {
+        .Minimum => if intrinsic && !item.scrollable { item.min_content.min(bound).max(item.minimum) } else { item.minimum },
+        .MinContent | .MinLimit => item.min_content,
+        .Intrinsic => item.max_content.min(bound),
+        .MaxContent | .MaxLimit => item.max_content
+    }
+    if m.flex && intrinsic && (pass == .Intrinsic || (pass == .Minimum && !item.scrollable)) {
+        amount = frozen + (amount - frozen).max(0.0) * m.weight.min(1.0)
+        if pass == .Minimum { amount = amount.max(item.minimum) }
+    }
+    if amount <= used { return }
+    shares.clear()
+    let preferred = false
+    let minimum = pass == .Minimum || pass == .MinContent
+    for i in m.first..m.end {
+        let t = states[i]
+        if t.collapsed || !pass.accepts(t.style, has_max) { continue }
+        let weight = 1.0f32
+        if m.flex {
+            let .Fraction(x) = t.style.max else { continue }
+            if m.weight > 0.0 { weight = x }
+        }
+        let fit = t.fit_limit()
+        if pass.limit() {
+            let limit = if t.growable || t.unlimited { fit } else { 0.0f32 }
+            shares.push(TrackShare { index: i, size: t.limit, weight, limit, fallback: .Some(fit) })
+        } else {
+            let limit = if t.unlimited || (pass == .Intrinsic && has_max) { std.f32.INFINITY } else { t.limit }
+            if item.scrollable || (pass == .Intrinsic && !has_max) { limit = limit.min(fit) }
+            let allow = if minimum {
+                !(t.style.max is .Fixed(_)) && !(t.style.max is .Fraction(_))
+            } else { t.style.max == .MaxContent || t.style.max is .FitContent(_) }
+            if allow { preferred = true }
+            shares.push(TrackShare { index: i, size: t.base, weight, limit, fallback: if allow { .Some(fit) } else { .None } })
+        }
+    }
+    if !pass.limit() && !preferred {
+        for i in 0..shares.len() { shares[i].fallback = .Some(states[shares[i].index].fit_limit()) }
+    }
+    allocate_tracks(mut shares, amount - used)
+    for s in shares { changes[s.index] = changes[s.index].max(s.increase) }
+}
+
+// Resolve shorter spans first. Each batch plans increases against the same
+// starting sizes so overlapping items do not depend on traversal order.
+priv fn GridAxis.resolve_track_sizes(
+    axis: GridAxis, mut states: Vec<TrackState>, items: [GridContribution], start: i32
+) -> f32 {
+    let intrinsic = axis.size.is_none() || axis.minimum_only
+    let spanning: Vec<GridMeasure> = []
+    for item in items {
+        if item.minimum <= 0.0 && item.min_content <= 0.0 && item.max_content <= 0.0 { continue }
+        let .Some(m) = GridMeasure.prepare(item, start, states) else { continue }
+        if m.batch == 1 {
+            states[m.first] = m.single(states[m.first], intrinsic)
+        } else { spanning.push(m) }
+    }
+    if !spanning.is_empty() {
+        spanning.sort_by { a, b => a.batch.cmp(b.batch) }
+        let shares: Vec<TrackShare> = []
+        let changes: Vec<f32> = []
+        for _ in states { changes.push(0.0) }
+        let first = 0u64
+        let passes: Vec<SizingPass> = [.Minimum, .MinContent, .Intrinsic, .MaxContent, .MinLimit, .MaxLimit]
+        while first < spanning.len() {
+            let end = first + 1
+            while end < spanning.len() && spanning[end].batch == spanning[first].batch { end += 1 }
+            for pass in passes {
+                if (pass == .Intrinsic && !intrinsic) || (pass.limit() && spanning[first].flex) { continue }
+                for i in first..end { spanning[i].plan(pass, intrinsic, states, mut changes, mut shares) }
+                for i in 0..states.len() {
+                    if pass.limit() { states[i].growable = false }
+                    if changes[i] == 0.0 { continue }
+                    if pass.limit() {
+                        states[i].limit += changes[i]
+                        states[i].growable = pass == .MinLimit
+                        states[i].unlimited = false
+                    } else {
+                        states[i].base += changes[i]
+                        states[i].limit = states[i].limit.max(states[i].base)
+                    }
+                    changes[i] = 0.0
+                }
+            }
+            first = end
+        }
+    }
+    maximize_tracks(mut states, if intrinsic { .None } else { axis.size })
+    if !intrinsic { return 0.0 }
+    let fraction = 0.0f32
+    for t in states {
+        if t.style.max is .Fraction(x) { fraction = fraction.max(t.base / x.max(1.0)) }
+    }
+    for m in spanning {
+        if m.flex {
+            fraction = fraction.max(fraction_size(states[m.first..m.end], m.item.max_content))
+        }
+    }
+    fraction
+}
+
+// Reduce the available space and recompute one fr whenever a minimum binds.
+priv fn fraction_size(states: [TrackState], extent: f32) -> f32 {
+    if states.is_empty() || extent <= 0.0 { return 0.0 }
+    let fraction = std.f32.INFINITY
+    for _ in 0..(states.len() + 1) {
+        let used = 0.0f32
+        let weight = 0.0f32
+        for i in 0..states.len() {
+            let t = states[i]
+            if !t.collapsed && t.style.max is .Fraction(x) && x * fraction >= t.base {
+                weight += x
+            } else { used += t.base }
+            if i + 1 < states.len() { used += t.gap }
+        }
+        let next = (extent - used) / weight.max(1.0)
+        if next >= fraction { break }
+        fraction = next
+    }
+    fraction
+}
+
+priv fn GridAxis.distribute(axis: GridAxis, mut states: Vec<TrackState>, intrinsic: f32) {
+    let extent = axis.size ?? 0.0
+    let fraction = if extent > grid_used(states) { intrinsic.max(fraction_size(states, extent)) } else { intrinsic }
+    let autos = 0u64
+    for i in 0..states.len() {
+        let t = states[i]
+        if t.collapsed { continue }
+        if t.style.max is .Fraction(x) { states[i].base = t.base.max(fraction * x) }
+        if t.style.max == .Auto { autos += 1 }
+    }
+    if autos > 0 && (axis.align == .Normal || axis.align == .Stretch) {
+        let share = (extent - grid_used(states)).max(0.0) / autos.to_f32()
+        for i in 0..states.len() {
+            if !states[i].collapsed && states[i].style.max == .Auto { states[i].base += share }
+        }
+    }
+}
+
+priv fn grid_spacing(axis: GridAxis, count: u64, free: f32) -> Spacing {
+    let mode = content_alignment(if axis.align == .Normal { .Stretch } else { axis.align }, count, free)
+    if axis.reverse {
+        mode = match mode {
+            .Stretch | .Start | .FlexStart => .End,
+            .End | .FlexEnd => .Start,
+            _ => mode
+        }
+    }
+    content_spacing(mode, count, free, false)
+}
+
+pub fn GridAxis.arrange(
+    axis: GridAxis, template: GridTemplate, bounds: GridLines, implicit: [ResolvedTrack], items: [GridContribution]
+) -> GridTracks from {} {
+    let states = axis.initialize(template, bounds, implicit, items)
+    let fraction = axis.resolve_track_sizes(mut states, items, bounds.start)
+    axis.distribute(mut states, fraction)
+    let used = grid_used(states)
+    let extent = if axis.minimum_only { used.max(axis.size ?? 0.0) } else { axis.size ?? used }
+    let positions: Vec<FlexPlacement> = []
+    let count = 0u64
+    for t in states {
+        if !t.collapsed { count += 1 }
+        positions.push(FlexPlacement {})
+    }
+    let spacing = grid_spacing(axis, count, extent - used)
+    let cursor = if count == 0 { spacing.leading } else { 0.0f32 }
+    let first = true
+    for k in 0..states.len() {
+        let i = if axis.reverse { states.len() - 1 - k } else { k }
+        let t = states[i]
+        if axis.reverse { cursor += t.gap }
+        if !t.collapsed {
+            cursor += if first { spacing.leading } else { spacing.between }
+            first = false
+        }
+        positions[i] = FlexPlacement { start: cursor, size: t.base }
+        cursor += t.base
+        if !axis.reverse { cursor += t.gap }
+    }
+    GridTracks { extent, first: bounds.start, reverse: axis.reverse, positions: move positions }
+}

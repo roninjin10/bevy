@@ -1,0 +1,122 @@
+namespace parity
+
+priv fn track_pattern(i: u64) -> Vec<bevy.ui.RepeatedGridTrack> {
+    let fit = if i % 2 == 0 { bevy.ui.GridTrackRepetition.AutoFit } else { bevy.ui.GridTrackRepetition.AutoFill }
+    let one = bevy.ui.GridTrackRepetition.Count(1)
+    let pattern: Vec<bevy.ui.GridTrack> = match i % 16 {
+        0 => [bevy.ui.GridTrack.px(15.0), bevy.ui.GridTrack.px(40.0), bevy.ui.GridTrack.px(50.0)],
+        1 => [bevy.ui.GridTrack.px(10.0), bevy.ui.GridTrack.fr(1.0), bevy.ui.GridTrack.fr(2.0)],
+        2 => [bevy.ui.GridTrack.px(50.0), bevy.ui.GridTrack.percent(25.0), bevy.ui.GridTrack.flex(1.0)],
+        3 => [bevy.ui.GridTrack.minmax(.Px(32.0), .Fraction(1.0)), bevy.ui.GridTrack.fr(2.0), bevy.ui.GridTrack.fr(3.0)],
+        4 => [bevy.ui.GridTrack.minmax(.Px(5.0), .Px(35.0)), bevy.ui.GridTrack.minmax(.Px(2.0), .Px(8.0)), bevy.ui.GridTrack.fr(1.0)],
+        5 => [bevy.ui.GridTrack.auto(), bevy.ui.GridTrack.px(22.0), bevy.ui.GridTrack.auto()],
+        6 => [bevy.ui.GridTrack.fr(0.2), bevy.ui.GridTrack.flex(0.3), bevy.ui.GridTrack.px(20.0)],
+        7 => { return [bevy.ui.RepeatedGridTrack.repeat_many(.Count(3), [bevy.ui.GridTrack.px(8.0), bevy.ui.GridTrack.px(14.0)])] },
+        8 | 9 => { return [bevy.ui.RepeatedGridTrack.px(fit, 18.0)] },
+        10 | 11 => { return [bevy.ui.RepeatedGridTrack.minmax(fit, .Px(16.0), .Fraction(1.0))] },
+        12 | 13 => { return [
+            bevy.ui.RepeatedGridTrack.px(one, 6.0),
+            bevy.ui.RepeatedGridTrack.repeat_many(fit, [bevy.ui.GridTrack.px(12.0), bevy.ui.GridTrack.px(14.0)]),
+            bevy.ui.RepeatedGridTrack.px(one, 5.0)
+        ] },
+        14 => [bevy.ui.GridTrack.percent(12.5), bevy.ui.GridTrack.minmax(.Px(40.0), .Px(15.0)), bevy.ui.GridTrack.px(10.0)],
+        _ => { return [] }
+    }
+    [bevy.ui.RepeatedGridTrack.repeat_many(one, pattern)]
+}
+
+priv fn track_items(implicit: bool) -> Vec<bevy.ui.GridItem> fails { bevy.ui.GridPlacementError } {
+    if implicit {
+        return [
+            bevy.ui.GridItem { column: bevy.ui.GridPlacement.end_span(1, 2)? },
+            bevy.ui.GridItem { column: bevy.ui.GridPlacement.start(2)? },
+            bevy.ui.GridItem { column: bevy.ui.GridPlacement.start_span(3, 2)? },
+            bevy.ui.GridItem { column: bevy.ui.GridPlacement.start(-1)? }
+        ]
+    }
+    [
+        bevy.ui.GridItem { column: bevy.ui.GridPlacement.start(1)? },
+        bevy.ui.GridItem { column: bevy.ui.GridPlacement.start(3)? },
+        bevy.ui.GridItem { column: bevy.ui.GridPlacement.start(-2)? },
+        bevy.ui.GridItem {}
+    ]
+}
+
+priv fn ui_tracks(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 147456 { fail .UiTracksMismatch }
+    let at = 0u64
+    let ctx = bevy.ui.ValContext {}
+    let widths = [44.0f32, 81.5, 135.0, 260.0]
+    let modes: Vec<bevy.ui.JustifyContent> = [.Normal, .Center, .End, .SpaceBetween, .SpaceAround, .SpaceEvenly, .CenterSafe, .Stretch]
+    for i in 0..4096 {
+        let .Ok(items) = try track_items(i & 2048 != 0) else { fail .UiTracksMismatch }
+        let axis = bevy.ui.GridAxis {
+            size: .Some(widths[i / 512 % 4]), gap: if i & 256 == 0 { 0.0 } else { 3.5 },
+            align: modes[i / 16 % 8], reverse: i & 128 != 0
+        }
+        let template = axis.expand(track_pattern(i), ctx, { _, mut _ => 0.0 })
+        let plan = bevy.ui.GridAutoFlow.Row.place(template.count(), 0, items)
+        let implicit = [
+            bevy.ui.GridTrack.px(7.0).resolve(axis.size, ctx, { _, mut _ => 0.0 }),
+            bevy.ui.GridTrack.px(13.0).resolve(axis.size, ctx, { _, mut _ => 0.0 })
+        ]
+        let cells: Vec<bevy.ui.GridContribution> = []
+        for area in plan.areas { cells.push(bevy.ui.GridContribution { lines: area.columns }) }
+        let tracks = axis.arrange(template, plan.columns, implicit, cells)
+        for cell in cells {
+            let span = tracks.span(cell.lines)
+            for actual in [span.start, span.size] {
+                let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+                if actual != expected {
+                    std.sys.Stdio.write_out("Tracks $i byte $at expected $expected got $actual\n")?
+                    fail .UiTracksMismatch
+                }
+                at += 4
+            }
+        }
+    }
+    for i in 0..1024 {
+        let result = measured_grid_tracks(i)
+        for k in 0..4 {
+            let line = k.to_i32() - 1
+            let actual = if k == 0 { result.extent } else { result.span(bevy.ui.GridLines { start: line, end: line + 1 }).size }
+            let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            if actual != expected {
+                std.sys.Stdio.write_out("Measured grid $i byte $at expected $expected got $actual\n")?
+                fail .UiTracksMismatch
+            }
+            at += 4
+        }
+    }
+}
+
+priv fn measured_grid_item(i: u64, start: i32, end: i32, width: f32) -> bevy.ui.GridContribution {
+    let fixed = i & 256 == 0
+    bevy.ui.GridContribution {
+        lines: bevy.ui.GridLines { start, end },
+        minimum: if fixed { width } else { 0.0 },
+        min_content: if fixed { width } else { width * 0.5 }, max_content: width
+    }
+}
+
+priv fn measured_grid_tracks(i: u64) -> bevy.ui.GridTracks {
+    let pattern: Vec<bevy.ui.GridTrack> = match i % 8 {
+        0 => [bevy.ui.GridTrack.auto(), bevy.ui.GridTrack.auto(), bevy.ui.GridTrack.auto()],
+        1 => [bevy.ui.GridTrack.min_content(), bevy.ui.GridTrack.max_content(), bevy.ui.GridTrack.fit_content_px(14.0)],
+        2 => [bevy.ui.GridTrack.auto(), bevy.ui.GridTrack.px(12.0), bevy.ui.GridTrack.auto()],
+        3 => [bevy.ui.GridTrack.fr(1.0), bevy.ui.GridTrack.fr(2.0), bevy.ui.GridTrack.px(14.0)],
+        4 => [bevy.ui.GridTrack.flex(1.0), bevy.ui.GridTrack.auto(), bevy.ui.GridTrack.flex(2.0)],
+        5 => [bevy.ui.GridTrack.minmax(.Px(10.0), .Auto), bevy.ui.GridTrack.min_content(), bevy.ui.GridTrack.max_content()],
+        6 => [bevy.ui.GridTrack.px(15.0), bevy.ui.GridTrack.fr(1.0), bevy.ui.GridTrack.fr(1.0)],
+        _ => [bevy.ui.GridTrack.fr(1.0), bevy.ui.GridTrack.auto(), bevy.ui.GridTrack.max_content()]
+    }
+    let widths: Vec<Option<f32>> = [.None, .Some(40.0), .Some(110.0), .Some(244.0)]
+    let axis = bevy.ui.GridAxis { size: widths[i / 8 % 4], align: .Start, gap: if i & 32 == 0 { 0.0 } else { 4.0 } }
+    let items: Vec<bevy.ui.GridContribution> = [measured_grid_item(i, 0, 1, 20.0), measured_grid_item(i, 2, 3, 36.0)]
+    if i & 64 != 0 { items.push(measured_grid_item(i, 0, 2, 86.0)) }
+    if i & 128 != 0 { items.push(measured_grid_item(i, 1, 3, 102.0)) }
+    if i & 512 != 0 { items.push(measured_grid_item(i, 1, 2, 18.0)) }
+    let group = bevy.ui.RepeatedGridTrack.repeat_many(.Count(1), pattern)
+    let t = axis.expand([group], bevy.ui.ValContext {}, { _, mut _ => 0.0 })
+    axis.arrange(t, bevy.ui.GridLines { start: 0, end: 3 }, [], items)
+}
