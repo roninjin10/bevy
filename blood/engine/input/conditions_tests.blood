@@ -1,0 +1,53 @@
+namespace bevy.input
+
+test "input toggle flips on every evaluation of a press edge and clones hold independent state" {
+    let keys = ButtonInput.new<Key>()
+    let toggle = input_toggle_active<Key>(true, .Character("ø"))
+    let pressed = input_pressed<Key>(.Character("ø"))
+    let down = input_just_pressed<Key>(.Character("ø"))
+    let up = input_just_released<Key>(.Character("ø"))
+    assert toggle.evaluate(keys) && !pressed.evaluate(keys)
+    keys.press(.Character("ø"))
+    assert pressed.evaluate(keys) && down.evaluate(keys) && !up.evaluate(keys)
+    assert !toggle.evaluate(keys)
+    let copy = toggle.clone()
+    assert toggle.evaluate(keys)
+    keys.clear()
+    assert !copy.evaluate(keys) && toggle.evaluate(keys)
+    assert !down.evaluate(keys) && pressed.evaluate(keys)
+    keys.release(.Character("ø"))
+    assert !pressed.evaluate(keys) && up.evaluate(keys)
+    keys.press(.Character("ø"))
+    assert pressed.evaluate(keys) && down.evaluate(keys) && up.evaluate(keys)
+    assert !toggle.evaluate(keys) && copy.evaluate(keys)
+}
+
+test "input conditions gate scheduled systems from current PreUpdate resource state" {
+    let app = bevy.app.App.new<u8>()
+    InputPlugin.build(mut app, 0u8)?
+    app.add_system_if(.Update, 1u8, 2u8)?
+    let w = bevy.ecs.World.new<InputState>()?
+    let events = bevy.window.WindowMessages.new()
+    let id = w.insert_resource("input", InputState.new(events))?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let toggle = input_toggle_active<KeyCode>(false, .Enter)
+    let seen: Vec<u64> = []
+    for i in 0..6 {
+        if i == 1 || i == 2 || i == 4 {
+            let _ = events.keyboard.keys.write(KeyboardInput {
+                window: bevy.ecs.PLACEHOLDER, state: if i == 2 { .Released } else { .Pressed },
+                key_code: .Enter, logical_key: .Enter, text: .None, repeat: false
+            })
+        }
+        game.update(.FixedTimesteps(0), { call, world =>
+            let .Ok(input) = try world.resource("input") else { return .Err(.DispatchFailed(call.node)) }
+            .Ok(toggle.evaluate(input.keyboard.codes))
+        }, { call, mut world, mut _ =>
+            if call.system == 0 {
+                assert world.modify(id, { mut input, _ => input.update(events) })
+            } else { seen.push(i) }
+            .Ok(())
+        })?
+    }
+    assert seen == [1, 2, 3]
+}

@@ -1,0 +1,95 @@
+namespace parity
+
+priv fn emit_input(
+    op: u64, frame: u64, window: bevy.ecs.Entity, device: bevy.ecs.Entity,
+    mut keys: bevy.input.KeyboardMessages, mut messages: bevy.input.InputMessages
+) {
+    if op & 8 != 0 { let _ = keys.focus_lost.write(bevy.input.KeyboardFocusLost {}) }
+    for j in 0..(op & 3) {
+        let code: bevy.input.KeyCode = if op & 4 != 0 { .KeyO } else { .KeyP }
+        let key = bevy.input.Key.Character(if op & 16 != 0 { "ø" } else { "p" })
+        let pressed = (op >> (5 + j)) & 1 == 0
+        let _ = keys.keys.write(bevy.input.KeyboardInput {
+            key_code: code, logical_key: key.clone(), state: if pressed { .Pressed } else { .Released },
+            text: .None, repeat: j > 0, window
+        })
+        let _ = messages.unified.write(bevy.input.InputMessage {
+            control: .Button(.Keyboard { code, value: move key }), value: .Button(pressed),
+            repeated: j > 0, window: .Some(window), device,
+            timestamp: bevy.input.InputTimestamp {
+                time_since_startup: bevy.time.Duration.from_nanos(frame * 4 + j), source: .Synthetic
+            }
+        })
+    }
+}
+
+priv fn input_schedule(data: [u8], mut frame: u64) -> bool fails {
+    bevy.app.AppError, bevy.ecs.EntityError, bevy.time.TimeError
+} {
+    let app = bevy.app.App.new<u8>()
+    app.add_system(.First, 0)
+    bevy.input.InputPlugin.build(mut app, 1u8)?
+    let physical = [
+        bevy.input.input_pressed<bevy.input.KeyCode>(.KeyO),
+        bevy.input.input_just_pressed<bevy.input.KeyCode>(.KeyO),
+        bevy.input.input_just_released<bevy.input.KeyCode>(.KeyO),
+        bevy.input.input_toggle_active<bevy.input.KeyCode>(false, .KeyO),
+        bevy.input.input_toggle_active<bevy.input.KeyCode>(true, .KeyO)
+    ]
+    let logical = [
+        bevy.input.input_pressed<bevy.input.Key>(.Character("ø")),
+        bevy.input.input_just_released<bevy.input.Key>(.Character("ø"))
+    ]
+    for i in 0..7 { app.add_system_if(.Update, (2 + i).to_u8(), i.to_u8())? }
+    let w = bevy.ecs.World.new<bevy.input.InputState>()?
+    let window = w.spawn_empty()?
+    let device = w.spawn_empty()?
+    let events = bevy.window.WindowMessages.new()
+    let messages = bevy.input.InputMessages.new()
+    let reader = messages.unified.cursor()
+    let id = w.insert_resource("input", bevy.input.InputState.new(events))?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let at: u64 = 0
+    for i in 0..4096 {
+        frame = i
+        if at + 4 > data.len() { return false }
+        emit_input(data[at].to_u64(), i, window, device, mut events.keyboard, mut messages)
+        let ran: u8 = 0
+        game.update(.FixedTimesteps(0), { call, world =>
+            let .Ok(state) = try world.resource("input") else { return .Err(.DispatchFailed(call.node)) }
+            let slot = call.system.to_u64()
+            if slot < 5 { return .Ok(physical[slot].evaluate(state.keyboard.codes)) }
+            .Ok(logical[slot - 5].evaluate(state.keyboard.keys))
+        }, { call, mut world, mut _ =>
+            match call.system {
+                0 => { world.update_message_group(mut messages); world.update_message_group(mut events) },
+                1 => {
+                    if !world.modify(id, { mut state, _ => state.update(events) }) { return .Err(.DispatchFailed(call.node)) }
+                },
+                _ => { ran = ran | (1u8 << (call.system - 2)) }
+            }
+            .Ok(())
+        })?
+        if ran != data[at + 1] || messages.unified.len() != data[at + 2].to_u64() ||
+            reader.unread(messages.unified) != data[at + 3].to_u64() { return false }
+        at += 4
+        while reader.read_next(messages.unified) is .Some(msg) {
+            if at + 8 > data.len() || msg.device != device || msg.window != .Some(window) { return false }
+            let .Button(.Keyboard { code, value }) = msg.control else { return false }
+            if (code == .KeyO) != (data[at] != 0) || (value == .Character("ø")) != (data[at + 1] != 0) { return false }
+            if msg.value != .Button(data[at + 2] != 0) || msg.repeated != (data[at + 3] != 0) { return false }
+            if msg.timestamp.time_since_startup.low_nanos() != std.bytes.load_u32_le(data, at + 4).to_u64() { return false }
+            at += 8
+        }
+    }
+    at == data.len()
+}
+
+priv fn condition_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let frame: u64 = 0
+    let ok: Option<bool> = try input_schedule(data, mut frame)
+    if ok != .Some(true) {
+        std.sys.Stdio.write_out("Input schedule differs at frame $frame\n")?
+        fail .InputScheduleMismatch
+    }
+}

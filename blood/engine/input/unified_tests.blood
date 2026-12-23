@@ -1,0 +1,57 @@
+namespace bevy.input
+
+test "input timestamps compare elapsed time first and then source" {
+    let a = InputTimestamp { time_since_startup: bevy.time.Duration.from_nanos(99), source: .Device }
+    let b = a
+    for source in [TimestampSource.Received, TimestampSource.Frame, TimestampSource.Synthetic] {
+        b.source = source
+        assert a < b
+        a = b
+    }
+    b.time_since_startup = bevy.time.Duration.from_nanos(100)
+    b.source = .Device
+    assert a < b
+    let times = Set.new<InputTimestamp>()
+    assert times.insert(a) && times.insert(b) && !times.insert(a)
+}
+
+test "unified messages keep producer order, owned logical keys and metadata across fixed updates" {
+    let events = InputMessages.new()
+    let w = bevy.ecs.World.new<u8>()?
+    w.wait_for_fixed_messages()
+    let device = w.spawn_empty()?
+    let window = w.spawn_empty()?
+    let controls: Vec<Control> = [
+        .Button(.Keyboard { code: .KeyO, value: .Character("ø") }), .Button(.Mouse(.Left)), .Button(.Gamepad(.North)),
+        .Throttle(.Gamepad(.LeftTrigger2)), .Axis(.Gamepad(.RightZ)), .DualAxis(.Joystick(.Left)),
+        .Delta(.MouseMovement), .Delta(.MouseScroll), .Delta(.Touchpad(12))
+    ]
+    let reader = events.unified.cursor()
+    let set = Set.new<Control>()
+    for i in 0..controls.len() {
+        let v = bevy.math.Vec2.new(-0.5, 0.75)
+        let value: InputValue = match controls[i] {
+            .Button(_) => .Button(true), .Throttle(_) => .Throttle(0.75), .Axis(_) => .Axis(-0.75),
+            .DualAxis(_) => .DualAxis(v), .Delta(_) => .Delta(v)
+        }
+        assert set.insert(controls[i].clone())
+        let _ = events.unified.write(InputMessage {
+            control: controls[i].clone(), value, repeated: i == 0, device, window: .Some(window),
+            timestamp: InputTimestamp { source: .Device, time_since_startup: bevy.time.Duration.from_nanos(99 - i) }
+        })
+        w.update_messages()
+        w.update_message_group(mut events)
+    }
+    for i in 0..controls.len() {
+        let m = reader.read_next(events.unified).get()?
+        assert m.control == controls[i] && m.repeated == (i == 0) && m.device == device && m.window == .Some(window)
+        assert m.timestamp.time_since_startup.low_nanos() == 99 - i
+    }
+    assert reader.unread(events.unified) == 0 && events.gamepads.raw.len() == 0
+    for _ in 0..2 {
+        w.signal_message_update()
+        w.update_messages()
+        w.update_message_group(mut events)
+    }
+    assert events.unified.len() == 0
+}
