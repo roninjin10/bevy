@@ -1,0 +1,77 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ComputedUiTarget {
+    pub camera: Option<bevy.ecs.Entity> = .None
+    pub physical_size: bevy.math.UVec2 = bevy.math.UVec2 { x: 0, y: 0 }
+    pub scale_factor: f32 = 1.0
+}
+
+pub fn ComputedUiTarget.logical_size(target: ComputedUiTarget) -> bevy.math.Vec2 {
+    target.physical_size.as_vec2().div(bevy.math.Vec2.splat(target.scale_factor))
+}
+
+/// Prefer a unique marker, otherwise use the highest (order, entity)
+/// targeting a primary window. Camera snapshots carry normalized targets.
+pub fn default_ui_camera<B>(
+    world: bevy.ecs.World<B>, cameras: [bevy.picking.PickingCamera]
+) -> Option<bevy.ecs.Entity> {
+    let markers = 0u64
+    let marked: Option<bevy.ecs.Entity> = .None
+    let best: Option<bevy.ecs.Entity> = .None
+    let order = 0i64
+    for c in cameras {
+        if !world.matches_default_filters(c.entity) { continue }
+        if world.has_component(c.entity, bevy.ecs.DEFAULT_UI_CAMERA) {
+            markers += 1
+            marked = .Some(c.entity)
+        }
+        let .Some(.Window(window)) = c.target else { continue }
+        if !world.has_component(window, bevy.ecs.PRIMARY_WINDOW) || !world.matches_default_filters(window) { continue }
+        if best is .Some(previous) && (c.camera.order < order || (c.camera.order == order && c.entity < previous)) { continue }
+        best = .Some(c.entity)
+        order = c.camera.order
+    }
+    if markers == 1 { marked } else { best }
+}
+
+priv fn target_info(
+    world: bevy.ecs.World<UiNode>, cameras: [bevy.picking.PickingCamera], camera: Option<bevy.ecs.Entity>, scale: f32
+) -> ComputedUiTarget {
+    let target = ComputedUiTarget { camera }
+    if camera is .Some(id) && world.matches_default_filters(id) && bevy.picking.camera_for(cameras, id) is .Some(c) {
+        target.physical_size = c.camera.physical_viewport_size() ?? target.physical_size
+        target.scale_factor = (c.camera.target_scaling_factor() ?? 1.0) * scale
+    }
+    target
+}
+
+/// Target inheritance follows ChildOf even for fixed descendants. A
+/// descendant's own camera takes effect when detached as a new root.
+pub fn propagate_ui_target_cameras(
+    mut world: bevy.ecs.World<UiNode>, cameras: [bevy.picking.PickingCamera], ui_scale: f32
+) -> u64 {
+    let fallback = default_ui_camera(world, cameras)
+    let pending: Vec<(bevy.ecs.Entity, ComputedUiTarget)> = []
+    world.inspect(.Default, { move id, node =>
+        if world.parent(id).is_none() {
+            let camera = if node.target_camera.is_some() { node.target_camera } else { fallback }
+            pending.push((id, target_info(world, cameras, camera, ui_scale)))
+        }
+    })
+    let changed = 0u64
+    while pending.try_pop() is .Some((id, target)) {
+        let .Ok(node) = try world.get(id) else { continue }
+        if node.computed_target != .Some(target) {
+            let _ = world.modify(id, { mut n, _ => n.computed_target = .Some(target) })
+            changed += 1
+        }
+        if world.children_view(id) is .Some(children) {
+            for i in 0..children.len() {
+                let child = children[i]
+                if world.matches_default_filters(child) { pending.push((child, target)) }
+            }
+        }
+    }
+    changed
+}

@@ -14,13 +14,22 @@ pub struct UiNode {
     pub z_index: Option<i32> = .None
     pub global_z_index: Option<i32> = .None
     pub stack_index: Option<u32> = .None
+    pub target_camera: Option<bevy.ecs.Entity> = .None
+    pub computed_target: Option<ComputedUiTarget> = .None
+    pub text_sections: Option<UiTextSections> = .None
     pub computed: ComputedNode = ComputedNode {}
     pub global: UiGlobalTransform = UiGlobalTransform {}
     pub clip: CalculatedClip = CalculatedClip {}
 }
 
 pub fn UiNode.contains_point(node: UiNode, point: bevy.math.Vec2) -> bool {
-    !node.ghost && node.clip.contains_point(point) && node.computed.contains_point(node.global.affine, point)
+    node.hit_local(point).is_some()
+}
+
+pub fn UiNode.hit_local(node: UiNode, point: bevy.math.Vec2) -> Option<bevy.math.Vec2> {
+    if node.ghost || !node.clip.contains_point(point) { return .None }
+    let p = node.global.try_inverse()?.transform_point(point)
+    if node.computed.contains_local(p) { .Some(p) } else { .None }
 }
 
 priv struct LayoutVisit {
@@ -30,11 +39,19 @@ priv struct LayoutVisit {
     rounding: bool = true
 }
 
+priv fn UiNode.context(node: UiNode, base: ValContext) -> ValContext {
+    let .Some(target) = node.computed_target else { return base }
+    ValContext {
+        scale_factor: target.scale_factor, physical_size: target.physical_size.as_vec2(),
+        em_size: base.em_size, rem_size: base.rem_size
+    }
+}
+
 priv fn UiNode.resolve_layout(
     node: UiNode, mut computed: ComputedNode, parent: LayoutFrame, context: ValContext, rounding: bool,
     calculate: (u64, mut CalcContext) -> f32
 ) -> Option<LayoutFrame> {
-    let ctx = context
+    let ctx = node.context(context)
     ctx.em_size = node.em_size ?? context.em_size
     if node.ghost {
         computed.border_radius = node.computed.border_radius
@@ -57,10 +74,9 @@ pub fn update_computed_nodes(
     mut world: bevy.ecs.World<UiNode>, ctx: ValContext, calculate: (u64, mut CalcContext) -> f32
 ) -> u64 {
     let pending: Vec<LayoutVisit> = []
-    let root = LayoutFrame.root(ctx)
     world.inspect(.Default, { move id, node =>
         if (node.fixed && !node.ghost) || world.parent(id).is_none() {
-            pending.push(LayoutVisit { id, frame: root })
+            pending.push(LayoutVisit { id, frame: LayoutFrame.root(node.context(ctx)) })
         }
     })
     let changed = 0u64

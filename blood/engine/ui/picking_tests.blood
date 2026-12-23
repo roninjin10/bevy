@@ -1,0 +1,143 @@
+namespace bevy.ui
+
+priv fn pick_camera(camera: bevy.ecs.Entity, window: bevy.ecs.Entity) -> bevy.picking.PickingCamera {
+    let c = bevy.camera.Camera {
+        viewport: .Some(bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2.new(20, 30), physical_size: bevy.math.UVec2.new(160, 90)
+        }),
+        order: 2
+    }
+    let ortho = bevy.camera.OrthographicProjection.default_2d()
+    c.update_target(mut ortho, bevy.camera.RenderTargetInfo {
+        physical_size: bevy.math.UVec2.new(300, 200), scale_factor: 2.0
+    }, false)
+    bevy.picking.PickingCamera {
+        entity: camera, camera: move c, target: .Some(.Window(window)), projection: .Orthographic(ortho),
+        transform: bevy.transform.GlobalTransform {}
+    }
+}
+
+priv fn ui_mouse(window: bevy.ecs.Entity, x: f32, y: f32) -> bevy.picking.Pointer {
+    bevy.picking.Pointer {
+        id: .Mouse, location: .Some(bevy.picking.Location { target: .Window(window), position: bevy.math.Vec2.new(x, y) })
+    }
+}
+
+test "UI picking applies viewport scale and clip before occlusion and reports normalized depth-ordered hits" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let window = world.spawn_empty()?
+    let camera = world.spawn_empty()?
+    let panel = laid_out(0.0, 0.0, 80.0, 60.0)
+    panel.target_camera = .Some(camera)
+    panel.style.overflow = Overflow { x: .Clip, y: .Clip }
+    let root = world.spawn(move panel)?
+    let button = world.spawn(laid_out(40.0, 10.0, 80.0, 40.0))?
+    world.add_child(root, button)?
+    for id in [root, button] {
+        world.insert_spatial(id, [.InheritedVisibility(bevy.camera.InheritedVisibility { visible: true })])?
+    }
+    world.insert_picking(button, [.Pickable(bevy.picking.Pickable { should_block_lower: false })])?
+    let stack = UiStack.new()
+    stack.update(mut world)
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(160.0, 90.0) }
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    let cameras = [pick_camera(camera, window)]
+    let settings = UiPickingSettings {}
+    let hits = bevy.ecs.Messages.new<bevy.picking.PointerHits>()
+    let reader = hits.cursor()
+    stack.pick(world, cameras, [ui_mouse(window, 40.0, 30.0)], settings, mut hits)
+    let .Some(result) = reader.read_next(hits) else { assert false; return }
+    assert result.pointer == .Mouse && result.order == 2.5 && result.picks.len() == 2
+    assert result.picks[0].0 == button && result.picks[0].1.depth == 0.0
+    assert result.picks[0].1.position == .Some(bevy.math.Vec3.new(-0.25, 0.0, 0.0))
+    assert result.picks[1].0 == root && result.picks[1].1.depth == 0.00001
+    assert result.picks[1].1.camera == camera
+    stack.pick(world, cameras, [ui_mouse(window, 60.0, 30.0)], settings, mut hits)
+    stack.pick(world, cameras, [ui_mouse(camera, 40.0, 30.0)], settings, mut hits)
+    assert reader.unread(hits) == 0
+    assert world.remove_picking(button, bevy.ecs.PICKABLE)
+    stack.pick(world, cameras, [ui_mouse(window, 40.0, 30.0)], settings, mut hits)
+    let .Some(blocked) = reader.read_next(hits) else { assert false; return }
+    assert blocked.picks.len() == 1 && blocked.picks[0].0 == button
+    world.insert_spatial(button, [.InheritedVisibility(bevy.camera.InheritedVisibility {})])?
+    stack.pick(world, cameras, [ui_mouse(window, 40.0, 30.0)], settings, mut hits)
+    let .Some(hidden) = reader.read_next(hits) else { assert false; return }
+    assert hidden.picks.len() == 1 && hidden.picks[0].0 == root
+}
+
+test "UI picking resolves text runs with content inset, camera marker and section marker fallback" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let window = world.spawn_empty()?
+    let camera = world.spawn_empty()?
+    let span = world.spawn_empty()?
+    let label = UiNode {}
+    label.target_camera = .Some(camera)
+    label.layout = .Some(LayoutBox {
+        location: bevy.math.Vec2.new(20.0, 10.0), size: bevy.math.Vec2.new(100.0, 50.0),
+        padding: BorderRect.new(10.0, 0.0, 5.0, 0.0)
+    })
+    let info = bevy.text.TextLayoutInfo {}
+    info.run_geometry.push(bevy.text.RunGeometry {
+        bounds: bevy.math.Rect.new(0.0, 0.0, 8.0, 12.0), section_index: 0,
+        strikethrough_y: 4.0, strikethrough_thickness: 1.0, underline_y: 10.0, underline_thickness: 1.0
+    })
+    label.text_sections = .Some(UiTextSections.new(info, [span]))
+    let id = world.spawn(move label)?
+    world.insert_spatial(id, [.InheritedVisibility(bevy.camera.InheritedVisibility { visible: true })])?
+    world.insert_picking(span, [.Pickable(bevy.picking.Pickable {})])?
+    let _ = update_computed_nodes(mut world, ValContext {}, { _, mut _ => 0.0 })
+    let stack = UiStack.new()
+    stack.update(mut world)
+    let settings = UiPickingSettings { require_markers: true }
+    let cameras = [pick_camera(camera, window)]
+    let pointers = [ui_mouse(window, 27.0, 25.0)]
+    let hits = bevy.ecs.Messages.new<bevy.picking.PointerHits>()
+    let reader = hits.cursor()
+    stack.pick(world, cameras, pointers, settings, mut hits)
+    assert hits.len() == 0
+    world.insert_picking(camera, [.UiPickingCamera])?
+    stack.pick(world, cameras, pointers, settings, mut hits)
+    let .Some(section_hit) = reader.read_next(hits) else { assert false; return }
+    assert section_hit.picks[0].0 == span
+    assert world.remove_picking(span, bevy.ecs.PICKABLE)
+    stack.pick(world, cameras, pointers, settings, mut hits)
+    assert reader.unread(hits) == 0
+    world.insert_picking(id, [.Pickable(bevy.picking.Pickable {})])?
+    stack.pick(world, cameras, pointers, settings, mut hits)
+    let .Some(label_hit) = reader.read_next(hits) else { assert false; return }
+    assert label_hit.picks[0].0 == id
+}
+
+test "UI picking moves hover between a camera viewport and window as an ancestor clips the field" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window, [.PrimaryWindow])?
+    let camera = w.spawn_empty()?
+    let cameras = [pick_camera(camera, window)]
+    let node = laid_out(0.0, 0.0, 80.0, 60.0)
+    let id = w.spawn(move node)?
+    let child = w.spawn(laid_out(40.0, 10.0, 80.0, 40.0))?
+    w.add_child(id, child)?
+    w.insert_spatial(child, [.InheritedVisibility(bevy.camera.InheritedVisibility { visible: true })])?
+    let state = bevy.picking.PickingState.new()
+    state.pointers.push(ui_mouse(window, 60.0, 30.0))
+    let stack = UiStack.new()
+    for i in 0..2 {
+        if i == 1 {
+            state.begin_frame()
+            assert w.modify(id, { mut parent, _ => parent.style.overflow.x = .Hidden })
+        }
+        state.process_input(w, cameras)
+        state.window_hits()
+        stack.update_and_pick(mut w, cameras, UiFrameSettings {}, mut state, { _, mut _ => 0.0 })
+        state.update_hover(mut w)?
+        let .Some((hovered, _)) = state.pointers[0].nearest_hit() else { assert false; return }
+        if i == 0 {
+            assert hovered == child && w.picking_interaction(child) == .Some(.Hovered)
+            assert state.hover.hit(.Mouse, window).is_none()
+        } else {
+            assert hovered == window && state.hover.hit(.Mouse, child).is_none()
+            assert state.hover.previous_hit(.Mouse, child).is_some()
+        }
+    }
+}

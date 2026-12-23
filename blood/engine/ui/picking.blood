@@ -1,0 +1,108 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct UiPickingSettings { pub require_markers: bool = false }
+
+/// Keep only the geometry and entity mapping needed to pick rich text.
+pub struct UiTextSections {
+    priv runs: Vec<bevy.text.RunGeometry>
+    priv entities: Vec<bevy.ecs.Entity>
+}
+
+pub fn UiTextSections.new(info: bevy.text.TextLayoutInfo, entities: [bevy.ecs.Entity]) -> UiTextSections from {} {
+    UiTextSections { runs: info.run_geometry.clone(), entities: entities.to_vec() }
+}
+
+pub fn UiTextSections.at(sections: UiTextSections, point: bevy.math.Vec2) -> Option<bevy.ecs.Entity> {
+    for run in sections.runs {
+        if run.bounds.contains(point) { return sections.entities.get_cloned(run.section_index.to_u64()) }
+    }
+    .None
+}
+
+priv fn ui_target(world: bevy.ecs.World<UiNode>, first: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    if (try world.get(first)) is .Ok(item) && item.computed_target is .Some(target) { return target.camera }
+    let root = first
+    while world.parent(root) is .Some(parent) { root = parent }
+    let .Ok(node) = try world.get(root) else { return .None }
+    node.target_camera
+}
+
+priv fn pick_target(
+    world: bevy.ecs.World<UiNode>, id: bevy.ecs.Entity, node: UiNode, point: bevy.math.Vec2,
+    marked: bool, settings: UiPickingSettings
+) -> Option<bevy.ecs.Entity> {
+    if node.text_sections is .Some(sections) {
+        let local = point.sub(node.computed.content_box().min)
+        if sections.at(local) is .Some(span) && (!settings.require_markers || world.pickable(span).is_some()) {
+            return .Some(span)
+        }
+    }
+    if !settings.require_markers || marked { .Some(id) } else { .None }
+}
+
+priv fn UiStack.pick_at(
+    stack: UiStack, world: bevy.ecs.World<UiNode>, camera: bevy.ecs.Entity, point: bevy.math.Vec2,
+    settings: UiPickingSettings, mut hits: bevy.picking.PointerHits
+) {
+    let depth = 0.0f32
+    for p in 0..stack.partitions().len() {
+        let nodes = stack.partition(stack.partitions().len() - 1 - p)
+        if nodes.is_empty() || ui_target(world, nodes[0]) != .Some(camera) { continue }
+        for i in 0..nodes.len() {
+            let id = nodes[nodes.len() - 1 - i]
+            let .Some(visible) = world.inherited_visibility(id) else { continue }
+            if !visible.get() || !world.matches_default_filters(id) { continue }
+            let .Ok(node) = try world.get(id) else { continue }
+            let .Some(local) = node.hit_local(point) else { continue }
+            let pickable = world.pickable(id)
+            let .Some(target) = pick_target(world, id, node, local, pickable.is_some(), settings) else { continue }
+            let pos = local.div(node.computed.size)
+            hits.picks.push((target, bevy.picking.HitData { camera, depth, position: .Some(pos.extend(0.0)) }))
+            if (pickable ?? bevy.picking.Pickable {}).should_block_lower { return }
+            depth += 0.00001
+        }
+    }
+}
+
+/// Cameras carry their normalized target. Pointer coordinates are logical,
+/// and computed UI transforms are relative to the physical viewport.
+pub fn UiStack.pick(
+    stack: UiStack, world: bevy.ecs.World<UiNode>, cameras: [bevy.picking.PickingCamera],
+    pointers: [bevy.picking.Pointer], settings: UiPickingSettings, mut output: bevy.ecs.Messages<bevy.picking.PointerHits>
+) {
+    for c in cameras {
+        if !c.camera.is_active || (settings.require_markers && !world.has_component(c.entity, bevy.ecs.UI_PICKING_CAMERA)) { continue }
+        let .Some(target) = c.target else { continue }
+        let .Some(viewport) = c.camera.physical_viewport_rect() else { continue }
+        let rect = bevy.math.Rect { min: viewport.min.as_vec2(), max: viewport.max.as_vec2() }
+        for pointer in pointers {
+            let .Some(location) = pointer.location else { continue }
+            if location.target != target { continue }
+            let point = location.position.scale(c.camera.target_scaling_factor() ?? 1.0)
+            if !rect.contains(point) { continue }
+            let hits = bevy.picking.PointerHits { pointer: pointer.id, order: c.camera.order.to_f32() + 0.5 }
+            stack.pick_at(world, c.entity, point.sub(rect.min), settings, mut hits)
+            if !hits.picks.is_empty() { let _ = output.write(move hits) }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct UiFrameSettings {
+    pub ui_scale: f32 = 1.0
+    pub context: ValContext = ValContext {}
+    pub picking: UiPickingSettings = UiPickingSettings {}
+}
+
+/// Refresh target, geometry and stacking before contributing UI hits.
+/// The shared hover system consumes these alongside other backends.
+pub fn UiStack.update_and_pick(
+    mut stack: UiStack, mut world: bevy.ecs.World<UiNode>, cameras: [bevy.picking.PickingCamera],
+    settings: UiFrameSettings, mut state: bevy.picking.PickingState, calculate: (u64, mut CalcContext) -> f32
+) {
+    let _ = propagate_ui_target_cameras(mut world, cameras, settings.ui_scale)
+    let _ = update_computed_nodes(mut world, settings.context, calculate)
+    stack.update(mut world)
+    stack.pick(world, cameras, state.pointers, settings.picking, mut state.hits)
+}

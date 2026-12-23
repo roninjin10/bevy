@@ -1,0 +1,63 @@
+namespace bevy.ui
+
+test "UI camera chooses highest primary order with entity tie break and a single default marker" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let primary = world.spawn_empty()?
+    let secondary = world.spawn_empty()?
+    let a = world.spawn_empty()?
+    let b = world.spawn_empty()?
+    let c = world.spawn_empty()?
+    world.insert_window(primary, [.PrimaryWindow])?
+    let cameras = [pick_camera(b, primary), pick_camera(a, primary), pick_camera(c, secondary)]
+    cameras[2].camera.order = 10
+    assert default_ui_camera(world, cameras) == .Some(if a > b { a } else { b })
+    cameras[1].camera.order = 3
+    assert default_ui_camera(world, cameras) == .Some(a)
+    world.insert_picking(c, [.IsDefaultUiCamera])?
+    assert default_ui_camera(world, cameras) == .Some(c)
+    world.insert_picking(b, [.IsDefaultUiCamera])?
+    assert default_ui_camera(world, cameras) == .Some(a)
+    assert world.remove_window_component(primary, bevy.ecs.PRIMARY_WINDOW)
+    assert default_ui_camera(world, cameras).is_none()
+    assert world.despawn(b)
+    assert default_ui_camera(world, cameras) == .Some(c)
+}
+
+test "UI camera propagates viewport and UI scale through fixed nodes and clears obsolete root targets" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let window = world.spawn_empty()?
+    world.insert_window(window, [.PrimaryWindow])?
+    let a = world.spawn_empty()?
+    let b = world.spawn_empty()?
+    let cameras = [pick_camera(a, window), pick_camera(b, window)]
+    cameras[0].camera.order = 4
+    cameras[1].camera.viewport = .None
+    let first = laid_out(0.0, 0.0, 40.0, 20.0)
+    first.style.transform = UiTransform.from_xy(.Px(2.0), .Vh(50.0))
+    let root = world.spawn(move first)?
+    let other = laid_out(0.0, 0.0, 10.0, 10.0)
+    other.target_camera = .Some(b)
+    other.fixed = true
+    let second = world.spawn(move other)?
+    assert propagate_ui_target_cameras(mut world, cameras, 1.5) == 2
+    assert propagate_ui_target_cameras(mut world, cameras, 1.5) == 0
+    let .Some(target) = world.get(root)?.computed_target else { assert false; return }
+    assert target.camera == .Some(a) && target.scale_factor == 3.0
+    assert target.physical_size == bevy.math.UVec2.new(160, 90)
+    assert target.logical_size() == bevy.math.Vec2.new(160.0 / 3.0, 30.0)
+    let .Some(second_target) = world.get(second)?.computed_target else { assert false; return }
+    assert second_target.camera == .Some(b) && second_target.physical_size == bevy.math.UVec2.new(300, 200)
+    world.add_child(root, second)?
+    assert propagate_ui_target_cameras(mut world, cameras, 1.5) == 1
+    assert world.get(second)?.computed_target == .Some(target)
+    let _ = update_computed_nodes(mut world, ValContext {}, { _, mut _ => 0.0 })
+    assert world.get(root)?.global.affine.translation == bevy.math.Vec2.new(26.0, 55.0)
+    assert world.get(second)?.computed.inverse_scale_factor == 1.0 / 3.0
+    assert world.detach_child(root, second)
+    assert propagate_ui_target_cameras(mut world, cameras, 1.5) == 1
+    assert world.get(second)?.computed_target == .Some(second_target)
+    assert world.despawn(b)
+    let _ = propagate_ui_target_cameras(mut world, cameras, 1.5)
+    let .Some(missing) = world.get(second)?.computed_target else { assert false; return }
+    assert missing.camera == .Some(b) && missing.physical_size == bevy.math.UVec2.new(0, 0) && missing.scale_factor == 1.0
+}
