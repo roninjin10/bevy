@@ -1,0 +1,218 @@
+namespace bevy.text
+
+// Fixed-point edge integration adapted from Zeno 0.3.3, src/raster.rs.
+// Copyright (c) 2020 Chad Brokaw. See ../../licenses/zeno-MIT.txt.
+// Instead of a linked list per scanline, accumulate sparse pixel deltas,
+// sort them once and prefix-sum the winding coverage of each row.
+
+@derive(Copy)
+priv struct PixelPoint { x: i64, y: i64 }
+
+@derive(Copy)
+priv struct Cell { at: u64, cover: i64, area: i64 }
+
+priv struct Coverage { width: u64, height: u64, cells: Vec<Cell> = [] }
+
+priv fn Coverage.add(mut grid: Coverage, x: i64, y: i64, dy: i64, sum_x: i64) {
+    if dy == 0 || x < 0 || y < 0 || x.to_u64() >= grid.width || y.to_u64() >= grid.height { return }
+    let at = (grid.height - 1 - y.to_u64()) * grid.width + x.to_u64()
+    grid.cells.push(Cell { at, cover: dy * 512, area: dy * sum_x })
+}
+
+priv fn alpha(area: i64) -> u8 {
+    let signed = area >> 9
+    let magnitude = if signed < 0 { -1 - signed } else { signed }
+    if magnitude > 255 { 255 } else { magnitude.to_u8() }
+}
+
+priv fn Coverage.mask(mut grid: Coverage) -> Vec<u8> from {} {
+    grid.cells.sort_unstable_by { a, b => a.at.cmp(b.at) }
+    let bytes = Vec.zeroed_u8(grid.width * grid.height)
+    let i = 0u64
+    let cover = 0i64
+    while i < grid.cells.len() {
+        let at = grid.cells[i].at
+        let area = 0i64
+        while i < grid.cells.len() && grid.cells[i].at == at {
+            cover += grid.cells[i].cover
+            area += grid.cells[i].area
+            i += 1
+        }
+        bytes[at] = alpha(cover - area)
+        if cover != 0 {
+            let end = (at / grid.width + 1) * grid.width
+            if i < grid.cells.len() && grid.cells[i].at < end { end = grid.cells[i].at }
+            let value = alpha(cover)
+            for j in (at + 1)..end { bytes[j] = value }
+        }
+        if i == grid.cells.len() || grid.cells[i].at / grid.width != at / grid.width { cover = 0 }
+    }
+    bytes
+}
+
+priv fn Coverage.edge(mut grid: Coverage, a: PixelPoint, b: PixelPoint) fails { RasterError } {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    if dy == 0 { return }
+    let x = a.x >> 8
+    let y = a.y >> 8
+    let end_x = b.x >> 8
+    let end_y = b.y >> 8
+    let fx = a.x & 255
+    let fy = a.y & 255
+    let cross = dx * fy - dy * fx
+    let inv_x = if dx == 0 { 0i64 } else { 16777215 / dx }
+    let inv_y = 16777215i64 / dy
+    // Each crossing enters one adjacent pixel. The cross product selects
+    // its exit side without accumulating errors in the intersection position.
+    let remaining = (end_x - x).abs() + (end_y - y).abs()
+    while x != end_x || y != end_y {
+        if remaining == 0 { fail .TooLarge }
+        remaining -= 1
+        if grid.cells.len() >= 4194304 { fail .TooLarge }
+        if dx == 0 {
+            let end = if dy > 0 { 256i64 } else { 0i64 }
+            grid.add(x, y, end - fy, 2 * fx)
+            y += if dy > 0 { 1 } else { -1 }
+            fy = 256 - end
+        } else if cross <= 0 && cross > dx * 256 {
+            let exit = (cross * inv_x) >> 24
+            grid.add(x, y, exit - fy, fx)
+            cross -= dy * 256
+            x -= 1
+            fx = 256
+            fy = exit
+        } else if cross <= dx * 256 && cross > (dx - dy) * 256 {
+            cross -= dx * 256
+            let exit = (-cross * inv_y) >> 24
+            grid.add(x, y, 256 - fy, fx + exit)
+            y += 1
+            fx = exit
+            fy = 0
+        } else if cross <= (dx - dy) * 256 && cross >= -dy * 256 {
+            cross += dy * 256
+            let exit = (cross * inv_x) >> 24
+            grid.add(x, y, exit - fy, fx + 256)
+            x += 1
+            fx = 0
+            fy = exit
+        } else {
+            let exit = (-cross * inv_y) >> 24
+            grid.add(x, y, -fy, fx + exit)
+            cross += dx * 256
+            y -= 1
+            fx = exit
+            fy = 256
+        }
+    }
+    grid.add(x, y, (b.y & 255) - fy, fx + (b.x & 255))
+}
+
+priv fn half(a: PixelPoint, b: PixelPoint) -> PixelPoint {
+    PixelPoint { x: (a.x + b.x) >> 1, y: (a.y + b.y) >> 1 }
+}
+
+priv fn Coverage.quadratic(
+    mut grid: Coverage, a: PixelPoint, control: PixelPoint, b: PixelPoint, deviation: i64
+) fails { RasterError } {
+    if deviation <= 64 { grid.edge(a, b)?; return }
+    let middle = PixelPoint {
+        x: (a.x + 2 * control.x + b.x) >> 2,
+        y: (a.y + 2 * control.y + b.y) >> 2
+    }
+    grid.quadratic(a, half(a, control), middle, deviation >> 2)?
+    grid.quadratic(middle, half(control, b), b, deviation >> 2)?
+}
+
+
+
+@derive(Copy, Eq)
+pub enum RasterError { InvalidSize, TooLarge }
+
+@derive(Copy)
+pub struct RasterSettings {
+    pub size: f32
+    pub smoothing: FontSmoothing = .AntiAliased
+    pub skew_degrees: f32 = 0.0
+}
+
+priv fn implied(a: bevy.math.Vec2, b: bevy.math.Vec2) -> bevy.math.Vec2 {
+    let sum = a.add(b).scale(64.0)
+    bevy.math.Vec2.new((sum.x.to_i64() / 2).to_f32(), (sum.y.to_i64() / 2).to_f32()).scale(1.0 / 64.0)
+}
+
+@derive(Copy)
+priv struct GlyphShift { dx: f32, dy: f32, skew: f32 }
+
+priv fn GlyphShift.fixed(shift: GlyphShift, p: bevy.math.Vec2) -> PixelPoint {
+    PixelPoint {
+        x: ((p.x + p.y * shift.skew + shift.dx) * 256.0).to_i64(),
+        y: ((p.y + shift.dy) * 256.0).to_i64()
+    }
+}
+
+priv fn Coverage.contour(
+    mut grid: Coverage, points: [OutlinePoint], shift: GlyphShift
+) fails { RasterError } {
+    if points.len() == 0 { return }
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let start = if first.on_curve { first.pos }
+        else if last.on_curve { last.pos } else { implied(last.pos, first.pos) }
+    let pen = shift.fixed(start)
+    let control: Option<bevy.math.Vec2> = .None
+    for i in 0..(points.len() + 1) {
+        let p = if i == points.len() { OutlinePoint { pos: start, on_curve: true } } else { points[i] }
+        if control is .Some(c) {
+            let middle = shift.fixed(c)
+            let end = shift.fixed(if p.on_curve { p.pos } else { implied(c, p.pos) })
+            let dx = (pen.x + end.x - 2 * middle.x).abs()
+            let dy = (pen.y + end.y - 2 * middle.y).abs()
+            grid.quadratic(pen, middle, end, if dx > dy { dx } else { dy })?
+            pen = end
+        } else if p.on_curve {
+            let end = shift.fixed(p.pos)
+            grid.edge(pen, end)?
+            pen = end
+        }
+        control = if p.on_curve { .None } else { .Some(p.pos) }
+    }
+}
+
+/// Rasterize the default unhinted TrueType outline into a tintable atlas source.
+pub fn FontFace.rasterize(
+    face: FontFace, key: GlyphCacheKey, settings: RasterSettings
+) -> GlyphRaster from {} needs { bevy.math.Trigonometry } fails {
+    OutlineError, RasterError, bevy.image.TextureAccessError
+} {
+    if !settings.size.is_finite() || settings.size <= 0.0 || settings.size > 16384.0 { fail .InvalidSize }
+    let skew = bevy.math.Trigonometry.tan(settings.skew_degrees * (std.f32.PI / 180.0))
+    if !skew.is_finite() { fail .InvalidSize }
+    let outline = scaled_outline(face, key.glyph_id, settings.size)?
+    let min = bevy.math.Vec2.splat(0.0)
+    let max = min
+    for i in 0..outline.points.len() {
+        let p = outline.points[i].pos
+        let v = bevy.math.Vec2.new(p.x + p.y * skew, p.y)
+        if !(v.x.abs() <= 16777216.0 && v.y.abs() <= 16777216.0) { fail .TooLarge }
+        min = if i == 0 { v } else { min.min(v) }
+        max = if i == 0 { v } else { max.max(v) }
+    }
+    let dx = key.subpixel_offset()
+    let left = (min.x + dx).floor()
+    let bottom = min.y.floor()
+    let top = max.y.ceil()
+    let width = ((max.x + dx).ceil() - left).to_u64()
+    let height = (top - bottom).to_u64()
+    if width > 16384 || height > 16384 || width * height > 16777216 { fail .TooLarge }
+    let grid = Coverage { width, height }
+    let shift = GlyphShift { dx: dx - left, dy: -bottom, skew }
+    let begin = 0u64
+    for end in outline.ends {
+        let next = end.to_u64() + 1
+        grid.contour(outline.points.view_of()[begin..next], shift)?
+        begin = next
+    }
+    let placement = bevy.math.IVec2 { x: left.to_i32(), y: top.to_i32() }
+    GlyphRaster.new(bevy.math.UVec2.new(width.to_u32(), height.to_u32()), placement, .Mask, grid.mask(), settings.smoothing)?
+}

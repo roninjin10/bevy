@@ -15,6 +15,11 @@ case "$batch_size" in
 esac
 
 mkdir -p .blood/reference
+cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target > .blood/reference/glyphs.bin
+if [ "$clean_target" = 1 ]; then
+    cargo clean --quiet --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target
+fi
+
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 

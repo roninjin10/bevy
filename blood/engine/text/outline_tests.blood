@@ -1,0 +1,72 @@
+namespace bevy.text
+
+test "TrueType outline decodes repeated flags, signed deltas and contour boundaries from Fira Mono" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(data)?
+        assert face.outline(3)?.points.is_empty()
+        let a = face.outline(face.glyph_id(65))?
+        assert a.ends == [7u32, 10] && a.points.len() == 11
+        assert a.points[0].pos == bevy.math.Vec2.new(175.0, 166.0)
+        assert a.points[10].pos == bevy.math.Vec2.new(199.0, 256.0)
+        for p in a.points { assert p.on_curve }
+        let m = face.outline(48)?
+        assert m.ends == [20u32] && m.points.len() == 21
+        let controls = 0u64
+        for p in m.points { if !p.on_curve { controls += 1 } }
+        assert controls == 4
+        let g = face.outline(74)?
+        assert g.ends == [57u32, 68] && g.points.len() == 69
+        assert g.points[0].pos == bevy.math.Vec2.new(563.0, 502.0)
+        assert g.points[68].pos == bevy.math.Vec2.new(291.0, 464.0)
+        assert (try face.outline(98)) is .Err(.MissingGlyph)
+    }
+}
+
+test "TrueType compound outlines translate and rebase the contours of Fira Sans accents" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(data)?
+        let accent = face.outline(face.glyph_id(0xe9))?
+        assert accent.ends == [21u32, 28, 32] && accent.points.len() == 33
+        assert accent.points[0].pos == bevy.math.Vec2.new(525.0, 243.0)
+        assert accent.points[29].pos == bevy.math.Vec2.new(417.0, 717.0)
+        assert accent.points[32].pos == bevy.math.Vec2.new(355.0, 835.0)
+        let plain = face.outline(face.glyph_id(101))?
+        assert accent.points[..29] == plain.points[..]
+    }
+}
+
+test "TrueType outline rejects truncated coordinates, excessive repeats and cyclic components" {
+    provide { std.sys.Host } {
+        let data = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?.into_vec()
+        let at = 0u64
+        let simple = 0u64
+        let repeat = 0u64
+        {
+            let face = FontFace.parse(data)?
+            at = location(face.loca, face.long_offsets, 413)
+            simple = location(face.loca, face.long_offsets, 4)
+            let glyph = face.outline_data(4).get()?
+            let instructions = 10 + std.bytes.load_u16_be(glyph, 0).to_u64() * 2
+            repeat = instructions + 2 + std.bytes.load_u16_be(glyph, instructions).to_u64()
+        }
+        let count = std.bytes.load_u16_be(data, 4).to_u64()
+        let glyf = 0u64
+        for i in 0..count {
+            if std.bytes.load_u32_be(data, 12 + i * 16) == 0x676c7966 {
+                glyf = std.bytes.load_u32_be(data, 20 + i * 16).to_u64()
+            }
+        }
+        assert glyf > 0
+        data[glyf + at + 12] = 1
+        data[glyf + at + 13] = 157
+        assert (try FontFace.parse(data)?.outline(413)) is .Err(.Cycle)
+        data[glyf + simple + repeat] = 8
+        data[glyf + simple + repeat + 1] = 255
+        assert (try FontFace.parse(data)?.outline(4)) is .Err(.InvalidFlags)
+        let partial = [0u8,1,0,0,0,0,0,0,0,0,0,0,0,0,1]
+        let outline = GlyphOutline {}
+        assert (try append_simple(mut outline, partial, 1)) is .Err(.Truncated)
+    }
+}

@@ -1,0 +1,57 @@
+namespace parity
+
+priv fn compare_mask(
+    data: [u8], at: u64, face: bevy.text.FontFace, path: str, id: u16, bin: u8, size: f32
+) -> u64 needs { std.sys.Stdio, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    if at + 16 > data.len() { fail .GlyphRasterMismatch }
+    let key = bevy.text.GlyphCacheKey { glyph_id: id, subpixel_bin: bin }
+    let candidate: Option<bevy.text.GlyphRaster> = try face.rasterize(key, bevy.text.RasterSettings { size })
+    let .Some(raster) = candidate else {
+        std.sys.Stdio.write_out("Rasterization failed for $path glyph $id at $size bin $bin\n")?
+        fail .GlyphRasterMismatch
+    }
+    let width = std.bytes.load_u32_le(data, at + 8).to_u64()
+    let height = std.bytes.load_u32_le(data, at + 12).to_u64()
+    if raster.image.width().to_u64() != width || raster.image.height().to_u64() != height ||
+       raster.offset.x.to_i32().to_u32() != std.bytes.load_u32_le(data, at) ||
+       (-raster.offset.y).to_i32().to_u32() != std.bytes.load_u32_le(data, at + 4) {
+        std.sys.Stdio.write_out("Placement mismatch for $path glyph $id at $size bin $bin\n")?
+        fail .GlyphRasterMismatch
+    }
+    let .Some(pixels) = raster.image.data else { fail .GlyphRasterMismatch }
+    if at + 16 + width * height > data.len() { fail .GlyphRasterMismatch }
+    for i in 0..(width * height) {
+        let want = data[at + 16 + i]
+        let got = pixels[i * 4 + 3]
+        if got != want {
+            std.sys.Stdio.write_out("$path glyph $id at $size bin $bin pixel $i expected $want got $got\n")?
+            fail .GlyphRasterMismatch
+        }
+    }
+    at + 16 + width * height
+}
+
+priv fn glyph_masks(data: [u8]) needs { std.sys.Fs, std.sys.Stdio, bevy.math.Trigonometry } fails {
+    VerificationError, std.sys.IoError
+} {
+    let paths = ["../crates/bevy_text/src/FiraMono-subset.ttf", "../assets/fonts/FiraMono-Medium.ttf",
+        "../assets/fonts/FiraSans-Bold.ttf", "../assets/fonts/MonaSans-VariableFont.ttf"]
+    let at = 0u64
+    let subset = std.sys.Fs.read_regular_bounded(paths[0], 32768)?
+    let .Ok(mono) = try bevy.text.FontFace.parse(subset) else { fail .GlyphRasterMismatch }
+    for size in [12.0f32, 20.0, 32.0, 64.0] {
+        for code in 32..127 {
+            for bin in 0..4 {
+                at = compare_mask(data, at, mono, paths[0], mono.glyph_id(code.to_u32()), bin.to_u8(), size)?
+            }
+        }
+    }
+    for path in paths {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 524288)?
+        let .Ok(face) = try bevy.text.FontFace.parse(bytes) else { fail .GlyphRasterMismatch }
+        for id in 0..face.glyph_count.to_u64() {
+            at = compare_mask(data, at, face, path, id.to_u16(), 1, 23.5)?
+        }
+    }
+    if at != data.len() { fail .GlyphRasterMismatch }
+}

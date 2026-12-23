@@ -1,0 +1,199 @@
+namespace bevy.text
+
+@derive(Copy, Eq)
+pub enum OutlineError {
+    MissingGlyph, UnsupportedOutline, Truncated, InvalidFlags, InvalidContours, InvalidAnchor, Cycle, TooComplex
+}
+
+@derive(Copy, Eq)
+pub struct OutlinePoint { pub pos: bevy.math.Vec2, pub on_curve: bool }
+
+pub struct GlyphOutline {
+    pub points: Vec<OutlinePoint> = []
+    pub ends: Vec<u32> = []
+}
+
+priv struct GlyphReader { data: [u8], at: u64 }
+
+priv fn GlyphReader.byte(mut r: GlyphReader) -> u8 fails { OutlineError } {
+    if r.at >= r.data.len() { fail .Truncated }
+    let byte = r.data[r.at]
+    r.at += 1
+    byte
+}
+
+priv fn GlyphReader.word(mut r: GlyphReader) -> u16 fails { OutlineError } {
+    if r.at + 2 > r.data.len() { fail .Truncated }
+    let word = std.bytes.load_u16_be(r.data, r.at)
+    r.at += 2
+    word
+}
+
+priv fn GlyphReader.signed(mut r: GlyphReader) -> i32 fails { OutlineError } {
+    if r.at + 2 > r.data.len() { fail .Truncated }
+    let value = signed_word(r.data, r.at)
+    r.at += 2
+    value
+}
+
+priv fn GlyphReader.skip_instructions(mut r: GlyphReader) fails { OutlineError } {
+    let n = r.word()?.to_u64()
+    if r.at + n > r.data.len() { fail .Truncated }
+    r.at += n
+}
+
+priv fn GlyphReader.delta(mut r: GlyphReader, flag: u8, short: u8, same: u8) -> i32 fails { OutlineError } {
+    if (flag & short) != 0 {
+        let magnitude = r.byte()?.to_i32()
+        return if (flag & same) != 0 { magnitude } else { -magnitude }
+    }
+    if (flag & same) != 0 { 0 } else { r.signed()? }
+}
+
+priv fn append_simple(mut result: GlyphOutline, data: [u8], contours: u64) fails { OutlineError } {
+    if contours == 0 { return }
+    let r = GlyphReader { data, at: 10 }
+    let base = result.points.len()
+    let count = 0u64
+    for _ in 0..contours {
+        let end = r.word()?.to_u64()
+        if end < count { fail .InvalidContours }
+        count = end + 1
+        if base + count > 65536 { fail .TooComplex }
+        result.ends.push((base + end).to_u32())
+    }
+    r.skip_instructions()?
+    let flags = Vec.zeroed_u8(count)
+    let i = 0u64
+    while i < count {
+        let flag = r.byte()?
+        let n = if (flag & 8) == 0 { 1u64 } else { 1 + r.byte()?.to_u64() }
+        if i + n > count { fail .InvalidFlags }
+        for j in i..(i + n) { flags[j] = flag }
+        i += n
+    }
+    // Both coordinate streams are delta-coded across contour boundaries.
+    let x = 0i64
+    for flag in flags {
+        x += r.delta(flag, 2, 16)?.to_i64()
+        result.points.push(OutlinePoint { pos: bevy.math.Vec2.new(x.to_f32(), 0.0), on_curve: (flag & 1) != 0 })
+    }
+    let y = 0i64
+    for j in 0..count {
+        y += r.delta(flags[j], 4, 32)?.to_i64()
+        result.points[base + j].pos.y = y.to_f32()
+    }
+}
+
+@derive(Copy)
+priv struct ComponentTransform { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0 }
+
+priv fn ComponentTransform.apply(t: ComponentTransform, p: bevy.math.Vec2) -> bevy.math.Vec2 {
+    bevy.math.Vec2.new(t.a * p.x + t.c * p.y, t.b * p.x + t.d * p.y)
+}
+
+priv fn GlyphReader.argument(mut r: GlyphReader, flags: u16) -> i32 fails { OutlineError } {
+    let xy = (flags & 2) != 0
+    if (flags & 1) != 0 {
+        return if xy { r.signed()? } else { r.word()?.to_i32() }
+    }
+    let n = r.byte()?.to_i32()
+    if xy && n >= 128 { n - 256 } else { n }
+}
+
+priv fn GlyphReader.transform(mut r: GlyphReader, flags: u16) -> ComponentTransform fails { OutlineError } {
+    let t = ComponentTransform {}
+    match flags & 0xc8 {
+        0 => {},
+        8 => { t.a = r.signed()?.to_f32() / 16384.0; t.d = t.a },
+        64 => { t.a = r.signed()?.to_f32() / 16384.0; t.d = r.signed()?.to_f32() / 16384.0 },
+        128 => {
+            t.a = r.signed()?.to_f32() / 16384.0
+            t.b = r.signed()?.to_f32() / 16384.0
+            t.c = r.signed()?.to_f32() / 16384.0
+            t.d = r.signed()?.to_f32() / 16384.0
+        },
+        _ => fail .InvalidFlags,
+    }
+    t
+}
+
+priv struct OutlineBuilder { scale: Option<i64> = .None, result: GlyphOutline = GlyphOutline {}, active: Vec<u16> = [], visited: u64 = 0 }
+
+// Apply scaling to the simple glyphs and component translations separately.
+// Rounding their sum shifts accents by one 26.6 unit at some pixel sizes.
+priv fn OutlineBuilder.scaled(builder: OutlineBuilder, p: bevy.math.Vec2) -> bevy.math.Vec2 {
+    let .Some(scale) = builder.scale else { return p }
+    let factor = scale.to_f64() / 65536.0
+    bevy.math.Vec2.new((p.x.to_f64() * factor).round().to_f32(), (p.y.to_f64() * factor).round().to_f32()).scale(1.0 / 64.0)
+}
+
+priv fn OutlineBuilder.append(mut builder: OutlineBuilder, face: FontFace, id: u16) fails { OutlineError } {
+    if id >= face.glyph_count { fail .MissingGlyph }
+    let .Some(data) = face.outline_data(id) else { fail .UnsupportedOutline }
+    for parent in builder.active { if parent == id { fail .Cycle } }
+    if builder.active.len() >= 64 || builder.visited >= 65536 { fail .TooComplex }
+    builder.visited += 1
+    if data.len() == 0 { return }
+    if data.len() < 10 { fail .Truncated }
+    let contours = signed_word(data, 0)
+    if contours >= 0 {
+        let start = builder.result.points.len()
+        append_simple(mut builder.result, data, contours.to_u64())?
+        if builder.scale.is_some() {
+            for i in start..builder.result.points.len() {
+                let p = builder.scaled(builder.result.points[i].pos)
+                builder.result.points[i].pos = p
+            }
+        }
+        return
+    }
+    builder.active.push(id)
+    defer { let _ = builder.active.try_pop() }
+    let parent = builder.result.points.len()
+    let r = GlyphReader { data, at: 10 }
+    let instructions = false
+    loop {
+        let flags = r.word()?
+        let child = r.word()?
+        let x = r.argument(flags)?
+        let y = r.argument(flags)?
+        let transform = r.transform(flags)?
+        let base = builder.result.points.len()
+        builder.append(face, child)?
+        let end = builder.result.points.len()
+        let offset = bevy.math.Vec2.new(x.to_f32(), y.to_f32())
+        if (flags & 2) == 0 {
+            let a = parent + x.to_u64()
+            let b = base + y.to_u64()
+            if a >= base || b >= end { fail .InvalidAnchor }
+            offset = builder.result.points[a].pos.sub(transform.apply(builder.result.points[b].pos))
+        } else {
+            if (flags & 0x1800) == 0x0800 { offset = transform.apply(offset) }
+            offset = builder.scaled(offset)
+        }
+        for i in base..end {
+            let p = builder.result.points[i].pos
+            builder.result.points[i].pos = transform.apply(p).add(offset)
+        }
+        if (flags & 0x100) != 0 { instructions = true }
+        if (flags & 32) == 0 { break }
+    }
+    if instructions { r.skip_instructions()? }
+}
+
+/// Unhinted TrueType contours in font units, with composite components expanded.
+pub fn FontFace.outline(face: FontFace, id: u16) -> GlyphOutline from {} fails { OutlineError } {
+    let builder = OutlineBuilder {}
+    builder.append(face, id)?
+    move builder.result
+}
+
+priv fn scaled_outline(face: FontFace, id: u16, size: f32) -> GlyphOutline from {} fails { OutlineError } {
+    // 16.16 scale maps design coordinates to 26.6 pixel positions.
+    let em = face.units_per_em.to_i64()
+    let scale = ((size * 64.0).to_i64() * 65536 + em / 2) / em
+    let builder = OutlineBuilder { scale: .Some(scale) }
+    builder.append(face, id)?
+    move builder.result
+}

@@ -1,0 +1,81 @@
+namespace bevy.text
+
+test "TrueType rasterizer matches Swash coverage for straight, curved and multi-contour glyphs at fractional positions" {
+    provide { std.sys.Host, bevy.math.PortableTrig } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let codes = [65u32, 77, 103, 111]
+        let expected = [17202u64,17205,22238,22236,20287,20285,14252,14248]
+        for i in 0..4 {
+            for bin in 0..2 {
+                let key = GlyphCacheKey { glyph_id: face.glyph_id(codes[i]), subpixel_bin: bin.to_u8() }
+                let raster = face.rasterize(key, RasterSettings { size: 20.0 })?
+                let .Some(data) = raster.image.data else { assert false; return }
+                let sum = 0u64
+                for j in 0..(data.len() / 4) { sum += data[4 * j + 3].to_u64() }
+                assert sum == expected[i * 2 + bin]
+                if i == 0 {
+                    assert raster.image.size() == bevy.math.UVec2.new(12 + bin.to_u32(), 14)
+                    assert raster.offset == bevy.math.Vec2.new(0.0, -14.0)
+                }
+            }
+        }
+        let space = face.rasterize(GlyphCacheKey { glyph_id: 3, subpixel_bin: 0 }, RasterSettings { size: 20.0 })?
+        assert space.image.height() == 0
+    }
+}
+
+test "TrueType rasterizer fits Bevy's boundary glyph in a new atlas and rejects unsafe sizes" {
+    provide { std.sys.Host, bevy.math.PortableTrig } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let key = GlyphCacheKey { glyph_id: 48, subpixel_bin: 0 }
+        let raster = face.rasterize(key, RasterSettings { size: 1479.0 })?
+        assert raster.image.height() == 1021
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let atlas = FontAtlases.new(.AntiAliased)
+        defer { atlas.deinit() }
+        let info = atlas.cache(mut images, key, raster)?
+        assert info.rect.height() == 1021.0
+        for px in [-1.0f32, 0.0, std.f32.INFINITY, 1.0e30] {
+            let invalid: Option<GlyphRaster> = try face.rasterize(key, RasterSettings { size: px })
+            assert invalid.is_none()
+        }
+    }
+}
+
+
+priv fn row_center(image: bevy.image.Image, row: u32) -> f32 {
+    let .Some(data) = image.data else { assert false; return 0.0 }
+    let sum = 0.0f32
+    let weight = 0.0f32
+    for i in 0..image.width().to_u64() {
+        let a = data[(row.to_u64() * image.width().to_u64() + i) * 4 + 3].to_f32()
+        sum += a * i.to_f32()
+        weight += a
+    }
+    assert weight > 0.0
+    sum / weight
+}
+
+test "TrueType synthetic italic moves ink at the cap height while keeping the baseline fixed" {
+    provide { std.sys.Host, bevy.math.PortableTrig } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let key = GlyphCacheKey { glyph_id: face.glyph_id(73), subpixel_bin: 0 }
+        let straight = face.rasterize(key, RasterSettings { size: 64.0 })?
+        let italic = face.rasterize(key, RasterSettings { size: 64.0, skew_degrees: 14.0 })?
+        assert row_center(italic.image, 0) > row_center(straight.image, 0) + 5.0
+        let last = straight.image.height() - 1
+        assert (row_center(italic.image, last) - row_center(straight.image, last)).abs() < 1.0
+        let sharp = face.rasterize(key, RasterSettings { size: 64.0, smoothing: .None })?
+        let .Some(a) = straight.image.data else { assert false; return }
+        let .Some(b) = sharp.image.data else { assert false; return }
+        assert a.len() == b.len() && a != b
+        for j in 0..(b.len() / 4) {
+            let i = j * 4 + 3
+            assert b[i] == if a[i] > 127 { 255u8 } else { 0u8 }
+        }
+    }
+}
