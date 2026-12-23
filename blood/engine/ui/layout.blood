@@ -1,0 +1,117 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct IgnoreScroll { pub x: bool = false, pub y: bool = false }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Outline {
+    pub width: Val = .Px(1.0)
+    pub offset: Val = ZERO
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+}
+
+@derive(Eq)
+pub struct NodeGeometry {
+    pub transform: UiTransform = UiTransform {}
+    pub radius: BorderRadius = BorderRadius {}
+    pub outline: Option<Outline> = .None
+    pub overflow: Overflow = Overflow {}
+    pub scroll: bevy.math.Vec2 = ORIGIN
+    pub ignore_scroll: IgnoreScroll = IgnoreScroll {}
+    pub display_none: bool = false
+}
+
+/// Physical layout result. Location is the top-left corner relative to
+/// the parent's top-left, before the parent's scroll is applied.
+@derive(Eq)
+pub struct LayoutBox {
+    pub location: bevy.math.Vec2 = ORIGIN
+    pub size: bevy.math.Vec2 = ORIGIN
+    pub unrounded_size: bevy.math.Vec2 = ORIGIN
+    pub content_size: bevy.math.Vec2 = ORIGIN
+    pub scrollbar_size: bevy.math.Vec2 = ORIGIN
+    pub border: BorderRect = BorderRect {}
+    pub padding: BorderRect = BorderRect {}
+    pub reversed: IgnoreScroll = IgnoreScroll {}
+}
+
+@derive(Copy, Eq)
+pub struct LayoutFrame {
+    pub global: UiGlobalTransform
+    pub size: bevy.math.Vec2
+    pub scroll: bevy.math.Vec2 = ORIGIN
+}
+
+pub fn LayoutFrame.root(ctx: ValContext) -> LayoutFrame {
+    LayoutFrame { global: UiGlobalTransform.from_translation(ctx.physical_size.scale(0.5)), size: ctx.physical_size }
+}
+
+priv fn physical_scroll(
+    axis: OverflowAxis, offset: f32, scale: f32, reversed: bool, size: f32, content: f32,
+    gutter: f32, start: f32, end: f32
+) -> f32 {
+    if axis != .Scroll || reversed { return 0.0 }
+    let extent = (content + gutter.min(size) - size + start + end).max(0.0)
+    (offset * scale).max(0.0).min(extent).floor()
+}
+
+priv fn LayoutBox.scroll_position(box: LayoutBox, style: NodeGeometry, scale: f32) -> bevy.math.Vec2 {
+    let start = box.border.min_inset
+    let end = box.border.max_inset
+    bevy.math.Vec2.new(
+        physical_scroll(style.overflow.x, style.scroll.x, scale, box.reversed.x,
+            box.size.x, box.content_size.x, box.scrollbar_size.x, start.x, end.x),
+        physical_scroll(style.overflow.y, style.scroll.y, scale, box.reversed.y,
+            box.size.y, box.content_size.y, box.scrollbar_size.y, start.y, end.y)
+    )
+}
+
+priv fn target_node(ctx: ValContext) -> ComputedNode {
+    ComputedNode {
+        inverse_scale_factor: 1.0 / ctx.scale_factor,
+        em_size: bevy.text.EmSize { px: ctx.em_size }, rem_size: bevy.text.RemSize { px: ctx.rem_size }
+    }
+}
+
+/// A ghost transforms descendants without contributing a layout box.
+pub fn LayoutFrame.ghost(
+    parent: LayoutFrame, mut node: ComputedNode, ctx: ValContext, transform: UiTransform,
+    calculate: (u64, mut CalcContext) -> f32
+) -> LayoutFrame {
+    let radius = node.border_radius
+    node = target_node(ctx)
+    node.border_radius = radius
+    LayoutFrame {
+        global: parent.global.compose(transform.compute_affine(ctx, parent.size, calculate)),
+        size: parent.size, scroll: parent.scroll
+    }
+}
+
+pub fn LayoutFrame.place(
+    parent: LayoutFrame, mut node: ComputedNode, ctx: ValContext, box: LayoutBox, style: NodeGeometry,
+    calculate: (u64, mut CalcContext) -> f32
+) -> LayoutFrame {
+    let scroll = bevy.math.Vec2.new(
+        if style.ignore_scroll.x { 0.0 } else { parent.scroll.x },
+        if style.ignore_scroll.y { 0.0 } else { parent.scroll.y }
+    )
+    let center = box.location.sub(scroll).add(box.size.sub(parent.size).scale(0.5))
+    let local = style.transform.compute_affine(ctx, box.size, calculate)
+    local.translation = local.translation.add(center)
+    node = target_node(ctx)
+    node.size = box.size
+    node.unrounded_size = box.unrounded_size
+    node.content_size = box.content_size
+    node.scrollbar_size = box.scrollbar_size
+    node.padding = box.padding
+    node.border = box.border
+    node.border_radius = style.radius.resolve(ctx, box.size, calculate)
+    if style.outline is .Some(outline) {
+        if !style.display_none {
+            node.outline_width = or_zero(outline.width, ctx, box.size.x, calculate).max(0.0)
+        }
+        node.outline_offset = or_zero(outline.offset, ctx, box.size.x, calculate).max(-0.5 * box.size.x.min(box.size.y))
+    }
+    node.scroll_position = box.scroll_position(style, ctx.scale_factor)
+    LayoutFrame { global: parent.global.compose(local), size: box.size, scroll: node.scroll_position }
+}

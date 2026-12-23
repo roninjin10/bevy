@@ -53,6 +53,23 @@ geometry=../crates/bevy_ui/src/geometry.rs
     done
 } > .blood/reference/lengths.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin lengths > .blood/reference/lengths.bin
+transform=../crates/bevy_ui/src/ui_transform.rs
+layout=../crates/bevy_ui/src/layout/mod.rs
+rotation=../crates/bevy_math/src/rotation2d.rs
+{
+    echo '#[derive(Clone, Copy)]'
+    sed -n '/^pub struct Rot2 {/,/^}/p; /^impl From<Rot2> for Mat2 {/,/^}/p' "$rotation"
+    echo 'impl Rot2 {'
+    sed -n '/pub const IDENTITY:/p' "$rotation"
+    echo '}'
+    sed -n '/^pub struct Val2 {/,/^}/p; /^impl Val2 {/,/^}/p; /^pub struct UiTransform {/,/^}/p; /^impl UiTransform {/,/^}/p' "$transform" | sed '/^    \/\/\//d; /^    pub fn .*ValNum/,/^    }/d'
+} > .blood/reference/ui_transform.rs
+{
+    echo '{'
+    sed -n '/let layout_size = Vec2::new(layout.size.width/,/0.5 \* (layout_size - parent_size);/p; /let mut local_transform = transform.compute_affine/,/inherited_transform \*= local_transform;/p; /let scroll_position: Vec2 = maybe_scroll_position/,/let physical_scroll_position = clamped_scroll_position.floor();/p' "$layout"
+    echo '(inherited_transform, physical_scroll_position) }'
+} > .blood/reference/ui_place.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin placement > .blood/reference/placement.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

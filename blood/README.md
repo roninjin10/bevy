@@ -330,6 +330,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [ComputedNode](engine/ui/node.blood) computes the border, padding and content boxes, scrollbar gutters and thumbs, overflow clipping, outline and inner corner radii. Hit testing applies the inverse transform and excludes points on the perimeter.
 
+- [UiTransform](engine/ui/transform.blood) applies scale, rotation and per-axis translation. [LayoutFrame](engine/ui/layout.blood) carries the parent transform and physical scroll through regular and ghost nodes. It resolves outlines and [corner radii](engine/ui/radius.blood) from a layout box. The [placement comparison](verify/ui/placement.rs) checks 6,144 combinations of transforms, overflow, reversed axes, sticky children and scale factors against Bevy and Taffy.
+
 - [spawn_text2d](engine/sprite_render/text2d.blood) builds a world-space hierarchy from an existing layout. The root controls transforms, visibility and despawn. Adjacent glyphs with the same texture and section share one [instanced Metal draw](metal/slices.blood). Spaces contribute to layout without emitting quads. Styles support anchors, explicit bounds, run backgrounds, shadows, strikethroughs and underlines. Rebuild the hierarchy when its text changes.
 
 - [Desktop](metal/desktop.blood) installs `WindowPlugin` and `InputPlugin` on `App<DesktopSystem<S>>`. Standalone executables call `launch_application()` once before showing windows. Register application systems with `.User(system)`, call `desktop.update` on the main thread, check `game.should_exit`, then call `desktop.draw_2d` for the target window entity. [Tests](metal/desktop_tests.blood) cover native key delivery before Update, resize and presentation, run conditions and shutdown.
