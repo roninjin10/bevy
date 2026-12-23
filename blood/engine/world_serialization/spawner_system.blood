@@ -16,11 +16,24 @@ priv fn cancel_orphans<A, B>(mut store: ByAsset<A>, w: bevy.ecs.World<B>) {
     }
 }
 
+@derive(Copy)
+priv enum Published { All, PreviousFrame }
+
+priv fn next_event<A>(
+    mut reader: bevy.ecs.MessageCursor<bevy.asset.AssetEvent<A>>,
+    events: bevy.ecs.Messages<bevy.asset.AssetEvent<A>>, published: Published
+) -> Option<bevy.ecs.MessageId<bevy.asset.AssetEvent<A>>> {
+    match published {
+        .All => reader.next_id(events),
+        .PreviousFrame => reader.next_previous_id(events),
+    }
+}
+
 priv fn changed_assets<A: std.Storable>(
-    mut store: ByAsset<A>, events: bevy.ecs.Messages<bevy.asset.AssetEvent<A>>
+    mut store: ByAsset<A>, events: bevy.ecs.Messages<bevy.asset.AssetEvent<A>>, published: Published
 ) -> Vec<bevy.asset.AssetId<A>> {
     let changed: Vec<bevy.asset.AssetId<A>> = []
-    while store.reader.next_id(events) is .Some(message) {
+    while next_event(mut store.reader, events, published) is .Some(message) {
         let .Some(event) = events.get_view(message) else { continue }
         match event {
             .Added(key) => store.ages.insert(key, 0),
@@ -47,10 +60,18 @@ pub fn world_instance_spawner_system<B: bevy.ecs.ComponentSet + bevy.ecs.Reflect
     worlds: bevy.asset.Assets<WorldAsset<B>>, dynamic_events: bevy.ecs.Messages<bevy.asset.AssetEvent<DynamicWorld>>,
     world_events: bevy.ecs.Messages<bevy.asset.AssetEvent<WorldAsset<B>>>, r: bevy.ecs.ComponentRegistry<B>
 ) -> Vec<WorldInstanceReady> fails { WorldInstanceSpawnError } {
+    process_instances(mut s, mut w, scenes, worlds, dynamic_events, world_events, r, .All)?
+}
+
+priv fn process_instances<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, scenes: bevy.asset.Assets<DynamicWorld>,
+    worlds: bevy.asset.Assets<WorldAsset<B>>, dynamic_events: bevy.ecs.Messages<bevy.asset.AssetEvent<DynamicWorld>>,
+    world_events: bevy.ecs.Messages<bevy.asset.AssetEvent<WorldAsset<B>>>, r: bevy.ecs.ComponentRegistry<B>, published: Published
+) -> Vec<WorldInstanceReady> fails { WorldInstanceSpawnError } {
     cancel_orphans(mut s.dynamic, w)
     cancel_orphans(mut s.concrete, w)
-    let concrete = changed_assets(mut s.concrete, world_events)
-    let dynamic = changed_assets(mut s.dynamic, dynamic_events)
+    let concrete = changed_assets(mut s.concrete, world_events, published)
+    let dynamic = changed_assets(mut s.dynamic, dynamic_events, published)
     s.despawn_queued_world_asset_instances(mut w)
     s.despawn_queued_dynamic_world_instances(mut w)
     s.spawn_queued_instances(mut w, scenes, worlds, r)?

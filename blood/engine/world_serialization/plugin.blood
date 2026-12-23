@@ -1,0 +1,54 @@
+namespace bevy.world_serialization
+
+@derive(Copy)
+pub struct WorldSerializationPlugin {}
+
+/// The caller owns this resource alongside the application. The loader and
+/// the spawner share each server's published assets and event buffer.
+pub linear struct WorldAssets<B> {
+    pub dynamic: bevy.asset.MemoryAssetServer<DynamicWorld, WorldAssetLoader, ()>
+    pub concrete: bevy.asset.AssetServer<WorldAsset<B>>
+    pub spawner: WorldInstanceSpawner<B>
+}
+
+priv fn install_systems<S: std.Copy>(mut app: bevy.app.App<S>, move load: S, move spawn: S) {
+    app.add_system(.PreUpdate, move load)
+    app.add_system(.SpawnScene, move spawn)
+}
+
+pub fn WorldSerializationPlugin.build<B, S: std.Copy>(
+    mut app: bevy.app.App<S>, load: S, spawn: S, move source: bevy.asset.MemorySource
+) -> WorldAssets<B> fails { bevy.app.AppError } {
+    app.add_plugin("bevy.world_serialization", { mut a =>
+        install_systems(mut a, load.clone(), spawn.clone())
+        .Ok(())
+    })?
+    let dynamic = bevy.asset.MemoryAssetServer.new<DynamicWorld, WorldAssetLoader>(move source)
+    let _ = WorldAssetLoader.register(mut dynamic.loaders)
+    WorldAssets { dynamic: move dynamic, concrete: bevy.asset.AssetServer.new(), spawner: WorldInstanceSpawner.new() }
+}
+
+pub fn WorldAssets.deinit<B>(move assets: WorldAssets<B>) {
+    let WorldAssets { dynamic, concrete, spawner } = move assets
+    spawner.deinit()
+    concrete.deinit()
+    dynamic.deinit()
+}
+
+pub fn WorldAssets.update_assets<B: std.Storable>(
+    mut assets: WorldAssets<B>, tick: bevy.ecs.Tick, registry: bevy.reflect.TypeRegistry
+) {
+    WorldAssetLoader.update(mut assets.dynamic, tick, registry)
+    assets.concrete.update(tick)
+}
+
+pub fn WorldAssets.spawn_scene<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut assets: WorldAssets<B>, mut w: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>
+) -> Vec<WorldInstanceReady> fails { WorldInstanceSpawnError } {
+    // Asset events are published in PostUpdate, after SpawnScene. The asset
+    // values themselves are already available to newly requested instances.
+    process_instances(
+        mut assets.spawner, mut w, assets.dynamic.server.assets(), assets.concrete.assets(),
+        assets.dynamic.server.events, assets.concrete.events, registry, .PreviousFrame
+    )?
+}

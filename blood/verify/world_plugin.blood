@@ -1,0 +1,70 @@
+namespace parity
+
+@derive(Copy)
+priv enum WorldStage { Load, Spawn }
+
+priv fn plugin_frames(
+    mut out: Vec<str>, i: u64, mut app: bevy.app.App<WorldStage>,
+    mut assets: bevy.world_serialization.WorldAssets<WorldObject>,
+    scene: bevy.asset.Handle<bevy.world_serialization.DynamicWorld>,
+    concrete: bevy.asset.Handle<bevy.world_serialization.WorldAsset<WorldObject>>
+) needs { std.sys.Random } fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.app.AppError, bevy.time.TimeError,
+    bevy.world_serialization.WorldInstanceSpawnError, VerificationError
+} {
+    let w = bevy.ecs.World.new<WorldObject>()?
+    let r = bevy.ecs.ComponentRegistry.new<WorldObject>()?
+    let parent = w.spawn_empty()?
+    let a = assets.spawner.spawn_dynamic_as_child(scene.share(), parent)?
+    let b = assets.spawner.spawn(concrete.share())?
+    for frame in 0..16 {
+        if frame == 4 + i % 4 || frame == 11 {
+            if !assets.dynamic.server.complete(scene.id(), queued_scene(1 + frame % 4)?, []) { fail .WorldPluginMismatch }
+        }
+        if frame == 4 + i / 4 || frame == 11 {
+            if !assets.concrete.complete(concrete.id(), queued_asset(frame % 4)?, []) { fail .WorldPluginMismatch }
+        }
+        let code: u64 = 0
+        app.update(.FixedTimesteps(0), { system, _ =>
+            match system {
+                .Load => assets.update_assets(w.advance_tick(), r.types),
+                .Spawn => {
+                    let .Ok(events) = try assets.spawn_scene(mut w, r) else { return .Err(.SystemFailed) }
+                    for event in events {
+                        if event.instance_id == a && event.entity == parent { code = code * 10 + 1 }
+                        else if event.instance_id == b && event.entity == bevy.ecs.PLACEHOLDER { code = code * 10 + 2 }
+                        else { return .Err(.SystemFailed) }
+                    }
+                },
+            }
+            .Ok(())
+        })?
+        let n = assets.spawner.iter_instance_entities(a).len()
+        let m = assets.spawner.iter_instance_entities(b).len()
+        out.push("$code $n $m ${w.children(parent).len()}")
+    }
+}
+
+priv fn plugin_sample(mut out: Vec<str>, i: u64) -> Option<()> needs { std.sys.Random } {
+    let app = bevy.app.App.new<WorldStage>()
+    let .Ok(scene) = try queued_scene(1) else { return .None }
+    let .Ok(asset) = try queued_asset(2) else { return .None }
+    let .Ok(assets) = try bevy.world_serialization.WorldSerializationPlugin.build<WorldObject, WorldStage>(
+        mut app, .Load, .Spawn, bevy.asset.MemorySource.new()
+    ) else { return .None }
+    let h = assets.dynamic.server.add(move scene)
+    let k = assets.concrete.add(move asset)
+    let ok: Option<()> = try plugin_frames(mut out, i, mut app, mut assets, h, k)
+    h.release()
+    k.release()
+    assets.deinit()
+    ok
+}
+
+priv fn world_plugin(data: [u8]) needs { std.sys.Stdio, std.sys.Random } fails { VerificationError } {
+    let out: Vec<str> = []
+    let result = for i in 0..16 {
+        if plugin_sample(mut out, i).is_none() { break Option<()>.None }
+    } else { .Some(()) }
+    compare_ecs_snapshots(data, "world plugin", 256, .WorldPluginMismatch, out, result)?
+}

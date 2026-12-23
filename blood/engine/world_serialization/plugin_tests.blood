@@ -1,0 +1,117 @@
+namespace bevy.world_serialization
+
+@derive(Copy)
+priv enum SceneSystem { Load, Spawn, Observe }
+
+priv fn drive_scene(
+    mut app: bevy.app.App<SceneSystem>, mut assets: WorldAssets<Objects>, mut w: bevy.ecs.World<Objects>,
+    registry: bevy.ecs.ComponentRegistry<Objects>, parent: bevy.ecs.Entity,
+    path: bevy.asset.AssetPath, handle: bevy.asset.Handle<DynamicWorld>
+) needs { std.sys.Random } fails {
+    WorldInstanceSpawnError, bevy.app.AppError, bevy.time.TimeError, bevy.asset.MemoryError
+} {
+    let id = assets.spawner.spawn_dynamic_as_child(handle.share(), parent)?
+    let first = bevy.ecs.PLACEHOLDER
+    for frame in 0..7 {
+        if frame == 2 {
+            assets.dynamic.source.insert(path.path, .Asset, [255])?
+            assets.dynamic.reload(path)
+        }
+        if frame == 5 {
+            assets.dynamic.source.insert(path.path, .Asset, world_bytes("(entities:{\"7v0\":(components:{}),\"8v0\":(components:{})},resources:{})"))?
+            assets.dynamic.reload(path)
+        }
+        let ready: Vec<WorldInstanceReady> = []
+        let observed = false
+        app.update(.FixedTimesteps(0), { system, _ =>
+            match system {
+                .Load => assets.update_assets(w.advance_tick(), registry.types),
+                .Spawn => {
+                    let .Ok(events) = try assets.spawn_scene(mut w, registry) else { return .Err(.SystemFailed) }
+                    ready = move events
+                },
+                .Observe => {
+                    observed = true
+                    assert assets.spawner.instance_is_ready(id)
+                    let children = w.children(parent)
+                    if frame == 0 {
+                        first = children[0]
+                        let ty = bevy.reflect.TypeId.of<Link>()
+                        assert w.get_typed(first, ty) is .Some(.LinkValue(v)) && v.target == first
+                    }
+                    if frame == 2 { assert assets.dynamic.server.load_state(handle.id()) is .Failed(_) }
+                    if frame == 6 { assert children.len() == 2 && !w.contains(first) }
+                    else { assert children.len() == 1 && children[0] == first }
+                },
+            }
+            .Ok(())
+        })?
+        assert observed
+        if frame == 0 || frame == 6 {
+            assert ready.len() == 1 && ready[0].instance_id == id && ready[0].entity == parent
+        } else { assert ready.is_empty() }
+    }
+}
+
+test "world plugin loads RON before SpawnScene and keeps the previous instance on a bad reload" {
+    let registry = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let app = bevy.app.App.new<SceneSystem>()
+    let source = bevy.asset.MemorySource.new()
+    let path = bevy.asset.AssetPath.parse("maps/room.scn.ron")?
+    let text = "(entities:{\"7v0\":(components:{\"bevy::world_serialization::Link\":(target:\"7v0\")})},resources:{})"
+    source.insert(path.path, .Asset, world_bytes(text))?
+    app.add_system(.PostUpdate, .Observe)
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, move source)?
+        let h = assets.dynamic.load(path)
+        let ok: Option<()> = try drive_scene(mut app, mut assets, mut w, registry, parent, path, h)
+        h.release()
+        assets.deinit()
+        assert ok.is_some()
+    }
+}
+
+test "world plugin installs each stage once and publishes concrete copies from the asset server" {
+    let registry = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let src = bevy.ecs.World.new<Objects>()?
+    let e = src.spawn_empty()?
+    assert src.insert_typed(e, .LinkValue(Link { target: e }))?
+    let app = bevy.app.App.new<SceneSystem>()
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+        match (try WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())) {
+            .Err(reason) => assert reason is .DuplicatePlugin,
+            .Ok(extra) => { extra.deinit(); assert false },
+        }
+        let handle = assets.concrete.add(WorldAsset.new(move src))
+        let key = handle.id()
+        let requested = try assets.spawner.spawn(move handle)
+        assert !assets.concrete.assets().contains(key)
+        let order: Vec<SceneSystem> = []
+        let events: Vec<WorldInstanceReady> = []
+        let result: Option<()> = try app.update(.FixedTimesteps(0), { system, _ =>
+            order.push(system)
+            match system {
+                .Load => assets.update_assets(w.advance_tick(), registry.types),
+                .Spawn => {
+                    let .Ok(ready) = try assets.spawn_scene(mut w, registry) else { return .Err(.SystemFailed) }
+                    events = move ready
+                },
+                .Observe => assert false,
+            }
+            .Ok(())
+        })
+        assert result.is_some() && order.len() == 2 && order[0] is .Load && order[1] is .Spawn
+        assert events.len() == 1 && events[0].entity == bevy.ecs.PLACEHOLDER
+        let id = events[0].instance_id
+        assert requested is .Ok(instance) && instance == id
+        let entity = assets.spawner.iter_instance_entities(id)[0]
+        assert w.get_typed(entity, bevy.reflect.TypeId.of<Link>()) is .Some(.LinkValue(v)) && v.target == entity
+        assets.update_assets(w.advance_tick(), registry.types)
+        assert !assets.concrete.assets().contains(key) && w.contains(entity)
+        assets.deinit()
+    }
+}
