@@ -1,0 +1,113 @@
+namespace bevy.mesh
+
+test "segments and polylines build consecutive line pairs in both dimensions" {
+    let a = bevy.math.Vec2.new(1.0, 2.0)
+    let b = bevy.math.Vec2.new(-2.0, 0.5)
+    let segment = Mesh.from_shape(bevy.shape.Segment2d.new(a, b))?
+    assert segment.primitive_topology() == .LineList
+    assert segment.attributes()?.len() == 1 && segment.count_vertices()? == 2
+    assert segment.try_indices()? == .U32([0, 1])
+    assert segment.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(1) == .Some(b.extend(0.0))
+    let segment3 = Mesh.from_shape(bevy.shape.Segment3d.new(a.extend(-1.0), b.extend(3.0)))?
+    assert segment3.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0) == .Some(a.extend(-1.0))
+    let path = Mesh.from_shape(bevy.shape.Polyline2d { vertices: [a, b, a, a] })?
+    assert path.try_indices()? == .U32([0, 1, 1, 2, 2, 3])
+    let space = Mesh.from_shape(bevy.shape.Polyline3d { vertices: [bevy.math.X, bevy.math.Z, bevy.math.Y] })?
+    assert space.try_indices()? == .U32([0, 1, 1, 2])
+    assert space.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(1) == .Some(bevy.math.Z)
+}
+
+test "a polyline with zero or one point has no complete line" {
+    let empty = Mesh.from_shape(bevy.shape.Polyline3d { vertices: [] })?
+    assert empty.count_vertices()? == 0 && empty.try_indices()?.is_empty()
+    let point = Mesh.from_shape(bevy.shape.Polyline2d { vertices: [bevy.math.X.xy()] })?
+    assert point.count_vertices()? == 1 && point.try_indices()?.is_empty()
+}
+
+test "rectangle and rhombus retain distinct texture conventions and face diagonals" {
+    let rect = Mesh.from_shape(bevy.shape.Rectangle.new(6.0, 2.0))?
+    assert rect.primitive_topology() == .TriangleList
+    assert rect.try_indices()? == .U32([0, 1, 2, 0, 2, 3])
+    let position = rect.try_attribute(ATTRIBUTE_POSITION.id)?
+    assert position.get<bevy.math.Vec3>(0) == .Some(bevy.math.Vec3.new(3.0, 1.0, 0.0))
+    assert position.get<bevy.math.Vec3>(2) == .Some(bevy.math.Vec3.new(-3.0, -1.0, 0.0))
+    assert rect.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(0) == .Some(bevy.math.X.xy())
+    let diamond = Mesh.from_shape(bevy.shape.Rhombus.new(6.0, 2.0))?
+    assert diamond.try_indices()? == .U32([2, 0, 1, 2, 3, 0])
+    assert diamond.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(3) == .Some(bevy.math.Vec2.new(0.5, 1.0))
+    assert diamond.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(2) == .Some(bevy.math.Vec3.new(-3.0, 0.0, 0.0))
+    for i in 0..4 { assert diamond.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(i) == .Some(bevy.math.Z) }
+}
+
+test "triangle mapping covers obtuse corners and uses a fallback for a collapsed baseline" {
+    let a = bevy.math.ZERO
+    let b = bevy.math.X.scale(2.0)
+    let c = bevy.math.Y.sub(bevy.math.X)
+    let left = Mesh.from_shape(bevy.shape.Triangle3d.new(a, b, c))?
+    assert left.try_indices()? == .U32([0, 1, 2])
+    assert left.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(0) == .Some(bevy.math.Vec2.new(1.0 / 3.0, 0.0))
+    assert left.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(1) == .Some(bevy.math.Z)
+    let right = Mesh.from_shape(bevy.shape.Triangle3d.new(a, b, bevy.math.Y.add(bevy.math.X.scale(3.0))))?
+    assert right.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(1) == .Some(bevy.math.Vec2.new(2.0 / 3.0, 0.0))
+    let collapsed = Mesh.from_shape(bevy.shape.Triangle3d.new(a, a, c))?
+    assert collapsed.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(2) == .Some(bevy.math.Y.xy())
+    assert collapsed.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.ZERO)
+}
+
+test "planar triangle winding reverses clockwise or invalid triples without reordering vertices" {
+    let a = bevy.math.ZERO.xy()
+    let b = bevy.math.X.xy()
+    for y in [1.0f32, -1.0f32, 0.0f32, std.f32.EPSILON] {
+        let shape = bevy.shape.Triangle2d.new(a, b, bevy.math.Vec2.new(0.5, y))
+        let mesh = Mesh.from_shape(shape)?
+        if y == 1.0 { assert mesh.try_indices()? == .U32([0, 1, 2]) }
+        else { assert mesh.try_indices()? == .U32([2, 1, 0]) }
+        assert mesh.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.ZERO)
+        assert mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(2) == .Some(bevy.math.Z)
+        assert mesh.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(2) == .Some(bevy.math.Vec2.new(0.5, 1.0))
+    }
+}
+
+test "tetrahedron faces point away from the opposite vertex under both orientations" {
+    for sign in [-1.0f32, 1.0f32] {
+        let shape = bevy.shape.Tetrahedron.new(bevy.math.ZERO, bevy.math.X, bevy.math.Y, bevy.math.Z.scale(sign))
+        assert shape.signed_volume() == sign / 6.0
+        let mesh = Mesh.from_shape(shape)?
+        assert mesh.count_vertices()? == 12
+        let faces = mesh.triangles()?
+        assert faces.len() == 4
+        let normals = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+        for i in 0..4 {
+            let n = normals.get<bevy.math.Vec3>(i * 3).get()?
+            assert n.dot(shape.vertices[i].sub(faces[i].vertices[0])) < 0.0
+            assert normals.get<bevy.math.Vec3>(i * 3 + 2) == .Some(n)
+        }
+    }
+}
+
+test "cuboid uses 24 face-local vertices with outward axis normals and per-face UVs" {
+    let mesh = Mesh.from_shape(bevy.shape.Cuboid.new(2.0, 4.0, 6.0))?
+    assert mesh.count_vertices()? == 24 && mesh.try_indices()?.len() == 36
+    let normals = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+    let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+    let faces = mesh.triangles()?
+    assert faces.len() == 12
+    for i in 0..12 {
+        let v = faces[i].vertices
+        let n = normals.get<bevy.math.Vec3>((i / 2) * 4).get()?
+        assert triangle_area_normal(v[0], v[1], v[2]).dot(n) > 0.0 && n.dot(v[0]) > 0.0
+    }
+    assert uv.get<bevy.math.Vec2>(0) == .Some(bevy.math.ZERO.xy())
+    assert uv.get<bevy.math.Vec2>(4) == .Some(bevy.math.X.xy())
+    assert mesh.get_aabb().get()?.half_extents == bevy.math.Vec3.new(1.0, 2.0, 3.0)
+}
+
+test "degenerate tetrahedron preserves negative zero in the volume used for winding" {
+    let a = bevy.math.Vec3.new(0.0, -3.0, 6.0)
+    let c = bevy.math.Vec3.new(6.0, 5.5, -9.0)
+    let d = bevy.math.Vec3.new(9.0, 1.25, -2.0)
+    let t = bevy.shape.Tetrahedron.new(a, a, c, d)
+    assert t.signed_volume().to_bits() == 0x80000000
+    let mesh = Mesh.from_shape(t)?
+    assert mesh.triangles()?[0].vertices[0] == d
+}

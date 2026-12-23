@@ -1,0 +1,178 @@
+namespace bevy.mesh
+
+/// Shapes with no meshing options implement the builder directly.
+pub trait MeshBuilder {
+    fn build_mesh(shape: Self) -> Mesh from {} fails { MeshAccessError }
+}
+
+pub fn Mesh.from_shape<T: MeshBuilder>(shape: T) -> Mesh from {} fails { MeshAccessError } {
+    shape.build_mesh()?
+}
+
+priv fn line_mesh(points: [bevy.math.Vec3]) -> Mesh from {} fails { MeshAccessError } {
+    if points.len() > 0xffffffff { fail .InvalidLength }
+    let mesh = Mesh.new(.LineList, bevy.asset.RenderAssetUsages {})
+    let indices: Vec<u32> = []
+    for i in 1..points.len() {
+        indices.push((i - 1).to_u32())
+        indices.push(i.to_u32())
+    }
+    mesh.insert_indices(.U32(move indices))?
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>(points))?
+    move mesh
+}
+
+priv fn planar_line(points: [bevy.math.Vec2]) -> Mesh from {} fails { MeshAccessError } {
+    let vertices = Vec.with_capacity<bevy.math.Vec3>(points.len())
+    for point in points { vertices.push(point.extend(0.0)) }
+    line_mesh(vertices)?
+}
+
+impl MeshBuilder for bevy.shape.Segment2d {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } { planar_line(shape.vertices)? }
+}
+
+impl MeshBuilder for bevy.shape.Segment3d {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } { line_mesh(shape.vertices)? }
+}
+
+impl MeshBuilder for bevy.shape.Polyline2d {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } { planar_line(shape.vertices)? }
+}
+
+impl MeshBuilder for bevy.shape.Polyline3d {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } { line_mesh(shape.vertices)? }
+}
+
+priv fn surface_mesh(
+    positions: [bevy.math.Vec3], normals: [bevy.math.Vec3], uvs: [bevy.math.Vec2], move indices: Vec<u32>
+) -> Mesh from {} fails { MeshAccessError } {
+    let mesh = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_indices(.U32(move indices))?
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>(positions))?
+    mesh.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>(normals))?
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>(uvs))?
+    move mesh
+}
+
+priv fn planar_mesh(
+    positions: [bevy.math.Vec3], uvs: [bevy.math.Vec2], move indices: Vec<u32>
+) -> Mesh from {} fails { MeshAccessError } {
+    let normals = Vec.with_capacity<bevy.math.Vec3>(positions.len())
+    for _ in 0..positions.len() { normals.push(bevy.math.Z) }
+    surface_mesh(positions, normals, uvs, move indices)?
+}
+
+impl MeshBuilder for bevy.shape.Rectangle {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let x = shape.half_size.x
+        let y = shape.half_size.y
+        planar_mesh([
+            bevy.math.Vec3.new(x, y, 0.0), bevy.math.Vec3.new(-x, y, 0.0),
+            bevy.math.Vec3.new(-x, -y, 0.0), bevy.math.Vec3.new(x, -y, 0.0)
+        ], [bevy.math.X.xy(), bevy.math.ZERO.xy(), bevy.math.Y.xy(), bevy.math.ONE.xy()], [0, 1, 2, 0, 2, 3])?
+    }
+}
+
+impl MeshBuilder for bevy.shape.Rhombus {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let x = shape.half_diagonals.x
+        let y = shape.half_diagonals.y
+        planar_mesh([
+            bevy.math.Vec3.new(x, 0.0, 0.0), bevy.math.Vec3.new(0.0, y, 0.0),
+            bevy.math.Vec3.new(-x, 0.0, 0.0), bevy.math.Vec3.new(0.0, -y, 0.0)
+        ], [
+            bevy.math.Vec2.new(1.0, 0.5), bevy.math.Vec2.new(0.5, 0.0),
+            bevy.math.Vec2.new(0.0, 0.5), bevy.math.Vec2.new(0.5, 1.0)
+        ], [2, 0, 1, 2, 3, 0])?
+    }
+}
+
+/// Project C onto the baseline AB. Extend the UV rectangle on the side
+/// where an obtuse triangle would otherwise leave the unit square.
+priv fn triangle_uv(v: [bevy.math.Vec3; 3]) -> [bevy.math.Vec2; 3] {
+    let zero = bevy.math.ZERO.xy()
+    let u = bevy.math.X.xy()
+    let vertical = bevy.math.Y.xy()
+    let baseline = v[1].sub(v[0])
+    let .Some(x) = baseline.try_normalize() else { return [zero, u, vertical] }
+    let projected = x.scale(v[2].sub(v[0]).dot(x))
+    let offset = projected.dot(x) / baseline.length()
+    if offset < 0.0 { return [bevy.math.Vec2.new(offset.abs() / (1.0 - offset), 0.0), u, vertical] }
+    if offset > 1.0 { return [zero, bevy.math.Vec2.new(1.0 / offset, 0.0), bevy.math.ONE.xy()] }
+    [zero, u, bevy.math.Vec2.new(offset, 1.0)]
+}
+
+impl MeshBuilder for bevy.shape.Triangle2d {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let v = shape.vertices
+        let points = [v[0].extend(0.0), v[1].extend(0.0), v[2].extend(0.0)]
+        let indices: Vec<u32> = if shape.winding_order() == .CounterClockwise { [0, 1, 2] } else { [2, 1, 0] }
+        planar_mesh(points, triangle_uv(points), move indices)?
+    }
+}
+
+impl MeshBuilder for bevy.shape.Triangle3d {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let n = shape.normal() ?? bevy.math.ZERO
+        surface_mesh(shape.vertices, [n, n, n], triangle_uv(shape.vertices), [0, 1, 2])?
+    }
+}
+
+impl MeshBuilder for bevy.shape.Tetrahedron {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let flip = shape.signed_volume().to_bits() >> 31 != 0
+        let positions = Vec.with_capacity<bevy.math.Vec3>(12)
+        let normals = Vec.with_capacity<bevy.math.Vec3>(12)
+        let uvs = Vec.with_capacity<bevy.math.Vec2>(12)
+        let indices = Vec.with_capacity<u32>(12)
+        for face in shape.faces() {
+            let triangle = if flip { face.reversed() } else { face }
+            let n = triangle.normal() ?? bevy.math.ZERO
+            let uv = triangle_uv(triangle.vertices)
+            for i in 0..3 {
+                positions.push(triangle.vertices[i])
+                normals.push(n)
+                uvs.push(uv[i])
+                indices.push(indices.len().to_u32())
+            }
+        }
+        surface_mesh(positions, normals, uvs, move indices)?
+    }
+}
+
+/// Each bit selects the positive extent for one coordinate (x, y, z).
+/// Face-local corners preserve the UV seams and hard normals of a cuboid.
+priv const BOX_CORNERS: [[u8; 4]; 6] = [
+    [4, 5, 7, 6], [2, 3, 1, 0], [1, 3, 7, 5], [4, 6, 2, 0], [3, 2, 6, 7], [5, 4, 0, 1]
+]
+
+impl MeshBuilder for bevy.shape.Cuboid {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let h = shape.half_size
+        let axes = [
+            bevy.math.Z, bevy.math.Vec3.new(0.0, 0.0, -1.0), bevy.math.X,
+            bevy.math.Vec3.new(-1.0, 0.0, 0.0), bevy.math.Y, bevy.math.Vec3.new(0.0, -1.0, 0.0)
+        ]
+        let uv = [bevy.math.ZERO.xy(), bevy.math.X.xy(), bevy.math.ONE.xy(), bevy.math.Y.xy()]
+        let positions = Vec.with_capacity<bevy.math.Vec3>(24)
+        let normals = Vec.with_capacity<bevy.math.Vec3>(24)
+        let uvs = Vec.with_capacity<bevy.math.Vec2>(24)
+        let indices = Vec.with_capacity<u32>(36)
+        for face in 0..6 {
+            let mirror = face == 1 || face == 3 || face == 4
+            for i in 0..4 {
+                let corner = BOX_CORNERS[face][i]
+                positions.push(bevy.math.Vec3.new(
+                    if corner & 1 != 0 { h.x } else { -h.x },
+                    if corner & 2 != 0 { h.y } else { -h.y },
+                    if corner & 4 != 0 { h.z } else { -h.z }
+                ))
+                normals.push(axes[face])
+                uvs.push(uv[if mirror { i ^ 1 } else { i }])
+            }
+            for index in [0u32, 1u32, 2u32, 2u32, 3u32, 0u32] { indices.push(face.to_u32() * 4 + index) }
+        }
+        surface_mesh(positions, normals, uvs, move indices)?
+    }
+}

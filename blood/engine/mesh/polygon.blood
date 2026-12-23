@@ -1,0 +1,70 @@
+namespace bevy.mesh
+
+impl MeshBuilder for bevy.shape.ConvexPolygon {
+    fn build_mesh(shape: Self) -> Mesh fails { MeshAccessError } {
+        let points = shape.vertices()
+        if points.len() < 2 || points.len() > 0xffffffff { fail .InvalidLength }
+        let lo = bevy.math.Vec2.splat(std.f32.INFINITY)
+        let hi = bevy.math.Vec2.splat(std.f32.NEG_INFINITY)
+        for p in points {
+            lo = lo.min(p)
+            hi = hi.max(p)
+        }
+        let size = hi.sub(lo).max(bevy.math.Vec2.splat(std.f32.EPSILON))
+        let v = PlanarVertices {}
+        for p in points {
+            let uv = p.sub(lo).div(size)
+            v.points.push(p.extend(0.0))
+            v.uv.push(uv)
+        }
+        fan(mut v.indices, 0, points.len().to_u32())
+        planar_mesh(v.points, v.uv, move v.indices)?
+    }
+}
+
+priv struct RingVertices {
+    positions: Vec<bevy.math.Vec3> = []
+    normals: Vec<bevy.math.Vec3> = []
+    uvs: Vec<bevy.math.Vec2> = []
+}
+
+priv fn RingVertices.append(mut vertices: RingVertices, mesh: Mesh, inner: bool) fails { MeshAccessError } {
+    if mesh.primitive_topology() != .TriangleList { fail .WrongTopology }
+    let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+    let n = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+    let tex = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+    let count = p.len()
+    if count > 0x7fffffff || n.len() != count || tex.len() != count { fail .InvalidLength }
+    if inner && vertices.positions.len() != count { fail .InvalidLength }
+    let center = bevy.math.Vec2.splat(0.5)
+    for i in 0..count {
+        let .Some(point) = p.get<bevy.math.Vec3>(i) else { fail .InvalidFormat }
+        let .Some(normal) = n.get<bevy.math.Vec3>(i) else { fail .InvalidFormat }
+        let .Some(uv) = tex.get<bevy.math.Vec2>(i) else { fail .InvalidFormat }
+        if inner {
+            let radius = vertices.positions[i].xy().length()
+            let relative = uv.sub(center).scale(point.xy().length())
+            vertices.uvs.push(relative.div(bevy.math.Vec2.splat(radius)).add(center))
+        } else {
+            vertices.uvs.push(uv)
+        }
+        vertices.positions.push(point)
+        vertices.normals.push(normal)
+    }
+}
+
+/// Pair the vertices of two prepared loops in buffer order. The input
+/// triangles are discarded, and neither source mesh is modified.
+pub fn Mesh.ring(outer: Mesh, inner: Mesh) -> Mesh from {} fails { MeshAccessError } {
+    let vertices = RingVertices {}
+    vertices.append(outer, false)?
+    let count = vertices.positions.len().to_u32()
+    vertices.append(inner, true)?
+    let indices = Vec.with_capacity<u32>(count.to_u64() * 6)
+    for i in 0..count.to_u64() {
+        let a = i.to_u32()
+        let b = (a + 1) % count
+        for j in [a, b, count + a, count + a, b, count + b] { indices.push(j) }
+    }
+    surface_mesh(vertices.positions, vertices.normals, vertices.uvs, move indices)?
+}

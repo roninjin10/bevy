@@ -1,0 +1,77 @@
+namespace parity
+
+priv fn primitive_point(seed: u64, j: u64) -> bevy.math.Vec3 {
+    bevy.math.Vec3.new(
+        ((seed * 11 + j * 3) % 23).to_f32() - 12.0,
+        ((seed * j * 5 + j * j) % 37).to_f32() * 0.25 - 3.0,
+        ((seed * 5 + j * 7) % 29).to_f32() - 13.0
+    )
+}
+
+priv fn primitive_mesh(i: u64) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let k = i / 10
+    let a = primitive_point(k, 0)
+    let b = if k % 19 == 0 { a } else { primitive_point(k, 1) }
+    let c = if k % 13 == 0 { a.add(b.sub(a).scale(2.0)) } else { primitive_point(k, 2) }
+    let width = (k % 31).to_f32() * 0.125
+    let height = (k % 17).to_f32() * 0.25
+    let depth = (k % 13).to_f32() * 0.5
+    match i % 10 {
+        0 => bevy.mesh.Mesh.from_shape(bevy.shape.Segment2d.new(a.xy(), b.xy()))?,
+        1 => bevy.mesh.Mesh.from_shape(bevy.shape.Segment3d.new(a, b))?,
+        2 => {
+            let vertices: Vec<bevy.math.Vec2> = []
+            for j in 0..(k % 16 + 1) { vertices.push(primitive_point(k, j).xy()) }
+            bevy.mesh.Mesh.from_shape(bevy.shape.Polyline2d { vertices: move vertices })?
+        },
+        3 => {
+            let vertices: Vec<bevy.math.Vec3> = []
+            for j in 0..(k % 16 + 1) { vertices.push(primitive_point(k, j)) }
+            bevy.mesh.Mesh.from_shape(bevy.shape.Polyline3d { vertices: move vertices })?
+        },
+        4 => bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(width, height))?,
+        5 => bevy.mesh.Mesh.from_shape(bevy.shape.Rhombus.new(width, height))?,
+        6 => bevy.mesh.Mesh.from_shape(bevy.shape.Triangle2d.new(a.xy(), b.xy(), c.xy()))?,
+        7 => bevy.mesh.Mesh.from_shape(bevy.shape.Triangle3d.new(a, b, c))?,
+        8 => bevy.mesh.Mesh.from_shape(bevy.shape.Tetrahedron.new(a, b, c, primitive_point(k, 3)))?,
+        _ => bevy.mesh.Mesh.from_shape(bevy.shape.Cuboid.new(width, height, depth))?
+    }
+}
+
+priv fn primitive_bytes(
+    data: [u8], mut at: u64, bytes: [u8], i: u64, stage: str, suite: str, mismatch: VerificationError
+) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if at + bytes.len() > data.len() { fail mismatch }
+    for j in 0..bytes.len() {
+        if data[at + j] != bytes[j] {
+            std.sys.Stdio.write_out("$suite case $i $stage byte $j expected ${data[at + j]}, got ${bytes[j]}\n")?
+            fail mismatch
+        }
+    }
+    at += bytes.len()
+}
+
+priv fn compare_primitive(mesh: bevy.mesh.Mesh, data: [u8], mut at: u64, i: u64, suite: str, mismatch: VerificationError)
+    needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let .Ok(indices) = try mesh.try_indices() else { fail mismatch }
+    let .Ok(n) = try mesh.count_vertices() else { fail mismatch }
+    let topology: u8 = match mesh.primitive_topology() { .LineList => 1, .TriangleList => 3, _ => 0 }
+    if indices.format() != .Uint32 || at + 3 > data.len() || data[at] != topology ||
+        data[at + 1].to_u64() != n || data[at + 2].to_u64() != indices.len() {
+        std.sys.Stdio.write_out("$suite case $i differs in topology, vertex count or index format at byte $at\n")?
+        fail mismatch
+    }
+    at += 3
+    primitive_bytes(data, mut at, indices.bytes(), i, "index", suite, mismatch)?
+    let .Ok(packed) = try mesh.create_packed_vertex_buffer_data() else { fail mismatch }
+    primitive_bytes(data, mut at, packed, i, "vertex", suite, mismatch)?
+}
+
+priv fn primitive_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..2560 {
+        let .Ok(mesh) = try primitive_mesh(i) else { fail .PrimitiveMismatch }
+        compare_primitive(mesh, data, mut at, i, "primitives", .PrimitiveMismatch)?
+    }
+    if at != data.len() { fail .PrimitiveMismatch }
+}

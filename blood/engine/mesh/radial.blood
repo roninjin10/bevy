@@ -1,0 +1,194 @@
+namespace bevy.mesh
+
+pub trait RadialMesh {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder
+}
+
+@derive(Copy, Eq)
+pub enum RadialShape {
+    Ellipse(bevy.shape.Ellipse)
+    Annulus(bevy.shape.Annulus)
+    Capsule(bevy.shape.Capsule2d)
+    Circular(CircularShape)
+}
+
+@derive(Copy, Eq)
+pub struct RadialMeshBuilder {
+    pub shape: RadialShape
+    pub resolution: u32 = 32
+    pub uv_angle: f32 = 0.0
+}
+
+pub fn Mesh.from_radial<T: RadialMesh>(shape: T) -> Mesh from {} needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    shape.radial_builder().build()?
+}
+
+pub fn Mesh.with_resolution<T: RadialMesh>(
+    shape: T, resolution: u32
+) -> Mesh from {} needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    let builder = shape.radial_builder()
+    builder.resolution = resolution
+    builder.build()?
+}
+
+pub fn RadialMeshBuilder.build(b: RadialMeshBuilder) -> Mesh from {} needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    match b.shape {
+        .Ellipse(shape) => ellipse_mesh(shape, b.resolution)?,
+        .Annulus(shape) => annulus_mesh(shape, b.resolution)?,
+        .Capsule(shape) => capsule_mesh(shape, b.resolution)?,
+        .Circular(shape) => circular_mesh(shape, b.resolution, b.uv_angle)?
+    }
+}
+
+impl RadialMesh for bevy.shape.Ellipse {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Ellipse(shape) }
+    }
+}
+
+impl RadialMesh for bevy.shape.Circle {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Ellipse(bevy.shape.Ellipse.new(shape.radius, shape.radius)) }
+    }
+}
+
+impl RadialMesh for bevy.shape.RegularPolygon {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Ellipse(bevy.shape.Ellipse.new(shape.circumcircle.radius, shape.circumcircle.radius)), resolution: shape.sides }
+    }
+}
+
+impl RadialMesh for bevy.shape.Annulus {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Annulus(shape) }
+    }
+}
+
+impl RadialMesh for bevy.shape.Capsule2d {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Capsule(shape), resolution: 16 }
+    }
+}
+
+impl RadialMesh for bevy.shape.CircularSector {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Circular(.Sector(shape)) }
+    }
+}
+
+impl RadialMesh for bevy.shape.CircularSegment {
+    fn radial_builder(shape: Self) -> RadialMeshBuilder {
+        RadialMeshBuilder { shape: .Circular(.Segment(shape)) }
+    }
+}
+
+priv fn fan(mut indices: Vec<u32>, start: u32, count: u32) {
+    for j in 2..count.to_u64() {
+        let next = start + j.to_u32()
+        indices.push(start)
+        indices.push(next - 1)
+        indices.push(next)
+    }
+}
+
+priv struct PlanarVertices {
+    points: Vec<bevy.math.Vec3> = []
+    uv: Vec<bevy.math.Vec2> = []
+    indices: Vec<u32> = []
+}
+
+priv fn PlanarVertices.push(mut v: PlanarVertices, x: f32, y: f32, u: f32, texture_y: f32) {
+    v.points.push(bevy.math.Vec3.new(x, y, 0.0))
+    v.uv.push(bevy.math.Vec2.new(u, texture_y))
+}
+
+priv fn PlanarVertices.finish(move v: PlanarVertices) -> Mesh fails { MeshAccessError } {
+    let PlanarVertices { points, uv, indices } = move v
+    planar_mesh(points, uv, move indices)?
+}
+
+priv fn ellipse_mesh(shape: bevy.shape.Ellipse, resolution: u32) -> Mesh
+    needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    if resolution < 2 { fail .InvalidLength }
+    let step = std.f32.TAU / resolution.to_f32()
+    let v = PlanarVertices {}
+    for i in 0..resolution.to_u64() {
+        let (sin, cos) = bevy.math.Trigonometry.sin_cos(std.f32.PI * 0.5 + i.to_f32() * step)
+        v.push(cos * shape.half_size.x, sin * shape.half_size.y, 0.5 * (cos + 1.0), 1.0 - 0.5 * (sin + 1.0))
+    }
+    fan(mut v.indices, 0, resolution)
+    v.finish()?
+}
+
+priv fn annulus_mesh(shape: bevy.shape.Annulus, resolution: u32) -> Mesh
+    needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    if resolution == 0 || resolution > 0x7fffffff { fail .InvalidLength }
+    let v = PlanarVertices {}
+    let step = std.f32.TAU / resolution.to_f32()
+    for i in 0..(resolution.to_u64() + 1) {
+        let angle = std.f32.PI * 0.5 + (i % resolution.to_u64()).to_f32() * step
+        let (sin, cos) = bevy.math.Trigonometry.sin_cos(angle)
+        let t = i.to_f32() / resolution.to_f32()
+        v.push(cos * shape.inner_circle.radius, sin * shape.inner_circle.radius, 0.0, t)
+        v.push(cos * shape.outer_circle.radius, sin * shape.outer_circle.radius, 1.0, t)
+        if i == 0 { continue }
+        let a = ((i - 1) * 2).to_u32()
+        for index in [a, a + 1, a + 3, a + 3, a + 2, a] { v.indices.push(index) }
+    }
+    v.finish()?
+}
+
+priv fn capsule_mesh(shape: bevy.shape.Capsule2d, resolution: u32) -> Mesh
+    needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    if resolution < 2 || resolution > 0x7fffffff { fail .InvalidLength }
+    let count = 2 * resolution
+    let step = std.f32.TAU / count.to_f32()
+    let fraction = shape.radius / (shape.half_length + shape.radius)
+    let v = PlanarVertices {}
+    for i in 0..count.to_u64() {
+        let (sin, cos) = bevy.math.Trigonometry.sin_cos(step * 0.5 + i.to_f32() * step)
+        let top = i < resolution.to_u64()
+        let y = if top { sin * shape.radius + shape.half_length } else { sin * shape.radius - shape.half_length }
+        let t = if top { fraction * (1.0 - 0.5 * (sin + 1.0)) } else { 1.0 - fraction * 0.5 * (sin + 1.0) }
+        v.push(cos * shape.radius, y, 0.5 * (cos + 1.0), t)
+    }
+    fan(mut v.indices, 0, resolution)
+    for index in [0u32, resolution - 1, resolution] { v.indices.push(index) }
+    fan(mut v.indices, resolution, resolution)
+    for index in [resolution, count - 1, 0u32] { v.indices.push(index) }
+    v.finish()?
+}
+
+@derive(Copy, Eq)
+pub enum CircularShape { Sector(bevy.shape.CircularSector), Segment(bevy.shape.CircularSegment) }
+
+priv fn circular_mesh(shape: CircularShape, n: u32, uv_angle: f32) -> Mesh
+    needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    if n == 0 || n == 0xffffffff { fail .InvalidLength }
+    let v = PlanarVertices {}
+    let half_pi = std.f32.PI * 0.5
+    let arc = match shape {
+        .Sector(sector) => {
+            v.push(0.0, 0.0, 0.5, 0.5)
+            sector.arc
+        },
+        .Segment(segment) => {
+            let height = segment.arc.apothem()
+            let scale = 0.5 * (height / segment.arc.radius)
+            let (sin, cos) = bevy.math.Trigonometry.sin_cos(-uv_angle - half_pi)
+            v.push(height * 0.0, height, cos.fma(scale, 0.5), sin.fma(scale, 0.5))
+            segment.arc
+        }
+    }
+    let first = half_pi - arc.half_angle
+    let last = half_pi + arc.half_angle
+    for i in 0..n.to_u64() {
+        let t = i.to_f32() / (n - 1).to_f32()
+        let angle = first * (1.0 - t) + last * t
+        let (sin, cos) = bevy.math.Trigonometry.sin_cos(angle)
+        let (uv_sin, uv_cos) = bevy.math.Trigonometry.sin_cos(-(angle + uv_angle))
+        v.push(cos * arc.radius, sin * arc.radius, uv_cos.fma(0.5, 0.5), uv_sin.fma(0.5, 0.5))
+    }
+    fan(mut v.indices, 0, n + 1)
+    v.finish()?
+}
