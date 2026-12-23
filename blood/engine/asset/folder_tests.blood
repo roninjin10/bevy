@@ -166,3 +166,57 @@ test "folder dependency failure preserves the member and the original failed ind
     dependency.release()
     app.deinit()
 }
+
+test "detached folder reads keep completed members until registration without replacing a reused slot" {
+    let path = AssetPath.parse("all")?
+    let first = AssetPath.parse("all/sub/a.bin")?
+    let replacement = AssetPath.parse("empty")?
+    let source = MemorySource.new()
+    source.insert(first.path, .Asset, [2])?
+    source.insert("all/b.slow", .Asset, [3])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("fast", ["bin"], 0)
+    let _ = app.loaders.reserve("slow", ["slow"])
+    let h = app.load_folder(path)
+    let id = h.id()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    h.release()
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("unexpected") })
+    let fresh = app.load_folder(replacement)
+    app.update(bevy.ecs.Tick { value: 3 }, { _, _, _ => .Err("unexpected") })
+    assert !app.folders.is_managed(id) && fresh.id() != id
+    assert app.server.id_for_path(first).is_some()
+    let _ = app.loaders.register("slow", ["slow"], 1)
+    let calls: u32 = 0
+    app.update(bevy.ecs.Tick { value: 4 }, { _, _, bytes =>
+        calls += 1
+        .Ok(LoadedAsset { value: bytes[0] })
+    })
+    assert calls == 1 && app.server.store.is_empty()
+    if app.folders.get(fresh.id()) is .Some(folder) { assert folder.ids.is_empty() } else { assert false }
+    assert app.folders.store.len() == 1
+    fresh.release()
+    app.deinit()
+}
+
+test "late failures identify a retired folder without failing its replacement" {
+    let path = AssetPath.parse("all")?
+    let other = AssetPath.parse("elsewhere")?
+    let source = MemorySource.new()
+    source.insert("all/b.slow", .Asset, [3])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.reserve("slow", ["slow"])
+    let h = app.load_folder(path)
+    let id = h.id()
+    h.release()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("early") })
+    let fresh = app.load_folder(other)
+    let _ = app.loaders.register("slow", ["slow"], 1)
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("bad") })
+    assert app.folders.is_loaded_with_dependencies(fresh.id())
+    let errors = app.folders.failures.drain()
+    assert errors.len() == 1 && errors[0].id == id && errors[0].path == .Some(path.clone())
+    assert errors[0].error is .AssetLoaderError(_) && !app.folders.is_managed(id)
+    fresh.release()
+    app.deinit()
+}

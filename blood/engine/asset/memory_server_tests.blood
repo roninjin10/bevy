@@ -167,3 +167,25 @@ test "a failed reload retries decoding and publishes a recovered value under the
     h.release()
     app.deinit()
 }
+
+test "pending direct reads hold a strong reference until registration even after final user release" {
+    let path = AssetPath.parse("a.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [8])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.reserve("slow", ["bin"])
+    let h = app.load(path)
+    let id = h.id()
+    h.release()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("early") })
+    assert app.server.is_managed(id)
+    match app.server.get_handle(path) {
+        .Some(held) => { assert held.id() == id; held.release() },
+        .None => { assert false },
+    }
+    let _ = app.loaders.register("slow", ["bin"], 0)
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert app.server.events.drain() == [AssetEvent.LoadedWithDependencies(id), .Added(id), .Unused(id), .Removed(id)]
+    assert !app.server.is_managed(id)
+    app.deinit()
+}

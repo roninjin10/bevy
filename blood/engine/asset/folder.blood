@@ -7,7 +7,7 @@ pub struct LoadedFolder<A> { pub ids: Vec<AssetId<A>> }
 
 priv struct FolderRead<A> {
     id: AssetId<LoadedFolder<A>>
-    source: Option<str>
+    path: AssetPath
     files: Vec<str>
     members: Vec<AssetId<A>> = []
     waiting: Option<(AssetPath, Result<Selection, AssetLoadError>)> = .None
@@ -19,7 +19,7 @@ pub fn MemoryAssetServer.load_folder<A, L>(mut app: MemoryAssetServer<A, L>, pat
         let files: Vec<str> = []
         if memory_source(app, path) is .Some(source) {
             if source.is_directory(path.path) { files.push(path.path.clone()) }
-            app.folder_reads.push(FolderRead { id: handle.id(), source: path.source.clone(), files: move files })
+            app.folder_reads.push(FolderRead { id: handle.id(), path: path.clone(), files: move files })
         }
     }
     move handle
@@ -33,7 +33,7 @@ priv fn release_members<A>(drops: DropQueue, ids: [AssetId<A>]) {
 
 priv fn next_file<A, L>(app: MemoryAssetServer<A, L>, mut task: FolderRead<A>) -> Option<AssetPath> fails { AssetLoadError } {
     while task.files.try_pop() is .Some(file) {
-        let local = AssetPath { source: task.source.clone(), path: move file }
+        let local = AssetPath { source: task.path.source.clone(), path: move file }
         let .Some(source) = memory_source(app, local) else { fail .MissingAssetSource }
         if source.is_directory(local.path) {
             let .Ok(entries) = try source.list(local.path) else { fail .AssetReaderError(.NotFound) }
@@ -42,7 +42,7 @@ priv fn next_file<A, L>(app: MemoryAssetServer<A, L>, mut task: FolderRead<A>) -
             continue
         }
         let .Ok(path) = try AssetPath.parse(local.path) else { fail .AssetReaderError(.InvalidPath) }
-        let child = path.with_source(task.source.clone())
+        let child = path.with_source(task.path.source.clone())
         app.unapproved_path_mode.validate_path(child, false)?
         return .Some(move child)
     }
@@ -90,13 +90,15 @@ priv fn update_folders<A: std.Storable, L, S>(
 ) {
     let reads = std.mem.take(mut app.folder_reads)
     for task in move reads {
-        if !app.folders.is_managed(task.id) {
-            release_members(app.server.store.drops, task.members)
-            continue
-        }
+        // Folder jobs are detached. A dropped request still finishes its
+        // children, but its result cannot claim a recycled folder slot.
         match (try advance_folder(mut app, mut task, configure, decode)) {
             .Ok(false) => app.folder_reads.push(move task),
             .Ok(true) => {
+                if !app.folders.is_managed(task.id) {
+                    release_members(app.server.store.drops, task.members)
+                    continue
+                }
                 let ids = std.mem.take(mut task.members)
                 let .Index(key) = task.id else { continue }
                 let members: Vec<AssetIndex> = []
@@ -109,7 +111,9 @@ priv fn update_folders<A: std.Storable, L, S>(
             },
             .Err(reason) => {
                 release_members(app.server.store.drops, task.members)
-                let _ = report_failure(mut app.folders, task.id, reason.clone())
+                if task.id is .Index(key) {
+                    app.folders.completions.push(.Failed(key, .Some(task.path.clone()), reason.clone()))
+                }
             },
         }
     }

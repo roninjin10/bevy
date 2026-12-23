@@ -15,6 +15,7 @@ priv struct PendingRead<A> {
     path: AssetPath
     selection: Result<Selection, AssetLoadError>
     reload: bool
+    retained: Option<AssetIndex> = .None
 }
 
 /// Drive memory-backed loads on updates. The loader value can be an enum
@@ -72,7 +73,13 @@ pub fn MemoryAssetServer.reload<A, L>(mut app: MemoryAssetServer<A, L>, path: As
 
 priv fn enqueue_read<A, L>(mut app: MemoryAssetServer<A, L>, id: AssetId<A>, path: AssetPath, reload: bool) {
     let selection = prepare_read(app, path)
-    app.pending.push(PendingRead { id, path: path.clone(), selection: move selection, reload })
+    // Bevy retains the input handle while awaiting a preregistered loader.
+    let retained: Option<AssetIndex> = .None
+    if selection is .Ok(choice) && app.loaders.get(choice.slot).is_none() && id is .Index(index) {
+        retain_index(mut app.server.store, index)
+        retained = .Some(index)
+    }
+    app.pending.push(PendingRead { id, path: path.clone(), selection: move selection, reload, retained })
 }
 
 priv fn memory_source<A, L>(app: MemoryAssetServer<A, L>, path: AssetPath) -> Option<view MemorySource> from { app } {
@@ -143,6 +150,7 @@ pub fn MemoryAssetServer.update_typed<A: std.Storable, L, S>(
             .Pending => app.pending.push(move request),
             .Existing => { assert false },
             .Ready(result) => {
+                if request.retained is .Some(index) { release_index(app.server.store.drops, index) }
                 let outcome = publish_result(mut app.server, request.id, request.path, move result)
                 if !request.reload || !(outcome is .DecodeFailed) { continue }
                 let .Index(key) = request.id else { continue }

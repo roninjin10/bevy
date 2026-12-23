@@ -1,0 +1,89 @@
+namespace parity
+
+priv fn release_optional<A>(move h: Option<bevy.asset.Handle<A>>) {
+    if move h is .Some(held) { held.release() }
+}
+
+priv fn pending_snapshot(mut app: bevy.asset.MemoryAssetServer<u32, u8>, mode: u64, phase: u64, mut calls: u64) -> str {
+    for i in 0..5 {
+        app.update(bevy.ecs.Tick { value: (phase * 5 + i).to_u32() }, { loader, _, bytes =>
+            let n = bytes[0].to_u32()
+            if loader == 1 { return .Ok(bevy.asset.LoadedAsset { value: n + 1 }) }
+            calls += 1
+            if n == 0 { return .Err("failed read") }
+            .Ok(bevy.asset.LoadedAsset { value: n })
+        })
+    }
+    let values: Vec<str> = []
+    for name in ["x.slow", "set/sub/a.bundle", "set/y.slow"] {
+        let path = bevy.asset.AssetPath { path: name.clone() }
+        let .Some(h) = app.server.get_handle(path) else {
+            values.push("gone")
+            continue
+        }
+        let id = h.id()
+        h.release()
+        if app.server.get(id) is .Some(value) { values.push("$value") }
+        else if app.server.load_state(id) == .Loading { values.push("loading") }
+        else { values.push("failed") }
+    }
+    let state = "gone"
+    match app.folders.get_handle(bevy.asset.AssetPath { path: "set" }) {
+        .None => {},
+        .Some(h) => {
+            state = match app.folders.load_state(h.id()) {
+                .Loading => "loading",
+                .Loaded => "loaded",
+                _ => "failed",
+            }
+            h.release()
+        },
+    }
+    let summary = std.text.join(values, " ")
+    "$mode $phase $summary $state $calls"
+}
+
+priv fn pending_round(mode: u64, mut out: Vec<str>) fails { bevy.asset.MemoryError } {
+    let source = bevy.asset.MemorySource.new()
+    let a: u8 = if mode & 8 == 0 { 10 } else { 0 }
+    let b: u8 = if mode & 16 == 0 { 11 } else { 0 }
+    source.insert("set/sub/a.bundle", .Asset, [5])?
+    source.insert("x.slow", .Asset, [a])?
+    source.insert("set/y.slow", .Asset, [b])?
+    let app = bevy.asset.MemoryAssetServer.new<u32, u8>(move source)
+    let _ = app.loaders.register("fast", ["bundle"], 1)
+    let _ = app.loaders.reserve("slow", ["slow"])
+    let folder = app.load_folder(bevy.asset.AssetPath { path: "set" })
+    let direct = app.load(bevy.asset.AssetPath { path: "x.slow" })
+    let calls: u64 = 0
+    out.push(pending_snapshot(mut app, mode, 0, mut calls))
+    let member: Option<bevy.asset.Handle<u32>> = if mode & 4 != 0 { app.server.get_handle(bevy.asset.AssetPath { path: "set/sub/a.bundle" }) } else { .None }
+    let keep_folder: Option<bevy.asset.Handle<bevy.asset.LoadedFolder<u32>>> = if mode & 1 != 0 { .Some(folder.share()) } else { .None }
+    let keep_direct: Option<bevy.asset.Handle<u32>> = if mode & 2 != 0 { .Some(direct.share()) } else { .None }
+    folder.release()
+    direct.release()
+    out.push(pending_snapshot(mut app, mode, 1, mut calls))
+    let _ = app.loaders.register("slow", ["slow"], 2)
+    out.push(pending_snapshot(mut app, mode, 2, mut calls))
+    release_optional(move keep_folder)
+    release_optional(move keep_direct)
+    release_optional(move member)
+    out.push(pending_snapshot(mut app, mode, 3, mut calls))
+    app.deinit()
+}
+
+priv fn pending_loads(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .PendingMismatch }
+    let expected = text.split("\n")
+    assert expected.len() == 129
+    let actual: Vec<str> = []
+    for mode in 0..32 {
+        if (try pending_round(mode, mut actual)) is .Err(_) { fail .PendingMismatch }
+    }
+    for i in 0..128 {
+        if actual[i] != expected[i] {
+            std.sys.Stdio.eprintln("suspended load $i expected ${expected[i]} got ${actual[i]}")
+            fail .PendingMismatch
+        }
+    }
+}
