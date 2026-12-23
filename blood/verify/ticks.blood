@@ -1,0 +1,57 @@
+namespace parity
+
+priv fn tick_record(w: bevy.ecs.World<u32>, id: bevy.ecs.Entity, key: bevy.ecs.ComponentId) -> [u32; 6] {
+    let .Some(cell) = w.find_component(id, key) else { assert false; return [0, 0, 0, 0, 0, 0] }
+    [w.last_change_tick.value, w.tick.value, cell.value, cell.changed.value,
+        if w.is_added(id, key) { 1 } else { 0 }, if w.is_changed(id, key) { 1 } else { 0 }]
+}
+
+priv fn executor_ticks(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.ScheduleError
+} {
+    assert data.len() == 512 * 104
+    let w = bevy.ecs.World.new<u32>()?
+    let x = w.register_component("X", .Table)?
+    let id = w.spawn_empty()?
+    let _ = w.insert_component(id, x, 0)?
+    let s = bevy.ecs.Schedule.new<u8>()
+    let write = s.add_deferred_system(4)
+    let read = s.add_system(2)
+    let last = s.add_system(3)
+    s.run_if(read, 0)?
+    s.run_if(read, 1)?
+    s.chain([write, read, last])?
+    let executor = bevy.ecs.Executor.new<u8, u32>(move s)?
+    let empty: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    for frame in 0..512 {
+        w.clear_trackers()
+        let checks = [empty, empty]
+        let systems = [empty, empty]
+        executor.run(mut w, { _, code, world =>
+            checks[code.to_u64()] = tick_record(world, id, x)
+            .Ok(frame & (1u64 << code.to_u64()) == 0)
+        }, { _, code, mut world, mut queue =>
+            if code == 4 {
+                match frame % 7 {
+                    0 | 1 => { let _ = world.modify_component(id, x, { mut value, _ => value += 1 }) },
+                    2 => queue.try_insert(id, x, frame.to_u32()),
+                    _ => {},
+                }
+            } else { systems[code.to_u64() - 2] = tick_record(world, id, x) }
+            .Ok(())
+        })?
+        let rows = [checks[0], checks[1], systems[0], systems[1]]
+        for i in 0..26 {
+            let expected = std.bytes.load_u32_le(data, frame * 104 + i * 4)
+            let actual = match i {
+                24 => w.last_change_tick.value,
+                25 => w.tick.value,
+                _ => rows[i / 6][i % 6],
+            }
+            if actual != expected {
+                std.sys.Stdio.eprintln("change tick frame $frame field $i expected $expected got $actual")
+                fail .TickMismatch
+            }
+        }
+    }
+}

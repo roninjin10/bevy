@@ -12,6 +12,7 @@ priv struct Buffers<B> {
 pub struct Executor<S, B> {
     priv schedule: Schedule<S>
     priv buffers: Buffers<B>
+    priv ticks: RunTicks
 }
 
 pub fn Executor.new<S, B>(move schedule: Schedule<S>) -> Executor<S, B> fails { ScheduleError } {
@@ -25,7 +26,7 @@ pub fn Executor.new<S, B>(move schedule: Schedule<S>) -> Executor<S, B> fails { 
             buffers.queues.push(SystemQueue { node: NodeId { index: i }, commands: Commands.new<B>() })
         }
     }
-    Executor { schedule: move schedule, buffers: move buffers }
+    Executor { schedule: move schedule, buffers: move buffers, ticks: RunTicks { starts: [], last: [] } }
 }
 
 pub fn Executor.pending_count<S, B>(e: Executor<S, B>) -> u64 {
@@ -59,9 +60,19 @@ pub fn Executor.run<S: std.Copy, B: std.Storable>(
     execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
 ) fails { ScheduleError } {
     e.schedule.initialize()?
+    prepare_ticks(mut e.ticks, e.schedule, mut w)
     let cursor = start_run()
     let answer = true
     while next_event(mut e.schedule, mut cursor, answer) is .Some(event) {
+        let slot = tick_slot(e.ticks, event, cursor.condition)
+        let outer = w.last_change_tick
+        if slot is .Some(i) { w.last_change_tick = e.ticks.last[i] }
+        defer {
+            if slot is .Some(i) {
+                w.last_change_tick = outer
+                e.ticks.last[i] = w.advance_tick()
+            }
+        }
         answer = dispatch_world(event, mut e.buffers, mut w, check, execute)?
     }
 }

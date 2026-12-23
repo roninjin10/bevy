@@ -1,0 +1,95 @@
+namespace bevy.ecs
+
+test "each condition and system retains its own change window across skipped frames" {
+    let w = World.new<u32>()?
+    let key = w.register_component("X", .Table)?
+    let id = w.spawn_empty()?
+    let _ = w.insert_component(id, key, 0)?
+    let s = Schedule.new<u8>()
+    let node = s.add_system(1)
+    s.run_if(node, 2)?
+    s.run_if(node, 3)?
+    let executor = Executor.new<u8, u32>(move s)?
+    let conditions: Vec<bool> = []
+    let systems: Vec<bool> = []
+    for frame in 0..4 {
+        if frame == 1 { let _ = w.insert_component(id, key, 1)? }
+        w.clear_trackers()
+        let saved = w.last_change_tick
+        assert !w.is_changed(id, key)
+        executor.run(mut w, { _, code, world =>
+            conditions.push(world.is_changed(id, key))
+            .Ok(code == 3 || frame != 1)
+        }, { _, _, mut world, mut _ =>
+            systems.push(world.query(Query { filter: .Changed(key) }).len() == 1)
+            .Ok(())
+        })?
+        assert w.last_change_tick == saved
+    }
+    assert conditions == [true, true, true, true, false, false, false, false]
+    assert systems == [true, true, false]
+}
+
+test "writer ticks are visible downstream and the outer window survives dispatch failure" {
+    let w = World.new<u32>()?
+    let key = w.register_component("X", .SparseSet)?
+    let id = w.spawn_empty()?
+    let s = Schedule.new<u8>()
+    let write = s.add_system(1)
+    let read = s.add_exclusive_system(2)
+    s.before(write, read)?
+    let executor = Executor.new<u8, u32>(move s)?
+    let result = try executor.run(mut w, { _, _, _ => .Ok(true) }, { node, code, mut world, mut _ =>
+        if code == 1 {
+            if (try world.insert_component(id, key, 5)) is .Err(_) { return .Err(.DispatchFailed(node)) }
+        } else {
+            assert world.tick.value == 2 && world.is_added(id, key)
+            return .Err(.DispatchFailed(node))
+        }
+        .Ok(())
+    })
+    assert result is .Err(.DispatchFailed(_))
+    assert w.last_change_tick.value == 0 && w.tick.value == 3
+    assert w.component(id, key)?.changed.value == 1
+}
+
+test "executor advances the change tick through wraparound" {
+    let w = World.new<u8>()?
+    w.tick = Tick { value: std.u32.MAX }
+    let id = w.spawn_empty()?
+    let key = w.register_component("T", .Table)?
+    let _ = w.insert_component(id, key, 1)?
+    let s = Schedule.new<u8>()
+    let _ = s.add_system(1)
+    let executor = Executor.new<u8, u8>(move s)?
+    for frame in 0..2 {
+        executor.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut world, mut _ =>
+            assert world.is_changed(id, key) == (frame == 0)
+            .Ok(())
+        })?
+    }
+    assert w.tick.value == 1
+}
+
+test "inactive systems clamp ancient ticks before checking a later change" {
+    let w = World.new<u8>()?
+    let id = w.spawn_empty()?
+    let key = w.register_component("T", .Table)?
+    let _ = w.insert_component(id, key, 1)?
+    let s = Schedule.new<u8>()
+    let a = s.add_system(1)
+    s.run_if(a, 2)?
+    let executor = Executor.new<u8, u8>(move s)?
+    for frame in 0..3 {
+        if frame == 1 { w.tick.value = MAX_AGE + 1024 }
+        if frame == 2 { let _ = w.insert_component(id, key, 2)? }
+        executor.run(mut w, { _, _, _ => .Ok(frame != 1) }, { _, _, mut world, mut _ =>
+            if frame == 2 {
+                assert world.last_change_tick.value == 1024
+                assert !world.is_added(id, key)
+                assert world.is_changed(id, key)
+            }
+            .Ok(())
+        })?
+    }
+}
