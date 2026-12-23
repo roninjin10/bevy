@@ -80,3 +80,95 @@ test "manual source events filter metadata adds and deletes but reload modified 
     h.release()
     app.deinit()
 }
+
+priv fn folder_size(app: MemoryAssetServer<u8, u8, ()>, id: AssetId<LoadedFolder<u8>>) -> u64 {
+    let .Some(folder) = app.folders.get(id) else { return std.u64.MAX }
+    folder.ids.len()
+}
+
+test "nested file changes refresh all live ancestor folders and retire old member references" {
+    let root = AssetPath.parse("")?
+    let path = AssetPath.parse("tiles")?
+    let leaf = AssetPath.parse("tiles/north/a.bin")?
+    let source = MemorySource.new()
+    source.insert(leaf.path, .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let outer = app.load_folder(root)
+    let inner = app.load_folder(path)
+    watch_tick(mut app, 1)
+    let _ = app.folders.events.drain()
+    let held = app.load(leaf)
+    let id = held.id()
+    assert (try app.source.insert("tiles/north/b.bin", .Asset, [2])) is .Ok(_)
+    watch_tick(mut app, 2)
+    assert folder_size(app, outer.id()) == 1
+    watch_tick(mut app, 3)
+    assert folder_size(app, outer.id()) == 2 && folder_size(app, inner.id()) == 2
+    assert app.folders.events.drain() == [
+        AssetEvent.LoadedWithDependencies(inner.id()), .LoadedWithDependencies(outer.id()),
+        .Modified(inner.id()), .Modified(outer.id())
+    ]
+    assert app.server.id_for_path(leaf) == .Some(id)
+    assert (try app.source.remove(leaf.path, .Asset)) is .Ok(_)
+    watch_tick(mut app, 4)
+    watch_tick(mut app, 5)
+    assert folder_size(app, outer.id()) == 1 && folder_size(app, inner.id()) == 1
+    assert app.server.is_loaded(id)
+    held.release()
+    watch_tick(mut app, 6)
+    assert !app.server.is_managed(id) && app.server.store.len() == 1
+    outer.release()
+    inner.release()
+    watch_tick(mut app, 7)
+    assert app.server.store.is_empty()
+    app.deinit()
+}
+
+test "failed folder refresh retains prior members until a later refresh succeeds" {
+    let path = AssetPath.parse("assets")?
+    let source = MemorySource.new()
+    source.insert("assets/a.bin", .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load_folder(path)
+    watch_tick(mut app, 1)
+    assert (try app.source.insert("assets/unknown.bad", .Asset, [2])) is .Ok(_)
+    watch_tick(mut app, 2)
+    watch_tick(mut app, 3)
+    assert app.folders.load_state(h.id()) is .Failed(_)
+    assert folder_size(app, h.id()) == 1 && app.server.store.len() == 1
+    assert (try app.source.remove("assets/unknown.bad", .Asset)) is .Ok(_)
+    watch_tick(mut app, 4)
+    watch_tick(mut app, 5)
+    assert app.folders.is_loaded_with_dependencies(h.id())
+    assert folder_size(app, h.id()) == 1
+    h.release()
+    watch_tick(mut app, 6)
+    assert app.server.store.is_empty()
+    app.deinit()
+}
+
+test "removing a directory updates its parents while a live child folder keeps its own members" {
+    let parent = AssetPath.parse("assets")?
+    let child = AssetPath.parse("assets/north")?
+    let source = MemorySource.new()
+    source.insert("assets/north/a.bin", .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let root = app.load_folder(parent)
+    let north = app.load_folder(child)
+    watch_tick(mut app, 1)
+    assert (try app.source.remove_directory(child.path)) is .Ok(_)
+    watch_tick(mut app, 2)
+    watch_tick(mut app, 3)
+    assert folder_size(app, root.id()) == 0 && folder_size(app, north.id()) == 1
+    north.release()
+    watch_tick(mut app, 4)
+    assert app.server.store.is_empty()
+    root.release()
+    app.deinit()
+}

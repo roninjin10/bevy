@@ -1,0 +1,94 @@
+namespace parity
+
+priv fn change_folder(mut source: bevy.asset.MemorySource, i: u64) fails { bevy.asset.MemoryError } {
+    let a = "world/maps/north/a.bin"
+    let b = "world/art/south/a.bin"
+    let bad = "world/maps/unknown.bad"
+    let north = "world/maps/north"
+    let south = "world/art/south"
+    let event: bevy.asset.AssetSourceEvent = match i % 12 {
+        1 => { source.insert(a, .Asset, [i.to_u8()])?; .AddedAsset(move a) },
+        2 => { source.insert(a, .Asset, [i.to_u8()])?; .ModifiedAsset(move a) },
+        3 => {
+            source.remove_directory(north)?
+            source.insert(b, .Asset, [i.to_u8()])?
+            .RenamedFolder(move north, move south)
+        },
+        4 => { source.remove(b, .Asset)?; .RemovedAsset(move b) },
+        5 => { source.insert(b, .Asset, [i.to_u8()])?; .AddedFolder(move south) },
+        6 => { source.remove_directory(south)?; .RemovedFolder(move south) },
+        7 => { source.insert(bad, .Asset, [i.to_u8()])?; .AddedAsset(move bad) },
+        8 => { source.remove(bad, .Asset)?; .RemovedAsset(move bad) },
+        9 => { source.insert(a, .Asset, [i.to_u8()])?; .RenamedAsset(move b, move a) },
+        10 => { source.notify(.AddedAsset(a.clone())); .AddedAsset(move a) },
+        11 => { source.remove_directory(north)?; .RemovedFolder(move north) },
+        _ => .RemovedUnknown(move north, false),
+    }
+    source.notify(move event)
+}
+
+priv fn watched_folder_frame(
+    mut app: bevy.asset.MemoryAssetServer<u32, u8, ()>,
+    ids: [bevy.asset.AssetId<bevy.asset.LoadedFolder<u32>>], i: u64, frame: u64
+) -> str {
+    app.update(bevy.ecs.Tick { value: (i * 3 + frame).to_u32() }, { _, _, data =>
+        .Ok(bevy.asset.LoadedAsset { value: 100000 + data[0].to_u32() })
+    })
+    let events = std.text.Builder.new()
+    for event in app.folders.events.drain() {
+        let (tag, id) = match event {
+            .LoadedWithDependencies(key) => ("L", key),
+            .Added(key) => ("A", key),
+            .Modified(key) => ("M", key),
+            .Unused(key) | .Removed(key) => ("?", key),
+        }
+        events.push_str(tag)
+        for j in 0..ids.len() {
+            if ids[j] == id { events.push_u64(j) }
+        }
+    }
+    let summary: Vec<str> = []
+    for id in ids {
+        let state = match app.folders.load_state(id) {
+            .Loaded => "ok",
+            .Failed(_) => "fail",
+            _ => "pending",
+        }
+        summary.push("$state:${folder_paths(app, id)}")
+    }
+    let joined = std.text.join(summary, " ")
+    "$i $frame $joined ${events.finish()}"
+}
+
+priv fn watch_folders(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .WatchFolderMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 289
+    let actual: Vec<str> = []
+    let source = bevy.asset.MemorySource.new()
+    source.watch(.Manual)
+    assert (try source.insert("world/maps/base.bin", .Asset, [99])) is .Ok(_)
+    let app = bevy.asset.MemoryAssetServer.new<u32, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let root = app.load_folder(bevy.asset.AssetPath { path: "world" })
+    let maps = app.load_folder(bevy.asset.AssetPath { path: "world/maps" })
+    let art = app.load_folder(bevy.asset.AssetPath { path: "world/art" })
+    let ids = [root.id(), maps.id(), art.id()]
+    for i in 0..96 {
+        if i != 0 && (try change_folder(mut app.source, i)) is .Err(_) { break }
+        for frame in 0..3 { actual.push(watched_folder_frame(mut app, ids, i, frame)) }
+    }
+    root.release()
+    maps.release()
+    art.release()
+    let _ = watched_folder_frame(mut app, ids, 96, 0)
+    let empty = app.server.store.is_empty()
+    app.deinit()
+    assert empty && actual.len() == 288
+    for i in 0..288 {
+        if actual[i] != rows[i] {
+            std.sys.Stdio.eprintln("folder watch frame $i expected ${rows[i]} got ${actual[i]}")
+            fail .WatchFolderMismatch
+        }
+    }
+}

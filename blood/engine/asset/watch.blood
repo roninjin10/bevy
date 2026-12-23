@@ -29,12 +29,34 @@ priv fn added_or_modified(mut source: MemorySource, path: str, kind: FileKind, r
     }
 }
 
-priv fn collect_changes(mut source: MemorySource, name: Option<str>, mut reloads: Set<AssetPath>) {
+priv struct Reloads {
+    files: Set<AssetPath>
+    folders: Vec<AssetPath> = []
+}
+
+priv fn queue_parents(mut reloads: Reloads, name: Option<str>, path: str) {
+    let child = AssetPath { source: name.clone(), path: path.clone() }
+    while child.parent() is .Some(parent) {
+        reloads.folders.push(parent.clone())
+        child = move parent
+    }
+}
+
+priv fn collect_changes(mut source: MemorySource, name: Option<str>, mut reloads: Reloads) {
     if source.changes.is_empty() { return }
     for event in move std.mem.take(mut source.changes) {
         match move event {
-            .AddedAsset(path) | .ModifiedAsset(path) | .ModifiedMeta(path) => {
-                let _ = reloads.insert(AssetPath { path: move path, source: name.clone() })
+            .AddedAsset(path) => {
+                queue_parents(mut reloads, name, path)
+                let _ = reloads.files.insert(AssetPath { path: move path, source: name.clone() })
+            },
+            .ModifiedAsset(path) | .ModifiedMeta(path) => {
+                let _ = reloads.files.insert(AssetPath { path: move path, source: name.clone() })
+            },
+            .AddedFolder(path) | .RemovedFolder(path) | .RemovedAsset(path) => queue_parents(mut reloads, name, path),
+            .RenamedFolder(old, new) => {
+                queue_parents(mut reloads, name, old)
+                queue_parents(mut reloads, name, new)
             },
             _ => {},
         }
@@ -44,7 +66,7 @@ priv fn collect_changes(mut source: MemorySource, name: Option<str>, mut reloads
 // Queue only after applying this frame's load results. A single frame may
 // contain several notifications for the same file, including its metadata.
 priv fn process_changes<A, L, C>(mut app: MemoryAssetServer<A, L, C>) {
-    let reloads = Set.new<AssetPath>()
+    let reloads = Reloads { files: Set.new() }
     collect_changes(mut app.source, .None, mut reloads)
     for i in 0..app.sources.len() {
         if app.sources.values_view()[i].changes.is_empty() { continue }
@@ -52,5 +74,9 @@ priv fn process_changes<A, L, C>(mut app: MemoryAssetServer<A, L, C>) {
         let rows = app.sources.values_view_mut()
         collect_changes(mut rows[i], .Some(move name), mut reloads)
     }
-    for path in reloads.items_view() { app.reload(path) }
+    for path in reloads.folders {
+        let .Some(.Index(key)) = app.folders.id_for_path(path) else { continue }
+        if is_live(app.folders, key) { enqueue_folder(mut app, .Index(key), path) }
+    }
+    for path in reloads.files.items_view() { app.reload(path) }
 }

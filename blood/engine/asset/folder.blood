@@ -15,14 +15,15 @@ priv struct FolderRead<A> {
 
 pub fn MemoryAssetServer.load_folder<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPath) -> Handle<LoadedFolder<A>> {
     let (handle, start) = app.folders.request(path)
-    if start {
-        let files: Vec<str> = []
-        if memory_source(app, path) is .Some(source) {
-            if source.is_directory(path.path) { files.push(path.path.clone()) }
-            app.folder_reads.push(FolderRead { id: handle.id(), path: path.clone(), files: move files })
-        }
-    }
+    if start { enqueue_folder(mut app, handle.id(), path) }
     move handle
+}
+
+priv fn enqueue_folder<A, L, C>(mut app: MemoryAssetServer<A, L, C>, id: AssetId<LoadedFolder<A>>, path: AssetPath) {
+    let .Some(source) = memory_source(app, path) else { return }
+    let files: Vec<str> = []
+    if source.is_directory(path.path) { files.push(path.path.clone()) }
+    app.folder_reads.push(FolderRead { id, path: path.clone(), files: move files })
 }
 
 priv fn release_members<A>(drops: DropQueue, ids: [AssetId<A>]) {
@@ -105,6 +106,10 @@ priv fn update_folders<A: std.Storable, L, C, S>(
                 for id in ids {
                     if id is .Index(index) { members.push(index) }
                 }
+                if app.folders.get(task.id) is .Some(old) {
+                    release_members(app.server.store.drops, old.ids)
+                    app.folder_waits.retain({ wait => wait.key != key || wait.fresh })
+                }
                 let inserted = try app.folders.store.insert(task.id, LoadedFolder { ids: move ids })
                 assert inserted is .Ok(_)
                 app.folder_waits.push(FolderWait { key, members: move members })
@@ -112,6 +117,7 @@ priv fn update_folders<A: std.Storable, L, C, S>(
             .Err(reason) => {
                 release_members(app.server.store.drops, task.members)
                 if task.id is .Index(key) {
+                    app.folder_waits.retain({ wait => wait.key != key })
                     app.folders.completions.push(.Failed(key, .Some(task.path.clone()), reason.clone()))
                 }
             },
@@ -124,6 +130,7 @@ priv fn update_folders<A: std.Storable, L, C, S>(
 priv struct FolderWait {
     key: AssetIndex
     members: Vec<AssetIndex>
+    fresh: bool = true
 }
 
 priv fn poll_members<A, L, C>(mut app: MemoryAssetServer<A, L, C>) {
@@ -131,8 +138,8 @@ priv fn poll_members<A, L, C>(mut app: MemoryAssetServer<A, L, C>) {
     for wait in move waits {
         let .Some(prior) = app.folders.loads.states(wait.key) else { continue }
         let states = LoadStates.uniform(.Loaded)
-        if prior.direct is .Failed(_) { states.direct = prior.direct }
-        if prior.recursive is .Failed(_) { states.recursive = prior.recursive }
+        if !wait.fresh && prior.direct is .Failed(_) { states.direct = prior.direct }
+        if !wait.fresh && prior.recursive is .Failed(_) { states.recursive = prior.recursive }
         let keep: u64 = 0
         for i in 0..wait.members.len() {
             let member = wait.members[i]
@@ -146,6 +153,7 @@ priv fn poll_members<A, L, C>(mut app: MemoryAssetServer<A, L, C>) {
         }
         resolve_external(mut app.folders.loads, wait.key, states)
         if pending(states.direct) || pending(states.recursive) {
+            wait.fresh = false
             wait.members.truncate(keep)
             app.folder_waits.push(move wait)
         }

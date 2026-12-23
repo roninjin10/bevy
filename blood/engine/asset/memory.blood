@@ -90,7 +90,9 @@ priv fn ensure_directory(mut source: MemorySource, path: str) -> u64 {
 }
 
 pub fn MemorySource.create_directory(mut source: MemorySource, path: str) {
+    let added = source.mode == .Automatic && !source.is_directory(path)
     let _ = ensure_directory(mut source, path)
+    if added { source.notify(.AddedFolder(path.clone())) }
 }
 
 pub fn MemorySource.list(source: MemorySource, path: str) -> Vec<str> fails { MemoryError } {
@@ -131,7 +133,13 @@ pub fn MemorySource.remove(mut source: MemorySource, path: str, kind: FileKind) 
     let (parent, key) = split_file(path, kind)?
     let i = ensure_directory(mut source, parent)
     let rows = source.dirs.values_view_mut()
-    if rows[i].files.remove(key).is_none() && kind == .Asset { fail .NotFound }
+    if rows[i].files.remove(key).is_none() {
+        if kind == .Asset { fail .NotFound }
+        return
+    }
+    if source.mode == .Automatic {
+        source.notify(if kind == .Asset { .RemovedAsset(path.clone()) } else { .RemovedMeta(path.clone()) })
+    }
 }
 
 pub fn MemorySource.rename(mut source: MemorySource, old: str, new: str, kind: FileKind) fails { MemoryError } {
@@ -148,9 +156,20 @@ pub fn MemorySource.rename(mut source: MemorySource, old: str, new: str, kind: F
 }
 
 pub fn MemorySource.clear_directory(mut source: MemorySource, path: str) fails { MemoryError } {
+    let watched = source.mode == .Automatic
+    clear_tree(mut source, path, watched)?
+}
+
+priv fn clear_tree(mut source: MemorySource, path: str, notify_children: bool) fails { MemoryError } {
     let .Some(i) = source.dirs.index_of_opt(dir_key(path)) else { fail .NotFound }
     let rows = source.dirs.values_view_mut()
     let old = std.mem.replace(mut rows[i], directory())
+    if notify_children {
+        for child in old.folders.items_view() { source.notify(.RemovedFolder(child.clone())) }
+        old.files.for_each({ key, file =>
+            source.notify(if key.kind == .Asset { .RemovedAsset(file.path.clone()) } else { .RemovedMeta(file.path.clone()) })
+        })
+    }
     let stack: Vec<Directory> = [move old]
     while stack.try_pop() is .Some(dir) {
         for child in dir.folders.items_view() {
@@ -165,8 +184,9 @@ pub fn MemorySource.remove_directory(mut source: MemorySource, path: str) fails 
     let i = ensure_directory(mut source, parent)
     let rows = source.dirs.values_view_mut()
     if !rows[i].folders.remove(key) { fail .NotFound }
-    source.clear_directory(key)?
+    clear_tree(mut source, key, false)?
     let _ = source.dirs.remove(key)
+    if source.mode == .Automatic { source.notify(.RemovedFolder(path.clone())) }
 }
 
 pub fn MemorySource.remove_empty_directory(mut source: MemorySource, path: str) fails { MemoryError } {
