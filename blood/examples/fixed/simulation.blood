@@ -4,39 +4,52 @@ namespace fixed
 priv enum System { Integrate, Frame }
 
 @derive(Copy)
-priv struct Body { position: f64, velocity: f64 }
-
-@derive(Copy)
 priv struct State {
     frames: u64 = 0
     steps: u64 = 0
     elapsed_ms: u64 = 0
     position: f64 = 0.0
+    stationary: f64 = 0.0
+    disabled: f64 = 0.0
+    changed_frames: u64 = 0
 }
 
 /// Headless variation on examples/ecs/fixed_timestep.rs. The first sample
 /// establishes the real-time origin. Every later frame contributes 100 ms.
-priv fn simulate(frames: u64) -> State fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.EntityError } {
+priv fn simulate(frames: u64) -> State fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.EntityError, bevy.ecs.ComponentError } {
     let app = bevy.app.App.new<System>()
     app.add_time()?
     app.fixed.context.set_hz(2.0)?
     app.add_system(.FixedUpdate, .Integrate)
     app.add_system(.Update, .Frame)
 
-    let world = bevy.ecs.World.new<Body>()?
-    let mover = world.spawn(Body { position: 0.0, velocity: 3.0 })?
+    let world = bevy.ecs.World.new<f64>()?
+    let position = world.register_component("position", .Table)?
+    let velocity = world.register_component("velocity", .SparseSet)?
+    let mover = world.spawn_empty()?
+    let stationary = world.spawn_empty()?
+    let disabled = world.spawn_empty()?
+    let _ = world.insert_component(mover, position, 0.0)?
+    let _ = world.insert_component(stationary, position, 8.0)?
+    let _ = world.insert_component(disabled, position, 12.0)?
+    for id in [mover, disabled] { let _ = world.insert_component(id, velocity, 3.0)? }
+    let _ = world.set_disabled(disabled, true)
+    let changes = bevy.ecs.Query { filter: .Changed(position), visibility: .AllowDisabled }
     let state = State {}
     for _ in 0..frames {
+        world.clear_trackers()
         app.update(.Duration(bevy.time.Duration.from_nanos(100000000)), { system, clock =>
             match system {
                 .Integrate => {
                     let dt = clock.delta.seconds_f64()
-                    world.each { move _, mut body, _ =>
-                        body.position += body.velocity * dt
+                    world.join_mut(bevy.ecs.Query {}, position, velocity, { move _, x, v => x + v * dt }) catch {
+                        bevy.ecs.QueryError.AliasedAccess | bevy.ecs.QueryError.NoEntities |
+                        bevy.ecs.QueryError.MultipleEntities => { return .Err(.SystemFailed) },
                     }
                     state.steps += 1
                 },
                 .Frame => {
+                    world.visit(changes, { move _ => state.changed_frames += 1; false })
                     state.elapsed_ms = clock.elapsed.low_nanos() / 1000000
                     state.frames += 1
                 },
@@ -44,7 +57,9 @@ priv fn simulate(frames: u64) -> State fails { bevy.app.AppError, bevy.time.Time
             .Ok(())
         })?
     }
-    state.position = world.get(mover)?.position
+    state.position = world.component(mover, position)?.value
+    state.stationary = world.component(stationary, position)?.value
+    state.disabled = world.component(disabled, position)?.value
     state
 }
 

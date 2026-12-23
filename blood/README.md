@@ -14,6 +14,12 @@ blood lint
 
 The last command requires Rust 1.100 with Cargo. It runs the Rust reference programs against the original Bevy sources, then checks their traces in Blood. There is no Rust dependency in the engine implementation.
 
+On Apple Silicon, the 4,096-level hierarchy stress test exceeds Blood 0.0.19’s 64 MiB VM limit. Run it with the default native test engine. If Apple Clang 17’s AddressSanitizer stalls during startup in the macOS loader, the suite also runs with Homebrew LLVM 23 using a command-local compiler selection.
+
+```sh
+PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --timeout 25
+```
+
 ## Verified behavior
 
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
@@ -68,4 +74,4 @@ For the VM or a build without native bindings, use `provide { bevy.color.Portabl
 
 ## Headless example
 
-Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6.
+Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6. Each update joins a dense position with a sparse velocity. The example tests check that a stationary entity and a disabled entity keep their initial positions and that the change filter fires on exactly four frames.
