@@ -34,6 +34,25 @@ rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
     echo '} }'
 } > .blood/reference/readback.rs
 
+# Enable all PBR texture fields. The uniform only needs the texture format,
+# so use real image assets to supply descriptors in this CPU-only fixture.
+material=../crates/bevy_pbr/src/pbr_material.rs
+{
+    sed -n '/^pub const DEFAULT_PBR_DEFERRED_LIGHTING_PASS_ID:/p' ../crates/bevy_pbr/src/deferred/mod.rs
+    echo '#[derive(Default)]'
+    sed -n '/^pub enum ParallaxMappingMethod {/,/^}/p; /^impl ParallaxMappingMethod {/,/^}/p' ../crates/bevy_pbr/src/parallax.rs
+    sed -n '/^pub struct StandardMaterial {/,/^}/p' "$material" | sed '/^    #/d'
+    sed -n -e '/^impl StandardMaterial {/,/^}/p' -e '/^impl Default for StandardMaterial {/,/^}/p' \
+        -e '/^impl From<Color> for StandardMaterial {/,/^}/p' -e '/^bitflags::bitflags! {/,/^}/p' \
+        -e '/^impl StandardMaterialFlags {/,/^}/p' "$material"
+    echo '#[derive(ShaderType)]'
+    sed -n '/^pub struct StandardMaterialUniform {/,/^}/p' "$material"
+    sed -n '/^impl AsBindGroupShaderType<StandardMaterialUniform> for StandardMaterial {/,/^}/p' "$material" |
+        sed -e '1s/.*/impl StandardMaterial {/' -e 's/RenderAssets<GpuImage>/Assets<Image>/g'
+    sed -n -e '/^bitflags! {/,/^}/p' -e '/^const STANDARD_MATERIAL_KEY_DEPTH_BIAS_SHIFT:/p' \
+        -e '/^impl From<\&StandardMaterial> for StandardMaterialKey {/,/^}/p' "$material"
+} | sed '/#\[cfg(feature = "pbr_/d' > .blood/reference/standard_types.rs
+
 # Compile the frame limiter directly without a graphics device.
 sed -n -e '/^pub struct RenderAssetBytesPerFrameLimiter {/,/^}/p' \
     -e '/^impl RenderAssetBytesPerFrameLimiter {/,/^}/p' \
@@ -191,7 +210,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback standard image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

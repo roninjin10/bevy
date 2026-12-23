@@ -1,0 +1,116 @@
+namespace bevy.pbr
+
+test "standard material defaults, conditional alpha, forward transmission and UV flip order" {
+    let m = StandardMaterial.default()
+    defer { m.release() }
+    assert m.properties.perceptual_roughness == 0.5 && m.properties.reflectance == 0.5
+    assert m.properties.ior == 1.5 && m.properties.attenuation_distance == std.f32.INFINITY
+    assert m.properties.alpha_mode == .Opaque && m.render_method() == .Auto
+    assert m.properties.fog_enabled && !m.properties.unlit
+    m.properties.diffuse_transmission = 0.3
+    assert m.render_method() == .Forward
+    m.properties.opaque_render_method = .Deferred
+    assert m.render_method() == .Deferred
+    m.properties.uv_transform = bevy.math.Affine2 {
+        x: bevy.math.Vec2.new(3.0, 1.0), y: bevy.math.Vec2.new(1.0, -2.0),
+        translation: bevy.math.Vec2.new(0.25, 0.5)
+    }
+    let p = bevy.math.Vec2.new(0.5, 0.25)
+    m.flip(UvFlip { horizontal: true })
+    assert m.properties.uv_transform.transform_point(p) == bevy.math.Vec2.new(-1.0, 0.5)
+    m.flip(UvFlip { vertical: true })
+    assert m.properties.uv_transform.y == bevy.math.Vec2.new(-1.0, 2.0)
+    let translucent = StandardMaterial.from_color(.LinearRgba(bevy.color.LinearRgba { alpha: 0.8 }))
+    defer { translucent.release() }
+    assert translucent.properties.alpha_mode == .Blend
+}
+
+test "standard material shares image ownership across slots without holding replaced textures" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let h = images.add(bevy.image.Image.default())
+    let key = h.id()
+    let m = StandardMaterial.from_texture(h.share())
+    m.set_texture(.Depth, move h)
+    let other = m.share()
+    m.release()
+    assert other.texture(.BaseColor) == .Some(key) && other.texture(.Depth) == .Some(key)
+    assert other.remove_texture(.BaseColor) && !other.remove_texture(.BaseColor)
+    images.track()
+    assert images.contains(key)
+    let next = images.add(bevy.image.Image.default())
+    let replacement = next.id()
+    other.set_texture(.Depth, move next)
+    images.track()
+    assert !images.contains(key) && images.contains(replacement)
+    other.release()
+    images.track()
+    assert images.is_empty()
+}
+
+test "standard material key preserves signed depth bias, unused UV selectors and gated maps" {
+    let m = StandardMaterial.default()
+    defer { m.release() }
+    assert m.key() == 2
+    m.properties.cull_mode = .Some(.Front)
+    m.properties.depth_bias = -2.75
+    m.properties.parallax_mapping_method = DEFAULT_RELIEF_MAPPING
+    assert m.set_channel(.SpecularTransmission, .Uv1)
+    assert m.set_channel(.Normal, .Uv1)
+    assert !m.set_channel(.Depth, .Uv1)
+    m.set_texture(.ClearcoatNormal, bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+    assert m.key() == 0xfffffffe00010009
+    m.properties.clearcoat = 0.2
+    m.properties.specular_transmission = 0.25
+    assert m.key() == 0xfffffffe000120e9
+    assert m.channel(.Normal) == .Uv1
+    assert m.set_channel(.Normal, .Uv0) && m.channel(.Normal) == .Uv0
+    m.properties.depth_bias = std.f32.INFINITY
+    assert m.key() >> 32 == 0x7fffffff
+    m.properties.depth_bias = -std.f32.INFINITY
+    assert m.key() >> 32 == 0x80000000
+    m.properties.depth_bias = std.f32.NAN
+    assert m.key() >> 32 == 0
+}
+
+test "standard material uniform packs tint, exposure, negative transmission and all alpha modes" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        m.properties.specular_tint = .LinearRgba(bevy.color.LinearRgba { red: 0.5, green: 0.25, blue: 0.125 })
+        m.properties.specular_transmission = -0.1
+        m.properties.emissive_exposure_weight = 0.75
+        m.properties.parallax_mapping_method = .Relief { max_steps: 13 }
+        let modes: Vec<bevy.material.AlphaMode> = [.Opaque, .Mask(0.3), .Blend, .Premultiplied, .Add, .Multiply, .AlphaToCoverage]
+        for i in 0..modes.len() {
+            m.properties.alpha_mode = modes[i]
+            let u = m.uniform({ _ => .None })
+            assert u.flags == (i.to_u32() << 29) | 256
+            assert u.reflectance == bevy.math.Vec3.new(0.25, 0.125, 0.0625)
+            assert u.alpha_cutoff == (if i == 1 { 0.3f32 } else { 0.5f32 })
+            assert u.emissive.w == 0.75 && u.specular_transmission == 0.0
+            let words = bevy.render.shader_words(u, .Uniform)?
+            assert words.len() == 48 && words[40] == u.flags && words[45] == 13 && words[46] == 1
+        }
+    }
+}
+
+test "standard material texture formats enable two-channel normals and roughness independently" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        m.properties.fog_enabled = false
+        m.properties.flip_normal_map_y = true
+        assert m.uniform({ _ => .Some(.Rg8Unorm) }).flags == 0
+        m.set_texture(.Normal, bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+        m.set_texture(.MetallicRoughness, bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+        m.set_texture(.SpecularTransmission, bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+        assert m.uniform({ _ => .None }).flags == 132
+        assert m.uniform({ _ => .Some(.Rg8Snorm) }).flags == 0x100084
+        assert m.uniform({ _ => .Some(.Bc5RgUnorm) }).flags == 0x1000c4
+        assert m.uniform({ _ => .Some(.Astc { block: .B5x5, channel: .Unorm }) }).flags == 196
+        m.properties.specular_transmission = 0.1
+        m.properties.attenuation_distance = 42.0
+        assert m.uniform({ _ => .Some(.Depth24PlusStencil8) }).flags == 0x2484
+    }
+}

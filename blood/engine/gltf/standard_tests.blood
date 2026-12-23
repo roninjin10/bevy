@@ -1,0 +1,64 @@
+namespace bevy.gltf
+
+test "glTF publishes standard material textures and channels from the model and keeps mirrored culling" {
+    provide { bevy.math.PortableTrig, bevy.color.PortableMath } {
+        let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"materials\":[{\"normalTexture\":{\"index\":1,\"scale\":0.25,\"texCoord\":1},\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0.75},\"alphaMode\":\"MASK\",\"extensions\":{\"KHR_materials_transmission\":{\"transmissionFactor\":0.5,\"transmissionTexture\":{\"index\":1}}}}]}")?
+        let table = doc.load_materials(true)?
+        let key = table.resolve(.Some(0), bevy.math.Vec3.new(-1.0, 1.0, 1.0))?
+        let .Some(m) = table.get(key) else { assert false; return }
+        let store = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { store.deinit() }
+        let textures = Vec.new_linear<bevy.asset.Handle<bevy.image.Image>>()
+        defer { for t in move textures { t.release() } }
+        textures.push_linear(store.add(bevy.image.Image.default()))
+        let invalid = try m.to_standard(textures.view_linear())
+        match move invalid {
+            .Err(e) => { assert e is .InvalidTexture(1) },
+            .Ok(value) => { value.release(); assert false }
+        }
+        textures.push_linear(store.add(bevy.image.Image.default()))
+        let material = m.to_standard(textures.view_linear())?
+        defer { material.release() }
+        assert material.properties.cull_mode == .Some(.Front)
+        assert material.texture(.BaseColor) == .Some(textures.view_linear()[0].id())
+        assert material.texture(.Normal) == .Some(textures.view_linear()[1].id())
+        assert material.texture(.SpecularTransmission) == material.texture(.Normal)
+        assert material.channel(.Normal) == .Uv1 && material.channel(.BaseColor) == .Uv0
+        let uniform = material.uniform({ _ => .Some(.Rg8Unorm) })
+        assert uniform.metallic == 0.75 && uniform.normal_map_scale == 0.25 && uniform.specular_transmission == 0.5
+        assert (uniform.flags & 0x441) == 0x441 && uniform.alpha_cutoff == 0.5
+    }
+}
+
+test "glTF publishes standard material from Fox GLB with owned base texture and no dangling handle" {
+    provide { std.sys.Host, bevy.math.PortableTrig, bevy.color.PortableMath } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+        let file = Container.parse(bytes)?
+        let doc = Document.parse(file.json)?
+        let m = doc.load_material(0)?
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let path = bevy.asset.AssetPath.parse("Fox.glb")?
+        let value = doc.load_texture(0, path, Buffers { bin: file.bin }, TextureSettings {})?
+        let .Image(image, _) = move value else { assert false; return }
+        let textures = Vec.new_linear<bevy.asset.Handle<bevy.image.Image>>()
+        textures.push_linear(images.add(move image))
+        let material = try m.to_standard(textures.view_linear())
+        for handle in move textures { handle.release() }
+        let .Ok(standard) = move material else { assert false; return }
+        {
+            defer { standard.release() }
+            images.track()
+            let id = standard.texture(.BaseColor).get()?
+            assert images.get(id) is .Some(img) && img.width() == 1024
+            let uniform = standard.uniform({ key =>
+                let .Some(tex) = images.get(key) else { return .None }
+                .Some(tex.texture_descriptor.format)
+            })
+            assert uniform.metallic == 0.0 && uniform.roughness == 0.58
+            assert uniform.flags == 257 && standard.key() == 2
+        }
+        images.track()
+        assert images.is_empty()
+    }
+}

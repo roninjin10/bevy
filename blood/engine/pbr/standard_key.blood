@@ -1,0 +1,56 @@
+namespace bevy.pbr
+
+/// UV selectors occupy bits 9 through 22 in StandardMaterialKey.
+/// The parallax map follows the base texture and has no separate UV bit.
+priv fn uv_bit(slot: MaterialSlot) -> u32 {
+    match slot {
+        .BaseColor => 0x200, .Emissive => 0x400, .MetallicRoughness => 0x800, .Occlusion => 0x1000,
+        .SpecularTransmission => 0x2000, .Thickness => 0x4000, .DiffuseTransmission => 0x8000,
+        .Normal => 0x10000, .Anisotropy => 0x20000, .Clearcoat => 0x40000,
+        .ClearcoatRoughness => 0x80000, .ClearcoatNormal => 0x100000,
+        .Specular => 0x200000, .SpecularTint => 0x400000, .Depth => 0
+    }
+}
+
+pub fn StandardMaterial.set_channel(
+    mut m: StandardMaterial, slot: MaterialSlot, channel: bevy.mesh.UvChannel
+) -> bool {
+    let bit = uv_bit(slot)
+    if bit == 0 { return false }
+    if channel == .Uv1 { m.uv1 |= bit } else { m.uv1 &= ~bit }
+    true
+}
+
+pub fn StandardMaterial.channel(m: StandardMaterial, slot: MaterialSlot) -> bevy.mesh.UvChannel {
+    if (m.uv1 & uv_bit(slot)) != 0 { .Uv1 } else { .Uv0 }
+}
+
+/// Rust's float-to-i32 cast truncates, maps NaN to zero and saturates.
+priv fn depth_bias_bits(bias: f32) -> u64 {
+    if bias.is_nan() { return 0 }
+    if bias >= 2147483648.0 { return 0x7fffffff }
+    if bias <= -2147483648.0 { return 0x80000000 }
+    let n = bias.to_i64()
+    if n < 0 { (n + 4294967296).to_u64() } else { n.to_u64() }
+}
+
+pub fn StandardMaterial.key(m: StandardMaterial) -> u64 {
+    let p: view MaterialProperties = m.properties
+    let key = m.uv1
+    match p.cull_mode {
+        .Some(.Front) => { key |= 1 },
+        .Some(.Back) => { key |= 2 },
+        .None => {}
+    }
+    if m.texture(.Normal).is_some() { key |= 4 }
+    if p.parallax_mapping_method is .Relief { .. } { key |= 8 }
+    if p.diffuse_transmission > 0.0 { key |= 16 }
+    if p.specular_transmission > 0.0 { key |= 32 }
+    else { key &= ~uv_bit(.SpecularTransmission) }
+    if p.clearcoat > 0.0 {
+        key |= 64
+        if m.texture(.ClearcoatNormal).is_some() { key |= 128 }
+    }
+    if p.anisotropy_strength > 0.0 { key |= 256 }
+    (depth_bias_bits(p.depth_bias) << 32) | key.to_u64()
+}

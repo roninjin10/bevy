@@ -1,0 +1,155 @@
+namespace bevy.pbr
+
+@derive(Copy, Eq)
+pub enum ParallaxMappingMethod { Occlusion, Relief { max_steps: u32 } }
+
+pub const DEFAULT_RELIEF_MAPPING: ParallaxMappingMethod = .Relief { max_steps: 5 }
+
+pub fn ParallaxMappingMethod.max_steps(method: ParallaxMappingMethod) -> u32 {
+    match method { .Occlusion => 0, .Relief { max_steps } => max_steps }
+}
+
+@derive(Copy, Eq)
+pub enum Face { Front, Back }
+
+@derive(Copy, Eq)
+pub enum OpaqueRendererMethod { Forward, Deferred, Auto }
+
+@derive(Copy, Eq)
+pub enum MaterialSlot {
+    BaseColor, Emissive, MetallicRoughness, Occlusion, SpecularTransmission,
+    Thickness, DiffuseTransmission, Normal, Anisotropy, Clearcoat,
+    ClearcoatRoughness, ClearcoatNormal, Specular, SpecularTint, Depth
+}
+
+@derive(Eq)
+pub struct MaterialProperties {
+    pub base_color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub emissive: bevy.color.LinearRgba = bevy.color.LinearRgba { red: 0.0, green: 0.0, blue: 0.0 }
+    pub emissive_exposure_weight: f32 = 0.0
+    pub perceptual_roughness: f32 = 0.5
+    pub metallic: f32 = 0.0
+    pub reflectance: f32 = 0.5
+    pub specular_tint: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub diffuse_transmission: f32 = 0.0
+    pub specular_transmission: f32 = 0.0
+    pub thickness: f32 = 0.0
+    pub ior: f32 = 1.5
+    pub dispersion: f32 = 0.0
+    pub attenuation_distance: f32 = std.f32.INFINITY
+    pub attenuation_color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub flip_normal_map_y: bool = false
+    pub normal_map_scale: f32 = 1.0
+    pub clearcoat: f32 = 0.0
+    pub clearcoat_perceptual_roughness: f32 = 0.5
+    pub anisotropy_strength: f32 = 0.0
+    pub anisotropy_rotation: f32 = 0.0
+    pub double_sided: bool = false
+    pub cull_mode: Option<Face> = .Some(.Back)
+    pub unlit: bool = false
+    pub fog_enabled: bool = true
+    pub alpha_mode: bevy.material.AlphaMode = .Opaque
+    pub depth_bias: f32 = 0.0
+    pub parallax_depth_scale: f32 = 0.1
+    pub parallax_mapping_method: ParallaxMappingMethod = .Occlusion
+    pub max_parallax_layer_count: f32 = 16.0
+    pub lightmap_exposure: f32 = 1.0
+    pub opaque_render_method: OpaqueRendererMethod = .Auto
+    pub deferred_lighting_pass_id: u8 = 1
+    pub uv_transform: bevy.math.Affine2 = bevy.math.Affine2 {}
+}
+
+priv linear struct MaterialBinding {
+    slot: MaterialSlot
+    image: bevy.asset.Handle<bevy.image.Image>
+}
+
+/// Keep the material parameters independent of the linear image handles.
+/// Only occupied slots own a handle.
+pub linear struct StandardMaterial {
+    pub properties: MaterialProperties = MaterialProperties {}
+    priv bindings: Vec<MaterialBinding>
+    priv uv1: u32 = 0
+}
+
+pub fn StandardMaterial.default() -> StandardMaterial { StandardMaterial { bindings: Vec.new_linear() } }
+
+pub fn StandardMaterial.from_color(color: bevy.color.Color) -> StandardMaterial {
+    let m = StandardMaterial.default()
+    m.properties.base_color = color
+    if color.alpha() < 1.0 { m.properties.alpha_mode = .Blend }
+    m
+}
+
+pub fn StandardMaterial.from_texture(move image: bevy.asset.Handle<bevy.image.Image>) -> StandardMaterial {
+    let m = StandardMaterial.default()
+    m.set_texture(.BaseColor, move image)
+    m
+}
+
+pub fn StandardMaterial.share(m: StandardMaterial) -> StandardMaterial from {} {
+    let result = StandardMaterial { properties: m.properties.clone(), bindings: Vec.new_linear(), uv1: m.uv1 }
+    for binding in m.bindings.view_linear() {
+        result.bindings.push_linear(MaterialBinding { slot: binding.slot, image: binding.image.share() })
+    }
+    result
+}
+
+pub fn StandardMaterial.release(move m: StandardMaterial) {
+    let StandardMaterial { bindings, .. } = move m
+    for item in move bindings {
+        let MaterialBinding { image, .. } = move item
+        image.release()
+    }
+}
+
+priv fn binding_index(m: StandardMaterial, slot: MaterialSlot) -> Option<u64> {
+    let items = m.bindings.view_linear()
+    for i in 0..items.len() { if items[i].slot == slot { return .Some(i) } }
+    .None
+}
+
+pub fn StandardMaterial.texture(
+    m: StandardMaterial, slot: MaterialSlot
+) -> Option<bevy.asset.AssetId<bevy.image.Image>> {
+    .Some(m.bindings.view_linear()[binding_index(m, slot)?].image.id())
+}
+
+pub fn StandardMaterial.remove_texture(mut m: StandardMaterial, slot: MaterialSlot) -> bool {
+    let .Some(i) = binding_index(m, slot) else { return false }
+    let .Ok(row) = try m.bindings.swap_remove(i) else { assert false; return false }
+    let MaterialBinding { image, .. } = move row
+    image.release()
+    true
+}
+
+pub fn StandardMaterial.set_texture(
+    mut m: StandardMaterial, slot: MaterialSlot, move image: bevy.asset.Handle<bevy.image.Image>
+) {
+    let _ = m.remove_texture(slot)
+    m.bindings.push_linear(MaterialBinding { slot, image: move image })
+}
+
+pub fn StandardMaterial.render_method(m: StandardMaterial) -> OpaqueRendererMethod {
+    let method = m.properties.opaque_render_method
+    if method == .Auto && m.properties.diffuse_transmission > 0.0 { return .Forward }
+    method
+}
+
+@derive(Copy, Eq)
+pub struct UvFlip { pub horizontal: bool = false, pub vertical: bool = false }
+
+pub fn StandardMaterial.flip(mut m: StandardMaterial, axes: UvFlip) {
+    let uv = m.properties.uv_transform
+    if axes.horizontal {
+        uv.x.x = -uv.x.x
+        uv.y.x = -uv.y.x
+        uv.translation.x = 1.0 - uv.translation.x
+    }
+    if axes.vertical {
+        uv.x.y = -uv.x.y
+        uv.y.y = -uv.y.y
+        uv.translation.y = 1.0 - uv.translation.y
+    }
+    m.properties.uv_transform = uv
+}

@@ -1,0 +1,62 @@
+namespace parity
+
+priv fn standard_materials(data: [u8]) needs { std.sys.Stdio, bevy.color.ColorMath, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 1888 * 200 { fail .StandardMaterialMismatch }
+    let formats = texture_formats()
+    let slots: Vec<bevy.pbr.MaterialSlot> = [
+        .BaseColor, .Emissive, .MetallicRoughness, .Occlusion, .SpecularTransmission,
+        .Thickness, .DiffuseTransmission, .Normal, .Anisotropy, .Clearcoat, .ClearcoatRoughness,
+        .ClearcoatNormal, .Specular, .SpecularTint, .Depth
+    ]
+    let cull: Vec<Option<bevy.pbr.Face>> = [.None, .Some(.Back), .Some(.Front)]
+    for i in 0..1888 {
+        let x = (i % 64).to_f32() / 64.0
+        let modes: Vec<bevy.material.AlphaMode> = [.Opaque, .Mask(x), .Blend, .Premultiplied, .Add, .Multiply, .AlphaToCoverage]
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        m.properties = bevy.pbr.MaterialProperties {
+            base_color: .LinearRgba(bevy.color.LinearRgba { red: x, green: 0.5, blue: 1.0, alpha: 0.25 }),
+            specular_tint: .LinearRgba(bevy.color.LinearRgba { red: 0.25, green: x, blue: 0.75 }),
+            attenuation_color: .LinearRgba(bevy.color.LinearRgba { red: 0.125, green: 0.75, blue: x }),
+            emissive: bevy.color.LinearRgba { red: 3.0, green: x, blue: 1.5 },
+            emissive_exposure_weight: x, attenuation_distance: if (i & 1) != 0 { 100.0 } else { std.f32.INFINITY },
+            clearcoat: if (i & 2) != 0 { x } else { 0.0 },
+            anisotropy_strength: if (i & 4) != 0 { 1.0 } else { 0.0 }, anisotropy_rotation: x * 3.0,
+            metallic: x, perceptual_roughness: 1.0 - x,
+            diffuse_transmission: if (i & 8) != 0 { 0.5 } else { 0.0 }, specular_transmission: x - 0.5,
+            thickness: x * 2.0, dispersion: x * 0.25, normal_map_scale: 2.0 - x,
+            flip_normal_map_y: (i & 16) != 0, fog_enabled: (i & 32) != 0,
+            double_sided: (i & 64) != 0, unlit: (i & 128) != 0,
+            alpha_mode: modes[i % 7], cull_mode: cull[i % 3], depth_bias: i.to_f32() - 800.25,
+            deferred_lighting_pass_id: (i % 256).to_u8(),
+            parallax_mapping_method: if (i & 256) == 0 { .Occlusion } else { .Relief { max_steps: i.to_u32() } },
+            uv_transform: bevy.math.Affine2 {
+                x: bevy.math.Vec2.new(1.25, 0.125), y: bevy.math.Vec2.new(0.375, 0.75),
+                translation: bevy.math.Vec2.new(x, 0.25)
+            }
+        }
+        for bit in 0..slots.len() {
+            if ((i * 7919) & (1u64 << bit)) != 0 {
+                m.set_texture(slots[bit], bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+            }
+            if ((i * 4099) & (1u64 << bit)) != 0 { let _ = m.set_channel(slots[bit], .Uv1) }
+        }
+        m.flip(bevy.pbr.UvFlip { horizontal: (i & 1) != 0, vertical: (i & 2) != 0 })
+        let at = i * 200
+        let key = std.bytes.load_u64_le(data, at)
+        if m.key() != key {
+            std.sys.Stdio.write_out("Material $i expected key $key got ${m.key()}\n")?
+            fail .StandardMaterialMismatch
+        }
+        let uniform = m.uniform({ _ => .Some(formats[i / 16]) })
+        let .Ok(words) = try bevy.render.shader_words(uniform, .Uniform) else { fail .StandardMaterialMismatch }
+        if words.len() != 48 { fail .StandardMaterialMismatch }
+        for j in 0..48 {
+            let expected = std.bytes.load_u32_le(data, at + 8 + j * 4)
+            if expected != words[j] {
+                std.sys.Stdio.write_out("Material $i word $j expected $expected got ${words[j]}\n")?
+                fail .StandardMaterialMismatch
+            }
+        }
+    }
+}

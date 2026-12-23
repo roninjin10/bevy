@@ -1,0 +1,121 @@
+namespace bevy.pbr
+
+@derive(bevy.render.ShaderType)
+pub struct StandardMaterialUniform {
+    pub base_color: bevy.math.Vec4
+    pub emissive: bevy.math.Vec4
+    pub attenuation_color: bevy.math.Vec4
+    pub uv_transform: bevy.math.Mat3
+    pub reflectance: bevy.math.Vec3
+    pub roughness: f32
+    pub metallic: f32
+    pub diffuse_transmission: f32
+    pub specular_transmission: f32
+    pub thickness: f32
+    pub ior: f32
+    pub dispersion: f32
+    pub attenuation_distance: f32
+    pub clearcoat: f32
+    pub clearcoat_perceptual_roughness: f32
+    pub anisotropy_strength: f32
+    pub anisotropy_rotation: bevy.math.Vec2
+    pub flags: u32
+    pub alpha_cutoff: f32
+    pub parallax_depth_scale: f32
+    pub max_parallax_layer_count: f32
+    pub lightmap_exposure: f32
+    pub max_relief_mapping_search_steps: u32
+    pub deferred_lighting_pass_id: u32
+    pub normal_map_scale: f32
+}
+
+priv fn two_component_normal(format: bevy.image.TextureFormat) -> bool {
+    match format {
+        .Rg8Unorm | .Rg16Unorm | .Bc5RgUnorm | .EacRg11Unorm | .Astc { channel: .Unorm, .. } => true,
+        _ => false
+    }
+}
+
+priv fn roughness_rg(format: bevy.image.TextureFormat) -> bool {
+    match format {
+        .Depth24PlusStencil8 | .Depth32FloatStencil8 => false,
+        _ => format.components() == 2
+    }
+}
+
+priv fn alpha_bits(mode: bevy.material.AlphaMode) -> u32 {
+    let index: u32 = match mode {
+        .Opaque => 0, .Mask(_) => 1, .Blend => 2, .Premultiplied => 3,
+        .Add => 4, .Multiply => 5, .AlphaToCoverage => 6
+    }
+    index << 29
+}
+
+priv fn material_flags(
+    m: StandardMaterial, format: (bevy.asset.AssetId<bevy.image.Image>) -> Option<bevy.image.TextureFormat> from {}
+) -> u32 {
+    let p: view MaterialProperties = m.properties
+    let flags = alpha_bits(p.alpha_mode)
+    if p.double_sided { flags |= 1 << 4 }
+    if p.unlit { flags |= 1 << 5 }
+    if p.fog_enabled { flags |= 1 << 8 }
+    if p.attenuation_distance.is_finite() { flags |= 1 << 13 }
+    for binding in m.bindings.view_linear() {
+        match binding.slot {
+            .BaseColor => { flags |= 1 },
+            .Emissive => { flags |= 1 << 1 },
+            .MetallicRoughness => {
+                flags |= 1 << 2
+                if format(binding.image.id()) is .Some(f) && roughness_rg(f) { flags |= 1 << 20 }
+            },
+            .Occlusion => { flags |= 1 << 3 },
+            .Normal => {
+                if format(binding.image.id()) is .Some(f) && two_component_normal(f) { flags |= 1 << 6 }
+                if p.flip_normal_map_y { flags |= 1 << 7 }
+            },
+            .Depth => { flags |= 1 << 9 },
+            .SpecularTransmission => { if p.specular_transmission > 0.0 { flags |= 1 << 10 } },
+            .Thickness => { flags |= 1 << 11 },
+            .DiffuseTransmission => { flags |= 1 << 12 },
+            .Clearcoat => { flags |= 1 << 14 },
+            .ClearcoatRoughness => { flags |= 1 << 15 },
+            .ClearcoatNormal => { flags |= 1 << 16 },
+            .Anisotropy => { flags |= 1 << 17 },
+            .Specular => { flags |= 1 << 18 },
+            .SpecularTint => { flags |= 1 << 19 }
+        }
+    }
+    flags
+}
+
+priv fn color_vector(color: bevy.color.Color) -> bevy.math.Vec4 needs { bevy.color.ColorMath } {
+    let c = color.to_linear()
+    bevy.math.Vec4.new(c.red, c.green, c.blue, c.alpha)
+}
+
+pub fn StandardMaterial.uniform(
+    m: StandardMaterial, format: (bevy.asset.AssetId<bevy.image.Image>) -> Option<bevy.image.TextureFormat> from {}
+) -> StandardMaterialUniform needs { bevy.color.ColorMath, bevy.math.Trigonometry } {
+    let p: view MaterialProperties = m.properties
+    let tint = p.specular_tint.to_linear()
+    let uv = p.uv_transform
+    let (sin, cos) = bevy.math.Trigonometry.sin_cos(p.anisotropy_rotation)
+    StandardMaterialUniform {
+        base_color: color_vector(p.base_color),
+        emissive: bevy.math.Vec4.new(p.emissive.red, p.emissive.green, p.emissive.blue, p.emissive_exposure_weight),
+        attenuation_color: color_vector(p.attenuation_color),
+        uv_transform: bevy.math.Mat3 { x: uv.x.extend(0.0), y: uv.y.extend(0.0), z: uv.translation.extend(1.0) },
+        reflectance: bevy.math.Vec3.new(tint.red, tint.green, tint.blue).scale(p.reflectance),
+        roughness: p.perceptual_roughness, metallic: p.metallic,
+        diffuse_transmission: p.diffuse_transmission,
+        specular_transmission: if p.specular_transmission > 0.0 { p.specular_transmission } else { 0.0 },
+        thickness: p.thickness, ior: p.ior, dispersion: p.dispersion, attenuation_distance: p.attenuation_distance,
+        clearcoat: p.clearcoat, clearcoat_perceptual_roughness: p.clearcoat_perceptual_roughness,
+        anisotropy_strength: p.anisotropy_strength, anisotropy_rotation: bevy.math.Vec2.new(cos, sin),
+        flags: material_flags(m, format),
+        alpha_cutoff: if p.alpha_mode is .Mask(c) { c } else { 0.5 },
+        parallax_depth_scale: p.parallax_depth_scale, max_parallax_layer_count: p.max_parallax_layer_count,
+        lightmap_exposure: p.lightmap_exposure, max_relief_mapping_search_steps: p.parallax_mapping_method.max_steps(),
+        deferred_lighting_pass_id: p.deferred_lighting_pass_id.to_u32(), normal_map_scale: p.normal_map_scale
+    }
+}
