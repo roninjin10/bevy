@@ -1,0 +1,91 @@
+namespace bevy.image
+
+test "image conversion computes luma on the source bytes and preserves alpha" {
+    let usage = bevy.asset.RenderAssetUsages { render_world: false }
+    let image = Image.new(
+        Extent3d.new(3, 1, 1), .D2, [255,0,0,10, 0,255,0,11, 0,0,255,12], .Rgba8UnormSrgb, usage
+    )?
+    let .Some(gray) = image.convert(.R8Unorm) else { assert false; return }
+    assert gray.data == .Some([54, 182, 18])
+    assert gray.asset_usage == usage && gray.size() == image.size()
+    let .Some(two) = image.convert(.Rg8Unorm) else { assert false; return }
+    assert two.data == .Some([54,10, 182,11, 18,12])
+    let .Some(rebuilt) = two.convert(.Rgba8UnormSrgb) else { assert false; return }
+    assert rebuilt.data == .Some([54,54,54,10, 182,182,182,11, 18,18,18,12])
+    let .Some(opaque) = gray.convert(.Rg8Unorm) else { assert false; return }
+    assert opaque.data == .Some([54,255, 182,255, 18,255])
+}
+
+test "image conversion swaps blue and red on BGRA input without changing source bytes" {
+    let image = Image.new(Extent3d {}, .D2, [3,2,1,0], .Bgra8Unorm, bevy.asset.RenderAssetUsages {})?
+    image.sampler = ImageSampler.nearest()
+    let .Some(copy) = image.convert(.Rgba8UnormSrgb) else { assert false; return }
+    assert copy.data == .Some([1,2,3,0]) && copy.sampler == .Default
+    assert image.data == .Some([3,2,1,0])
+    assert image.convert(.Rgba8Unorm).is_none()
+    assert Image.default_uninit().convert(.R8Unorm).is_none()
+    image.data = .Some([3,2,1])
+    assert image.convert(.Rgba8UnormSrgb).is_none()
+}
+
+test "image conversion declines HDR and unsupported formats before truncation" {
+    for format in [TextureFormat.Rgba16Float, TextureFormat.Rgba32Float, TextureFormat.Rgba8Unorm, TextureFormat.R8Uint] {
+        let img = Image.new_target_texture(1, 1, format, .None)?
+        assert img.convert(.Rgba8UnormSrgb).is_none()
+    }
+}
+
+test "dynamic image expands grayscale alpha and RGB at their native precision" {
+    let usage = bevy.asset.RenderAssetUsages {}
+    let size = bevy.math.UVec2.new(1, 1)
+    let gray = DynamicImage { size, format: .LumaA16, data: [1, 2, 3, 4] }
+    let wide = Image.from_dynamic(move gray, true, usage)?
+    assert wide.texture_descriptor.format == .Rgba16Unorm
+    assert wide.data == .Some([1, 2, 1, 2, 1, 2, 3, 4])
+    let rgb = DynamicImage { size, format: .Rgb8, data: [4, 8, 10] }
+    let linear = Image.from_dynamic(move rgb, false, usage)?
+    assert linear.texture_descriptor.format == .Rgba8Unorm && linear.data == .Some([4, 8, 10, 255])
+    let floats = DynamicImage { size, format: .Rgb32F, data: Vec.zeroed_u8(12) }
+    let hdr = Image.from_dynamic(move floats, true, usage)?
+    assert hdr.texture_descriptor.format == .Rgba32Float
+    assert hdr.data is .Some(data) && std.bytes.load_u32_le(data, 12) == 0x3f800000
+    let bad = DynamicImage { size, format: .Rgb16, data: [0] }
+    assert (try Image.from_dynamic(move bad, false, usage)) is .Err(.InvalidDataLength)
+}
+
+test "dynamic image normalizes BGRA and widens floating point input without clipping" {
+    let usage = bevy.asset.RenderAssetUsages {}
+    let img = Image.new(Extent3d {}, .D2, [3, 2, 1, 0], .Bgra8UnormSrgb, usage)?
+    let rgba = img.try_into_dynamic()?
+    assert rgba.format == .Rgba8 && rgba.data == [1, 2, 3, 0]
+    let half = Image.new(Extent3d {}, .D2, [0,192, 0,60, 0,64, 0,0], .Rgba16Float, usage)?
+    let hdr = half.try_into_dynamic()?
+    assert hdr.format == .Rgba32F && hdr.data.len() == 16
+    assert std.bytes.load_u32_le(hdr.data, 0) == (-2.0f32).to_bits()
+    assert std.bytes.load_u32_le(hdr.data, 8) == 2.0f32.to_bits()
+    let copy = Image.from_dynamic(hdr.clone(), false, usage)?
+    assert copy.try_into_dynamic()? == hdr
+}
+
+test "dynamic image failures distinguish absent data, invalid dimensions and unsupported formats" {
+    assert (try Image.default_uninit().try_into_dynamic()) is .Err(.UninitializedImage)
+    let img = Image.default()
+    img.data = .Some([])
+    assert (try img.try_into_dynamic()) is .Err(.UnknownConversionError(.Rgba8UnormSrgb))
+    let linear = Image.new_target_texture(1, 1, .Rgba8Unorm, .None)?
+    assert (try linear.try_into_dynamic()) is .Err(.UnsupportedFormat(.Rgba8Unorm))
+}
+
+test "image conversion rounds the luminance of an encoded sRGB sample" {
+    let image = Image.new(Extent3d {}, .D2, [0, 37, 74, 111], .Rgba8UnormSrgb, bevy.asset.RenderAssetUsages {})?
+    let .Some(gray) = image.convert(.Rg8Unorm) else { assert false; return }
+    assert gray.data == .Some([32, 111])
+}
+
+test "dynamic image keeps backing data from additional layers" {
+    let size = Extent3d.new(1, 1, 2)
+    let img = Image.new(size, .D2, [3, 2, 1, 0, 7, 6, 5, 4], .Bgra8Unorm, bevy.asset.RenderAssetUsages {})?
+    let raw = img.try_into_dynamic()?
+    assert raw.size == bevy.math.UVec2.new(1, 1)
+    assert raw.data == [1, 2, 3, 0, 5, 6, 7, 4]
+}

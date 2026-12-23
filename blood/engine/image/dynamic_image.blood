@@ -1,0 +1,113 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum DynamicFormat {
+    Luma8, LumaA8, Rgb8, Rgba8,
+    Luma16, LumaA16, Rgb16, Rgba16,
+    Rgb32F, Rgba32F
+}
+
+/// A tightly packed 2D plane. Integer and float samples use little-endian
+/// bytes, including on hosts where a native sample has another byte order.
+@derive(Eq)
+pub struct DynamicImage {
+    pub size: bevy.math.UVec2
+    pub format: DynamicFormat
+    pub data: Vec<u8>
+}
+
+@derive(Copy, Eq)
+pub enum IntoDynamicImageError {
+    UnsupportedFormat(TextureFormat)
+    UnknownConversionError(TextureFormat)
+    UninitializedImage
+}
+
+pub fn DynamicFormat.channels(format: DynamicFormat) -> u64 {
+    match format {
+        .Luma8 | .Luma16 => 1,
+        .LumaA8 | .LumaA16 => 2,
+        .Rgb8 | .Rgb16 | .Rgb32F => 3,
+        .Rgba8 | .Rgba16 | .Rgba32F => 4
+    }
+}
+
+pub fn DynamicFormat.sample_bytes(format: DynamicFormat) -> u64 {
+    match format {
+        .Luma8 | .LumaA8 | .Rgb8 | .Rgba8 => 1,
+        .Luma16 | .LumaA16 | .Rgb16 | .Rgba16 => 2,
+        .Rgb32F | .Rgba32F => 4
+    }
+}
+
+priv fn expand_samples(img: DynamicImage, count: u64) -> Vec<u8> {
+    let width = img.format.sample_bytes()
+    let channels = img.format.channels()
+    let bytes = Vec.zeroed_u8(count * width * 4)
+    for i in 0..count {
+        let src = i * channels * width
+        let dest = i * 4 * width
+        if channels < 3 {
+            for k in 0..3 { bytes.copy_from_slice(dest + k * width, img.data, src, width) }
+        } else {
+            bytes.copy_from_slice(dest, img.data, src, width * 3)
+        }
+        let alpha = dest + width * 3
+        if channels == 2 {
+            bytes.copy_from_slice(alpha, img.data, src + width, width)
+        } else if width == 4 {
+            std.bytes.store_u32_le_slice(mut bytes, alpha, 0x3f800000)
+        } else {
+            for k in 0..width { bytes[alpha + k] = 255 }
+        }
+    }
+    bytes
+}
+
+pub fn Image.from_dynamic(
+    move img: DynamicImage, is_srgb: bool, usage: bevy.asset.RenderAssetUsages
+) -> Image fails { TextureAccessError } {
+    let size = Extent3d.new(img.size.x, img.size.y, 1)
+    let count = size.pixel_count()?
+    let channels = img.format.channels()
+    let width = img.format.sample_bytes()
+    if img.data.len() != count * channels * width { fail .InvalidDataLength }
+    let format: TextureFormat = match width {
+        4 => .Rgba32Float,
+        2 => .Rgba16Unorm,
+        _ => if is_srgb { .Rgba8UnormSrgb } else { .Rgba8Unorm }
+    }
+    let data = if channels == 4 { move img.data } else { expand_samples(img, count) }
+    Image.new(size, .D2, move data, format, usage)?
+}
+
+pub fn Image.try_into_dynamic(move img: Image) -> DynamicImage fails { IntoDynamicImageError } {
+    let size = img.size()
+    let format = img.texture_descriptor.format
+    let .Some(data) = img.data.take() else { fail .UninitializedImage }
+    let kind: DynamicFormat = match format {
+        .R8Unorm => .Luma8,
+        .Rg8Unorm => .LumaA8,
+        .Rgba8UnormSrgb | .Bgra8Unorm | .Bgra8UnormSrgb => .Rgba8,
+        .Rgba16Float | .Rgba32Float => .Rgba32F,
+        _ => fail .UnsupportedFormat(format)
+    }
+    let count = size.x.to_u64() * size.y.to_u64()
+    let stride = if format == .Rgba16Float { 8u64 } else { kind.channels() * kind.sample_bytes() }
+    if count > data.len() / stride { fail .UnknownConversionError(format) }
+    // ImageBuffer retains backing data beyond the visible plane.
+    if format == .Bgra8Unorm || format == .Bgra8UnormSrgb {
+        for i in 0..(data.len() / 4) { data.swap(i * 4, i * 4 + 2) }
+    } else if format == .Rgba16Float {
+        let samples = data.len() / 2
+        let expanded = Vec.zeroed_u8(samples * 4)
+        for i in 0..samples {
+            let channel_value = std.f16.from_bits(std.bytes.load_u16_le(data, i * 2)).to_f32()
+            std.bytes.store_u32_le_slice(mut expanded, i * 4, channel_value.to_bits())
+        }
+        data = move expanded
+    } else if format == .Rgba32Float {
+        data.resize_u8(data.len() / 4 * 4, 0)
+    }
+    DynamicImage { size, format: kind, data: move data }
+}

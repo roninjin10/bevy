@@ -1,0 +1,53 @@
+namespace bevy.image
+
+/// The Y row for BT.709 primaries and D65, rounded as in moxcms 0.8.2.
+/// DynamicImage casts encoded samples through the image crate's CICP path.
+priv fn encoded_luma(r: u8, g: u8, b: u8) -> u8 {
+    let unit = 1.0f32 / 255.0
+    let red = r.to_f32() * unit * 0.21264784
+    let rg = (g.to_f32() * unit).fma(0.7151792, red)
+    let y = (b.to_f32() * unit).fma(0.07217304, rg)
+    (y * 255.0).round().to_u8()
+}
+
+priv fn converted_stride(format: TextureFormat) -> Option<u64> {
+    match format {
+        .R8Unorm => .Some(1),
+        .Rg8Unorm => .Some(2),
+        .Rgba8UnormSrgb => .Some(4),
+        _ => .None
+    }
+}
+
+/// Convert a single 2D plane. HDR inputs require a tone mapping policy
+/// and are excluded from Bevy's byte conversions.
+pub fn Image.convert(image: Image, new_format: TextureFormat) -> Option<Image> from {} {
+    let .Some(src) = image.data else { return .None }
+    let format = image.texture_descriptor.format
+    let bgra = format == .Bgra8Unorm || format == .Bgra8UnormSrgb
+    let input = if bgra { 4u64 } else { converted_stride(format)? }
+    let output = converted_stride(new_format)?
+    let size = Extent3d.new(image.width(), image.height(), 1)
+    let .Ok(count) = try size.pixel_count() else { return .None }
+    if src.len() < count * input { return .None }
+    let dest = Vec.zeroed_u8(count * output)
+    for i in 0..count {
+        let p = i * input
+        let q = i * output
+        let r = src[if bgra { p + 2 } else { p }]
+        let g = if input == 4 { src[p + 1] } else { r }
+        let b = if input == 4 && !bgra { src[p + 2] } else { src[p] }
+        let a = if input == 1 { 255u8 } else { src[p + input - 1] }
+        if output == 4 {
+            dest[q] = r
+            dest[q + 1] = g
+            dest[q + 2] = b
+            dest[q + 3] = a
+        } else {
+            dest[q] = if input == 4 { encoded_luma(r, g, b) } else { r }
+            if output == 2 { dest[q + 1] = a }
+        }
+    }
+    let result: Option<Image> = try Image.new(size, .D2, move dest, new_format, image.asset_usage)
+    result
+}

@@ -1,0 +1,106 @@
+namespace parity
+
+priv fn conversion_input(i: u64, len: u64) -> Vec<u8> {
+    let data = Vec.zeroed_u8(len)
+    for j in 0..len { data[j] = ((i * 71 + j * 37 + i * j * 5) & 255).to_u8() }
+    data
+}
+
+priv fn match_pixels(data: [u8], mut at: u64, tag: u8, pixels: [u8]) -> bool {
+    if at >= data.len() || data[at] != tag { return false }
+    at += 1
+    match_payload(data, mut at, pixels)
+}
+
+priv fn match_payload(data: [u8], mut at: u64, pixels: [u8]) -> bool {
+    for pixel in pixels {
+        if at >= data.len() || data[at] != pixel { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn conversion_batch(data: [u8], mut at: u64, i: u64) -> bool fails { bevy.image.TextureAccessError } {
+    let size = bevy.image.Extent3d.new((i % 5 + 1).to_u32(), (i % 3 + 1).to_u32(), 1)
+    let count = size.pixel_count()?
+    let usage = bevy.asset.RenderAssetUsages { render_world: false }
+    let formats: Vec<bevy.image.TextureFormat> = [
+        .R8Unorm, .Rg8Unorm, .Rgba8UnormSrgb, .Bgra8Unorm, .Bgra8UnormSrgb,
+        .Rgba16Float, .Rgba32Float, .Rgba8Unorm, .R16Unorm, .R8Uint
+    ]
+    let outputs: Vec<bevy.image.TextureFormat> = [.R8Unorm, .Rg8Unorm, .Rgba8UnormSrgb, .Rgba8Unorm, .Rgba32Float]
+    for src in formats {
+        let image = bevy.image.Image.new(size, .D2, conversion_input(i, count * src.pixel_size()?), src, usage)?
+        for dst in outputs {
+            if image.convert(dst) is .Some(result) {
+                let .Some(pixels) = result.data else { return false }
+                if result.asset_usage != usage || result.texture_descriptor.format != dst ||
+                    result.texture_descriptor.size != size || !match_pixels(data, mut at, 1, pixels) { return false }
+            } else if !match_pixels(data, mut at, 0, []) { return false }
+        }
+        if (try image.try_into_dynamic()) is .Ok(value) {
+            let tag: u8 = match value.format { .Luma8 => 1, .LumaA8 => 2, .Rgba8 => 4, .Rgba32F => 16, _ => 255 }
+            if !match_pixels(data, mut at, tag, value.data) { return false }
+        } else if !match_pixels(data, mut at, 0, []) { return false }
+    }
+    let kinds: Vec<bevy.image.DynamicFormat> = [
+        .Luma8, .LumaA8, .Rgb8, .Rgba8, .Luma16, .LumaA16, .Rgb16, .Rgba16, .Rgb32F, .Rgba32F
+    ]
+    for format in kinds {
+        for srgb in [false, true] {
+            let dynamic = bevy.image.DynamicImage {
+                size: bevy.math.UVec2.new(size.width, size.height), format,
+                data: conversion_input(i, count * format.channels() * format.sample_bytes())
+            }
+            let img = bevy.image.Image.from_dynamic(move dynamic, srgb, usage)?
+            let tag: u8 = match img.texture_descriptor.format {
+                .Rgba8Unorm => 1, .Rgba8UnormSrgb => 2, .Rgba16Unorm => 3, .Rgba32Float => 4, _ => 255
+            }
+            let .Some(pixels) = img.data else { return false }
+            if img.asset_usage != usage || !match_pixels(data, mut at, tag, pixels) { return false }
+        }
+    }
+    true
+}
+
+priv fn conversion_limits(data: [u8], mut at: u64) -> bool fails { bevy.image.TextureAccessError, bevy.image.IntoDynamicImageError } {
+    let usage = bevy.asset.RenderAssetUsages {}
+    let layered = bevy.image.Image.new(
+        bevy.image.Extent3d.new(1, 1, 2), .D2, [3, 2, 1, 0, 7, 6, 5, 4], .Bgra8Unorm, usage
+    )?
+    let raw = layered.try_into_dynamic()?
+    if !match_payload(data, mut at, raw.data) { return false }
+    let halves = Vec.zeroed_u8(131072)
+    for i in 0..65536 { std.bytes.store_u16_le_slice(mut halves, 2 * i, i.to_u16()) }
+    let img = bevy.image.Image.new(bevy.image.Extent3d.new(128, 128, 1), .D2, move halves, .Rgba16Float, usage)?
+    let hdr = img.try_into_dynamic()?
+    if !match_payload(data, mut at, hdr.data) { return false }
+    for blue in [0u8, 128u8, 255u8] {
+        let rgb = Vec.zeroed_u8(262144)
+        for i in 0..65536 {
+            std.bytes.store_u16_le_slice(mut rgb, 4 * i, i.to_u16())
+            rgb[4 * i + 2] = blue
+            rgb[4 * i + 3] = 255
+        }
+        let plane = bevy.image.Image.new(bevy.image.Extent3d.new(256, 256, 1), .D2, move rgb, .Rgba8UnormSrgb, usage)?
+        let .Some(gray) = plane.convert(.R8Unorm) else { return false }
+        let .Some(bytes) = gray.data else { return false }
+        if !match_payload(data, mut at, bytes) { return false }
+    }
+    true
+}
+
+priv fn image_convert_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..128 {
+        if !((try conversion_batch(data, mut at, i)) is .Ok(true)) {
+            std.sys.Stdio.write_out("Image conversion batch $i differs at byte $at\n")?
+            fail .ImageConversionMismatch
+        }
+    }
+    let limits: Option<bool> = try conversion_limits(data, mut at)
+    if limits != .Some(true) || at != data.len() {
+        std.sys.Stdio.write_out("Image conversion boundary differs at byte $at\n")?
+        fail .ImageConversionMismatch
+    }
+}
