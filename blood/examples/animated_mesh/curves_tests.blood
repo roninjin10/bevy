@@ -1,0 +1,34 @@
+namespace animated_mesh
+
+@target(os: "macos")
+test "tone mapping samples all three Bevy lookup tables with trilinear filtering" {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_zstd.LibZstd, bevy_zstd.NativeZstd } {
+        let d = bevy_metal.Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let target = d.create_image(bevy.image.Image.new_target_texture(1, 1, .Rgba8UnormSrgb, .None)?, plugin)?
+        defer { target.release() }
+        let source = d.create_image(bevy.image.Image.new_target_texture(1, 1, .Rgba16Float, .None)?, plugin)?
+        defer { source.release() }
+        let hdr = bevy_metal.ClearColor { red: 4.0, green: 1.0, blue: 0.25, alpha: 0.375 }
+        let cool = bevy_metal.ClearColor { red: 0.0625, green: 0.5, blue: 2.0, alpha: 0.375 }
+        let methods: Vec<bevy.render.Tonemapping> = [.AgX, .TonyMcMapface, .BlenderFilmic]
+        // Expected sRGB bytes from independently interpolating the eight adjacent texels from the KTX2 payload.
+        let expected: Vec<[u8; 3]> = [[237,204,172], [249,187,138], [239,200,138], [143,182,222], [95,162,241], [74,171,223]]
+        for i in 0..methods.len() {
+            let settings = bevy.render.TonemappingSettings { method: methods[i], dither: .Disabled }
+            let lut = load_lut(methods[i])?
+            let pass = d.tonemapping_pass(.Rgba8UnormSrgb, .Some(lut))?
+            defer { pass.release() }
+            for j in 0..2 {
+                d.clear_texture(mut source, 0, 0, if j == 0 { hdr } else { cool })?
+                d.tonemap(pass, source, mut target, settings)?
+                let pixel = target.read(0, 0)?
+                for k in 0..3 { assert (pixel[k].to_f32() - expected[j*3+i][k].to_f32()).abs() <= 1.0 }
+                assert pixel[3] == 96
+            }
+            settings.method = methods[(i + 1) % 3]
+            assert (try d.tonemap(pass, source, mut target, settings)) is .Err(.MissingImage)
+        }
+    }
+}

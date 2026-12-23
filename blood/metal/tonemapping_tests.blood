@@ -1,0 +1,78 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "tone mapping applies Bevy display curves to HDR values, preserves alpha and bypasses grading for None" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let target = d.create_image(bevy.image.Image.new_target_texture(5, 3, .Rgba8UnormSrgb, .None)?, plugin)?
+        defer { target.release() }
+        let source = d.create_image(bevy.image.Image.new_target_texture(5, 3, .Rgba16Float, .None)?, plugin)?
+        defer { source.release() }
+        d.clear_texture(mut source, 0, 0, ClearColor { red: 4.0, green: 1.0, blue: 0.25, alpha: 0.375 })?
+        let methods: Vec<bevy.render.Tonemapping> = [
+            .None, .Linear, .Reinhard, .ReinhardLuminance, .AcesFitted, .KhronosPbrNeutral, .SomewhatBoringDisplayTransform
+        ]
+        let expected: Vec<[u8; 3]> = [
+            [255,255,137], [255,137,71], [231,188,124], [255,167,88], [254,213,153], [253,182,158], [253,206,139]
+        ]
+        let pass = d.tonemapping_pass(.Rgba8UnormSrgb, .None)?
+        defer { pass.release() }
+        for i in 0..methods.len() {
+            let settings = bevy.render.TonemappingSettings { method: methods[i], dither: .Disabled }
+            if i < 2 { settings.exposure = -2.0 }
+            if i == 0 { settings.post_saturation = 0.0 }
+            d.tonemap(pass, source, mut target, settings)?
+            let pixels = target.read(0, 0)?
+            for j in 0..15 {
+                for k in 0..3 {
+                    assert (pixels[j * 4 + k].to_f32() - expected[i][k].to_f32()).abs() <= 1.0
+                }
+                assert pixels[j * 4 + 3] == 96
+            }
+        }
+        let grading = bevy.render.TonemappingSettings { method: .Reinhard, post_saturation: 0.0, dither: .Disabled }
+        d.tonemap(pass, source, mut target, grading)?
+        let gray = target.read(0, 0)?
+        assert gray[0] == gray[1] && gray[1] == gray[2]
+        grading.dither = .Enabled
+        d.tonemap(pass, source, mut target, grading)?
+        assert target.read(0, 0)? != gray
+        assert (try d.tonemap(pass, source, mut target, bevy.render.TonemappingSettings {})) is .Err(.MissingImage)
+    }
+}
+
+@target(os: "macos")
+test "tone mapping on offscreen cameras switches HDR settings without losing the last working pass" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 7, 5, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let id = world.spawn_empty()?
+        let color = bevy.color.Color.from_components(.LinearRgba, [4.0,1.0,0.25,1.0])
+        world.insert_lighting(id, .Camera(bevy.camera.Camera { clear_color: .Custom(color) }))?
+        world.insert_lighting(id, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(id, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let settings = bevy.render.TonemappingSettings { method: .Reinhard, dither: .Disabled }
+        scene.set_tonemapping(d, settings, .None)?
+        let _ = scene.frame(d, mut world, id)?
+        let first = scene.read()?
+        assert first[..4] == [231u8,188,124,255]
+        assert (try scene.set_tonemapping(d, bevy.render.TonemappingSettings {}, .None)) is .Err(.MissingImage)
+        let _ = scene.frame(d, mut world, id)?
+        assert scene.read()? == first
+        settings.method = .Linear
+        settings.exposure = -2.0
+        scene.set_tonemapping(d, settings, .None)?
+        let _ = scene.frame(d, mut world, id)?
+        assert scene.read()?[..4] == [255u8,137,71,255]
+        settings.method = .None
+        scene.set_tonemapping(d, settings, .None)?
+        let _ = scene.frame(d, mut world, id)?
+        assert scene.read()?[..4] == [255u8,255,137,255]
+    }
+}

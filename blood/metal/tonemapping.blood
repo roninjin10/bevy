@@ -1,0 +1,117 @@
+namespace bevy_metal
+
+pub linear struct TonemappingPass {
+    priv pipeline: MeshPipeline
+    priv lut: GpuImage
+}
+
+pub fn TonemappingPass.release(move pass: TonemappingPass) needs { Metal } {
+    let TonemappingPass { pipeline, lut } = move pass
+    pipeline.release()
+    lut.release()
+}
+
+pub fn Device.tonemapping_pass(
+    d: Device, format: bevy.image.TextureFormat, table: Option<view bevy.image.Image>
+) -> TonemappingPass from {} needs { Metal } fails { MetalError } {
+    let plugin = bevy.image.ImagePlugin.default_linear()
+    let lut = if table is .Some(image) {
+        let desc: view bevy.image.TextureDescriptor = image.texture_descriptor
+        if desc.dimension != .D3 || !desc.usage.texture_binding || image.data.is_none() { fail .InvalidTarget }
+        d.create_image(image, plugin)?
+    } else {
+        // Metal requires a valid texture binding even for analytical curves.
+        let dummy = bevy.image.Image.new_uninit(bevy.image.Extent3d.new(1, 1, 1), .D3, .R8Unorm, bevy.asset.RenderAssetUsages {})
+        d.create_image(dummy, plugin)?
+    }
+    errdefer { lut.release() }
+    let pipeline = build_pipeline(d, format, .Tonemapping, false)?
+    TonemappingPass { pipeline: move pipeline, lut: move lut }
+}
+
+@derive(Copy, bevy.render.ShaderType)
+priv struct ToneParams { method: u32, dither: u32, exposure: f32, saturation: f32 }
+
+pub fn Device.tonemap(
+    d: Device, pass: TonemappingPass, source: GpuImage, mut target: GpuImage, settings: bevy.render.TonemappingSettings
+) needs { Metal } fails { MetalError } {
+    if d.device.ptr != pass.pipeline.owner.ptr { fail .WrongDevice }
+    validate_source(d, source)?
+    if pass.pipeline.format != target_format(target) || target_format(source) != .Rgba16Float ||
+        source.info.texture_descriptor.size != target.info.texture_descriptor.size { fail .InvalidTarget }
+    if settings.method.lut_size() is .Some(n) {
+        if pass.lut.info.texture_descriptor.size != bevy.image.Extent3d.new(n, n, n) { fail .MissingImage }
+    }
+    let params = ToneParams {
+        method: settings.method.shader_index(), dither: if settings.dither == .Enabled { 1 } else { 0 },
+        exposure: settings.exposure, saturation: settings.post_saturation
+    }
+    let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { fail .InvalidLayout }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
+    Metal.bind_pipeline(encoder, pass.pipeline.state)
+    Metal.bind_texture(encoder, source.handle, 0)
+    Metal.bind_texture(encoder, pass.lut.handle, 1)
+    Metal.bind_fragment(encoder, words, words.len() * 4, 0)
+    Metal.draw(encoder, 3, 0, 3)
+    submit(encoder, commands)?
+}
+
+priv linear struct DisplayPass {
+    pass: TonemappingPass
+    output: GpuImage
+    settings: bevy.render.TonemappingSettings
+}
+
+priv fn release_display(move p: DisplayPass) needs { Metal } {
+    let DisplayPass { pass, output, .. } = move p
+    pass.release()
+    output.release()
+}
+
+priv fn install_display(mut s: Offscreen3d, move p: DisplayPass) needs { Metal } {
+    let old = std.mem.replace(mut s.post, .Some(move p))
+    if move old is .Some(previous) { release_display(move previous) }
+}
+
+/// Keep the previous pass alive until all replacement resources are available.
+pub fn Offscreen3d.set_tonemapping(
+    mut s: Offscreen3d, d: Device, settings: bevy.render.TonemappingSettings, table: Option<view bevy.image.Image>
+) needs { Metal } fails { MetalError } {
+    if s.depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if settings.method.lut_size() is .Some(n) {
+        let .Some(image) = table else { fail .MissingImage }
+        if image.texture_descriptor.size != bevy.image.Extent3d.new(n,n,n) { fail .MissingImage }
+    }
+    if settings.method == .None {
+        if s.post.is_none() { return }
+        let pipeline = d.standard_pipeline(.Rgba8UnormSrgb)?
+        std.mem.replace(mut s.pipeline, move pipeline).release()
+        let old = std.mem.replace(mut s.post, .None)
+        if move old is .Some(p) {
+            let DisplayPass { pass, output, .. } = move p
+            pass.release()
+            std.mem.replace(mut s.target, move output).release()
+        }
+        return
+    }
+    let pass = d.tonemapping_pass(.Rgba8UnormSrgb, table)?
+    if s.post.is_some() {
+        let old = std.mem.replace(mut s.post, .None)
+        let .Some(p) = move old else { pass.release(); fail .InvalidTarget }
+        let DisplayPass { pass: prev, output, .. } = move p
+        prev.release()
+        install_display(mut s, DisplayPass { pass: move pass, output: move output, settings })
+        return
+    }
+    errdefer { pass.release() }
+    let size = s.depth.size
+    let .Ok(image) = try bevy.image.Image.new_target_texture(size.x, size.y, .Rgba16Float, .None) else { fail .InvalidExtent }
+    let hdr = d.create_image(image, s.plugin)?
+    errdefer { hdr.release() }
+    let pipeline = d.standard_pipeline(.Rgba16Float)?
+    std.mem.replace(mut s.pipeline, move pipeline).release()
+    let output = std.mem.replace(mut s.target, move hdr)
+    install_display(mut s, DisplayPass { pass: move pass, output: move output, settings })
+}
