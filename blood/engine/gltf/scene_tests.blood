@@ -1,0 +1,190 @@
+namespace bevy.gltf
+
+priv fn grove() -> Document fails { DocumentError } {
+    Document.parse("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"Grove\",\"mesh\":0,\"translation\":[5,0,0],\"scale\":[-1,1,1],\"children\":[1],\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"TRANSLATION\":0,\"SCALE\":1}}}},{\"mesh\":0}],\"materials\":[{\"name\":\"Leaf\"}],\"meshes\":[{\"name\":\"Oak\",\"primitives\":[{\"attributes\":{\"POSITION\":0},\"mode\":0,\"material\":0}]}],\"buffers\":[{\"byteLength\":48}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":48}],\"accessors\":[{\"bufferView\":0,\"count\":2,\"type\":\"VEC3\",\"componentType\":5126},{\"bufferView\":0,\"byteOffset\":24,\"count\":2,\"type\":\"VEC3\",\"componentType\":5126}]}")?
+}
+
+priv fn grove_data() -> Vec<u8> {
+    let data: Vec<u8> = []
+    let values: Vec<f32> = [2.0,1.0,0.0, 3.0,4.0,0.0, 1.0,1.0,1.0, -1.0,1.0,1.0]
+    for v in values { data.push_u32_le(v.to_bits()) }
+    move data
+}
+
+test "glTF scene preserves hierarchy and shares geometry across mirrored instances and children" {
+    let doc = grove()?
+    let bytes = grove_data()
+    let scene = doc.load_scene(0, Buffers { bin: bytes }, SceneSettings {})?
+    defer { scene.deinit() }
+    let parent = scene.nodes.lookup(0).get()?
+    let child = scene.nodes.lookup(1).get()?
+    assert scene.name(scene.root) == .Some("Scene0") && scene.name(child) == .Some("GltfNode1")
+    assert scene.world.children(scene.root) == [parent]
+    let children = scene.world.children(parent)
+    assert children.len() == 3 && children[2] == child
+    assert scene.name(children[0]) == .Some("Grove.Instance0") && scene.name(children[1]) == .Some("Grove.Instance1")
+    assert scene.world.visibility(children[0]) == .Some(.Inherited)
+    let a = scene.world.children(children[0])[0]
+    let b = scene.world.children(children[1])[0]
+    let c = scene.world.children(child)[0]
+    assert scene.geometry.len() == 1 && scene.materials.len() == 2
+    let mesh = scene.world.mesh_id(a, .Mesh3d).get()?
+    assert scene.world.mesh_id(b,.Mesh3d) == .Some(mesh) && scene.world.mesh_id(c,.Mesh3d) == .Some(mesh)
+    assert scene.name(a) == .Some("Oak.Leaf") && scene.world.aabb(a).is_some()
+    assert scene.material(a).get()?.scale_inverted && !scene.material(b).get()?.scale_inverted
+    assert scene.material(a) == scene.material(c)
+    scene.world.propagate_transforms()
+    assert scene.world.global_transform(a).get()?.translation == bevy.math.Vec3.new(3.0,1.0,0.0)
+    assert scene.world.global_transform(b).get()?.translation == bevy.math.Vec3.new(2.0,4.0,0.0)
+    assert scene.world.global_transform(c).get()?.translation == bevy.math.Vec3.new(5.0,0.0,0.0)
+}
+
+test "glTF scene can omit mesh loading without losing node transforms or scene conversion" {
+    let doc = grove()?
+    let bytes = grove_data()
+    let conversion = GltfConvertCoordinates { rotate_scene_entity: true }
+    let settings = SceneSettings { conversion, usage: bevy.asset.RenderAssetUsages { main_world: false, render_world: false } }
+    let scene = doc.load_scene(0, Buffers { bin: bytes }, settings)?
+    defer { scene.deinit() }
+    assert scene.geometry.len() == 0
+    assert scene.world.children(scene.nodes.lookup(0).get()?) == [scene.nodes.lookup(1).get()?]
+    assert scene.world.transform(scene.root) == .Some(conversion.scene_conversion_transform())
+}
+
+test "glTF scene resolves forward joints, suppresses skinned instances and shares inverse bindposes" {
+    let doc = grove()?
+    doc.nodes[0].skin = .Some(0)
+    doc.nodes[1].skin = .Some(0)
+    doc.skins.push(Skin { name: .None, joints: [1,0], skeleton: .None, inverse_bind_matrices: .None })
+    let bytes = grove_data()
+    let source = Buffers { bin: bytes }
+    let scene = doc.load_scene(0, source, SceneSettings { skinned_mesh_bounds: .NoFrustumCulling })?
+    defer { scene.deinit() }
+    let a = scene.nodes.lookup(0).get()?
+    let b = scene.nodes.lookup(1).get()?
+    let children = scene.world.children(a)
+    assert children.len() == 2 && children[1] == b
+    let first = children[0]
+    let second = scene.world.children(b)[0]
+    assert scene.world.has_component(first, bevy.ecs.NO_FRUSTUM_CULLING)
+    assert !scene.world.has_component(first, bevy.ecs.DYNAMIC_SKINNED_MESH_BOUNDS)
+    assert scene.world.skinned_mesh(first) is .Some(skin) && skin.joints == [b,a] &&
+        scene.world.skinned_mesh(second) is .Some(other) && other.inverse_bindposes == skin.inverse_bindposes
+    assert scene.bindposes.len() == 1
+}
+
+test "glTF scene morph weights pad missing channels and propagate edits through instance references" {
+    let doc = grove()?
+    doc.meshes[0].weights = .Some([0.25])
+    for _ in 0..2 {
+        let target = Map.new<str,u64>()
+        target.insert("POSITION", 0)
+        doc.meshes[0].primitives[0].targets.push(move target)
+    }
+    let bytes = grove_data()
+    let scene = doc.load_scene(0, Buffers { bin: bytes }, SceneSettings {})?
+    defer { scene.deinit() }
+    let parent = scene.nodes.lookup(0).get()?
+    let instances = scene.world.children(parent)
+    let a = scene.world.children(instances[0])[0]
+    let b = scene.world.children(instances[1])[0]
+    let c = scene.world.children(instances[2])[0]
+    assert scene.world.resolve_morph_weights(a) is .Some(v) && v == [0.25, 0.0]
+    assert scene.world.edit_morph_weights(parent, { mut values => values[1] = 0.75 })
+    assert scene.world.resolve_morph_weights(b) is .Some(v) && v == [0.25, 0.75]
+    assert scene.world.resolve_morph_weights(c) is .Some(v) && v == [0.25, 0.0]
+}
+
+test "glTF scene plays Fox animation through the imported skeleton in ECS" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+        let file = Container.parse(bytes)?
+        let doc = Document.parse(file.json)?
+        let scene = doc.load_scene(0, Buffers { bin: file.bin }, SceneSettings {})?
+        defer { scene.deinit() }
+        let root = scene.nodes.lookup(0).get()?
+        let fox = scene.nodes.lookup(1).get()?
+        let head = scene.nodes.lookup(8).get()?
+        let mesh = scene.world.children(fox)[0]
+        assert scene.world.animation_player(root).is_some() && scene.world.animation_player(fox).is_none()
+        assert scene.world.animated_by(head) is .Some(link) && link.player == root
+        assert scene.world.animated_by(mesh).is_none()
+        assert scene.world.has_component(mesh, bevy.ecs.DYNAMIC_SKINNED_MESH_BOUNDS)
+        assert scene.world.skinned_mesh(mesh) is .Some(skin) && skin.joints.len() == 24 && skin.joints[6] == head
+        let target = scene.world.animation_target(head).get()?
+        assert scene.rig.assets.clips.len() == 3
+        let clip = scene.clip_id(1).get()?
+        let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
+        let parent = graph.root()
+        let track = graph.add_clip(clip, 1.0, parent)
+        let handle = scene.rig.assets.graphs.add(move graph)
+        scene.rig.bind(mut scene.world, root, move handle)?
+        assert scene.world.edit_animation_player(root, { mut player => player.play(track) })
+        let original = scene.world.transform(head).get()?.rotation
+        let steps: Vec<bevy.animation.AnimationStep> = [.AdvanceAnimations, .ThreadGraphs, .AnimateTargets]
+        for step in steps {
+            scene.rig.run_step(mut scene.world, step, 0.25, { _, _, _, _ => assert false })?
+        }
+        let rotation = scene.world.transform(head).get()?.rotation
+        assert rotation != original
+        assert scene.rig.assets.clips.get(clip) is .Some(value) && value.sample_rotation(target, 0.25) == .Some(rotation)
+    }
+}
+
+test "glTF scene reads normalized accessor bounds before a mesh basis rotation" {
+    let doc = grove()?
+    doc.nodes[0].extensions = .None
+    doc.accessors[0].component_type = 5120
+    doc.accessors[0].normalized = true
+    doc.accessors[0].minimum = .Some([-128.0,0.0,0.0])
+    doc.accessors[0].maximum = .Some([0.0,127.0,127.0])
+    let bytes = grove_data()
+    let basis = GltfConvertCoordinates { rotate_meshes: true }
+    let scene = doc.load_scene(0, Buffers { bin: bytes }, SceneSettings { conversion: basis })?
+    defer { scene.deinit() }
+    let primitive = scene.world.children(scene.nodes.lookup(0).get()?)[0]
+    assert scene.world.transform(primitive) == .Some(basis.mesh_conversion_transform_inverse())
+    assert scene.world.aabb(primitive) == .Some(bevy.camera.Aabb {
+        center: bevy.math.Vec3.new(0.5,0.5,-0.5), half_extents: bevy.math.ONE.scale(0.5)
+    })
+}
+
+priv fn scene_failure(doc: Document, source: Buffers) -> Option<SceneError> {
+    let scene = doc.load_scene(0, source, SceneSettings {}) catch { err => { return .Some(err) } }
+    scene.deinit()
+    .None
+}
+
+test "glTF scene releases imported assets on errors after spawning and rejects unreachable joints" {
+    let doc = grove()?
+    let bytes = grove_data()
+    let source = Buffers { bin: bytes }
+    doc.nodes[1].skin = .Some(0)
+    assert scene_failure(doc,source) is .Some(.Skin(.InvalidSkin(0)))
+    doc.skins.push(Skin { name: .None, joints: [1], skeleton: .None, inverse_bind_matrices: .None })
+    doc.nodes[0].children.clear()
+    doc.nodes[0].skin = .Some(0)
+    assert scene_failure(doc, source) is .Some(.Skin(.InvalidJoint(1)))
+    doc.nodes[0].children.push(1)
+    assert scene_failure(doc,source).is_none()
+    doc.nodes[1].mesh = .Some(1)
+    assert scene_failure(doc,source) is .Some(.Primitive(.InvalidMesh(1)))
+    doc.nodes[1].mesh = .Some(0)
+    let weights: Vec<f32> = []
+    for _ in 0..257 { weights.push(0.0) }
+    doc.meshes[0].weights = .Some(move weights)
+    assert scene_failure(doc,source) is .Some(.Morph(.TooManyTargets { target_count })) && target_count == 257
+}
+
+test "glTF scene validates instances on nodes outside the selected scene before loading" {
+    let doc = instance_document()?
+    doc.scenes.push(Scene { name: .Some("Empty"), nodes: [] })
+    let data = instance_bytes()
+    let source = Buffers { bin: data }
+    assert scene_failure(doc, source) is .Some(.Instance(.Empty(3)))
+    doc.nodes[3].extensions = .None
+    let scene = doc.load_scene(0, source, SceneSettings {})?
+    defer { scene.deinit() }
+    assert scene.name(scene.root) == .Some("Empty") && scene.world.children(scene.root).is_empty()
+    assert scene.clip_id(0).is_none() && scene.material(scene.root).is_none()
+}

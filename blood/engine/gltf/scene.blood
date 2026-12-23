@@ -1,0 +1,255 @@
+namespace bevy.gltf
+
+@derive(Copy, Eq)
+pub enum GltfSkinnedMeshBoundsPolicy { BindPose, Dynamic, NoFrustumCulling }
+
+@derive(Copy)
+pub struct SceneSettings {
+    pub conversion: GltfConvertCoordinates = GltfConvertCoordinates {}
+    pub usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+    pub load_animations: bool = true
+    pub load_materials: bool = true
+    pub skinned_mesh_bounds: GltfSkinnedMeshBoundsPolicy = .Dynamic
+}
+
+@derive(bevy.ecs.ComponentSet)
+pub enum SceneComponent { Name(str), Material(GltfMaterialKey) }
+
+@derive(Copy, Eq, Hash)
+priv struct PrimitiveKey { mesh: u64, primitive: u64 }
+
+priv struct ScenePrimitive { id: bevy.asset.AssetId<bevy.mesh.Mesh>, bounds: Option<bevy.camera.Aabb> }
+
+@derive(Copy)
+pub enum SceneError {
+    Hierarchy(HierarchyError), Instance(InstanceError), Material(MaterialError), Primitive(PrimitiveError),
+    Entity(bevy.ecs.EntityError), Component(bevy.ecs.ComponentError), Parenting(bevy.ecs.HierarchyError),
+    MissingGeometry(u64, u64), Skin(SkinError), Animation(AnimationError), Morph(bevy.mesh.MorphBuildError)
+}
+
+/// A scene owns its ECS world and the assets held by mesh components.
+pub linear struct GltfScene {
+    pub world: bevy.ecs.World<SceneComponent>
+    pub root: bevy.ecs.Entity
+    pub nodes: Map<u64, bevy.ecs.Entity>
+    pub materials: MaterialTable
+    pub geometry: bevy.asset.Assets<bevy.mesh.Mesh>
+    pub bindposes: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+    pub meshes: bevy.ecs.Meshes
+    pub rig: bevy.ecs.PoseAnimations<u8>
+    priv clips: Vec<bevy.asset.Handle<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>>
+    priv primitives: Map<PrimitiveKey, ScenePrimitive>
+}
+
+pub fn GltfScene.deinit(move scene: GltfScene) {
+    let GltfScene { meshes, geometry, bindposes, rig, clips, .. } = move scene
+    for clip in move clips { clip.release() }
+    rig.deinit()
+    meshes.deinit()
+    geometry.deinit()
+    bindposes.deinit()
+}
+
+pub fn GltfScene.name(scene: GltfScene, id: bevy.ecs.Entity) -> Option<str> {
+    let .Some(.Name(value)) = scene.world.get_typed(id, bevy.reflect.TypeId.of<str>()) else { return .None }
+    .Some(value.clone())
+}
+
+pub fn GltfScene.material(scene: GltfScene, id: bevy.ecs.Entity) -> Option<GltfMaterialKey> {
+    let .Some(.Material(key)) = scene.world.get_typed(id, bevy.reflect.TypeId.of<GltfMaterialKey>()) else { return .None }
+    .Some(key)
+}
+
+priv fn spawn_spatial(
+    mut world: bevy.ecs.World<SceneComponent>, parent: Option<bevy.ecs.Entity>, move name: str, local: bevy.transform.Transform
+) -> bevy.ecs.Entity fails { SceneError } {
+    let id = world.spawn_empty() catch { err => { fail .Entity(err) } }
+    world.insert_spatial(id, [.Transform(local), .Visibility(.Inherited)]) catch { err => { fail .Component(err) } }
+    let _ = world.insert_typed(id, .Name(move name)) catch { err => { fail .Component(err) } }
+    if parent is .Some(p) { world.add_child(p, id) catch { err => { fail .Parenting(err) } } }
+    id
+}
+
+priv fn insert_bounds(mut scene: GltfScene, id: bevy.ecs.Entity, bounds: Option<bevy.camera.Aabb>) fails { SceneError } {
+    if bounds is .Some(box) {
+        scene.world.insert_spatial(id, [.Aabb(box)]) catch { err => { fail .Component(err) } }
+    }
+}
+
+priv fn primitive_handle(
+    mut scene: GltfScene, doc: Document, source: Buffers, settings: SceneSettings, key: PrimitiveKey, entity: bevy.ecs.Entity
+) -> bevy.asset.Handle<bevy.mesh.Mesh> needs { bevy.math.Trigonometry } fails { SceneError } {
+    if scene.primitives.lookup(key) is .Some(cached) {
+        insert_bounds(mut scene, entity, cached.bounds)?
+        let .Some(h) = scene.geometry.strong_handle(cached.id) else { fail .MissingGeometry(key.mesh, key.primitive) }
+        return move h
+    }
+    let options = MeshSettings {
+        conversion: settings.conversion, usage: settings.usage, dynamic_bounds: settings.skinned_mesh_bounds == .Dynamic
+    }
+    let loaded = doc.load_primitive_with_trig(key.mesh, key.primitive, source, options) catch { err => { fail .Primitive(err) } }
+    let LoadedPrimitive { mesh, .. } = move loaded
+    let bounds = declared_bounds(doc, key, settings.conversion.rotate_meshes)
+    if bounds.is_none() { bounds = mesh.get_aabb() }
+    insert_bounds(mut scene, entity, bounds)?
+    let handle = scene.geometry.add(move mesh)
+    scene.primitives.insert(key, ScenePrimitive { id: handle.id(), bounds })
+    move handle
+}
+
+priv fn primitive_name(doc: Document, mesh: u64, material: Option<u64>) -> str {
+    let name = doc.meshes[mesh].name.clone().unwrap_or("Mesh")
+    if material is .Some(i) && i < doc.materials.len() && doc.materials[i].name is .Some(s) {
+        return "$name.$s"
+    }
+    move name
+}
+
+@derive(Copy)
+priv struct MeshNode {
+    mesh: u64
+    actor: bevy.ecs.Entity
+    skin: Option<u64>
+}
+
+priv fn spawn_primitives(
+    mut scene: GltfScene, doc: Document, source: Buffers, settings: SceneSettings, node: MeshNode,
+    parent: bevy.ecs.Entity, world: bevy.transform.Transform, mut pending: Vec<PendingSkin>
+) needs { bevy.math.Trigonometry } fails { SceneError } {
+    let MeshNode { mesh, actor, skin } = node
+    let basis = settings.conversion.mesh_conversion_transform_inverse()
+    for j in 0..doc.meshes[mesh].primitives.len() {
+        let p = doc.meshes[mesh].primitives[j]
+        let material = scene.materials.resolve(p.material, world.scale) catch { err => { fail .Material(err) } }
+        let name = primitive_name(doc, mesh, p.material)
+        let id = spawn_spatial(mut scene.world, .Some(parent), move name, basis)?
+        let _ = scene.world.insert_typed(id, .Material(material)) catch { err => { fail .Component(err) } }
+        let key = PrimitiveKey { mesh, primitive: j }
+        let handle = primitive_handle(mut scene, doc, source, settings, key, id)?
+        scene.meshes.insert(mut scene.world, id, .Mesh3d, move handle) catch { err => { fail .Component(err) } }
+        if skin is .Some(index) { pending.push(PendingSkin { owner: id, index }) }
+        if !p.targets.is_empty() {
+            scene.world.insert_mesh_morph_weights(id, .Reference(actor)) catch { err => { fail .Component(err) } }
+        }
+    }
+}
+
+pub fn GltfScene.clip_id(
+    scene: GltfScene, index: u64
+) -> Option<bevy.asset.AssetId<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>> {
+    if index >= scene.clips.len_linear() { return .None }
+    .Some(scene.clips.view_linear()[index].id())
+}
+
+priv struct SceneVisit {
+    node: u64
+    parent: bevy.ecs.Entity
+    world: bevy.transform.Transform
+    player: Option<bevy.ecs.Entity>
+    depth: u64
+}
+
+priv fn push_children(
+    mut stack: Vec<SceneVisit>, children: [u64], parent: bevy.ecs.Entity,
+    world: bevy.transform.Transform, player: Option<bevy.ecs.Entity>, depth: u64
+) {
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        stack.push(SceneVisit { node: children[i], parent, world, player, depth })
+    }
+}
+
+priv fn populate(
+    mut scene: GltfScene, doc: Document, source: Buffers, settings: SceneSettings, h: Hierarchy, index: u64
+) needs { bevy.math.Trigonometry } fails { SceneError } {
+    let roots = Set.new<u64>()
+    if settings.load_animations {
+        for a in 0..doc.animations.len() {
+            let loaded = doc.load_animation(a, h, source) catch { err => { fail .Animation(err) } }
+            let LoadedAnimation { clip, roots: actors, .. } = move loaded
+            for root in actors.items_view() { let _ = roots.insert(root) }
+            scene.clips.push_linear(scene.rig.assets.clips.add(move clip))
+        }
+    }
+    // Bevy validates all nodes before visiting a scene, including
+    // unreferenced nodes and skinned meshes whose instances are ignored.
+    let transforms = Vec.with_capacity<Vec<bevy.transform.Transform>>(doc.nodes.len())
+    for i in 0..doc.nodes.len() {
+        transforms.push(doc.instance_transforms(i, source) catch { err => { fail .Instance(err) } })
+    }
+    let path: Vec<str> = []
+    let pending: Vec<PendingSkin> = []
+    let stack: Vec<SceneVisit> = []
+    push_children(mut stack, doc.scenes[index].nodes, scene.root, bevy.transform.Transform {}, .None, 0)
+    while (try stack.pop()) is .Ok(item) {
+        let i = item.node
+        let node = h.nodes[i]
+        let world = item.world.mul_transform(node.transform)
+        let id = spawn_spatial(mut scene.world, .Some(item.parent), node.name.clone(), node.transform)?
+        scene.nodes.insert(i, id)
+        path.truncate(item.depth)
+        let player = item.player
+        if player.is_none() && roots.contains(i) {
+            player = .Some(id)
+            if item.parent == scene.root {
+                scene.world.insert_animation(id, [.Player(bevy.animation.AnimationPlayer.new())]) catch { err => { fail .Component(err) } }
+            }
+        }
+        if player is .Some(actor) {
+            path.push(node.name.clone())
+            scene.world.insert_animation(id, [
+                .Target(bevy.animation.AnimationTargetId.from_names(path)),
+                .AnimatedBy(bevy.animation.AnimatedBy { player: actor })
+            ]) catch { err => { fail .Component(err) } }
+        }
+        if (settings.usage.main_world || settings.usage.render_world) && doc.nodes[i].mesh is .Some(mesh) {
+            if mesh >= doc.meshes.len() { fail .Primitive(.InvalidMesh(mesh)) }
+            let instances = transforms[i]
+            let placement = MeshNode { mesh, actor: id, skin: doc.nodes[i].skin }
+            if instances.is_empty() || placement.skin.is_some() {
+                spawn_primitives(mut scene, doc, source, settings, placement, id, world, mut pending)?
+            } else {
+                let name = node.name
+                for j in 0..instances.len() {
+                    let child = spawn_spatial(mut scene.world, .Some(id), "$name.Instance$j", instances[j])?
+                    let placed = world.mul_transform(instances[j])
+                    spawn_primitives(mut scene, doc, source, settings, placement, child, placed, mut pending)?
+                }
+            }
+            install_weights(mut scene, doc, mesh, id)?
+        }
+        push_children(mut stack, doc.nodes[i].children, id, world, player, path.len())
+    }
+    resolve_skins(mut scene, doc, source, settings, pending)?
+}
+
+pub fn Document.load_scene(
+    doc: Document, index: u64, source: Buffers, settings: SceneSettings
+) -> GltfScene fails { SceneError } {
+    provide { bevy.math.PortableTrig } {
+        doc.load_scene_with_trig(index, source, settings)?
+    }
+}
+
+pub fn Document.load_scene_with_trig(
+    doc: Document, index: u64, source: Buffers, settings: SceneSettings
+) -> GltfScene needs { bevy.math.Trigonometry } fails { SceneError } {
+    if index >= doc.scenes.len() { fail .Hierarchy(.InvalidScene(index)) }
+    let h = doc.hierarchy() catch { err => { fail .Hierarchy(err) } }
+    let materials = doc.load_materials(settings.load_materials) catch { err => { fail .Material(err) } }
+    let world = bevy.ecs.World.new<SceneComponent>() catch { err => { fail .Entity(err) } }
+    let name = if doc.scenes[index].name is .Some(s) { s.clone() } else { "Scene$index" }
+    let root = spawn_spatial(mut world, .None, move name, settings.conversion.scene_conversion_transform())?
+    let scene = GltfScene {
+        world: move world, root, nodes: Map.new(), materials: move materials,
+        rig: bevy.ecs.PoseAnimations.new<u8>(), clips: Vec.new_linear(),
+        bindposes: bevy.asset.Assets.new<bevy.mesh.SkinnedMeshInverseBindposes>(),
+        geometry: bevy.asset.Assets.new<bevy.mesh.Mesh>(), meshes: bevy.ecs.Meshes.new(), primitives: Map.new()
+    }
+    if (try populate(mut scene, doc, source, settings, h, index)) is .Err(err) {
+        scene.deinit()
+        fail err
+    }
+    move scene
+}

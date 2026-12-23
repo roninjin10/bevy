@@ -1,0 +1,63 @@
+namespace bevy.gltf
+
+@derive(Copy)
+priv struct PendingSkin { owner: bevy.ecs.Entity, index: u64 }
+
+priv fn install_weights(
+    mut scene: GltfScene, doc: Document, mesh: u64, id: bevy.ecs.Entity
+) fails { SceneError } {
+    let info = doc.meshes[mesh]
+    let count: u64 = 0
+    for primitive in info.primitives { count = std.num.max(count, primitive.targets.len()) }
+    if count == 0 && info.weights.is_none() { return }
+    let weights: Vec<f32> = if info.weights is .Some(v) { v.clone() } else { [] }
+    if count > weights.len() {
+        weights.reserve(count - weights.len())
+        while weights.len() < count { weights.push(0.0) }
+    }
+    let key = PrimitiveKey { mesh, primitive: 0 }
+    let first: Option<bevy.asset.Handle<bevy.mesh.Mesh>> = if scene.primitives.lookup(key) is .Some(asset) {
+        scene.geometry.strong_handle(asset.id)
+    } else { .None }
+    scene.meshes.insert_morph_weights(mut scene.world, id, move weights, move first) catch {
+        bevy.mesh.MorphBuildError.TooManyTargets { target_count } => { fail .Morph(.TooManyTargets { target_count }) },
+        bevy.mesh.MorphBuildError.TooManyAttributes { vertex_count, component_count } => {
+            fail .Morph(.TooManyAttributes { vertex_count, component_count })
+        },
+        bevy.mesh.MorphBuildError.InvalidLayerSize => { fail .Morph(.InvalidLayerSize) },
+        err => { fail .Component(err) }
+    }
+}
+
+// Resolve joints after spawning every scene root. A skin can point to
+// nodes in a later sibling or an entirely different branch.
+priv fn resolve_skins(
+    mut scene: GltfScene, doc: Document, source: Buffers, settings: SceneSettings, pending: [PendingSkin]
+) fails { SceneError } {
+    let assets = Map.new<u64, bevy.asset.AssetId<bevy.mesh.SkinnedMeshInverseBindposes>>()
+    for entry in pending {
+        let index = entry.index
+        if index >= doc.skins.len() { fail .Skin(.InvalidSkin(index)) }
+        let joints: Vec<bevy.ecs.Entity> = []
+        for node in doc.skins[index].joints {
+            let .Some(joint) = scene.nodes.lookup(node) else { fail .Skin(.InvalidJoint(node)) }
+            joints.push(joint)
+        }
+        let handle = if assets.lookup(index) is .Some(asset) {
+            let .Some(h) = scene.bindposes.strong_handle(asset) else { fail .Skin(.InvalidSkin(index)) }
+            move h
+        } else {
+            let loaded = doc.load_skin(index, source, settings.conversion) catch { err => { fail .Skin(err) } }
+            let GltfSkin { inverse_bind_matrices, .. } = move loaded
+            let h = scene.bindposes.add(move inverse_bind_matrices)
+            assets.insert(index, h.id())
+            move h
+        }
+        scene.meshes.insert_skin(mut scene.world, entry.owner, move handle, move joints) catch { err => { fail .Component(err) } }
+        if settings.skinned_mesh_bounds == .Dynamic {
+            scene.world.set_dynamic_skinned_mesh_bounds(entry.owner, true) catch { err => { fail .Component(err) } }
+        } else if settings.skinned_mesh_bounds == .NoFrustumCulling {
+            scene.world.insert_spatial(entry.owner, [.NoFrustumCulling]) catch { err => { fail .Component(err) } }
+        }
+    }
+}

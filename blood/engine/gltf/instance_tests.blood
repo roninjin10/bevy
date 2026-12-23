@@ -1,0 +1,91 @@
+namespace bevy.gltf
+
+priv fn instance_document() -> Document fails { DocumentError } {
+    Document.parse("{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[]}],\"nodes\":[{\"mesh\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"TRANSLATION\":0,\"ROTATION\":1,\"_ID\":2}}}},{\"mesh\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"_ID\":2}}}},{\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{}}}},{\"mesh\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{}}}},{\"mesh\":0},{\"mesh\":0,\"skin\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"_ID\":2}}}}],\"buffers\":[{\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"byteStride\":20}],\"accessors\":[{\"bufferView\":0,\"count\":2,\"type\":\"VEC3\",\"componentType\":5126},{\"bufferView\":0,\"byteOffset\":12,\"count\":2,\"type\":\"VEC4\",\"componentType\":5120,\"normalized\":true},{\"bufferView\":0,\"byteOffset\":4,\"count\":2,\"type\":\"SCALAR\",\"componentType\":5125}]}")?
+}
+
+priv fn instance_bytes() -> Vec<u8> {
+    let out: Vec<u8> = []
+    let words: Vec<f32> = [1.0, 2.0, 3.0, 0.0, 0.0, -1.0, -2.0, 5.0, 0.0]
+    for word in words { out.push_u32_le(word.to_bits()) }
+    out[12] = 90
+    out[15] = 90
+    move out
+}
+
+test "glTF instance transforms normalize packed rotations, fall back on zero and count custom attributes" {
+    let doc = instance_document()?
+    let bytes = instance_bytes()
+    let source = Buffers { bin: bytes }
+    let instances = doc.instance_transforms(0, source)?
+    assert instances.len() == 2 && instances[0].scale == bevy.math.ONE
+    assert instances[0].translation == bevy.math.Vec3.new(1.0,2.0,3.0)
+    assert (instances[0].rotation.xyz.x - 0.70710677).abs() < 0.000001
+    assert instances[0].rotation.w == instances[0].rotation.xyz.x
+    assert instances[1].translation == bevy.math.Vec3.new(-1.0,-2.0,5.0)
+    assert instances[1].rotation == bevy.math.Quat {}
+    let custom = doc.instance_transforms(1, source)?
+    assert custom == [bevy.transform.Transform {}, bevy.transform.Transform {}]
+    assert doc.instance_transforms(2, source)?.is_empty()
+    assert doc.instance_transforms(4, source)?.is_empty()
+    assert (try doc.instance_transforms(3,source)) is .Err(.Empty(3))
+}
+
+test "glTF instance transforms reject mismatched counts, unsupported rotations and unreadable custom layouts" {
+    let doc = instance_document()?
+    let bytes = instance_bytes()
+    let source = Buffers { bin: bytes }
+    doc.accessors[0].count = 1
+    assert (try doc.instance_transforms(0,source)) is .Err(.Count(0,0))
+    doc.accessors[0].count = 2
+    doc.accessors[1].component_type = 5121
+    assert (try doc.instance_transforms(0,source)) is .Err(.Format(0,1))
+    doc.accessors[2].byte_offset = 13
+    assert (try doc.instance_transforms(1,source)) is .Err(.Layout(1,2))
+    doc.accessors[2].byte_offset = 0
+    doc.accessors[2].count = 0
+    assert (try doc.instance_transforms(1,source)) is .Err(.Layout(1,2))
+    doc.accessors[2].count = 2
+    doc.accessors[2].buffer_view = .None
+    assert (try doc.instance_transforms(1,source)) is .Err(.Layout(1,2))
+}
+
+test "glTF instance sparse data requires valid base, index and value views" {
+    let doc = instance_document()?
+    let bytes = instance_bytes()
+    let source = Buffers { bin: bytes }
+    doc.buffer_views.push(BufferView { buffer: 0, byte_offset: 16, byte_length: 1, byte_stride: .None })
+    doc.buffer_views.push(BufferView { buffer: 0, byte_offset: 20, byte_length: 12, byte_stride: .None })
+    let patch = Sparse {
+        count: 1, indices: SparseIndices { buffer_view: 1, component_type: 5121, byte_offset: 0 },
+        values: SparseValues { buffer_view: 2, byte_offset: 0 }
+    }
+    doc.accessors[0].sparse = .Some(patch)
+    let t = doc.instance_transforms(0, source)?
+    assert t[0].translation == t[1].translation && t[0].translation.x == -1.0
+    doc.buffer_views[2].byte_length = 11
+    assert (try doc.instance_transforms(0, source)) is .Err(.Layout(0,0))
+    doc.buffer_views[2].byte_length = 12
+    doc.buffer_views[1].byte_length = 0
+    assert (try doc.instance_transforms(0, source)) is .Err(.Layout(0,0))
+    doc.buffer_views[1].byte_length = 1
+    patch.count = 0
+    doc.accessors[2].sparse = .Some(patch)
+    assert (try doc.instance_transforms(1, source)) is .Err(.Layout(1,2))
+}
+
+test "glTF instance ignores malformed extensions without a mesh and guards accessor arithmetic" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"bad\":[]}}},{\"mesh\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":false}},{\"mesh\":0,\"extensions\":{\"EXT_mesh_gpu_instancing\":{\"attributes\":{\"_ID\":1}}}}]}")?
+    let bytes = instance_bytes()
+    let source = Buffers { bin: bytes }
+    assert doc.instance_transforms(0, source)?.is_empty()
+    assert (try doc.instance_transforms(1,source)) is .Err(.Malformed(1))
+    assert (try doc.instance_transforms(2,source)) is .Err(.Access(2,.InvalidAccessor(1)))
+    assert (try doc.instance_transforms(3,source)) is .Err(.InvalidNode(3))
+    let other = instance_document()?
+    other.buffer_views[0].byte_stride = .Some(3)
+    assert (try other.instance_transforms(1,source)) is .Err(.Layout(1,2))
+    other.buffer_views[0].byte_stride = .Some(20)
+    other.accessors[2].count = 18446744073709551615
+    assert (try other.instance_transforms(1,source)) is .Err(.Layout(1,2))
+}

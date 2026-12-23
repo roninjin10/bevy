@@ -1,0 +1,86 @@
+namespace bevy.gltf
+
+@derive(std.Json)
+pub struct NodeExtensions {
+    @std.Json(rename: "EXT_mesh_gpu_instancing") pub instancing: Option<MeshExtras>
+}
+
+@derive(std.Json)
+priv struct InstanceAttributes { attributes: Map<str, u64> }
+
+@derive(Copy, Eq)
+pub enum InstanceError {
+    InvalidNode(u64), Malformed(u64), Empty(u64), Count(u64, u64),
+    Layout(u64, u64), Format(u64, u64), Access(u64, AccessError)
+}
+
+priv fn instance_view_fits(
+    doc: Document, source: Buffers, view_index: u64, offset: u64, count: u64, width: u64
+) -> bool {
+    if count == 0 || width == 0 { return false }
+    let .Ok(data) = try doc.buffer_view(source, view_index) else { return false }
+    let stride = doc.buffer_views[view_index].byte_stride.unwrap_or(width)
+    fits(data.len(), offset, count, stride, width)
+}
+
+// Every instance needs a base element in a real buffer, even for custom
+// attributes. Validate all ranges before allocating or decoding any TRS data.
+priv fn instance_layout(doc: Document, source: Buffers, i: u64) -> bool {
+    let a = doc.accessors[i]
+    let .Some(v) = a.buffer_view else { return false }
+    let .Ok(l) = try layout(a, i) else { return false }
+    let width = l.size * l.rows * l.columns
+    if !instance_view_fits(doc, source, v, a.byte_offset, a.count, width) { return false }
+    if a.sparse is .Some(s) {
+        let size = component_size(s.indices.component_type)
+        return instance_view_fits(doc, source, s.indices.buffer_view, s.indices.byte_offset, s.count, size)
+            && instance_view_fits(doc, source, s.values.buffer_view, s.values.byte_offset, s.count, width)
+    }
+    true
+}
+
+priv fn instance_rotation(q: bevy.math.Vec4) -> bevy.math.Quat {
+    let r = 1.0 / q.dot(q).sqrt()
+    if !r.is_finite() || r <= 0.0 { return bevy.math.Quat {} }
+    let v = q.scale(r)
+    bevy.math.Quat { xyz: v.xyz(), w: v.w }
+}
+
+pub fn Document.instance_transforms(
+    doc: Document, index: u64, source: Buffers
+) -> Vec<bevy.transform.Transform> fails { InstanceError } {
+    if index >= doc.nodes.len() { fail .InvalidNode(index) }
+    let node = doc.nodes[index]
+    if node.mesh.is_none() { return [] }
+    let .Some(ext) = node.extensions else { return [] }
+    let .Some(raw) = ext.instancing else { return [] }
+    let .Ok(info) = try std.json.decode_bytes<InstanceAttributes>(raw.data) else { fail .Malformed(index) }
+    let keys = info.attributes.keys()
+    keys.sort()
+    let count: u64 = 0
+    for name in keys {
+        let .Some(i) = info.attributes.lookup(name) else { fail .Malformed(index) }
+        if i >= doc.accessors.len() { fail .Access(index, .InvalidAccessor(i)) }
+        if !instance_layout(doc, source, i) { fail .Layout(index, i) }
+        if count == 0 { count = doc.accessors[i].count }
+        if count != doc.accessors[i].count { fail .Count(index, i) }
+    }
+    if count == 0 { fail .Empty(index) }
+    let transforms = Vec.with_capacity<bevy.transform.Transform>(count)
+    for _ in 0..count { transforms.push(bevy.transform.Transform {}) }
+    for name in ["TRANSLATION", "SCALE", "ROTATION"] {
+        let .Some(i) = info.attributes.lookup(name) else { continue }
+        let a = doc.accessors[i]
+        if name == "ROTATION" {
+            let packed = a.normalized && (a.component_type == 5120 || a.component_type == 5122)
+            if a.shape != .Vec4 || (a.component_type != 5126 && !packed) { fail .Format(index, i) }
+        } else if a.shape != .Vec3 || a.component_type != 5126 { fail .Format(index, i) }
+        let data = doc.read_floats(i, source) catch { err => { fail .Access(index, err) } }
+        for j in 0..count {
+            if name == "ROTATION" { transforms[j].rotation = instance_rotation(column(data, j * 4)) }
+            else if name == "SCALE" { transforms[j].scale = vector(data, j * 3) }
+            else { transforms[j].translation = vector(data, j * 3) }
+        }
+    }
+    move transforms
+}
