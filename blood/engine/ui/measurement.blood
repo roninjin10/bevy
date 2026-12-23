@@ -1,0 +1,112 @@
+namespace bevy.ui
+
+@derive(Copy, Eq)
+pub enum AvailableSpace { Definite(f32), MinContent, MaxContent }
+
+@derive(Copy, Eq)
+pub enum Dimension { Auto, Px(f32), Percent(f32) }
+
+pub fn Dimension.resolve(dim: Dimension, space: AvailableSpace) -> Option<f32> {
+    match dim {
+        .Auto => .None,
+        .Px(value) => .Some(value),
+        .Percent(percent) => {
+            let .Definite(available) = space else { return .None }
+            .Some(available * (percent / 100.0))
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MeasureAxis {
+    pub known: Option<f32> = .None
+    pub available: AvailableSpace = .MaxContent
+    pub min: Dimension = .Auto
+    pub preferred: Dimension = .Auto
+    pub max: Dimension = .Auto
+}
+
+@derive(Copy, Eq)
+pub struct ResolvedAxis {
+    pub min: Option<f32>
+    pub preferred: Option<f32>
+    pub max: Option<f32>
+    pub effective: Option<f32>
+}
+
+pub fn ResolvedAxis.clamp(axis: ResolvedAxis, value: f32) -> f32 {
+    let result = value
+    if axis.max is .Some(max) { result = result.min(max) }
+    if axis.min is .Some(min) { result = result.max(min) }
+    result
+}
+
+pub fn MeasureAxis.resolve(axis: MeasureAxis) -> ResolvedAxis {
+    let result = ResolvedAxis {
+        min: axis.min.resolve(axis.available),
+        preferred: axis.preferred.resolve(axis.available),
+        max: axis.max.resolve(axis.available),
+        effective: axis.known
+    }
+    if axis.known.is_none() {
+        if result.preferred is .Some(px) { result.effective = .Some(result.clamp(px)) }
+        else { result.effective = result.min }
+    }
+    result
+}
+
+@derive(Eq)
+pub struct MeasureArgs {
+    pub width: MeasureAxis = MeasureAxis {}
+    pub height: MeasureAxis = MeasureAxis {}
+}
+
+pub trait Measure { fn measure(item: Self, args: MeasureArgs) -> bevy.math.Vec2 }
+
+@derive(Copy, Eq)
+pub struct FixedMeasure { pub size: bevy.math.Vec2 }
+
+impl Measure for FixedMeasure {
+    fn measure(item: Self, _: MeasureArgs) -> bevy.math.Vec2 { item.size }
+}
+
+@derive(Copy, Eq)
+pub struct TextInputMeasure {
+    pub width: Option<f32> = .None
+    pub height: Option<f32> = .None
+}
+
+pub fn TextInputMeasure.is_empty(item: TextInputMeasure) -> bool { item.width.is_none() && item.height.is_none() }
+
+/// Use the advance of '0' even when the field is empty. Font and line
+/// height are logical pixels, while the intrinsic size is in physical pixels.
+pub fn TextInputMeasure.from_field(
+    field: bevy.text.EditableText, face: bevy.text.FontFace, settings: bevy.text.SimpleText, scale: f32
+) -> TextInputMeasure {
+    let result = TextInputMeasure {}
+    let px = settings.font.settings().size
+    if field.visible_width is .Some(columns) {
+        let zero = face.glyph_id(48)
+        if zero != 0 && face.horizontal(zero) is .Some(metric) {
+            let advance = metric.advance.to_f32() * (px / face.units_per_em.to_f32())
+            if advance.is_finite() { result.width = .Some(advance.max(0.0) * columns * scale) }
+        }
+    }
+    if field.visible_lines is .Some(lines) {
+        let height = settings.line_height.pixels(bevy.text.EmSize { px })
+        result.height = .Some(lines * height * scale)
+    }
+    result
+}
+
+priv fn measure_axis(axis: MeasureAxis, intrinsic: Option<f32>) -> f32 {
+    let resolved = axis.resolve()
+    let available = if axis.available is .Definite(px) { px } else { 0.0f32 }
+    resolved.clamp(resolved.effective ?? (intrinsic ?? available)).ceil()
+}
+
+impl Measure for TextInputMeasure {
+    fn measure(item: Self, args: MeasureArgs) -> bevy.math.Vec2 {
+        bevy.math.Vec2.new(measure_axis(args.width, item.width), measure_axis(args.height, item.height))
+    }
+}

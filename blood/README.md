@@ -318,7 +318,11 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [TabNavigation](engine/tab_navigation.blood) follows the ECS hierarchy and inherited visibility. Insert [focus components](engine/ecs/focus.blood) with `world.insert_focus`. Tab indices require a focusable marker. The keyboard handler returns both consumption and any warning, including the fallback target when a focused entity lacks a group. [The reference fixture](verify/ecs/tabs.rs) checks 21,504 queries against Bevy.
 
+- [Focus plugins](engine/focus_plugin.blood) schedule initial focus, keyboard, gamepad and wheel dispatch and post-update notifications. [FocusedInput](engine/focused_input.blood) captures targets at read time. An observer can stop propagation through the hierarchy to the source window. Gamepad messages wait for one primary window. Use `AcquireFocus.dispatch` to focus the nearest focusable ancestor or clear focus at the window.
+
 - [EditableLayout](engine/text/field.blood) applies queued edits, caches shaping and hint glyphs, advances cursor blinking and scrolls the viewport. Call `invalidate()` when replacing a font under the same key. [spawn_text_field](engine/sprite_render/field.blood) clips glyphs, highlights, preedit underlines and the caret to the viewport. Rebuild the sprite hierarchy when layout, hint, selection, blink visibility, viewport or style changes.
+
+- [UI measurement](engine/ui/measurement.blood) resolves physical lengths, percentages, min/max constraints and known sizes. Editable fields use the advance of `0` for columns and the resolved line height for rows. The [comparison fixture](verify/ui/measure.rs) runs Bevy’s measurement methods with Taffy over 768 combinations.
 
 - [spawn_text2d](engine/sprite_render/text2d.blood) builds a world-space hierarchy from an existing layout. The root controls transforms, visibility and despawn. Adjacent glyphs with the same texture and section share one [instanced Metal draw](metal/slices.blood). Spaces contribute to layout without emitting quads. Styles support anchors, explicit bounds, run backgrounds, shadows, strikethroughs and underlines. Rebuild the hierarchy when its text changes.
 

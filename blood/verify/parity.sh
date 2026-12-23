@@ -24,6 +24,21 @@ if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target
 fi
 
+# Compile the pinned UI axis resolver and text field measure with their
+# original Taffy dimensions. These methods never access the layout buffer.
+measure=../crates/bevy_ui/src/measurement.rs
+{
+    sed -n '/^pub struct MeasureArgs/,/^}/p' "$measure" | sed '/pub buffer:/d'
+    sed -n '/^pub struct ResolvedAxis/,/^}/p; /^fn resolve_axis(/,/^}/p; /^pub trait Measure:/,/^}/p' "$measure"
+    echo "impl MeasureArgs<'_> {"
+    sed -n '/^    pub fn resolve_width(/,/^}/p' "$measure"
+    sed -n '/^struct TextInputMeasure {/,/^}/p; /^impl crate::Measure for TextInputMeasure {/,/^}/p' ../crates/bevy_ui/src/widget/text_input_layout.rs
+} > .blood/reference/measure.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin measure > .blood/reference/measure.bin
+if [ "$clean_target" = 1 ]; then
+    cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
+fi
+
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 

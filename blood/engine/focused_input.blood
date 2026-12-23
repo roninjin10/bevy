@@ -1,0 +1,135 @@
+namespace bevy.input_focus
+
+pub fn InputFocus.is_focused(focus: InputFocus, id: bevy.ecs.Entity) -> bool { focus.get() == .Some(id) }
+
+pub fn InputFocus.is_focus_within<B>(focus: InputFocus, world: bevy.ecs.World<B>, id: bevy.ecs.Entity) -> bool {
+    let cursor = focus.get()
+    while cursor is .Some(at) {
+        if at == id { return true }
+        cursor = world.parent(at)
+    }
+    false
+}
+
+pub fn InputFocus.is_focus_visible(focus: InputFocus, id: bevy.ecs.Entity, visible: InputFocusVisible) -> bool {
+    visible.value && focus.is_focused(id)
+}
+
+pub fn InputFocus.is_focus_within_visible<B>(
+    focus: InputFocus, world: bevy.ecs.World<B>, id: bevy.ecs.Entity, visible: InputFocusVisible
+) -> bool {
+    visible.value && focus.is_focus_within(world, id)
+}
+
+priv fn primary<B>(world: bevy.ecs.World<B>) -> Option<bevy.ecs.Entity> {
+    try world.single(bevy.ecs.Query { filter: .With(bevy.ecs.PRIMARY_WINDOW) })
+}
+
+pub fn set_initial_focus<B>(world: bevy.ecs.World<B>, mut focus: InputFocus) {
+    if focus.get().is_none() && primary(world) is .Some(window) { focus.set(window, .Navigated) }
+}
+
+priv fn window_traversal<B>(
+    world: bevy.ecs.World<B>, id: bevy.ecs.Entity, window: bevy.ecs.Entity
+) -> Option<bevy.ecs.Entity> {
+    if !world.contains(id) { return .None }
+    if world.parent(id) is .Some(parent) { return .Some(parent) }
+    if id != window && world.window(id).is_none() { return .Some(window) }
+    .None
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+@bevy.ecs.EntityEvent(target: "focused_entity", auto_propagate)
+pub struct AcquireFocus { pub focused_entity: bevy.ecs.Entity, pub window: bevy.ecs.Entity }
+
+pub fn AcquireFocus.dispatch<B>(
+    request: AcquireFocus, world: bevy.ecs.World<B>, mut focus: InputFocus
+) -> Option<bevy.ecs.Entity> {
+    let cursor: Option<bevy.ecs.Entity> = .Some(request.focused_entity)
+    while cursor is .Some(id) {
+        if world.matches_default_filters(id) {
+            if world.window(id).is_some() {
+                if focus.get().is_some() { focus.clear() }
+                return .Some(id)
+            }
+            if world.has_component(id, bevy.ecs.FOCUSABLE) {
+                if !focus.is_focused(id) { focus.set(id, .Navigated) }
+                return .Some(id)
+            }
+        }
+        cursor = window_traversal(world, id, request.window)
+    }
+    .None
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct FocusedInput<M> {
+    pub focused_entity: bevy.ecs.Entity
+    pub input: M
+    priv window: bevy.ecs.Entity
+}
+
+// Only the target carries entity identity. The input payload can be any
+// message, including those which are not entity events themselves.
+impl<M> bevy.ecs.EntityEvent for FocusedInput<M> {
+    fn event_target(event: Self) -> bevy.ecs.Entity { event.focused_entity }
+    fn set_event_target(mut event: Self, target: bevy.ecs.Entity) { event.focused_entity = target }
+    fn propagates() -> bool { true }
+    fn auto_propagates() -> bool { true }
+}
+
+pub fn FocusedInput.new<M>(target: bevy.ecs.Entity, move input: M, window: bevy.ecs.Entity) -> FocusedInput<M> {
+    FocusedInput { focused_entity: target, input: move input, window }
+}
+
+pub fn FocusedInput.trigger<M: std.Storable + std.Clone + bevy.reflect.TypePath, B>(
+    move event: FocusedInput<M>, world: bevy.ecs.World<B>,
+    dispatch: (mut bevy.ecs.On, mut FocusedInput<M>) -> () from {} fails E
+) fails E {
+    world.trigger_entity_via(mut event, { w, id, e => window_traversal(w, id, e.window) }, dispatch)?
+}
+
+pub trait WindowedInput { fn source_window(event: Self) -> bevy.ecs.Entity }
+
+impl WindowedInput for bevy.input.KeyboardInput {
+    fn source_window(event: Self) -> bevy.ecs.Entity { event.window }
+}
+
+impl WindowedInput for bevy.input.MouseWheel {
+    fn source_window(event: Self) -> bevy.ecs.Entity { event.window }
+}
+
+priv fn target_or_window<B>(
+    world: bevy.ecs.World<B>, mut focus: InputFocus, window: bevy.ecs.Entity
+) -> bevy.ecs.Entity {
+    if focus.get() is .Some(id) {
+        if world.contains(id) { return id }
+        focus.clear()
+    }
+    window
+}
+
+/// Snapshot targets before dispatch so observers can change focus without
+/// retargeting other messages already read from this queue.
+pub fn dispatch_windowed_focused_input<B, M: std.Storable + std.Clone + WindowedInput>(
+    world: bevy.ecs.World<B>, mut focus: InputFocus, messages: bevy.ecs.Messages<M>, mut reader: bevy.ecs.MessageCursor<M>
+) -> Vec<FocusedInput<M>> {
+    let events: Vec<FocusedInput<M>> = []
+    while reader.read_next(messages) is .Some(message) {
+        let window = WindowedInput.source_window<M>(message)
+        events.push(FocusedInput.new(target_or_window(world, mut focus, window), move message, window))
+    }
+    events
+}
+
+pub fn dispatch_focused_input<B, M: std.Storable + std.Clone>(
+    world: bevy.ecs.World<B>, mut focus: InputFocus, messages: bevy.ecs.Messages<M>, mut reader: bevy.ecs.MessageCursor<M>
+) -> Vec<FocusedInput<M>> {
+    let .Some(window) = primary(world) else { return [] }
+    let target = target_or_window(world, mut focus, window)
+    let events: Vec<FocusedInput<M>> = []
+    while reader.read_next(messages) is .Some(message) {
+        events.push(FocusedInput.new(target, move message, window))
+    }
+    events
+}

@@ -1,0 +1,101 @@
+namespace bevy.input_focus
+
+test "focused input acquisition bubbles to nearest focusable and a window clears focus" {
+    let w = bevy.ecs.World.new<u8>()?
+    let focus = InputFocus.new()
+    let window = w.spawn_empty()?
+    w.insert_window(window, [.Window(bevy.window.Window {}), .PrimaryWindow])?
+    set_initial_focus(w, mut focus)
+    assert focus.is_focused(window)
+    let outer = w.spawn_empty()?
+    let inner = w.spawn_empty()?
+    let icon = w.spawn_empty()?
+    w.add_child(outer, inner)?
+    w.add_child(inner, icon)?
+    for id in [outer, inner, window] { w.insert_focus(id, [.Focusable], mut focus)? }
+    let request = AcquireFocus { focused_entity: icon, window }
+    assert request.dispatch(w, mut focus) == .Some(inner)
+    assert focus.is_focus_within(w, outer) && !focus.is_focus_within(w, icon)
+    let visible = InputFocusVisible {}
+    assert !focus.is_focus_visible(inner, visible)
+    visible.value = true
+    assert focus.is_focus_visible(inner, visible)
+    assert focus.is_focus_within_visible(w, outer, visible)
+    set_initial_focus(w, mut focus)
+    assert focus.is_focused(inner)
+    assert w.remove_focus(inner, bevy.ecs.FOCUSABLE)
+    assert request.dispatch(w, mut focus) == .Some(outer)
+    assert w.remove_focus(outer, bevy.ecs.FOCUSABLE)
+    assert request.dispatch(w, mut focus) == .Some(window) && focus.get().is_none()
+    assert request.dispatch(w, mut focus) == .Some(window)
+    assert focus.process_recorded_changes() == [
+        .Gained(window, .Navigated), .Lost(window), .Gained(inner, .Navigated),
+        .Lost(inner), .Gained(outer, .Navigated), .Lost(outer)
+    ]
+}
+
+test "focused input routes windowed messages separately and clears stale focus" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    for window in [a, b] { w.insert_window(window, [.Window(bevy.window.Window {})])? }
+    let parent = w.spawn_empty()?
+    let field = w.spawn_empty()?
+    w.add_child(parent, field)?
+    let focus = InputFocus.from_entity(field)
+    let keys = bevy.ecs.Messages.new<bevy.input.KeyboardInput>()
+    let reader = keys.cursor()
+    for window in [a, b] {
+        let _ = keys.write(bevy.input.KeyboardInput {
+            key_code: .Tab, logical_key: .Tab, state: .Pressed, text: .None, repeat: false, window
+        })
+    }
+    let events = dispatch_windowed_focused_input(w, mut focus, keys, mut reader)
+    assert events.len() == 2
+    focus.clear()
+    let seen: Vec<bevy.ecs.Entity> = []
+    let _ = w.add_observer(bevy.reflect.TypeId.of<FocusedInput<bevy.input.KeyboardInput>>())?
+    for event in events {
+        assert event.focused_entity == field
+        event.clone().trigger(w, { mut on, mut e =>
+            assert on.original_event_target() == field
+            seen.push(e.focused_entity)
+        })
+    }
+    assert seen == [field, parent, a, field, parent, b]
+    seen.clear()
+    events[0].clone().trigger(w, { mut on, mut e =>
+        seen.push(e.focused_entity)
+        if e.focused_entity == parent { on.propagate(false) }
+    })
+    assert seen == [field, parent]
+    focus.set(field, .Navigated)
+    assert w.despawn(field)
+    let wheels = bevy.ecs.Messages.new<bevy.input.MouseWheel>()
+    let wheel_reader = wheels.cursor()
+    assert dispatch_windowed_focused_input(w, mut focus, wheels, mut wheel_reader).is_empty()
+    assert focus.get() == .Some(field)
+    let _ = wheels.write(bevy.input.MouseWheel { unit: .Line, x: 1.0, y: 2.0, window: b, phase: .Moved })
+    let result = dispatch_windowed_focused_input(w, mut focus, wheels, mut wheel_reader)
+    assert result.len() == 1 && result[0].focused_entity == b && focus.get().is_none()
+}
+
+test "focused input without a source window waits for exactly one primary window" {
+    let w = bevy.ecs.World.new<u8>()?
+    let messages = bevy.ecs.Messages.new<u32>()
+    let reader = messages.cursor()
+    let focus = InputFocus.new()
+    let _ = messages.write(42)
+    assert dispatch_focused_input(w, mut focus, messages, mut reader).is_empty()
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    for id in [a, b] { w.insert_window(id, [.Window(bevy.window.Window {}), .PrimaryWindow])? }
+    set_initial_focus(w, mut focus)
+    assert focus.get().is_none()
+    assert dispatch_focused_input(w, mut focus, messages, mut reader).is_empty()
+    assert w.despawn(a)
+    focus.set(a, .Navigated)
+    let events = dispatch_focused_input(w, mut focus, messages, mut reader)
+    assert events.len() == 1 && events[0].focused_entity == b && events[0].input == 42
+    assert focus.get().is_none()
+}

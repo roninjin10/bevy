@@ -1,0 +1,100 @@
+namespace bevy.input_focus
+
+@derive(Copy, Eq)
+priv enum TestStep { Focus(FocusStep), ReadInput }
+
+test "focused input plugins route through startup observers and publish post-update changes" {
+    let w = bevy.ecs.World.new<u8>()?
+    let primary_id = w.spawn_empty()?
+    let secondary = w.spawn_empty()?
+    w.insert_window(primary_id, [.Window(bevy.window.Window {}), .PrimaryWindow])?
+    w.insert_window(secondary, [.Window(bevy.window.Window {})])?
+    let group = w.spawn_empty()?
+    let first = w.spawn_empty()?
+    let last = w.spawn_empty()?
+    let focus = InputFocus.new()
+    w.insert_focus(group, [.TabGroup(TabGroup.new(0))], mut focus)?
+    for id in [first, last] {
+        w.insert_focus(id, [.Focusable], mut focus)?
+        w.add_child(group, id)?
+    }
+    let app = bevy.app.App.new<TestStep>()
+    TabNavigationPlugin.build(mut app, { step => .Focus(step) })?
+    TabNavigationPlugin.build(mut app, { step => .Focus(step) })?
+    InputDispatchPlugin.build(mut app, { step => .Focus(step) })?
+    InputFocusPlugin.build(mut app, { step => .Focus(step) })?
+    bevy.input.InputPlugin.build(mut app, .ReadInput)?
+    let keys = bevy.ecs.Messages.new<bevy.input.KeyboardInput>()
+    let reader = keys.cursor()
+    let codes = bevy.input.ButtonInput.new<bevy.input.KeyCode>()
+    let visible = InputFocusVisible {}
+    let order: Vec<TestStep> = []
+    let changes: Vec<FocusEvent> = []
+    let observers: Vec<bevy.ecs.Entity> = []
+    for window in [primary_id, secondary, primary_id] {
+        let _ = keys.write(bevy.input.KeyboardInput {
+            key_code: .Tab, logical_key: .Tab, state: .Pressed, text: .None, repeat: false, window
+        })
+        app.update(.Duration(bevy.time.Duration {}), { system, _ =>
+            order.push(system)
+            if system is .Focus(step) {
+                match step {
+                    .SetupTabs => {
+                        let .Ok(registered) = try setup_tab_navigation(mut w) else { return .Err(.SystemFailed) }
+                        observers = move registered
+                    },
+                    .Initial => set_initial_focus(w, mut focus),
+                    .Keyboard => {
+                        for event in move dispatch_windowed_focused_input(w, mut focus, keys, mut reader) {
+                            event.trigger(w, { mut on, mut e =>
+                                assert observers.contains(on.observer())
+                                let result = handle_tab_navigation(w, mut focus, mut visible, e.input, codes)
+                                if result.consumed { on.propagate(false) }
+                            })
+                        }
+                    },
+                    .Changes => changes.append_move(focus.process_recorded_changes()),
+                    _ => {}
+                }
+            }
+            .Ok(())
+        })?
+    }
+    assert observers.len() == 1 && focus.get() == .Some(last) && visible.value
+    assert changes == [
+        .Gained(primary_id, .Navigated), .Lost(primary_id), .Gained(first, .Navigated), .Lost(first), .Gained(last, .Navigated)
+    ]
+    assert order.len() == 17 && order[0] == .Focus(.SetupTabs) && order[1] == .Focus(.Initial)
+    for i in 0..3 {
+        let offset = 2 + 5 * i
+        assert order[offset] == .ReadInput && order[offset + 1] == .Focus(.Keyboard)
+        assert order[offset + 2] == .Focus(.Gamepad) && order[offset + 3] == .Focus(.Wheel)
+        assert order[offset + 4] == .Focus(.Changes)
+    }
+}
+
+test "focused input gamepad events follow the primary fallback and retain their own type" {
+    let w = bevy.ecs.World.new<u8>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window, [.Window(bevy.window.Window {}), .PrimaryWindow])?
+    let keys = bevy.reflect.TypeId.of<FocusedInput<bevy.input.KeyboardInput>>()
+    let buttons = bevy.reflect.TypeId.of<FocusedInput<bevy.input.GamepadButtonChangedEvent>>()
+    assert keys != buttons
+    let _ = w.add_observer(keys)?
+    let handler = w.observe(buttons, [window])?
+    let focus = InputFocus.from_entity(w.spawn_empty()?)
+    let queue = bevy.ecs.Messages.new<bevy.input.GamepadButtonChangedEvent>()
+    let cursor = queue.cursor()
+    let _ = queue.write(bevy.input.GamepadButtonChangedEvent {
+        entity: w.spawn_empty()?, button: .South, state: .Pressed, value: 1.0
+    })
+    let seen = false
+    for event in move dispatch_focused_input(w, mut focus, queue, mut cursor) {
+        event.trigger(w, { mut on, mut e =>
+            assert !seen && e.focused_entity == window && on.observer() == handler
+            assert e.input.button == .South && e.input.value == 1.0
+            seen = true
+        })
+    }
+    assert seen
+}
