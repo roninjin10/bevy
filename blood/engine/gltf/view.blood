@@ -1,0 +1,116 @@
+namespace bevy.gltf
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum CameraKind { Perspective, Orthographic }
+
+@derive(Copy, std.Json)
+pub struct CameraInfo {
+    @std.Json(rename: "type") pub kind: CameraKind
+    pub perspective: Option<Perspective>
+    pub orthographic: Option<Orthographic>
+}
+
+@derive(Copy, std.Json)
+pub struct Perspective {
+    pub yfov: f32
+    pub znear: f32
+    pub zfar: Option<f32>
+    @std.Json(rename: "aspectRatio") pub aspect_ratio: Option<f32>
+}
+
+@derive(Copy, std.Json)
+pub struct Orthographic { pub xmag: f32, pub ymag: f32, pub znear: f32, pub zfar: f32 }
+
+@derive(std.Json)
+pub struct DocumentExtensions {
+    @std.Json(rename: "KHR_lights_punctual") pub punctual: Option<PunctualLights>
+}
+
+@derive(std.Json)
+pub struct PunctualLights { pub lights: Vec<LightInfo> }
+
+@derive(Copy, std.Json)
+pub struct NodeLight { pub light: u64 }
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum LightKind { Point, Spot, Directional }
+
+@derive(std.Json)
+pub struct LightInfo {
+    @std.Json(rename: "type") pub kind: LightKind
+    pub name: Option<str>
+    pub extras: Option<MeshExtras>
+    pub color: Option<Vec<f32>>
+    pub intensity: Option<f32>
+    pub range: Option<f32>
+    pub spot: Option<Cone>
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Cone { pub inner_cone_angle: Option<f32>, pub outer_cone_angle: Option<f32> }
+
+priv fn camera_projection(doc: Document, index: u64) -> bevy.camera.Projection fails { SceneError } {
+    if index >= doc.cameras.len() { fail .Camera(index) }
+    let camera = doc.cameras[index]
+    if camera.kind == .Orthographic {
+        let .Some(o) = camera.orthographic else { fail .Camera(index) }
+        return .Orthographic(bevy.camera.OrthographicProjection {
+            near: o.znear, far: o.zfar, scaling_mode: .FixedHorizontal(o.xmag)
+        })
+    }
+    let .Some(p) = camera.perspective else { fail .Camera(index) }
+    let result = bevy.camera.PerspectiveProjection { fov: p.yfov, near: p.znear }
+    if p.zfar is .Some(far) { result.far = far }
+    if p.aspect_ratio is .Some(ratio) { result.aspect_ratio = ratio }
+    .Perspective(result)
+}
+
+priv fn add_camera(
+    mut scene: GltfScene, doc: Document, index: u64, id: bevy.ecs.Entity, active: bool
+) fails { SceneError } {
+    let projection = camera_projection(doc, index)?
+    attach(mut scene, id, .Camera3d(bevy.camera.Camera3d {}))?
+    attach(mut scene, id, .Camera(bevy.camera.Camera { is_active: active }))?
+    attach(mut scene, id, .Projection(projection))?
+}
+
+priv fn light_component(info: LightInfo, index: u64) -> SceneComponent fails { SceneError } {
+    let color = bevy.color.Color.Srgba(bevy.color.Srgba {})
+    if info.color is .Some(rgb) {
+        if rgb.len() != 3 { fail .Light(index) }
+        color = .Srgba(bevy.color.Srgba { red: rgb[0], green: rgb[1], blue: rgb[2] })
+    }
+    let intensity = info.intensity ?? 1.0
+    if info.kind == .Directional {
+        return .Directional(bevy.light.DirectionalLight { color, illuminance: intensity })
+    }
+    // glTF specifies candela. Bevy stores luminous power in lumens for
+    // both point lights and spots. Directional lights already use lux.
+    let lumens = intensity * 3.141592653589793 * 4.0
+    let range = info.range ?? 20.0
+    if info.kind == .Point { return .Point(bevy.light.PointLight { color, intensity: lumens, range }) }
+    let .Some(cone) = info.spot else { fail .Light(index) }
+    let spot = bevy.light.SpotLight { color, intensity: lumens, range, radius: info.range ?? 0.0 }
+    if cone.inner_cone_angle is .Some(angle) { spot.inner_angle = angle }
+    if cone.outer_cone_angle is .Some(angle) { spot.outer_angle = angle }
+    .Spot(spot)
+}
+
+priv fn add_light(
+    mut scene: GltfScene, doc: Document, node: Node, parent: bevy.ecs.Entity
+) fails { SceneError } {
+    let .Some(ext) = node.extensions else { return }
+    let .Some(link) = ext.punctual else { return }
+    let index = link.light
+    let .Some(extensions) = doc.extensions else { fail .Light(index) }
+    let .Some(list) = extensions.punctual else { fail .Light(index) }
+    if index >= list.lights.len() { fail .Light(index) }
+    let info = list.lights[index]
+    let value = light_component(info, index)?
+    let id = spawn_spatial(mut scene.world, .Some(parent), info.name.clone(), bevy.transform.Transform {})?
+    attach(mut scene, id, move value)?
+    attach_extras(mut scene, id, info.extras)?
+}

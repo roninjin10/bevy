@@ -7,13 +7,31 @@ pub enum GltfSkinnedMeshBoundsPolicy { BindPose, Dynamic, NoFrustumCulling }
 pub struct SceneSettings {
     pub conversion: GltfConvertCoordinates = GltfConvertCoordinates {}
     pub usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+    pub load_cameras: bool = true
+    pub load_lights: bool = true
     pub load_animations: bool = true
     pub load_materials: bool = true
     pub skinned_mesh_bounds: GltfSkinnedMeshBoundsPolicy = .Dynamic
 }
 
 @derive(bevy.ecs.ComponentSet)
-pub enum SceneComponent { Name(str), Material(GltfMaterialKey) }
+pub enum SceneComponent {
+    Name(str)
+    Material(GltfMaterialKey)
+    Camera(bevy.camera.Camera)
+    Camera3d(bevy.camera.Camera3d)
+    Projection(bevy.camera.Projection)
+    Directional(bevy.light.DirectionalLight)
+    Point(bevy.light.PointLight)
+    Spot(bevy.light.SpotLight)
+    Extras(GltfExtras)
+    SceneName(GltfSceneName)
+    SceneExtras(GltfSceneExtras)
+    MeshName(GltfMeshName)
+    MeshExtras(GltfMeshExtras)
+    MaterialName(GltfMaterialName)
+    MaterialExtras(GltfMaterialExtras)
+}
 
 @derive(Copy, Eq, Hash)
 priv struct PrimitiveKey { mesh: u64, primitive: u64 }
@@ -22,7 +40,7 @@ priv struct ScenePrimitive { id: bevy.asset.AssetId<bevy.mesh.Mesh>, bounds: Opt
 
 @derive(Copy)
 pub enum SceneError {
-    Hierarchy(HierarchyError), Instance(InstanceError), Material(MaterialError), Primitive(PrimitiveError),
+    Camera(u64), Light(u64), Hierarchy(HierarchyError), Instance(InstanceError), Material(MaterialError), Primitive(PrimitiveError),
     Entity(bevy.ecs.EntityError), Component(bevy.ecs.ComponentError), Parenting(bevy.ecs.HierarchyError),
     MissingGeometry(u64, u64), Skin(SkinError), Animation(AnimationError), Morph(bevy.mesh.MorphBuildError)
 }
@@ -61,11 +79,13 @@ pub fn GltfScene.material(scene: GltfScene, id: bevy.ecs.Entity) -> Option<GltfM
 }
 
 priv fn spawn_spatial(
-    mut world: bevy.ecs.World<SceneComponent>, parent: Option<bevy.ecs.Entity>, move name: str, local: bevy.transform.Transform
+    mut world: bevy.ecs.World<SceneComponent>, parent: Option<bevy.ecs.Entity>, move name: Option<str>, local: bevy.transform.Transform
 ) -> bevy.ecs.Entity fails { SceneError } {
     let id = world.spawn_empty() catch { err => { fail .Entity(err) } }
     world.insert_spatial(id, [.Transform(local), .Visibility(.Inherited)]) catch { err => { fail .Component(err) } }
-    let _ = world.insert_typed(id, .Name(move name)) catch { err => { fail .Component(err) } }
+    if move name is .Some(n) {
+        let _ = world.insert_typed(id, .Name(move n)) catch { err => { fail .Component(err) } }
+    }
     if parent is .Some(p) { world.add_child(p, id) catch { err => { fail .Parenting(err) } } }
     id
 }
@@ -122,8 +142,9 @@ priv fn spawn_primitives(
         let p = doc.meshes[mesh].primitives[j]
         let material = scene.materials.resolve(p.material, world.scale) catch { err => { fail .Material(err) } }
         let name = primitive_name(doc, mesh, p.material)
-        let id = spawn_spatial(mut scene.world, .Some(parent), move name, basis)?
-        let _ = scene.world.insert_typed(id, .Material(material)) catch { err => { fail .Component(err) } }
+        let id = spawn_spatial(mut scene.world, .Some(parent), .Some(move name), basis)?
+        attach(mut scene, id, .Material(material))?
+        primitive_metadata(mut scene, doc, id, doc.meshes[mesh], p)?
         let key = PrimitiveKey { mesh, primitive: j }
         let handle = primitive_handle(mut scene, doc, source, settings, key, id)?
         scene.meshes.insert(mut scene.world, id, .Mesh3d, move handle) catch { err => { fail .Component(err) } }
@@ -163,6 +184,8 @@ priv fn push_children(
 priv fn populate(
     mut scene: GltfScene, doc: Document, source: Buffers, settings: SceneSettings, h: Hierarchy, index: u64
 ) needs { bevy.math.Trigonometry } fails { SceneError } {
+    scene_metadata(mut scene, doc.scenes[index])?
+    let camera_found = false
     let roots = Set.new<u64>()
     if settings.load_animations {
         for a in 0..doc.animations.len() {
@@ -186,8 +209,13 @@ priv fn populate(
         let i = item.node
         let node = h.nodes[i]
         let world = item.world.mul_transform(node.transform)
-        let id = spawn_spatial(mut scene.world, .Some(item.parent), node.name.clone(), node.transform)?
+        let id = spawn_spatial(mut scene.world, .Some(item.parent), .Some(node.name.clone()), node.transform)?
         scene.nodes.insert(i, id)
+        attach_extras(mut scene, id, doc.nodes[i].extras)?
+        if settings.load_cameras && doc.nodes[i].camera is .Some(camera) {
+            add_camera(mut scene, doc, camera, id, !camera_found)?
+            camera_found = true
+        }
         path.truncate(item.depth)
         let player = item.player
         if player.is_none() && roots.contains(i) {
@@ -212,13 +240,14 @@ priv fn populate(
             } else {
                 let name = node.name
                 for j in 0..instances.len() {
-                    let child = spawn_spatial(mut scene.world, .Some(id), "$name.Instance$j", instances[j])?
+                    let child = spawn_spatial(mut scene.world, .Some(id), .Some("$name.Instance$j"), instances[j])?
                     let placed = world.mul_transform(instances[j])
                     spawn_primitives(mut scene, doc, source, settings, placement, child, placed, mut pending)?
                 }
             }
             install_weights(mut scene, doc, mesh, id)?
         }
+        if settings.load_lights { add_light(mut scene, doc, doc.nodes[i], id)? }
         push_children(mut stack, doc.nodes[i].children, id, world, player, path.len())
     }
     resolve_skins(mut scene, doc, source, settings, pending)?
@@ -240,7 +269,7 @@ pub fn Document.load_scene_with_trig(
     let materials = doc.load_materials(settings.load_materials) catch { err => { fail .Material(err) } }
     let world = bevy.ecs.World.new<SceneComponent>() catch { err => { fail .Entity(err) } }
     let name = if doc.scenes[index].name is .Some(s) { s.clone() } else { "Scene$index" }
-    let root = spawn_spatial(mut world, .None, move name, settings.conversion.scene_conversion_transform())?
+    let root = spawn_spatial(mut world, .None, .Some(move name), settings.conversion.scene_conversion_transform())?
     let scene = GltfScene {
         world: move world, root, nodes: Map.new(), materials: move materials,
         rig: bevy.ecs.PoseAnimations.new<u8>(), clips: Vec.new_linear(),

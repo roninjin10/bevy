@@ -1,0 +1,90 @@
+namespace bevy.gltf
+
+priv fn gallery() -> Document fails { DocumentError } {
+    Document.parse("{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"children\":[2],\"extensions\":{\"KHR_lights_punctual\":{\"light\":0}}},{\"camera\":0,\"extensions\":{\"KHR_lights_punctual\":{\"light\":1}}},{\"camera\":1,\"translation\":[1,0,0],\"extensions\":{\"KHR_lights_punctual\":{\"light\":2}}}],\"cameras\":[{\"type\":\"orthographic\",\"orthographic\":{\"xmag\":7,\"ymag\":4,\"znear\":0.2,\"zfar\":15}},{\"type\":\"perspective\",\"perspective\":{\"aspectRatio\":2,\"yfov\":0.71,\"znear\":0.5}}],\"extensions\":{\"KHR_lights_punctual\":{\"lights\":[{\"type\":\"directional\",\"name\":\"Sun\",\"intensity\":4291,\"color\":[1,0.8,0.5]},{\"type\":\"point\",\"intensity\":2},{\"type\":\"spot\",\"range\":8,\"spot\":{\"innerConeAngle\":0.2,\"outerConeAngle\":0.5}}]}}}")?
+}
+
+test "glTF scene activates only the first depth-first camera and preserves projection defaults" {
+    let doc = gallery()?
+    let empty: Vec<u8> = []
+    let scene = doc.load_scene(0, Buffers { bin: empty }, SceneSettings {})?
+    defer { scene.deinit() }
+    let first = scene.nodes.lookup(2).get()?
+    let other = scene.nodes.lookup(1).get()?
+    let camera = bevy.reflect.TypeId.of<bevy.camera.Camera>()
+    let projection = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+    assert scene.world.get_typed(first, camera) is .Some(.Camera(c)) && c.is_active
+    assert scene.world.get_typed(other, camera) is .Some(.Camera(c)) && !c.is_active
+    assert scene.world.get_typed(first, projection) is .Some(.Projection(.Perspective(p))) &&
+        p.fov == 0.71 && p.aspect_ratio == 2.0 && p.near == 0.5 && p.far == 1000.0
+    assert scene.world.get_typed(other, projection) is .Some(.Projection(.Orthographic(p))) &&
+        p.near == 0.2 && p.far == 15.0 && p.scaling_mode == .FixedHorizontal(7.0)
+    assert scene.world.transform(first) is .Some(t) && t.translation == bevy.math.X
+    assert scene.world.get_typed(first, bevy.reflect.TypeId.of<bevy.camera.Camera3d>()) is .Some(.Camera3d(v)) &&
+        v.depth_load_op == .Clear(0.0) && v.depth_texture_usages == 16
+}
+
+test "glTF scene adds named and unnamed punctual light children with Bevy photometric units" {
+    let doc = gallery()?
+    let empty: Vec<u8> = []
+    let scene = doc.load_scene(0, Buffers { bin: empty }, SceneSettings {})?
+    defer { scene.deinit() }
+    let daylight = scene.world.children(scene.nodes.lookup(0).get()?)
+    let point = scene.world.children(scene.nodes.lookup(1).get()?)[0]
+    let spot = scene.world.children(scene.nodes.lookup(2).get()?)[0]
+    assert daylight.len() == 2 && scene.name(daylight[0]) == .Some("Sun")
+    assert scene.name(point).is_none() && scene.name(spot).is_none()
+    assert scene.world.get_typed(daylight[0], bevy.reflect.TypeId.of<bevy.light.DirectionalLight>()) is .Some(.Directional(d)) &&
+        d.illuminance == 4291.0 && d.color == .Srgba(bevy.color.Srgba { green: 0.8, blue: 0.5 })
+    assert scene.world.get_typed(point, bevy.reflect.TypeId.of<bevy.light.PointLight>()) is .Some(.Point(p)) &&
+        p.range == 20.0 && p.radius == 0.0 && p.intensity == 25.132742
+    assert scene.world.get_typed(spot, bevy.reflect.TypeId.of<bevy.light.SpotLight>()) is .Some(.Spot(s)) &&
+        s.range == 8.0 && s.radius == 8.0 && s.inner_angle == 0.2 && s.outer_angle == 0.5 && s.intensity == 12.566371
+    scene.world.propagate_transforms()
+    assert scene.world.global_transform(spot) is .Some(t) && t.translation == bevy.math.X
+}
+
+test "glTF scene switches camera and light import independently and reports dangling indices" {
+    let doc = gallery()?
+    let empty: Vec<u8> = []
+    let source = Buffers { bin: empty }
+    doc.nodes[1].camera = .Some(4)
+    assert scene_failure(doc, source) is .Some(.Camera(4))
+    let lights = doc.load_scene(0, source, SceneSettings { load_cameras: false })?
+    defer { lights.deinit() }
+    let id = lights.nodes.lookup(1).get()?
+    assert lights.world.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Camera>()).is_none()
+    assert lights.world.children(id).len() == 1
+    doc.nodes[1].camera = .Some(0)
+    doc.extensions = .None
+    assert scene_failure(doc, source) is .Some(.Light(0))
+    let cameras = doc.load_scene(0, source, SceneSettings { load_lights: false })?
+    defer { cameras.deinit() }
+    let actor = cameras.nodes.lookup(2).get()?
+    assert cameras.world.children(actor).is_empty()
+    assert cameras.world.get_typed(actor, bevy.reflect.TypeId.of<bevy.camera.Camera>()).is_some()
+}
+
+test "glTF scene rejects incomplete projection and light data and supplies optional cone defaults" {
+    let doc = gallery()?
+    let empty: Vec<u8> = []
+    let source = Buffers { bin: empty }
+    let ortho = doc.cameras[0]
+    let perspective = doc.cameras[1]
+    doc.cameras[0].orthographic = .None
+    assert scene_failure(doc, source) is .Some(.Camera(0))
+    doc.cameras[0] = ortho
+    doc.cameras[1].perspective = .None
+    assert scene_failure(doc, source) is .Some(.Camera(1))
+    doc.cameras[1] = perspective
+    let spot = LightInfo {
+        kind: .Spot, name: .None, extras: .None, color: .Some([0.0,0.5]), intensity: .None,
+        range: .None, spot: .None
+    }
+    assert (try light_component(spot, 3)) is .Err(.Light(3))
+    spot.color = .None
+    assert (try light_component(spot, 3)) is .Err(.Light(3))
+    spot.spot = .Some(Cone { inner_cone_angle: .None, outer_cone_angle: .None })
+    assert light_component(spot, 3)? is .Spot(s) && s.inner_angle == 0.0 && s.outer_angle == 0.7853982 &&
+        s.range == 20.0 && s.radius == 0.0
+}

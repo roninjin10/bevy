@@ -1,0 +1,49 @@
+namespace bevy.light
+
+test "spot light frame ignores shear and scale, preserves translation and follows signed zero at the equator" {
+    let t = bevy.transform.GlobalTransform {
+        x: bevy.math.Y.scale(2.0), y: bevy.math.Z, z: bevy.math.Vec3.new(3.0,4.0,-0.0),
+        translation: bevy.math.Z.scale(7.0)
+    }
+    let frame = spot_light_world_from_view(t).get()?
+    assert frame.translation == t.translation
+    assert (frame.z.x - 0.6).abs() < 0.000001 && frame.x.z > 0.0 && frame.y.z < 0.0
+    assert (frame.x.cross(frame.y).dot(frame.z) - 1.0).abs() < 0.000001
+    assert frame.x.dot(frame.y).abs() < 0.000001 && frame.z.dot(frame.x).abs() < 0.000001
+    assert spot_light_world_from_view(bevy.transform.GlobalTransform { z: bevy.math.ZERO }).is_none()
+}
+
+test "spot shadow frusta require visible shadow casters and honor range independently of scale" {
+    let spot = SpotLight { range: 6.0, shadow_map_near_z: 0.5 }
+    let t = bevy.transform.GlobalTransform { z: bevy.math.Z.scale(2.0), translation: bevy.math.Z }
+    let visible = bevy.camera.ViewVisibility.visible()
+    assert spot.shadow_frustum(t, visible).is_none()
+    spot.shadow_maps_enabled = true
+    assert spot.shadow_frustum(t, bevy.camera.ViewVisibility.hidden()).is_none()
+    let f = spot.shadow_frustum(t, visible).get()?
+    assert f.intersects_sphere(bevy.camera.Sphere { center: bevy.math.ZERO, radius: 0.1 }, true)
+    // Bevy extracts the near half-space from row3 + row2. The light
+    // origin lies on the side planes and inside that depth half-space.
+    assert f.shape.half_spaces[4].distance(t.translation) == 0.5
+    assert f.intersects_sphere(bevy.camera.Sphere { center: bevy.math.Z, radius: 0.1 }, true)
+    assert !f.intersects_sphere(bevy.camera.Sphere { center: bevy.math.Z.scale(2.0), radius: 0.1 }, true)
+    assert !f.intersects_sphere(bevy.camera.Sphere { center: bevy.math.Z.scale(-6.0), radius: 0.1 }, true)
+    assert !f.intersects_sphere(bevy.camera.Sphere { center: bevy.math.X.scale(2.0), radius: 0.1 }, true)
+    assert spot.bounding_sphere(t) == bevy.camera.Sphere { center: bevy.math.Z, radius: 6.0 }
+}
+
+test "point shadow faces align to world axes and share Bevy's custom far plane" {
+    let light = PointLight { shadow_maps_enabled: true, range: 10.0 }
+    let t = bevy.transform.GlobalTransform { x: bevy.math.Z.neg(), z: bevy.math.X, translation: bevy.math.ONE }
+    let faces = light.shadow_frusta(t, bevy.camera.ViewVisibility.visible()).get()?
+    let axes = [bevy.math.X, bevy.math.X.neg(), bevy.math.Y, bevy.math.Y.neg(), bevy.math.Z.neg(), bevy.math.Z]
+    for i in 0..6 {
+        let center = t.translation.add(axes[i])
+        let sphere = bevy.camera.Sphere { center, radius: 0.01 }
+        for j in 0..6 { assert faces.frusta[j].intersects_sphere(sphere,true) == (i == j) }
+        let far = faces.frusta[i].shape.half_spaces[5]
+        assert far.normal() == bevy.math.X && far.d() == 9.0
+    }
+    assert light.bounding_sphere(t) == bevy.camera.Sphere { center: t.translation, radius: 10.0 }
+    assert light.shadow_frusta(t, bevy.camera.ViewVisibility.hidden()).is_none()
+}

@@ -1,0 +1,71 @@
+namespace bevy.light
+
+/// The shader constructs the same right-handed frame from a unit Z axis.
+/// Preserve the sign of zero when choosing the hemisphere.
+pub fn orthonormalize(z: bevy.math.Vec3) -> bevy.math.Mat3 {
+    let sign = std.f32.copysign(1.0, z.z)
+    let a = -1.0 / (sign + z.z)
+    let y = z.orthogonal()
+    let x = bevy.math.Vec3.new(1.0 + sign * z.x * z.x * a, sign * y.x, -sign * z.x)
+    bevy.math.Mat3 { x, y, z }
+}
+
+pub fn spot_light_world_from_view(t: bevy.transform.GlobalTransform) -> Option<bevy.transform.GlobalTransform> {
+    let basis = orthonormalize(t.z.try_normalize()?)
+    .Some(bevy.transform.GlobalTransform { x: basis.x, y: basis.y, z: basis.z, translation: t.translation })
+}
+
+pub fn spot_light_clip_from_view(angle: f32, near_z: f32) -> bevy.math.Mat4 {
+    let projection = bevy.camera.PerspectiveProjection { fov: 2.0 * angle, near: near_z }
+    projection.get_clip_from_view()
+}
+
+pub fn PointLight.bounding_sphere(light: PointLight, t: bevy.transform.GlobalTransform) -> bevy.camera.Sphere {
+    bevy.camera.Sphere { center: t.translation, radius: light.range }
+}
+
+pub fn SpotLight.bounding_sphere(light: SpotLight, t: bevy.transform.GlobalTransform) -> bevy.camera.Sphere {
+    bevy.camera.Sphere { center: t.translation, radius: light.range }
+}
+
+priv fn shadow_volume(
+    frame: bevy.transform.GlobalTransform, clip: bevy.math.Mat4, back: bevy.math.Vec3, range: f32
+) -> bevy.camera.Frustum {
+    let matrix = clip.mul(frame.inverse().to_matrix())
+    bevy.camera.Frustum {
+        shape: bevy.shape.ViewFrustum.from_clip_from_world_custom_far(matrix, frame.translation, back, range)
+    }
+}
+
+pub fn SpotLight.shadow_frustum(
+    light: SpotLight, t: bevy.transform.GlobalTransform, visible: bevy.camera.ViewVisibility
+) -> Option<bevy.camera.Frustum> {
+    if !light.shadow_maps_enabled || !visible.get() { return .None }
+    let frame = spot_light_world_from_view(t)?
+    let clip = spot_light_clip_from_view(light.outer_angle, light.shadow_map_near_z)
+    .Some(shadow_volume(frame, clip, frame.z, light.range))
+}
+
+priv fn shadow_face(
+    i: u64, sphere: bevy.camera.Sphere, clip: bevy.math.Mat4, back: bevy.math.Vec3
+) -> bevy.camera.Frustum {
+    let face = bevy.camera.CUBE_MAP_FACES[i]
+    let rotation = bevy.transform.Transform {}
+    rotation.look_to(face.target, face.up)
+    rotation.translation = sphere.center
+    shadow_volume(rotation.compute_affine(), clip, back, sphere.radius)
+}
+
+pub fn PointLight.shadow_frusta(
+    light: PointLight, t: bevy.transform.GlobalTransform, visible: bevy.camera.ViewVisibility
+) -> Option<bevy.camera.CubemapFrusta> {
+    if !light.shadow_maps_enabled || !visible.get() { return .None }
+    let back = t.z.try_normalize()?
+    let sphere = light.bounding_sphere(t)
+    let clip = spot_light_clip_from_view(0.7853981633974483, light.shadow_map_near_z)
+    .Some(bevy.camera.CubemapFrusta { frusta: [
+        shadow_face(0, sphere, clip, back), shadow_face(1, sphere, clip, back),
+        shadow_face(2, sphere, clip, back), shadow_face(3, sphere, clip, back),
+        shadow_face(4, sphere, clip, back), shadow_face(5, sphere, clip, back)
+    ] })
+}

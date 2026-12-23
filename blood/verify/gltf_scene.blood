@@ -1,0 +1,104 @@
+namespace parity
+
+priv fn gallery_text(mut out: Vec<u8>, text: str) {
+    out.push(text.len().to_u8())
+    for i in 0..text.len() { out.push(text.byte(i)) }
+}
+
+priv fn gallery_rgb(mut values: Vec<f32>, color: bevy.color.Color) fails { VerificationError } {
+    let .Srgba(c) = color else { fail .GltfSceneMismatch }
+    values.push(c.red)
+    values.push(c.green)
+    values.push(c.blue)
+}
+
+priv fn gallery_record(
+    scene: bevy.gltf.GltfScene, id: bevy.ecs.Entity, count: u64
+) -> Vec<u8> fails { VerificationError } {
+    let w = scene.world
+    let out: Vec<u8> = []
+    out.push(count.to_u8())
+    out.push(if w.mesh_id(id, .Mesh3d).is_some() { 1 } else { 0 })
+    gallery_text(mut out, scene.name(id).unwrap_or(""))
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.gltf.GltfExtras>()) is .Some(.Extras(v)) {
+        gallery_text(mut out, v.value)
+    } else { out.push(0) }
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.gltf.GltfSceneExtras>()) is .Some(.SceneExtras(v)) {
+        gallery_text(mut out, v.value)
+    } else { out.push(0) }
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.gltf.GltfMeshExtras>()) is .Some(.MeshExtras(v)) {
+        gallery_text(mut out, v.value)
+    } else { out.push(0) }
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.gltf.GltfMaterialExtras>()) is .Some(.MaterialExtras(v)) {
+        gallery_text(mut out, v.value)
+    } else { out.push(0) }
+    let .Some(t) = w.transform(id) else { fail .GltfSceneMismatch }
+    let values: Vec<f32> = [t.translation.x, t.translation.y, t.translation.z]
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Camera>()) is .Some(.Camera(c)) {
+        values.push(if c.is_active { 1.0 } else { 0.0 })
+        let .Some(.Projection(projection)) = w.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Projection>()) else {
+            fail .GltfSceneMismatch
+        }
+        match projection {
+            .Perspective(p) => {
+                for x in [1.0f32, p.near, p.far, p.fov, p.aspect_ratio] { values.push(x) }
+            },
+            .Orthographic(p) => {
+                let .FixedHorizontal(width) = p.scaling_mode else { fail .GltfSceneMismatch }
+                for x in [2.0f32, p.near, p.far, width] { values.push(x) }
+            }
+        }
+    }
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.light.DirectionalLight>()) is .Some(.Directional(l)) {
+        values.push(3.0)
+        values.push(l.illuminance)
+        gallery_rgb(mut values, l.color)?
+    }
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.light.PointLight>()) is .Some(.Point(l)) {
+        for x in [4.0f32, l.intensity, l.range, l.radius] { values.push(x) }
+        gallery_rgb(mut values, l.color)?
+    }
+    if w.get_typed(id, bevy.reflect.TypeId.of<bevy.light.SpotLight>()) is .Some(.Spot(l)) {
+        for x in [5.0f32, l.intensity, l.range, l.radius, l.inner_angle, l.outer_angle] { values.push(x) }
+        gallery_rgb(mut values, l.color)?
+    }
+    out.push(values.len().to_u8())
+    for value in values { out.push_u32_le(value.to_bits()) }
+    move out
+}
+
+priv fn gltf_scene(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() < 4 { fail .GltfSceneMismatch }
+    let at = 4 + std.bytes.load_u32_le(data, 0).to_u64()
+    if at > data.len() { fail .GltfSceneMismatch }
+    let .Ok(doc) = try bevy.gltf.Document.parse(data[4..at]) else { fail .GltfSceneMismatch }
+    let .Some(uri) = doc.buffers[0].uri else { fail .GltfSceneMismatch }
+    let .Ok(.Data(payload)) = try bevy.gltf.decode_buffer_uri(uri) else { fail .GltfSceneMismatch }
+    let external: Vec<Vec<u8>> = [move payload]
+    let source = bevy.gltf.Buffers { bin: data[0..0], external: .Some(external) }
+    let scene = doc.load_scene(0, source, bevy.gltf.SceneSettings {}) catch { _ => { fail .GltfSceneMismatch } }
+    defer { scene.deinit() }
+    let stack: Vec<bevy.ecs.Entity> = [scene.root]
+    let n: u64 = 0
+    while (try stack.pop()) is .Ok(id) {
+        let children = scene.world.children(id)
+        let record = gallery_record(scene, id, children.len())?
+        for i in 0..record.len() {
+            if at >= data.len() { fail .GltfSceneMismatch }
+            if record[i] != data[at] {
+                let expected = data[at]
+                let got = record[i]
+                std.sys.Stdio.write_out("Gallery entity $n record byte $i at $at expected $expected got $got\n")?
+                fail .GltfSceneMismatch
+            }
+            at += 1
+        }
+        let j = children.len()
+        while j > 0 {
+            j -= 1
+            stack.push(children[j])
+        }
+        n += 1
+    }
+    if n != 169 || at != data.len() { fail .GltfSceneMismatch }
+}
