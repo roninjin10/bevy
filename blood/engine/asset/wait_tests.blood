@@ -1,0 +1,82 @@
+namespace bevy.asset
+
+test "asset polls retain dependency errors across message expiry and child retirement" {
+    let server = AssetServer.new<u8>()
+    let root = server.reserve_load()
+    let branch = server.reserve_load()
+    let leaf = server.reserve_load()
+    let id = root.id()
+    assert server.poll_asset(id).is_none()
+    assert server.complete(id, 1, [branch.id()])
+    assert server.complete(branch.id(), 2, [leaf.id()])
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert server.poll_asset(id).is_none()
+    assert server.fail_load(leaf.id(), "broken leaf")
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.poll_asset(leaf.id()) is .Some(.Err(.Failed(.AddAsyncError(_))))
+    leaf.release()
+    branch.release()
+    server.update(bevy.ecs.Tick { value: 3 })
+    server.update(bevy.ecs.Tick { value: 4 })
+    assert server.failures.len() == 0
+    if server.poll_asset(id) is .Some(.Err(.DependencyFailed(.AddAsyncError(detail)))) {
+        assert detail == "broken leaf"
+    } else { assert false }
+    assert server.complete(id, 3, [])
+    server.update(bevy.ecs.Tick { value: 5 })
+    assert server.poll_asset(id) is .Some(.Ok(_))
+    root.release()
+    server.update(bevy.ecs.Tick { value: 6 })
+    assert server.poll_asset(id) is .Some(.Err(.NotLoaded))
+    server.deinit()
+}
+
+test "aggregate dependencies ignore UUIDs but distinguish unknown indices and indirect loads" {
+    let path = AssetPath.parse("assets/leaf.bin")?
+    let server = AssetServer.new<u8>()
+    let root = server.reserve_load()
+    let middle = server.reserve_load()
+    let leaf = server.reserve_path(path)
+    let uuid = AssetId.default_id<u8>()
+    let ids = [root.id(), uuid, root.id()]
+    assert server.are_dependencies_loaded([]) && server.are_direct_dependencies_loaded([uuid])
+    assert server.poll_asset(uuid) is .Some(.Err(.NotLoaded))
+    assert server.poll_asset(leaf.id()) is .Some(.Err(.NotLoaded))
+    assert !server.are_direct_dependencies_loaded(ids)
+    assert server.complete(root.id(), 1, [middle.id()])
+    assert server.complete(middle.id(), 2, [leaf.id()])
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert server.are_direct_dependencies_loaded(ids) && !server.are_dependencies_loaded(ids)
+    assert server.complete(leaf.id(), 3, [])
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.are_direct_dependencies_loaded(ids) && server.are_dependencies_loaded(ids)
+    root.release()
+    middle.release()
+    leaf.release()
+    server.update(bevy.ecs.Tick { value: 3 })
+    assert !server.are_direct_dependencies_loaded(ids) && !server.are_dependencies_loaded(ids)
+    server.deinit()
+}
+
+test "a loaded folder captures the cause when its member has already failed recursively" {
+    let path = AssetPath.parse("data")?
+    let source = MemorySource.new()
+    source.insert("data/a.bin", .Asset, [2])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let leaf = app.server.reserve_load()
+    let id = leaf.id()
+    assert app.server.fail_load(id, "not available")
+    watch_tick(mut app, 1)
+    let folder = app.load_folder(path)
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes =>
+        .Ok(LoadedAsset { value: bytes[0], dependencies: [id] })
+    })
+    leaf.release()
+    watch_tick(mut app, 3)
+    if app.folders.poll_asset(folder.id()) is .Some(.Err(.DependencyFailed(.AddAsyncError(detail)))) {
+        assert detail == "not available"
+    } else { assert false }
+    folder.release()
+    app.deinit()
+}

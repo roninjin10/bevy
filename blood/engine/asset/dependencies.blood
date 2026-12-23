@@ -25,14 +25,18 @@ priv struct LoadInfo {
 
 pub struct LoadGraph {
     priv nodes: Map<AssetIndex, LoadInfo>
+    // Errors outlive the failing child's handle as long as a parent
+    // still reports that failure. Successful loads do not need a slot.
+    priv errors: Map<AssetIndex, AssetLoadError>
     priv ready: Vec<AssetIndex> = []
 }
 
-pub fn LoadGraph.new() -> LoadGraph { LoadGraph { nodes: Map.new() } }
+pub fn LoadGraph.new() -> LoadGraph { LoadGraph { nodes: Map.new(), errors: Map.new() } }
 
 // Unlink reverse edges before overwriting a load. A child can stay pending
 // indefinitely, so waiting for it to finish would retain stale parents.
 priv fn LoadGraph.detach(mut graph: LoadGraph, key: AssetIndex, i: u64) {
+    let _ = graph.errors.remove(key)
     let nodes = graph.nodes.values_view_mut()
     let direct = std.mem.take(mut nodes[i].direct)
     let recursive = std.mem.take(mut nodes[i].recursive)
@@ -91,6 +95,9 @@ pub fn LoadGraph.loaded(mut graph: LoadGraph, key: AssetIndex, dependencies: [As
     for dep in dependencies {
         let child = graph.states(dep) ?? LoadStates.uniform(.NotLoaded)
         dependency_state(child.asset, mut states.direct)
+        if child.recursive is .Failed(_) && !(states.recursive is .Failed(_)) {
+            inherit_failure(mut graph, key, dep)
+        }
         dependency_state(child.recursive, mut states.recursive)
         let wait_direct = pending(child.asset) && direct.insert(dep)
         let wait_recursive = pending(child.recursive) && recursive.insert(dep)
@@ -107,8 +114,19 @@ pub fn LoadGraph.loaded(mut graph: LoadGraph, key: AssetIndex, dependencies: [As
 }
 
 pub fn LoadGraph.failed(mut graph: LoadGraph, key: AssetIndex) {
+    fail_node(mut graph, key, .None)
+}
+
+priv fn inherit_failure(mut graph: LoadGraph, parent: AssetIndex, child: AssetIndex) {
+    if graph.errors.lookup(child) is .Some(reason) {
+        graph.errors.insert(parent, move reason)
+    }
+}
+
+priv fn fail_node(mut graph: LoadGraph, key: AssetIndex, move error: Option<AssetLoadError>) {
     let .Some(i) = graph.nodes.index_of_opt(key) else { return }
     graph.detach(key, i)
+    if move error is .Some(reason) { graph.errors.insert(key, move reason) }
     let states = LoadStates.uniform(.Failed(key))
     let nodes = graph.nodes.values_view_mut()
     nodes[i].states = states
@@ -141,6 +159,7 @@ priv fn LoadGraph.publish(mut graph: LoadGraph, key: AssetIndex, i: u64, states:
             if !rows[j].recursive.remove(child) { continue }
             if outcome == .Loaded && (!rows[j].recursive.is_empty() || rows[j].states.recursive is .Failed(_)) { continue }
             rows[j].states.recursive = outcome
+            if outcome is .Failed(_) { inherit_failure(mut graph, parent, child) }
             stack.push(parent)
         }
     }

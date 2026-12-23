@@ -2,11 +2,15 @@ use bevy_app::{App, TaskPoolPlugin};
 use bevy_asset::{
     io::{memory::MemoryAssetReader, AssetSourceBuilder, AssetSourceId},
     Asset, AssetApp, AssetEvent, AssetPlugin, AssetServer, DependencyLoadState, Handle, LoadState,
-    RecursiveDependencyLoadState,
+    RecursiveDependencyLoadState, WaitForAssetError,
 };
 use bevy_ecs::prelude::Messages;
 use bevy_reflect::TypePath;
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    pin::pin,
+    task::{Context, Poll, Waker},
+};
 
 #[derive(Asset, TypePath)]
 struct Item {
@@ -18,6 +22,15 @@ fn snapshot(app: &mut App, items: &[Handle<Item>], out: &mut impl Write) -> io::
     let server = app.world().resource::<AssetServer>();
     for handle in items {
         let (own, direct, recursive) = server.get_load_states(handle).unwrap();
+        let mut future = pin!(server.wait_for_asset(handle));
+        let mut context = Context::from_waker(Waker::noop());
+        let status = match future.as_mut().poll(&mut context) {
+            Poll::Pending => 0,
+            Poll::Ready(Ok(())) => 1,
+            Poll::Ready(Err(WaitForAssetError::NotLoaded)) => 2,
+            Poll::Ready(Err(WaitForAssetError::Failed(_))) => 3,
+            Poll::Ready(Err(WaitForAssetError::DependencyFailed(_))) => 4,
+        };
         out.write_all(&[
             match own {
                 LoadState::NotLoaded => 0,
@@ -37,6 +50,9 @@ fn snapshot(app: &mut App, items: &[Handle<Item>], out: &mut impl Write) -> io::
                 RecursiveDependencyLoadState::Loaded => 2,
                 RecursiveDependencyLoadState::Failed(_) => 3,
             },
+            status,
+            u8::from(server.are_direct_dependencies_loaded(handle)),
+            u8::from(server.are_dependencies_loaded(handle)),
         ])?;
     }
     let mut ready = 0u8;

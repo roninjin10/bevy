@@ -4,50 +4,74 @@ priv fn state_byte(state: bevy.asset.LoadState) -> u8 {
     match state { .NotLoaded => 0, .Loading => 1, .Loaded => 2, .Failed(_) => 3 }
 }
 
-priv fn load_snapshot(mut graph: bevy.asset.LoadGraph, data: [u8], round: u64, step: u64) needs { std.sys.Stdio } fails { VerificationError } {
-    let offset = (round * 9 + step) * 25
-    for i in 0..8 {
-        let .Some(states) = graph.states(bevy.asset.AssetIndex.from_bits(i)) else { fail .DependencyMismatch }
-        let actual = [state_byte(states.asset), state_byte(states.direct), state_byte(states.recursive)]
-        for k in 0..3 {
-            let expected = data[offset + i * 3 + k]
-            if actual[k] != expected {
-                std.sys.Stdio.eprintln("load round $round step $step asset $i field $k expected $expected got ${actual[k]}")
-                fail .DependencyMismatch
-            }
-        }
+priv fn load_snapshot(
+    mut server: bevy.asset.AssetServer<u32>, ids: [bevy.asset.AssetId<u32>], mut out: Vec<u8>
+) {
+    for id in ids {
+        let .Some(states) = server.states(id) else { assert false; return }
+        out.push(state_byte(states.asset))
+        out.push(state_byte(states.direct))
+        out.push(state_byte(states.recursive))
+        out.push(match server.poll_asset(id) {
+            .None => 0,
+            .Some(.Ok(_)) => 1,
+            .Some(.Err(.NotLoaded)) => 2,
+            .Some(.Err(.Failed(_))) => 3,
+            .Some(.Err(.DependencyFailed(_))) => 4,
+        })
+        out.push(if server.are_direct_dependencies_loaded([id]) { 1 } else { 0 })
+        out.push(if server.are_dependencies_loaded([id]) { 1 } else { 0 })
     }
     let mask: u64 = 0
-    for key in graph.drain_ready() {
-        let bit = 1u64 << key.to_bits()
+    for event in server.events.drain() {
+        let .LoadedWithDependencies(id) = event else { continue }
+        let bit = 1u64 << asset_bits(id)
         assert (mask & bit) == 0
         mask = mask | bit
     }
-    if data[offset + 24].to_u64() != mask {
-        std.sys.Stdio.eprintln("load round $round step $step ready mask expected ${data[offset + 24]} got $mask")
-        fail .DependencyMismatch
+    out.push(mask.to_u8())
+}
+
+priv fn dependency_trial(round: u64, mut out: Vec<u8>) {
+    let server = bevy.asset.AssetServer.new<u32>()
+    let held = Vec.new_linear<bevy.asset.Handle<u32>>()
+    let ids: Vec<bevy.asset.AssetId<u32>> = []
+    for _ in 0..8 {
+        let h = server.reserve_load()
+        ids.push(h.id())
+        held.push_linear(move h)
     }
+    load_snapshot(mut server, ids, mut out)
+    for step in 0..8 {
+        let i = (round / 4 + (2 * round + 1) * step) % 8
+        if round % 4 != 0 && i == (round / 2) % 8 {
+            let _ = server.fail_load(ids[i], "fixture load failure")
+        } else {
+            let children: Vec<bevy.asset.AssetId<u32>> = []
+            for j in i + 1..8 {
+                if j == i + 1 || (round + i + j) % 3 == 0 { children.push(ids[j]) }
+            }
+            let _ = server.complete(ids[i], i.to_u32(), children)
+        }
+        server.update(bevy.ecs.Tick { value: step.to_u32() })
+        load_snapshot(mut server, ids, mut out)
+    }
+    Vec.drain_with(move held, { move handle => handle.release() })
+    server.deinit()
 }
 
 priv fn asset_dependencies(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
-    assert data.len() == 14400
-    for round in 0..64 {
-        let graph = bevy.asset.LoadGraph.new()
-        for i in 0..8 { graph.start(bevy.asset.AssetIndex.from_bits(i), .Loading) }
-        load_snapshot(mut graph, data, round, 0)?
-        for step in 0..8 {
-            let i = (round / 4 + (2 * round + 1) * step) % 8
-            let key = bevy.asset.AssetIndex.from_bits(i)
-            if round % 4 != 0 && i == (round / 2) % 8 {
-                graph.failed(key)
-            } else {
-                let children: Vec<bevy.asset.AssetIndex> = []
-                for j in i + 1..8 {
-                    if j == i + 1 || (round + i + j) % 3 == 0 { children.push(bevy.asset.AssetIndex.from_bits(j)) }
-                }
-                graph.loaded(key, children)
-            }
-            load_snapshot(mut graph, data, round, step + 1)?
+    assert data.len() == 28224
+    let actual: Vec<u8> = []
+    for round in 0..64 { dependency_trial(round, mut actual) }
+    assert actual.len() == data.len()
+    for i in 0..data.len() {
+        if data[i] != actual[i] {
+            let round = i / (9 * 49)
+            let step = (i / 49) % 9
+            let field = i % 49
+            std.sys.Stdio.eprintln("load round $round step $step byte $field expected ${data[i]} got ${actual[i]}")
+            fail .DependencyMismatch
         }
     }
 }
