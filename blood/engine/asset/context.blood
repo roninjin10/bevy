@@ -1,0 +1,72 @@
+namespace bevy.asset
+
+/// A decoder can read auxiliary files without allocating handles for them.
+/// The context borrows the sources for this invocation only.
+pub struct LoadContext {
+    pub path: AssetPath
+    priv source: view MemorySource
+    priv sources: view Map<str, MemorySource>
+    priv reads: Vec<AssetPath> = []
+}
+
+pub fn LoadContext.read_asset(mut context: LoadContext, path: AssetPath) -> VecReader fails { AssetLoadError } {
+    if path.path.is_empty() { fail .EmptyPath }
+    let source = if path.source is .Some(name) {
+        let .Some(named) = context.sources.get_view(name) else { fail .MissingAssetSource }
+        named
+    } else { context.source }
+    let reader = match (try source.open(path.path, .Asset)) {
+        .Ok(file) => move file,
+        .Err(reason) => { fail .AssetReaderError(reason) },
+    }
+    context.reads.push(path.clone())
+    move reader
+}
+
+priv struct LoaderGraph {
+    inputs: Map<AssetPath, Set<AssetPath>>
+    dependents: Map<AssetPath, Set<AssetPath>>
+}
+
+priv fn loader_graph() -> LoaderGraph { LoaderGraph { inputs: Map.new(), dependents: Map.new() } }
+
+priv fn link_path(mut edges: Map<AssetPath, Set<AssetPath>>, path: AssetPath, related: AssetPath) {
+    if edges.index_of_opt(path) is .Some(i) {
+        let rows = edges.values_view_mut()
+        let _ = rows[i].insert(related.clone())
+    } else {
+        let links = Set.new<AssetPath>()
+        let _ = links.insert(related.clone())
+        edges.insert(path.clone(), move links)
+    }
+}
+
+priv fn track_inputs(mut graph: LoaderGraph, path: AssetPath, inputs: [AssetPath]) {
+    for input in inputs {
+        link_path(mut graph.inputs, path, input)
+        link_path(mut graph.dependents, input, path)
+    }
+}
+
+priv fn forget_inputs(mut graph: LoaderGraph, path: AssetPath) {
+    let .Some(inputs) = graph.inputs.remove(path) else { return }
+    for input in inputs.items_view() {
+        let .Some(i) = graph.dependents.index_of_opt(input) else { continue }
+        let rows = graph.dependents.values_view_mut()
+        let _ = rows[i].remove(path)
+        if rows[i].is_empty() { let _ = graph.dependents.remove(input) }
+    }
+}
+
+// Use the reload set as the visited set. Several files may share a reader,
+// and an asset can read another file that in turn reads the original.
+priv fn expand_inputs(graph: LoaderGraph, mut paths: Set<AssetPath>) {
+    let i: u64 = 0
+    while i < paths.len() {
+        let parents = graph.dependents.get_view(paths.items_view()[i])
+        i += 1
+        if parents is .Some(readers) {
+            for reader in readers.items_view() { let _ = paths.insert(reader.clone()) }
+        }
+    }
+}

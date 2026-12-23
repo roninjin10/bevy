@@ -3,11 +3,13 @@ namespace bevy.asset
 pub struct LabeledAsset<A> {
     pub label: str
     pub value: A
+    pub loader_dependencies: Vec<AssetPath> = []
     pub dependencies: Vec<AssetId<A>>
 }
 
 pub struct LoadedAsset<A> {
     pub value: A
+    pub loader_dependencies: Vec<AssetPath> = []
     pub dependencies: Vec<AssetId<A>> = []
     // Each label owns a contiguous postorder sequence. Replacing a label
     // replaces the entire sequence without changing sibling insertion order.
@@ -19,7 +21,7 @@ pub fn LoadedAsset.add_labeled_asset<A: std.Storable>(mut root: LoadedAsset<A>, 
 }
 
 pub fn LoadedAsset.add_loaded_labeled_asset<A: std.Storable>(mut root: LoadedAsset<A>, move name: str, move child: LoadedAsset<A>) {
-    let LoadedAsset { value, dependencies, labeled } = move child
+    let LoadedAsset { value, dependencies, loader_dependencies, labeled } = move child
     let group: Vec<LabeledAsset<A>> = []
     if move labeled is .Some(descendants) {
         let entries = descendants.into_entries()
@@ -28,7 +30,7 @@ pub fn LoadedAsset.add_loaded_labeled_asset<A: std.Storable>(mut root: LoadedAss
             group.append_move(move items)
         }
     }
-    group.push(LabeledAsset { label: name.clone(), value: move value, dependencies: move dependencies })
+    group.push(LabeledAsset { label: name.clone(), value: move value, dependencies: move dependencies, loader_dependencies: move loader_dependencies })
     let labels = root.labeled.take() ?? Map.new<str, Vec<LabeledAsset<A>>>()
     labels.insert(move name, move group)
     root.labeled = .Some(move labels)
@@ -55,25 +57,25 @@ pub fn AssetServer.reserve_path<A>(mut server: AssetServer<A>, path: AssetPath) 
 priv fn publish_tree<A>(
     mut server: AssetServer<A>, id: AssetId<A>, base: AssetPath, move asset: LoadedAsset<A>, accepted: bool
 ) {
-    let LoadedAsset { value, dependencies, labeled } = move asset
+    let LoadedAsset { value, dependencies, loader_dependencies, labeled } = move asset
     if move labeled is .Some(labels) {
         let entries = labels.into_entries()
         for entry in move entries {
             let (_, group) = move entry
             for child in move group {
-                let LabeledAsset { label, value: item, dependencies: deps } = move child
+                let LabeledAsset { label, value: item, dependencies: deps, loader_dependencies: inputs } = move child
                 let path = base.without_label().with_label(move label)
                 let key = path_index(mut server, path)
                 if accepted {
                     // The completion owns its child until publication, even
                     // if the temporary parent is retired a frame earlier.
-                    let _ = server.complete(.Index(key), move item, deps)
+                    let _ = complete_from(mut server, .Index(key), move item, deps, move inputs)
                     server.completions.push(.Release(key))
                 } else { release_index(server.store.drops, key) }
             }
         }
     }
-    if accepted { let _ = server.complete(id, move value, dependencies) }
+    if accepted { let _ = complete_from(mut server, id, move value, dependencies, move loader_dependencies) }
 }
 
 priv fn reserve_base<A>(mut server: AssetServer<A>, base: AssetPath) -> Handle<A> {
@@ -126,13 +128,13 @@ priv fn publish_result<A>(
     .Published
 }
 
-// An untyped reload has no input handle. Only a successful reader lookup
-// reserves the temporary base. Children keep their own handle lifetimes.
-priv fn publish_label_reload<A>(
-    mut server: AssetServer<A>, base: AssetPath, move result: Result<LoadedAsset<A>, AssetLoadError>
+// Untyped fallback requests a handle only after the reader opens. This
+// also re-enters Loading on a previously failed ID before publication.
+priv fn publish_fallback<A>(
+    mut server: AssetServer<A>, path: AssetPath, move result: Result<LoadedAsset<A>, AssetLoadError>
 ) {
     if result is .Err(reason) && !(reason is .AssetLoaderError(_)) { return }
-    let (key, _) = request_index(mut server, base)
+    let (key, _) = request_index(mut server, path)
     release_index(server.store.drops, key)
-    let _ = publish_result(mut server, .Index(key), base, move result)
+    let _ = publish_result(mut server, .Index(key), path, move result)
 }

@@ -1,7 +1,7 @@
 namespace bevy.asset
 
 priv enum Completion<A> {
-    Loaded(AssetIndex, A, Vec<AssetIndex>),
+    Loaded(AssetIndex, A, Vec<AssetIndex>, Vec<AssetPath>),
     Release(AssetIndex),
     Failed(AssetIndex, Option<AssetPath>, AssetLoadError)
 }
@@ -20,6 +20,7 @@ pub linear struct AssetServer<A> {
     priv paths: Map<AssetPath, AssetIndex>
     priv names: Map<AssetIndex, AssetPath>
     priv label_counts: Map<AssetPath, u64>
+    priv loader_graph: LoaderGraph
     priv loads: LoadGraph
     priv completions: Vec<Completion<A>> = []
     pub events: bevy.ecs.Messages<AssetEvent<A>>
@@ -29,7 +30,7 @@ pub linear struct AssetServer<A> {
 
 pub fn AssetServer.new<A>() -> AssetServer<A> {
     AssetServer {
-        store: Assets.new<A>(), paths: Map.new(), names: Map.new(), label_counts: Map.new(), loads: LoadGraph.new(),
+        store: Assets.new<A>(), paths: Map.new(), names: Map.new(), label_counts: Map.new(), loads: LoadGraph.new(), loader_graph: loader_graph(),
         failures: bevy.ecs.Messages.new<AssetLoadFailedEvent<A>>(),
         events: bevy.ecs.Messages.new<AssetEvent<A>>(), changes: AssetChanges.new<A>()
     }
@@ -106,7 +107,7 @@ priv fn path_index<A>(mut server: AssetServer<A>, path: AssetPath) -> AssetIndex
 
 pub fn AssetServer.add_with_path<A>(mut server: AssetServer<A>, path: AssetPath, move value: A) -> Handle<A> {
     let key = path_index(mut server, path)
-    server.completions.push(.Loaded(key, move value, []))
+    server.completions.push(.Loaded(key, move value, [], []))
     make_strong<A>(server.store.drops, key, .Some(path.clone()))
 }
 
@@ -131,13 +132,19 @@ priv fn request_index<A>(mut server: AssetServer<A>, path: AssetPath) -> (AssetI
 }
 
 pub fn AssetServer.complete<A>(mut server: AssetServer<A>, id: AssetId<A>, move value: A, dependencies: [AssetId<A>]) -> bool {
+    complete_from(mut server, id, move value, dependencies, [])
+}
+
+priv fn complete_from<A>(
+    mut server: AssetServer<A>, id: AssetId<A>, move value: A, dependencies: [AssetId<A>], move inputs: Vec<AssetPath>
+) -> bool {
     let .Index(key) = id else { return false }
     if server.loads.states(key).is_none() { return false }
     let children: Vec<AssetIndex> = []
     for dep in dependencies {
         if dep is .Index(index) { children.push(index) }
     }
-    server.completions.push(.Loaded(key, move value, move children))
+    server.completions.push(.Loaded(key, move value, move children, move inputs))
     true
 }
 
@@ -165,10 +172,13 @@ priv fn apply_completions<A: std.Storable>(mut server: AssetServer<A>) {
     for completion in move completions {
         match move completion {
             .Release(key) => release_index(server.store.drops, key),
-            .Loaded(key, value, dependencies) => {
+            .Loaded(key, value, dependencies, inputs) => {
                 if !server.is_managed(.Index(key)) { continue }
                 let result = try server.store.insert(.Index(key), move value)
                 assert result is .Ok(_)
+                if !inputs.is_empty() && server.names.get_view(key) is .Some(path) {
+                    track_inputs(mut server.loader_graph, path, inputs)
+                }
                 server.loads.loaded(key, dependencies)
             },
             .Failed(key, path, reason) => {
@@ -189,6 +199,7 @@ priv fn finish_update<A: std.Storable>(mut server: AssetServer<A>, tick: bevy.ec
         if event is .Unused(.Index(key)) {
             server.loads.forget(key)
             if server.names.remove(key) is .Some(path) {
+                forget_inputs(mut server.loader_graph, path)
                 let _ = server.paths.remove(path)
                 if path.label.is_some() {
                     let base = path.without_label()

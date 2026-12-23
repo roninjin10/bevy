@@ -126,7 +126,7 @@ priv fn decode_memory<A, L, C, S>(
     app: MemoryAssetServer<A, L, C>, path: AssetPath, selection: Result<Selection, AssetLoadError>, mode: ReadMode,
     configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
     apply: (L, C, move S) -> S,
-    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+    decode: (L, mut LoadContext, [u8], S) -> Result<LoadedAsset<A>, str> from {}
 ) -> ReadOutcome<A> {
     let selected = match selection {
         .Err(reason) => { return .Ready(.Err(reason.clone())) },
@@ -154,9 +154,12 @@ priv fn decode_memory<A, L, C, S>(
         let state = app.server.load_state(id)
         if state == .Loading || state == .Loaded { return .Existing }
     }
-    let base = path.without_label()
-    match decode(loader, base, bytes, settings) {
-        .Ok(asset) => .Ready(.Ok(move asset)),
+    let context = LoadContext { path: path.without_label(), source: app.source, sources: app.sources }
+    match decode(loader, mut context, bytes, settings) {
+        .Ok(asset) => {
+            asset.loader_dependencies.append_move(std.mem.take(mut context.reads))
+            .Ready(.Ok(move asset))
+        },
         .Err(message) => .Ready(.Err(.AssetLoaderError(move message))),
     }
 }
@@ -165,10 +168,7 @@ pub fn MemoryAssetServer.update<A: std.Storable, L>(
     mut app: MemoryAssetServer<A, L, ()>, tick: bevy.ecs.Tick,
     decode: (L, AssetPath, [u8]) -> Result<LoadedAsset<A>, str> from {}
 ) {
-    MemoryAssetServer.update_typed<A, L, ()>(mut app, tick, { _, settings =>
-        if settings is .Some(value) && !value.is_unit() { return .Err("expected unit loader settings") }
-        .Ok(())
-    }, { loader, path, bytes, _ => decode(loader, path, bytes) })
+    app.update_with_context(tick, { loader, mut context, bytes => decode(loader, context.path, bytes) })
 }
 
 pub fn MemoryAssetServer.update_typed<A: std.Storable, L, S>(
@@ -184,6 +184,26 @@ pub fn MemoryAssetServer.update_configured<A: std.Storable, L, C, S>(
     configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
     apply: (L, C, move S) -> S,
     decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) {
+    MemoryAssetServer.update_with_settings<A, L, C, S>(mut app, tick, configure, apply,
+        { loader, mut context, bytes, settings => decode(loader, context.path, bytes, settings) })
+}
+
+pub fn MemoryAssetServer.update_with_context<A: std.Storable, L>(
+    mut app: MemoryAssetServer<A, L, ()>, tick: bevy.ecs.Tick,
+    decode: (L, mut LoadContext, [u8]) -> Result<LoadedAsset<A>, str> from {}
+) {
+    MemoryAssetServer.update_with_settings<A, L, (), ()>(mut app, tick, { _, settings =>
+        if settings is .Some(value) && !value.is_unit() { return .Err("expected unit loader settings") }
+        .Ok(())
+    }, { _, _, move value => move value }, { loader, mut context, bytes, _ => decode(loader, mut context, bytes) })
+}
+
+pub fn MemoryAssetServer.update_with_settings<A: std.Storable, L, C, S>(
+    mut app: MemoryAssetServer<A, L, C>, tick: bevy.ecs.Tick,
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    apply: (L, C, move S) -> S,
+    decode: (L, mut LoadContext, [u8], S) -> Result<LoadedAsset<A>, str> from {}
 ) {
     drive_reads(mut app, configure, apply, decode)
     update_folders(mut app, configure, decode)
@@ -214,7 +234,7 @@ priv fn drive_reads<A: std.Storable, L, C, S>(
     mut app: MemoryAssetServer<A, L, C>,
     configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
     apply: (L, C, move S) -> S,
-    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+    decode: (L, mut LoadContext, [u8], S) -> Result<LoadedAsset<A>, str> from {}
 ) {
     let batch = std.mem.take(mut app.pending)
     for request in move batch {
@@ -231,14 +251,14 @@ priv fn drive_reads<A: std.Storable, L, C, S>(
             .Ready(result) => {
                 if request.retained is .Some(index) { release_index(app.server.store.drops, index) }
                 let .Direct(key) = mode else {
-                    publish_label_reload(mut app.server, request.path, move result)
+                    publish_fallback(mut app.server, request.path, move result)
                     continue
                 }
                 let outcome = publish_result(mut app.server, .Index(key), request.path, move result)
                 if !(request.target is .Reload(_)) || !(outcome is .DecodeFailed) { continue }
                 if !is_live(app.server, key) { continue }
                 if decode_memory(app, request.path, request.selection, .Fallback, configure, apply, decode) is .Ready(fallback) {
-                    let _ = publish_result(mut app.server, .Index(key), request.path, move fallback)
+                    publish_fallback(mut app.server, request.path, move fallback)
                 }
             },
         }

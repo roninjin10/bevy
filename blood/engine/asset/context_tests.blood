@@ -1,0 +1,118 @@
+namespace bevy.asset
+
+test "loader context records successful reads from default and named sources without creating extra assets" {
+    let root = AssetPath.parse("scene.bin")?
+    let leaf = AssetPath.parse("pack://leaf.data")?
+    let other = AssetPath.parse("other://leaf.data")?
+    let empty = AssetPath.parse("#empty")?
+    let missing = AssetPath.parse("missing.data")?
+    let source = MemorySource.new()
+    source.insert(root.path, .Asset, [5])?
+    source.insert("palette.data", .Asset, [6, 7])?
+    let pack = MemorySource.new()
+    pack.insert(leaf.path, .Asset, [8])?
+    pack.watch(.Automatic)
+    let app = MemoryAssetServer.new<u32, u8>(move source)
+    app.sources.insert("pack", move pack)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(root)
+    let calls: u32 = 0
+    for step in 0..3 {
+        if step == 1 {
+            let rows = app.sources.values_view_mut()
+            assert (try rows[0].insert(leaf.path, .Asset, [12])) is .Ok(_)
+        }
+        app.update_with_context(bevy.ecs.Tick { value: step.to_u32() }, { _, mut context, bytes =>
+            calls += 1
+            let palette = AssetPath { path: "palette.data" }
+            if context.path != root { return .Err("wrong path") }
+            if !((try context.read_asset(empty)) is .Err(.EmptyPath)) { return .Err("empty") }
+            if !((try context.read_asset(other)) is .Err(.MissingAssetSource)) { return .Err("other") }
+            if !((try context.read_asset(missing)) is .Err(.AssetReaderError(.NotFound))) { return .Err("missing") }
+            let .Ok(reader) = try context.read_asset(palette) else { return .Err("palette") }
+            let .Ok(item) = try context.read_asset(leaf) else { return .Err("leaf") }
+            let .Ok(_) = try context.read_asset(leaf) else { return .Err("second read") }
+            let value = bytes[0].to_u32() + reader.read(1)[0].to_u32() + item.bytes[0].to_u32()
+            .Ok(LoadedAsset { value })
+        })
+        let expected: u32 = if step == 2 { 23 } else { 19 }
+        if app.server.get(h.id()) is .Some(value) { assert value == expected } else { assert false }
+    }
+    assert calls == 2 && app.server.store.len() == 1
+    assert app.server.is_loaded_with_dependencies(h.id())
+    h.release()
+    app.update(bevy.ecs.Tick { value: 3 }, { _, _, _ => .Err("unexpected") })
+    assert app.server.loader_graph.dependents.is_empty()
+    app.deinit()
+}
+
+test "watcher reloads transitively through shared loader inputs only once per path" {
+    let root = AssetPath.parse("root.bin")?
+    let child = AssetPath.parse("child.bin")?
+    let raw = AssetPath.parse("raw.data")?
+    let source = MemorySource.new()
+    source.insert(root.path, .Asset, [1])?
+    source.insert(child.path, .Asset, [2])?
+    source.insert(raw.path, .Asset, [3])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(root)
+    let c = app.load(child)
+    let calls: Vec<str> = []
+    for step in 0..3 {
+        if step == 1 {
+            assert (try app.source.insert(raw.path, .Asset, [8])) is .Ok(_)
+            app.source.notify(.ModifiedMeta(raw.path.clone()))
+        }
+        app.update_with_context(bevy.ecs.Tick { value: step.to_u32() }, { _, mut context, bytes =>
+            calls.push(context.path.path.clone())
+            let input = if context.path == root { child.clone() } else { raw.clone() }
+            let .Ok(reader) = try context.read_asset(input) else { return .Err("unreadable input") }
+            .Ok(LoadedAsset { value: bytes[0] + reader.bytes[0] })
+        })
+    }
+    calls.sort()
+    assert calls == ["child.bin", "child.bin", "root.bin", "root.bin"]
+    if app.server.get(c.id()) is .Some(value) { assert value == 10 } else { assert false }
+    h.release()
+    c.release()
+    app.deinit()
+}
+
+test "a watched decode retry returns a failed request to loading until fallback publication" {
+    let path = AssetPath.parse("asset.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("bin", ["bin"], 1)
+    let h = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("rejected") })
+    assert app.server.load_state(h.id()) is .Failed(_)
+    assert app.server.failures.drain().len() == 1
+    assert (try app.source.insert(path.path, .Asset, [2])) is .Ok(_)
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("again") })
+    assert app.server.load_state(h.id()) == .Loading
+    assert app.server.failures.len() == 0
+    watch_tick(mut app, 3)
+    assert app.server.load_state(h.id()) is .Failed(_)
+    assert app.server.failures.drain().len() == 2
+    h.release()
+    app.deinit()
+}
+
+test "cyclic loader input notifications terminate and retain each path only once" {
+    let a = AssetPath.parse("a.bin")?
+    let b = AssetPath.parse("b.bin")?
+    let graph = loader_graph()
+    track_inputs(mut graph, a, [b.clone(), b.clone()])
+    track_inputs(mut graph, b, [a.clone()])
+    let paths = Set.new<AssetPath>()
+    let _ = paths.insert(a.clone())
+    expand_inputs(graph, mut paths)
+    assert paths.len() == 2 && paths.contains(b)
+    forget_inputs(mut graph, a)
+    forget_inputs(mut graph, b)
+    assert graph.inputs.is_empty() && graph.dependents.is_empty()
+}
