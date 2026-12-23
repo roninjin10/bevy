@@ -1,0 +1,170 @@
+namespace bevy_metal
+
+@repr(C) @derive(Copy)
+priv struct WindowPoint { x: f64, y: f64 }
+
+// winit's macOS backend gives momentum start/end priority over touch phase.
+priv fn wheel_input(
+    window: bevy.ecs.Entity, points: bevy.math.DVec2, precise: bool, scale: f64, phase: u64, momentum: u64
+) -> bevy.input.MouseWheel {
+    let change: bevy.input.TouchPhase = .Moved
+    for state in [momentum, phase] {
+        match state {
+            1 | 32 => { change = .Started; break },
+            8 | 16 => { change = .Ended; break },
+            _ => {}
+        }
+    }
+    let delta = if precise { points.scale(scale) } else { points }
+    bevy.input.MouseWheel {
+        window, unit: if precise { .Pixel } else { .Line },
+        x: delta.x.to_f32(), y: delta.y.to_f32(), phase: change
+    }
+}
+
+priv fn route_pointer(
+    row: HostedWindow, event: Object, kind: u64, mut messages: bevy.window.WindowMessages
+) needs { AppKit } fails { MetalError } {
+    let window = row.id
+    match kind {
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 18 | 22 | 25 | 26 | 27 | 30 | 32 => {
+            let handle = row.native.handle
+            let .Some(content) = AppKit.content_view(handle) else { fail .InvalidTarget }
+            let p = AppKit.local_point(content, AppKit.location(event), .None)
+            let y = if AppKit.flipped(content) { p.y } else { AppKit.bounds(content).height - p.y }
+            let pos = bevy.math.DVec2.new(p.x, y).scale(AppKit.scale(handle))
+            let _ = messages.raw.write(.CursorMoved(bevy.window.RawCursorMoved { window, physical_position: pos }))
+        },
+        _ => {}
+    }
+    match kind {
+        5 | 6 | 7 | 27 => {
+            let delta = bevy.math.Vec2.new(AppKit.delta_x(event).to_f32(), AppKit.delta_y(event).to_f32())
+            if delta.x != 0.0 || delta.y != 0.0 {
+                let _ = messages.raw.write(.MouseMotion(bevy.input.MouseMotion { delta }))
+            }
+        },
+        1 | 2 | 3 | 4 | 25 | 26 => {
+            let state: bevy.input.ButtonState = if kind == 1 || kind == 3 || kind == 25 { .Pressed } else { .Released }
+            let code = AppKit.mouse_button(event)
+            let button: bevy.input.MouseButton = match code {
+                0 => .Left, 1 => .Right, 2 => .Middle, 3 => .Back, 4 => .Forward, _ => .Other(code.to_u16())
+            }
+            let _ = messages.raw.write(.MouseButtonInput(bevy.input.MouseButtonInput { window, state, button }))
+        },
+        22 => {
+            let wheel = wheel_input(window, bevy.math.DVec2.new(AppKit.scroll_x(event), AppKit.scroll_y(event)),
+                AppKit.precise(event), AppKit.scale(row.native.handle), AppKit.phase(event), AppKit.momentum(event))
+            let _ = messages.raw.write(.MouseWheel(wheel))
+        },
+        18 | 30 => {
+            let phase = AppKit.phase(event)
+            if phase != 1 && phase != 4 && phase != 8 && phase != 16 { return }
+            if kind == 18 {
+                let _ = messages.raw.write(.RotationGesture(bevy.input.RotationGesture { delta: AppKit.rotation(event) }))
+            } else {
+                let _ = messages.raw.write(.PinchGesture(bevy.input.PinchGesture { delta: AppKit.magnification(event).to_f32() }))
+            }
+        },
+        32 => { let _ = messages.raw.write(.DoubleTapGesture(bevy.input.DoubleTapGesture {})) },
+        8 => { let _ = messages.raw.write(.CursorEntered(bevy.window.CursorEntered { window })) },
+        9 => { let _ = messages.raw.write(.CursorLeft(bevy.window.CursorLeft { window })) },
+        _ => {}
+    }
+}
+
+priv fn route_event(
+    mut windows: NativeWindows, event: Object, mut events: bevy.window.WindowMessages
+) needs { AppKit, Metal } fails { MetalError } {
+    let number = AppKit.number(event)
+    if number <= 0 { return }
+    for i in 0..windows.len() {
+        if AppKit.number(windows.rows.view_linear()[i].native.handle) != number { continue }
+        let before = events.raw.len()
+        let kind = AppKit.event_type(event)
+        if kind == 10 || kind == 11 {
+            route_key(mut windows.rows[i], event, kind == 10, mut events)?
+        } else if kind == 12 {
+            reconcile_modifiers(mut windows.rows[i], AppKit.flags(event), AppKit.key_code(event), mut events)
+        } else {
+            route_pointer(windows.rows.view_linear()[i], event, kind, mut events)?
+        }
+        windows.last_poll.matched_window += 1
+        windows.last_poll.translated += events.raw.len() - before
+        return
+    }
+}
+
+priv fn character(event: Object, raw: u16) -> bevy.input.Key from {} needs { AppKit, Metal } fails { MetalError } {
+    // Keep Shift and Option text. Control and Command shortcuts use the
+    // underlying character, without the control sequence.
+    if (AppKit.flags(event) & 0x140000) == 0 && AppKit.characters(event) is .Some(chars) {
+        let text = read_string(chars)?
+        if !text.is_empty() { return .Character(move text) }
+    }
+    let .Some(value) = AppKit.unmodified(event) else { return .Unidentified(.MacOS(raw)) }
+    let text = read_string(value)?
+    if text.is_empty() { .Dead(.None) } else { .Character(move text) }
+}
+
+priv fn route_key(
+    mut row: HostedWindow, event: Object, down: bool, mut events: bevy.window.WindowMessages
+) needs { AppKit, Metal } fails { MetalError } {
+    let window = row.id
+    let raw = AppKit.key_code(event)
+    let key_code = physical_key(raw)
+    let logical_key = if named_key(key_code) is .Some(k) { move k } else { character(event, raw)? }
+    let text: Option<str> = if down {
+        match logical_key {
+            .Character(value) => .Some(value.clone()),
+            .Space => .Some(" "), .Enter => .Some("\r"), .Tab => .Some("\t"),
+            .Backspace => .Some("\u{8}"), .Escape => .Some("\u{1b}"), _ => .None
+        }
+    } else { .None }
+    if down { row.held.insert(key_code, logical_key.clone()) } else { let _ = row.held.remove(key_code) }
+    let _ = events.raw.write(.KeyboardInput(bevy.input.KeyboardInput {
+        window, key_code, logical_key: move logical_key, state: if down { .Pressed } else { .Released },
+        repeat: down && AppKit.repeated(event), text: move text
+    }))
+}
+
+priv fn modifier(
+    mut row: HostedWindow, key_code: bevy.input.KeyCode, pressed: bool, mut events: bevy.window.WindowMessages
+) {
+    if row.held.contains(key_code) == pressed { return }
+    let .Some(logical_key) = named_key(key_code) else { return }
+    if pressed { row.held.insert(key_code, logical_key.clone()) } else { let _ = row.held.remove(key_code) }
+    let _ = events.raw.write(.KeyboardInput(bevy.input.KeyboardInput {
+        window: row.id, key_code, logical_key: move logical_key, state: if pressed { .Pressed } else { .Released },
+        repeat: false, text: .None
+    }))
+}
+
+/// Each group has a device-independent flag and two IOKit side flags.
+/// When only the group flag is present, the side is unknown.
+priv fn reconcile_modifiers(
+    mut row: HostedWindow, flags: u64, code: u16, mut events: bevy.window.WindowMessages
+) {
+    let keys: [bevy.input.KeyCode; 8] = [.SuperLeft, .SuperRight, .ControlLeft, .ControlRight, .AltLeft, .AltRight, .ShiftLeft, .ShiftRight]
+    let sides = [8u64, 16, 1, 8192, 32, 64, 2, 4]
+    let groups = [0x100000u64, 0x40000, 0x80000, 0x20000]
+    for i in 0..4 {
+        let left = i * 2
+        let right = left + 1
+        if (flags & groups[i]) != 0 && (flags & (sides[left] | sides[right])) == 0 { continue }
+        modifier(mut row, keys[left], (flags & sides[left]) != 0, mut events)
+        modifier(mut row, keys[right], (flags & sides[right]) != 0, mut events)
+    }
+    if code == 57 { modifier(mut row, .CapsLock, (flags & 0x10000) != 0, mut events) }
+    if code == 63 { modifier(mut row, .Fn, (flags & 0x800000) != 0, mut events) }
+}
+
+priv fn release_keys(mut row: HostedWindow, mut events: bevy.window.WindowMessages) {
+    let old = std.mem.replace(mut row.held, Map.new())
+    for pair in move old.into_entries() {
+        let (key_code, logical_key) = move pair
+        let _ = events.raw.write(.KeyboardInput(bevy.input.KeyboardInput {
+            window: row.id, key_code, logical_key: move logical_key, state: .Released, repeat: false, text: .None
+        }))
+    }
+}

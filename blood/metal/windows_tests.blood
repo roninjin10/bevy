@@ -1,0 +1,86 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "AppKit tracks two ECS windows through changes, removal and entity reuse without replaying events" {
+    provide { Metal, AppKit } {
+        let d = Device.open()?
+        defer { d.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let events = bevy.window.WindowMessages.new()
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let a = world.spawn_empty()?
+        let b = world.spawn_empty()?
+        let w = bevy.window.Window { visible: false, focused: false, resolution: bevy.window.WindowResolution.new(400,240) }
+        world.insert_window(a, [.Window(w.clone()), .PrimaryWindow])?
+        w.title = "Secondary"
+        world.insert_window(b, [.Window(w.clone()), .DisplayTarget(bevy.window.DisplayTarget { hdr: true })])?
+        windows.sync(d, mut world, mut events)?
+        windows.sync(d, mut world, mut events)?
+        events.send_typed_window_events(mut world)
+        assert events.created.len() == 2 && windows.len() == 2
+        assert world.resolved_display_target(b) is .Some(target) && target.color_space == .Srgb
+        assert world.window_surface_color_spaces(b) is .Some(s) && s.supported == bevy.window.EMPTY_SPACES.with(.Srgb)
+        assert windows.get(a) is .Some(first) && first.title()? == "App"
+        assert windows.get(b) is .Some(second) && second.title()? == "Secondary"
+        assert world.modify_window(b, { mut win =>
+            win.title = "Changed"
+            win.resolution.set(600.0, 360.0)
+        })
+        // A free batch contains 128 slots and becomes available on the next free.
+        for _ in 0..127 { let e = world.spawn_empty()?; assert world.despawn(e) }
+        assert world.despawn(a)
+        let flush = world.spawn_empty()?
+        assert world.despawn(flush)
+        let c = world.spawn_empty()?
+        assert a.index == c.index && a != c
+        world.insert_window(c, [.Window(w.clone())])?
+        windows.sync(d, mut world, mut events)?
+        events.send_typed_window_events(mut world)
+        assert windows.len() == 2 && windows.get(a).is_none() && windows.get(c).is_some()
+        assert windows.get(b) is .Some(updated) && updated.title()? == "Changed"
+        assert events.created.len() == 3 && events.closed.len() == 1 && events.destroyed.len() == 1
+        assert world.remove_window_component(b, bevy.ecs.WINDOW)
+        windows.sync(d, mut world, mut events)?
+        assert windows.get(b).is_none() && windows.len() == 1
+        assert world.resolved_display_target(b).is_none() && world.window_surface_color_spaces(b).is_none()
+        assert world.despawn(c)
+        windows.sync(d, mut world, mut events)?
+        events.send_typed_window_events(mut world)
+        assert windows.len() == 0 && events.closed.len() == 3 && events.destroyed.len() == 3
+    }
+}
+
+@target(os: "macos")
+test "AppKit polls real content size changes once and updates ECS and drawable pixels together" {
+    provide { AppKit, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let events = bevy.window.WindowMessages.new()
+        let id = world.spawn_empty()?
+        let resolution = bevy.window.WindowResolution.new(400, 240).with_scale_factor_override(2.0)
+        world.insert_window(id, [.Window(bevy.window.Window { visible: false, focused: false, resolution })])?
+        windows.sync(d, mut world, mut events)?
+        windows.poll(mut world, mut events)?
+        events.send_typed_window_events(mut world)
+        let reader = events.resized.cursor_current()
+        let .Some(native) = windows.get(id) else { assert false; return }
+        let scale = AppKit.scale(native.handle)
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        AppKit.resize(native.handle, PixelSize { width: 512.0, height: 320.0 })
+        windows.poll(mut world, mut events)?
+        windows.sync(d, mut world, mut events)?
+        windows.poll(mut world, mut events)?
+        events.send_typed_window_events(mut world)
+        let .Some(change) = reader.read_next(events.resized) else { assert false; return }
+        assert change.window == id && change.width == 256.0 * scale.to_f32() && change.height == 160.0 * scale.to_f32()
+        assert reader.unread(events.resized) == 0
+        let pixels = bevy.math.Vec2.new(512.0, 320.0).scale(scale.to_f32()).as_uvec2()
+        assert world.window(id) is .Some(w) && w.physical_size() == pixels
+        assert windows.get(id) is .Some(changed) && changed.surface.size() == pixels
+    }
+}

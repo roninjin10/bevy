@@ -1,0 +1,205 @@
+namespace bevy_metal
+
+priv linear struct HostedWindow {
+    id: bevy.ecs.Entity
+    native: NativeWindow
+    settings: bevy.window.Window
+    close_pending: bool = false
+    held: Map<bevy.input.KeyCode, bevy.input.Key> = Map.new()
+}
+
+@derive(Copy, Eq)
+pub struct EventReport {
+    pub dequeued: u64 = 0
+    pub matched_window: u64 = 0
+    pub translated: u64 = 0
+}
+
+/// One owner per window entity, including its generation. All operations
+/// involving AppKit must run on the main thread.
+pub linear struct NativeWindows {
+    priv initialized: bool = false
+    pub last_poll: EventReport = EventReport {}
+    priv rows: Vec<HostedWindow>
+    priv indices: Map<bevy.ecs.Entity, u64>
+}
+
+pub fn NativeWindows.new() -> NativeWindows {
+    NativeWindows { rows: Vec.new_linear(), indices: Map.new() }
+}
+
+pub fn NativeWindows.release(move windows: NativeWindows) needs { Metal, AppKit } {
+    let NativeWindows { rows, .. } = move windows
+    for row in move rows {
+        let HostedWindow { native, .. } = move row
+        native.release()
+    }
+}
+
+pub fn NativeWindows.len(windows: NativeWindows) -> u64 { windows.rows.len_linear() }
+
+pub fn NativeWindows.get(windows: NativeWindows, id: bevy.ecs.Entity) -> Option<view NativeWindow> from { windows } {
+    let i = windows.indices.lookup(id)?
+    let rows = windows.rows.view_linear()
+    .Some(rows[i].native)
+}
+
+priv fn remove_closed<B>(
+    mut windows: NativeWindows, mut world: bevy.ecs.World<B>, mut events: bevy.window.WindowMessages
+) needs { Metal, AppKit } {
+    let i = 0u64
+    while i < windows.len() {
+        let id = windows.rows.view_linear()[i].id
+        if world.window(id).is_some() {
+            if world.has_component(id, bevy.ecs.CLOSING_WINDOW) {
+                let _ = events.closing.write(bevy.window.WindowClosing { window: id })
+            }
+            i += 1
+            continue
+        }
+        let .Ok(row) = try windows.rows.swap_remove(i) else { assert false; return }
+        let _ = windows.indices.remove(id)
+        if i < windows.len() { windows.indices.insert(windows.rows.view_linear()[i].id, i) }
+        let _ = world.remove_window_component(id, bevy.ecs.RESOLVED_DISPLAY_TARGET)
+        let _ = world.remove_window_component(id, bevy.ecs.WINDOW_SURFACE_COLOR_SPACES)
+        let _ = events.closed.write(bevy.window.WindowClosed { window: id })
+        let HostedWindow { native, .. } = move row
+        native.release()
+        let _ = events.raw.write(.WindowDestroyed(bevy.window.WindowDestroyed { window: id }))
+    }
+}
+
+priv fn update_display<B>(
+    mut world: bevy.ecs.World<B>, id: bevy.ecs.Entity
+) fails { bevy.ecs.ComponentError } {
+    let requested = world.display_target(id) ?? bevy.window.DisplayTarget {}
+    let resolved = requested.resolve(.Srgb)
+    let spaces = bevy.window.WindowSurfaceColorSpaces { resolved: .Srgb, supported: bevy.window.EMPTY_SPACES.with(.Srgb) }
+    if world.resolved_display_target(id) != .Some(resolved) {
+        world.insert_window(id, [.ResolvedDisplayTarget(resolved)])?
+    }
+    if world.window_surface_color_spaces(id) != .Some(spaces) {
+        world.insert_window(id, [.WindowSurfaceColorSpaces(spaces)])?
+    }
+}
+
+pub fn NativeWindows.sync<B>(
+    mut windows: NativeWindows, d: Device, mut world: bevy.ecs.World<B>, mut events: bevy.window.WindowMessages
+) needs { Metal, AppKit } fails { MetalError, bevy.ecs.ComponentError } {
+    if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    remove_closed(mut windows, mut world, mut events)
+    let ids = world.query(bevy.ecs.Query { filter: .With(bevy.ecs.WINDOW) })
+    for id in ids {
+        let .Some(value) = world.window(id) else { continue }
+        let settings = value.to_owned()
+        if windows.indices.lookup(id) is .Some(i) {
+            if windows.rows.view_linear()[i].native.surface.owner.ptr != d.device.ptr { fail .WrongDevice }
+            // Cursor motion alone must not reapply size and style to AppKit.
+            windows.rows[i].settings.internal = settings.internal
+            if windows.rows.view_linear()[i].settings != settings {
+                windows.rows[i].native.apply(settings)?
+                windows.rows[i].settings = move settings
+            }
+        } else {
+            let native = d.window(mut settings)?
+            if !windows.initialized {
+                // Initialize AppKit's event source before the first frame. A
+                // non-dequeuing peek leaves early application events intact.
+                let pool = Metal.push_pool()
+                defer { Metal.pop_pool(pool) }
+                let app = AppKit.application(AppKit.app_class())
+                let _ = AppKit.next_event(app, std.u64.MAX, .None, ns_string("kCFRunLoopDefaultMode"), false)
+                windows.initialized = true
+            }
+            AppKit.accepts_moves(native.handle, true)
+            let resolution = settings.resolution
+            let _ = world.modify_window(id, { mut window => window.resolution = resolution })
+            let index = windows.len()
+            windows.indices.insert(id, index)
+            windows.rows.push_linear(HostedWindow { id, native: move native, settings: move settings })
+            let _ = events.created.write(bevy.window.WindowCreated { window: id })
+        }
+        update_display(mut world, id)?
+    }
+}
+
+priv fn poll_window<B>(
+    mut row: HostedWindow, mut world: bevy.ecs.World<B>, mut events: bevy.window.WindowMessages, hidden: bool
+) needs { Metal, AppKit } fails { MetalError } {
+    let id = row.id
+    if world.window(id).is_none() { return }
+    let handle = row.native.handle
+    if row.settings.visible && !AppKit.visible(handle) && !AppKit.minimized(handle) && !hidden {
+        if !row.close_pending {
+            let _ = events.raw.write(.WindowCloseRequested(bevy.window.WindowCloseRequested { window: id }))
+            row.close_pending = true
+        }
+    } else { row.close_pending = false }
+    let focused = AppKit.key_window(handle)
+    if focused != row.settings.focused {
+        row.settings.focused = focused
+        let _ = world.modify_window(id, { mut w => w.focused = focused })
+        let _ = events.raw.write(.WindowFocused(bevy.window.WindowFocused { window: id, focused }))
+    }
+    let .Some(content) = AppKit.content_view(handle) else { fail .InvalidTarget }
+    let rect = AppKit.bounds(content)
+    let scale = AppKit.scale(handle)
+    let previous = row.settings.resolution
+    let next = previous
+    next.set_scale_factor(scale.to_f32())
+    let size = bevy.math.DVec2.new(rect.width * scale, rect.height * scale).as_vec2().as_uvec2()
+    next.set_physical_resolution(size.x, size.y)
+    if previous == next { return }
+    let settings = row.settings.clone()
+    settings.resolution = next
+    let _ = row.native.surface.configure(settings)?
+    row.settings.resolution = next
+    let _ = world.modify_window(id, { mut w => w.resolution = next })
+    if next.base_scale_factor() != previous.base_scale_factor() {
+        AppKit.contents_scale(row.native.surface.layer, scale)
+        let _ = events.raw.write(.WindowBackendScaleFactorChanged(bevy.window.WindowBackendScaleFactorChanged {
+            window: id, scale_factor: scale
+        }))
+        if next.scale_factor() != previous.scale_factor() {
+            let _ = events.raw.write(.WindowScaleFactorChanged(bevy.window.WindowScaleFactorChanged {
+                window: id, scale_factor: scale
+            }))
+        }
+    }
+    if next.physical_size() != previous.physical_size() {
+        let _ = events.raw.write(.WindowResized(bevy.window.WindowResized { window: id, width: next.width(), height: next.height() }))
+    }
+}
+
+/// Pump pending AppKit events without waiting for the next one. Deliver the
+/// raw queue with WindowMessages.send_typed_window_events before InputState.update.
+pub fn NativeWindows.poll<B>(
+    mut windows: NativeWindows, mut world: bevy.ecs.World<B>, mut events: bevy.window.WindowMessages
+) needs { Metal, AppKit } fails { MetalError } {
+    if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let app = AppKit.application(AppKit.app_class())
+    windows.last_poll = EventReport {}
+    let mode = ns_string("kCFRunLoopDefaultMode")
+    while AppKit.next_event(app, std.u64.MAX, .None, mode, true) is .Some(event) {
+        windows.last_poll.dequeued += 1
+        route_event(mut windows, event, mut events)?
+        AppKit.dispatch(app, event)
+    }
+    AppKit.update(app)
+    let hidden = AppKit.hidden(app)
+    let lost: Vec<u64> = []
+    let gained = false
+    for i in 0..windows.len() {
+        let was_focused = windows.rows.view_linear()[i].settings.focused
+        poll_window(mut windows.rows[i], mut world, mut events, hidden)?
+        let focused = windows.rows.view_linear()[i].settings.focused
+        if was_focused && !focused { lost.push(i) }
+        if !was_focused && focused { gained = true }
+    }
+    if !gained && !lost.is_empty() {
+        let _ = events.raw.write(.KeyboardFocusLost(bevy.input.KeyboardFocusLost {}))
+        for i in lost { release_keys(mut windows.rows[i], mut events) }
+    }
+}

@@ -1,0 +1,197 @@
+namespace bevy_metal
+
+priv extern service TestEvents {
+    @objc_class("NSEvent")
+    priv fn event_class() -> Object
+    @objc("postEvent:atStart:")
+    priv fn post(app: Object, event: Object, start: bool)
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    priv fn mouse(
+        cls: Object, kind: u64, move location: WindowPoint, flags: u64, time: f64, number: i64, context: Option<Object>,
+        sequence: i64, count: i64, pressure: f32
+    ) -> Option<Object>
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    priv fn key(
+        cls: Object, kind: u64, move location: WindowPoint, flags: u64, time: f64, number: i64, context: Option<Object>,
+        chars: Object, plain: Object, repeated: bool, code: u16
+    ) -> Option<Object>
+}
+
+@target(os: "macos")
+test "AppKit routes window-local pointer events through raw messages, logical coordinates and button input" {
+    provide { Metal, AppKit, TestEvents } {
+        let d = Device.open()?
+        defer { d.release() }
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let events = bevy.window.WindowMessages.new()
+        let input = bevy.input.InputState.new(events)
+        let a = world.spawn_empty()?
+        let b = world.spawn_empty()?
+        let resolution = bevy.window.WindowResolution.new(600, 400).with_scale_factor_override(2.0)
+        for id in [a,b] {
+            world.insert_window(id, [.Window(bevy.window.Window { visible: false, focused: false, resolution })])?
+        }
+        windows.sync(d, mut world, mut events)?
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let .Some(native) = windows.get(b) else { assert false; return }
+        let number = AppKit.number(native.handle)
+        let scale = AppKit.scale(native.handle)
+        let pos = WindowPoint { x: 36.0 / scale, y: 300.0 / scale }
+        let .Some(moved) = TestEvents.mouse(TestEvents.event_class(), 5, pos, 0, 1.0, number, .None, 1, 0, 0.0) else { assert false; return }
+        assert number > 0
+        assert AppKit.number(moved) == number
+        assert AppKit.event_type(moved) == 5
+        assert AppKit.location(moved).x == pos.x
+        assert AppKit.location(moved).y == pos.y
+        TestEvents.post(AppKit.application(AppKit.app_class()), moved, false)
+        windows.poll(mut world, mut events)?
+        events.send_typed_window_events(mut world)
+        let reader = events.cursor_moved.cursor()
+        assert windows.last_poll.dequeued > 0
+        assert windows.last_poll.matched_window > 0
+        assert windows.last_poll.translated > 0
+        assert events.cursor_moved.len() == 1
+        let .Some(e) = reader.read_next(events.cursor_moved) else { assert false; return }
+        assert e.window == b
+        assert e.position.x == 18.0
+        assert e.position.y == 50.0
+        assert world.window(a) is .Some(first) && first.cursor_position().is_none()
+        assert world.window(b) is .Some(second) && second.cursor_position() == .Some(bevy.math.Vec2.new(18.0, 50.0))
+        for kind in [1u64,2] {
+            let .Some(click) = TestEvents.mouse(TestEvents.event_class(), kind, pos, 0, 2.0, number, .None, 2, 1, 1.0) else { assert false; return }
+            route_event(mut windows, click, mut events)?
+            events.send_typed_window_events(mut world)
+            input.update(events)
+            if kind == 1 { assert input.pointer.buttons.just_pressed(.Left) }
+            else { assert input.pointer.buttons.just_released(.Left) }
+        }
+        assert events.cursor_moved.len() == 3
+        assert !input.pointer.buttons.pressed(.Left) && events.pointer.buttons.len() == 2
+        assert windows.get(b) is .Some(host) && !host.visible()
+    }
+}
+
+@target(os: "macos")
+test "AppKit keyboard events preserve physical keys, typed Unicode, repeat and release" {
+    provide { Metal, AppKit, TestEvents } {
+        let d = Device.open()?
+        defer { d.release() }
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let events = bevy.window.WindowMessages.new()
+        let input = bevy.input.InputState.new(events)
+        let reader = events.keyboard.keys.cursor()
+        let id = world.spawn_empty()?
+        world.insert_window(id, [.Window(bevy.window.Window { visible: false, focused: false })])?
+        windows.sync(d, mut world, mut events)?
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let .Some(native) = windows.get(id) else { assert false; return }
+        let number = AppKit.number(native.handle)
+        let pos = WindowPoint { x: 0.0, y: 0.0 }
+        for i in 0..3 {
+            let kind = if i == 2 { 11u64 } else { 10u64 }
+            let .Some(key) = TestEvents.key(TestEvents.event_class(), kind, pos, 0, 1.0, number, .None,
+                ns_string("é"), ns_string("é"), i == 1, 0) else { assert false; return }
+            route_event(mut windows, key, mut events)?
+            events.send_typed_window_events(mut world)
+            input.update(events)
+            let .Some(event) = reader.read_next(events.keyboard.keys) else { assert false; return }
+            assert event.window == id && event.key_code == .KeyA
+            assert event.logical_key == .Character("é") && event.repeat == (i == 1)
+            assert event.state.is_pressed() == (i < 2)
+            if i == 2 {
+                assert event.text.is_none() && input.keyboard.codes.just_released(.KeyA)
+            } else {
+                assert event.text == .Some("é") && input.keyboard.codes.pressed(.KeyA)
+                assert input.keyboard.codes.just_pressed(.KeyA) == (i == 0)
+            }
+        }
+        let .Some(arrow) = TestEvents.key(TestEvents.event_class(), 10, pos, 0, 1.0, number, .None,
+            ns_string(""), ns_string(""), false, 123) else { assert false; return }
+        route_event(mut windows, arrow, mut events)?
+        events.send_typed_window_events(mut world)
+        let .Some(event) = reader.read_next(events.keyboard.keys) else { assert false; return }
+        assert event.key_code == .ArrowLeft && event.logical_key == .ArrowLeft && event.text.is_none()
+    }
+}
+
+@target(os: "macos")
+test "AppKit reconciles each modifier side once and releases held keys on focus loss" {
+    provide { Metal, AppKit, TestEvents } {
+        let d = Device.open()?
+        defer { d.release() }
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let messages = bevy.window.WindowMessages.new()
+        let input = bevy.input.InputState.new(messages)
+        let id = world.spawn_empty()?
+        world.insert_window(id, [.Window(bevy.window.Window { visible: false, focused: true })])?
+        windows.sync(d, mut world, mut messages)?
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let .Some(native) = windows.get(id) else { assert false; return }
+        let number = AppKit.number(native.handle)
+        let pos = WindowPoint { x: 0.0, y: 0.0 }
+        let masks = [0x20002u64, 0x20002, 0x20006, 0x20004, 0x20000]
+        let counts = [1u64, 1, 2, 3, 3]
+        for i in 0..5 {
+            let .Some(event) = TestEvents.key(TestEvents.event_class(), 12, pos, masks[i], 1.0, number, .None,
+                ns_string(""), ns_string(""), false, 56) else { assert false; return }
+            route_event(mut windows, event, mut messages)?
+            messages.send_typed_window_events(mut world)
+            input.update(messages)
+            assert messages.keyboard.keys.len() == counts[i]
+            assert input.keyboard.codes.pressed(.ShiftLeft) == (i < 3)
+            assert input.keyboard.codes.pressed(.ShiftRight) == (i >= 2)
+        }
+        let .Some(key) = TestEvents.key(TestEvents.event_class(), 10, pos, 0x20004, 2.0, number, .None,
+            ns_string("W"), ns_string("w"), false, 13) else { assert false; return }
+        route_event(mut windows, key, mut messages)?
+        messages.send_typed_window_events(mut world)
+        input.update(messages)
+        assert input.keyboard.codes.pressed(.KeyW)
+        assert input.keyboard.keys.pressed(.Character("W"))
+        windows.poll(mut world, mut messages)?
+        windows.poll(mut world, mut messages)?
+        messages.send_typed_window_events(mut world)
+        input.update(messages)
+        assert messages.keyboard.focus_lost.len() == 1
+        assert messages.keyboard.keys.len() == 6
+        assert input.keyboard.codes.just_released(.KeyW) && input.keyboard.codes.just_released(.ShiftRight)
+        assert !input.keyboard.keys.pressed(.Character("W")) && !input.keyboard.keys.pressed(.Shift)
+    }
+}
+
+test "AppKit scroll scales precise deltas only and honors momentum transitions" {
+    let w = bevy.ecs.World.new<u8>()?
+    let window = w.spawn_empty()?
+    let points = bevy.math.DVec2.new(2.25,-1.5)
+    let line = wheel_input(window, points, false, 2.0, 0, 0)
+    assert line.unit == .Line && line.x == 2.25 && line.y == -1.5 && line.phase == .Moved
+    let precise = wheel_input(window, points, true, 2.0, 4, 1)
+    assert precise.unit == .Pixel && precise.x == 4.5 && precise.y == -3.0 && precise.phase == .Started
+    for start in [1u64,32] {
+        for stop in [8u64,16] {
+            assert wheel_input(window,points,true,1.0,start,stop).phase == .Ended
+            assert wheel_input(window,points,true,1.0,stop,start).phase == .Started
+            assert wheel_input(window,points,true,1.0,stop,4).phase == .Ended
+            assert wheel_input(window,points,true,1.0,start,0).phase == .Started
+        }
+    }
+}
+
+test "AppKit key positions follow winit even where HIToolbox uses different names" {
+    assert physical_key(10) == .Backquote && physical_key(50) == .Backquote
+    assert physical_key(71) == .NumLock
+    assert physical_key(73) == .AudioVolumeUp && physical_key(74) == .AudioVolumeDown
+    assert physical_key(114) == .Insert
+    for code in [72u16, 94, 95, 102, 104, 110, 65535] {
+        assert physical_key(code) == .Unidentified(.MacOS(code))
+    }
+}
