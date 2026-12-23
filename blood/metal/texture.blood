@@ -1,6 +1,6 @@
 namespace bevy_metal
 
-/// A shared-storage 2D color texture with optional array slices.
+/// A shared-storage color texture, 2D array or 3D volume.
 pub linear struct GpuImage {
     priv handle: Object
     priv owner: Object
@@ -19,20 +19,25 @@ pub fn GpuImage.release(move image: GpuImage) needs { Metal } {
 priv fn allocate_texture(
     d: Device, desc: bevy.image.TextureDescriptor
 ) -> Object needs { Metal } fails { MetalError } {
-    if desc.dimension != .D2 || desc.sample_count != 1 { fail .InvalidTarget }
+    if desc.dimension == .D1 || desc.sample_count != 1 { fail .InvalidTarget }
     let format = metal_format(desc.format)?
     let size = desc.size
     validate_extent(size.width, size.height)?
+    let volume = desc.dimension == .D3
+    if volume && (size.width > 2048 || size.height > 2048) { fail .InvalidExtent }
     let layers = size.depth_or_array_layers
     if layers == 0 || layers > 2048 || desc.mip_level_count == 0 || desc.mip_level_count > 15 { fail .InvalidExtent }
     let minimum = 1u32 << (desc.mip_level_count - 1)
-    if minimum > size.width && minimum > size.height { fail .InvalidExtent }
+    if minimum > size.width && minimum > size.height && (!volume || minimum > layers) { fail .InvalidExtent }
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
     let spec = Metal.describe(Metal.texture_class(), format, size.width.to_u64(), size.height.to_u64(), false)
     Metal.storage(spec, 0)
     Metal.levels(spec, desc.mip_level_count.to_u64())
-    if layers > 1 {
+    if volume {
+        Metal.kind(spec, 7)
+        Metal.texture_depth(spec, layers.to_u64())
+    } else if layers > 1 {
         Metal.kind(spec, 3)
         Metal.array_length(spec, layers.to_u64())
     }
@@ -53,9 +58,9 @@ priv fn write_pixels(texture: Object, image: bevy.image.Image) needs { Metal } f
     loop {
         let next = match (try it.next()) { .Ok(value) => value, .Err(e) => fail .Layout(e) }
         let .Some(w) = next else { break }
-        let area = Region { width: w.size.width.to_u64(), height: w.size.height.to_u64() }
+        let area = Region { width: w.size.width.to_u64(), height: w.size.height.to_u64(), depth: w.size.depth_or_array_layers.to_u64() }
         Metal.replace(texture, area, w.mip.to_u64(), w.layer.to_u64(), bytes[w.offset..w.offset + w.length],
-            w.bytes_per_row.to_u64(), w.length)
+            w.bytes_per_row.to_u64(), w.bytes_per_row.to_u64() * w.rows_per_image.to_u64())
     }
 }
 
@@ -87,14 +92,16 @@ pub fn Device.create_image(
 }
 
 priv fn copy_texture(
-    d: Device, src: Object, dst: Object, size: bevy.image.Extent3d
+    d: Device, src: Object, dst: Object, size: bevy.image.Extent3d, volume: bool
 ) needs { Metal } fails { MetalError } {
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
     let .Some(commands) = Metal.commands(d.queue) else { fail .CommandBuffer }
     let .Some(encoder) = Metal.encoder(commands) else { fail .BlitEncoder }
-    let extent = Triple { x: size.width.to_u64(), y: size.height.to_u64(), z: 1 }
-    for i in 0..size.depth_or_array_layers.to_u64() {
+    let count = size.depth_or_array_layers.to_u64()
+    let extent = Triple { x: size.width.to_u64(), y: size.height.to_u64(), z: if volume { count } else { 1 } }
+    let layers = if volume { 1u64 } else { count }
+    for i in 0..layers {
         Metal.blit_texture(encoder, src, i, 0, Triple {}, extent, dst, i, 0, Triple {})
     }
     submit(encoder, commands)?
@@ -124,7 +131,9 @@ pub fn Device.update_image(
         if prep.action is .Copy(size) {
             if !gpu.info.texture_descriptor.usage.copy_src || !prep.info.texture_descriptor.usage.copy_dst ||
                 gpu.info.texture_descriptor.format != prep.info.texture_descriptor.format { fail .InvalidTarget }
-            copy_texture(d, gpu.handle, handle, size)?
+            let dimension = prep.info.texture_descriptor.dimension
+            if dimension != gpu.info.texture_descriptor.dimension { fail .InvalidTarget }
+            copy_texture(d, gpu.handle, handle, size, dimension == .D3)?
         } else {
             write_pixels(handle, image)?
         }
@@ -148,11 +157,13 @@ pub fn GpuImage.read(
     let desc: view bevy.image.TextureDescriptor = image.info.texture_descriptor
     let .Some(size) = desc.mip_level_size(mip) else { fail .OutOfBounds }
     if layer >= size.depth_or_array_layers { fail .OutOfBounds }
-    let area = Region { width: size.width.to_u64(), height: size.height.to_u64() }
+    let volume = desc.dimension == .D3
+    let slice = if volume { 0u64 } else { layer.to_u64() }
+    let area = Region { width: size.width.to_u64(), height: size.height.to_u64(), z: if volume { layer.to_u64() } else { 0 } }
     let .Ok(pixel_size) = try desc.format.pixel_size() else { fail .UnsupportedFormat }
     let pitch = area.width * pixel_size
     let length = pitch * area.height
     let bytes = Vec.zeroed_u8(length)
-    Metal.read_pixels(image.handle, mut bytes.items.slice_mut(0, length), pitch, length, area, mip.to_u64(), layer.to_u64())
+    Metal.read_pixels(image.handle, mut bytes.items.slice_mut(0, length), pitch, length, area, mip.to_u64(), slice)
     bytes
 }

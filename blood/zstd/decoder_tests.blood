@@ -1,0 +1,50 @@
+namespace bevy_zstd
+
+test "KTX2 volumes decode all upstream display LUTs with exact dimensions and checksums" {
+    provide { std.sys.Host, LibZstd, NativeZstd } {
+        let names = ["AgX-default_contrast", "Blender_-11_12", "tony_mc_mapface"]
+        let sizes = [32u32, 64, 48]
+        let checksums = [0x2ae2c3b5u32, 0xf0548d72, 0x0f12e7bf]
+        for i in 0..3 {
+            let name = names[i]
+            let path = "../crates/bevy_core_pipeline/src/tonemapping/luts/$name.ktx2"
+            let bytes = std.sys.Fs.read_regular_bounded(path, 524288)?.into_vec()
+            let image = bevy.image.Image.from_ktx2_volume(bytes, 2097152)?
+            let n = sizes[i]
+            assert image.texture_descriptor.size == bevy.image.Extent3d.new(n, n, n)
+            assert image.texture_descriptor.dimension == .D3
+            let format = if i == 2 { bevy.image.TextureFormat.Rgb9e5Ufloat } else { bevy.image.TextureFormat.Rgba16Float }
+            assert image.texture_descriptor.format == format
+            let .Some(data) = image.data else { assert false; return }
+            assert std.hash.crc32(data) == checksums[i]
+            let limited = try bevy.image.Image.from_ktx2_volume(bytes, data.len() - 1)
+            assert limited is .Err(.Limit)
+            let end = bytes.len() - 1
+            let truncated: [u8] = bytes[..end]
+            let short = try bevy.image.Image.from_ktx2_volume(truncated, 2097152)
+            assert short is .Err(.InvalidLevel)
+            let start = std.bytes.load_u64_le(bytes, 80)
+            bytes[start] = 0
+            let damaged = try bevy.image.Image.from_ktx2_volume(bytes, 2097152)
+            assert damaged is .Err(.Decompression)
+        }
+    }
+}
+
+test "KTX2 volumes preserve uncompressed RGB9E5 bytes with no frame prefix" {
+    provide { LibZstd, NativeZstd } {
+        let bytes = Vec.zeroed_u8(112)
+        let magic: [u8; 12] = [171,75,84,88,32,50,48,187,13,10,26,10]
+        for i in 0..12 { bytes[i] = magic[i] }
+        for i in [20u64, 24, 36, 40] { bytes[i] = 1 }
+        bytes[12] = 123
+        bytes[16] = 4
+        bytes[28] = 2
+        bytes[80] = 104
+        bytes[88] = 8
+        bytes[96] = 8
+        for i in 104..112 { bytes[i] = i.to_u8() }
+        let image = bevy.image.Image.from_ktx2_volume(bytes, 8)?
+        assert image.data is .Some(data) && data[..] == bytes[104..]
+    }
+}

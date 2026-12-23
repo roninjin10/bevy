@@ -1,0 +1,61 @@
+namespace bevy.image
+
+pub service Zstd { fn decompress(mut dst: [u8], src: [u8]) -> bool }
+
+@derive(Copy, Eq)
+pub enum Ktx2Error {
+    InvalidHeader, UnsupportedFormat(u32), InvalidSize, UnsupportedCompression(u32),
+    InvalidLevel, Limit, Decompression
+}
+
+/// A single, non-array 3D mip level in one of Bevy's display LUT formats.
+@derive(Copy, Eq)
+pub struct Ktx2Volume {
+    pub format: TextureFormat
+    pub size: Extent3d
+    pub offset: u64
+    pub length: u64
+    pub decoded: u64
+    pub zstd: bool
+}
+
+pub fn Ktx2Volume.parse(data: [u8], max_bytes: u64) -> Ktx2Volume fails { Ktx2Error } {
+    let magic: [u8; 12] = [171,75,84,88,32,50,48,187,13,10,26,10]
+    if data.len() < 104 || data[..12] != magic[..] { fail .InvalidHeader }
+    if std.bytes.load_u32_le(data, 32) != 0 || std.bytes.load_u32_le(data, 36) != 1 ||
+        std.bytes.load_u32_le(data, 40) != 1 { fail .InvalidHeader }
+    let code = std.bytes.load_u32_le(data, 12)
+    let unit = std.bytes.load_u32_le(data, 16)
+    let format = if code == 123 && unit == 4 { TextureFormat.Rgb9e5Ufloat }
+        else if code == 97 && unit == 2 { TextureFormat.Rgba16Float }
+        else { fail .UnsupportedFormat(code) }
+    let size = Extent3d.new(std.bytes.load_u32_le(data, 20), std.bytes.load_u32_le(data, 24), std.bytes.load_u32_le(data, 28))
+    let .Ok(n) = try size.pixel_count() else { fail .InvalidSize }
+    let stride = if code == 123 { 4u64 } else { 8u64 }
+    if n == 0 || n > std.u64.MAX / stride { fail .InvalidSize }
+    let scheme = std.bytes.load_u32_le(data, 44)
+    if scheme != 0 && scheme != 2 { fail .UnsupportedCompression(scheme) }
+    let offset = std.bytes.load_u64_le(data, 80)
+    let length = std.bytes.load_u64_le(data, 88)
+    let decoded = std.bytes.load_u64_le(data, 96)
+    if offset < 104 || offset > data.len() || length == 0 || length > data.len() - offset ||
+        decoded != n * stride || (scheme == 0 && length != decoded) { fail .InvalidLevel }
+    if decoded > max_bytes { fail .Limit }
+    Ktx2Volume { format, size, offset, length, decoded, zstd: scheme == 2 }
+}
+
+pub fn Image.from_ktx2_volume(
+    data: [u8], max_bytes: u64
+) -> Image from {} needs { Zstd } fails { Ktx2Error } {
+    let level = Ktx2Volume.parse(data, max_bytes)?
+    let source = data[level.offset..level.offset + level.length]
+    let bytes = if level.zstd {
+        let pixels = Vec.zeroed_u8(level.decoded)
+        if !Zstd.decompress(mut pixels.items.slice_mut(0, level.decoded), source) { fail .Decompression }
+        move pixels
+    } else { source.to_vec() }
+    let .Ok(image) = try Image.new(level.size, .D3, move bytes, level.format, bevy.asset.RenderAssetUsages {}) else {
+        fail .InvalidSize
+    }
+    move image
+}
