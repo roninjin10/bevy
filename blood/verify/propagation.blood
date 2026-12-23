@@ -1,0 +1,90 @@
+namespace parity
+
+@derive(Copy)
+priv enum SpatialSystem { Transform, Begin, Mark, Finish, Observe }
+
+priv fn local_transform(x: f32) -> bevy.ecs.SpatialComponent {
+    .Transform(bevy.transform.Transform { translation: bevy.math.X.scale(x) })
+}
+
+priv fn bit(value: bool) -> str from {} { if value { "1" } else { "0" } }
+
+priv fn propagation_snapshot(w: bevy.ecs.World<u32>, ids: [bevy.ecs.Entity]) -> str from {} {
+    let row = ""
+    for id in ids {
+        let .Some(t) = w.global_transform(id) else { return "missing global" }
+        let .Some(h) = w.inherited_visibility(id) else { return "missing inherited" }
+        let .Some(v) = w.view_visibility(id) else { return "missing view" }
+        let changes = "${bit(w.is_changed(id, bevy.ecs.GLOBAL_TRANSFORM))}${bit(w.is_changed(id, bevy.ecs.INHERITED_VISIBILITY))}${bit(w.is_changed(id, bevy.ecs.VIEW_VISIBILITY))}"
+        row.push("${t.translation.x.to_bits()}:${bit(h.get())}${bit(v.get())}$changes;")
+    }
+    move row
+}
+
+priv fn propagation_cases(mut out: Vec<str>) fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError, bevy.app.AppError, bevy.time.TimeError
+} {
+    for i in 0..64 {
+        let app = bevy.app.App.new<SpatialSystem>()
+        bevy.transform.TransformPlugin.build(mut app, .Transform)?
+        bevy.camera.VisibilityPlugin.build(mut app, .Begin, .Mark, .Finish)?
+        app.add_system(.Last, .Observe)
+        let w = bevy.ecs.World.new<u32>()?
+        let a = w.spawn_empty()?
+        let b = w.spawn_empty()?
+        let c = w.spawn_empty()?
+        let d = w.spawn_empty()?
+        let ids = [a, b, c, d]
+        w.insert_spatial(a, [local_transform(1.0), .Visibility(if i & 1 != 0 { .Hidden } else { .Inherited })])?
+        w.insert_spatial(b, [local_transform(2.0), .Visibility(if i & 2 != 0 { .Visible } else { .Inherited })])?
+        w.insert_spatial(c, [local_transform(4.0), .Visibility(if i & 4 != 0 { .Hidden } else { .Inherited })])?
+        w.insert_spatial(d, [local_transform(8.0), .Visibility(.Inherited)])?
+        w.add_child(a, b)?
+        w.add_child(b, c)?
+        if i & 8 != 0 { w.insert_spatial(c, [.NoCpuCulling])? }
+        for frame in 0..16 {
+            match frame {
+                2 => w.insert_spatial(a, [local_transform(3.0), .Visibility(.Hidden)])?,
+                3 => w.insert_spatial(b, [.Visibility(.Inherited)])?,
+                4 => w.add_child(d, b)?,
+                5 => { w.insert_spatial(b, [local_transform(2.0)])?; w.insert_spatial(d, [local_transform(8.0)])? },
+                6 => assert w.detach_child(d, b),
+                7 => { let _ = w.remove_spatial(c, bevy.ecs.NO_CPU_CULLING); w.insert_spatial(c, [.Visibility(.Inherited)])? },
+                8 => { w.insert_spatial(d, [local_transform(11.0), .Visibility(.Hidden)])?; w.add_child(d, b)? },
+                9 => if i & 16 != 0 { w.insert_spatial(b, [local_transform(5.0), .Visibility(.Visible)])?; w.insert_spatial(c, [.NoCpuCulling])? },
+                10 => assert w.detach_child(b, c),
+                11 => if i & 32 != 0 { w.insert_spatial(c, [local_transform(4.0)])?; w.add_child(a, c)? },
+                12 => { w.insert_spatial(a, [.Visibility(.Visible)])?; w.insert_spatial(d, [.Visibility(.Visible)])? },
+                13 => { w.add_child(b, c)?; w.insert_spatial(b, [local_transform(9.0), .Visibility(.Hidden)])? },
+                14 => { assert w.detach_child(d, b); w.insert_spatial(b, [.Visibility(.Inherited)])? },
+                _ => {},
+            }
+            app.update(.FixedTimesteps(0), { system, _ =>
+                match system {
+                    .Transform => w.propagate_transforms(),
+                    .Begin => w.begin_visibility_frame(),
+                    .Mark => {
+                        for j in 0..ids.len() {
+                            let id = ids[j]
+                            if w.has_component(id, bevy.ecs.NO_CPU_CULLING) { continue }
+                            for view_index in 0..2 {
+                                if (frame + i + j + view_index) % 5 < 2 { assert w.set_view_visible(id) }
+                            }
+                        }
+                    },
+                    .Finish => w.finish_visibility_frame(),
+                    .Observe => out.push(propagation_snapshot(w, ids)),
+                }
+                .Ok(())
+            })?
+            w.clear_trackers()
+        }
+    }
+}
+
+priv fn propagation(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "propagation", 1024, .PropagationMismatch, { mut out =>
+        let result: Option<()> = try propagation_cases(mut out)
+        result
+    })?
+}

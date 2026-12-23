@@ -140,6 +140,10 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Hierarchy](engine/ecs/hierarchy.blood) maintains parent links and ordered child lists. The verifier compares both directions after 2,048 edits. Despawning removes descendants iteratively, with a separate 4,096-level test. The Blood API rejects cycles before mutation and computes global transforms on demand.
 
+- [Spatial propagation](engine/ecs/propagation.blood) updates dirty branches iteratively. `TransformPlugin.build` registers the transform system in PostStartup and PostUpdate. `VisibilityPlugin.build` orders three PostUpdate systems after it, even when installed first. Dispatch `world.propagate_transforms()`, `world.begin_visibility_frame()`, your view checks and `world.finish_visibility_frame()` in those systems. For custom checks, call `world.set_view_visible(entity)` for each sighting. The first sighting and loss of the last view trigger changes. Entities with `NO_CPU_CULLING` follow inherited visibility. Camera frustum checks remain outstanding. The [comparison](verify/propagation.blood) checks global translation, inherited and view visibility and change flags across 1,024 app frames.
+
+- [Named system sets](engine/ecs/schedule/schedule.blood) let plugins add members with `app.add_system_in_set(stage, label, system)` and order them with `app.order_sets(stage, before, after)`. A label belongs to a single stage. Ordering can be declared before any members exist.
+
 - [2D math](engine/math) includes vectors, rectangle operations and rotation interpolation. For 2,048 generated cases, rectangle coordinates match exactly and rotated unit-vector components differ from Rust by less than 0.000002.
 
 - [3D transforms](engine/transform.blood) cover quaternion orientation, local composition, affine composition with shear, aiming, pivot rotation and transforming points and vectors. Across 2,048 generated cases the Euclidean error of each checked vector is below 0.00001.

@@ -1,0 +1,90 @@
+namespace bevy.ecs
+
+priv fn translated(x: f32) -> SpatialComponent {
+    .Transform(bevy.transform.Transform { translation: bevy.math.X.scale(x) })
+}
+
+test "spatial propagation tracks reparenting, orphaning and disabled ancestors without rewriting static rows" {
+    let w = World.new<u32>()?
+    let root = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    let tip = w.spawn_empty()?
+    let other = w.spawn_empty()?
+    w.insert_spatial(tip, [translated(1.0), .Visibility(.Inherited)])?
+    w.insert_spatial(child, [translated(2.0), .Visibility(.Inherited)])?
+    w.insert_spatial(root, [translated(4.0), .Visibility(.Hidden)])?
+    w.insert_spatial(other, [translated(8.0), .Visibility(.Inherited)])?
+    w.add_child(root, child)?
+    w.add_child(child, tip)?
+    w.propagate_transforms()
+    w.propagate_visibility()
+    assert w.global_transform(tip) is .Some(t) && t.translation.x == 7.0
+    assert w.inherited_visibility(tip) is .Some(h) && !h.get()
+    w.clear_trackers()
+    w.propagate_transforms()
+    w.propagate_visibility()
+    assert !w.is_changed(tip, GLOBAL_TRANSFORM) && !w.is_changed(tip, INHERITED_VISIBILITY)
+    w.add_child(other, child)?
+    w.propagate_transforms()
+    w.propagate_visibility()
+    assert w.global_transform(tip) is .Some(moved) && moved.translation.x == 11.0
+    assert w.inherited_visibility(tip) is .Some(shown) && shown.get()
+    w.clear_trackers()
+    w.detach_all_children(other)
+    w.propagate_transforms()
+    w.propagate_visibility()
+    assert w.global_transform(tip) is .Some(free) && free.translation.x == 3.0
+    assert w.is_changed(tip, GLOBAL_TRANSFORM) && !w.is_changed(tip, INHERITED_VISIBILITY)
+    assert w.set_disabled(root, true)
+    w.add_child(root, child)?
+    w.propagate_visibility()
+    assert w.inherited_visibility(child) is .Some(enabled) && enabled.get()
+}
+
+test "spatial propagation respects visibility overrides and retains per-view change detection" {
+    let w = World.new<u32>()?
+    let parent = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    w.insert_spatial(parent, [.Visibility(.Hidden), .NoCpuCulling])?
+    w.insert_spatial(child, [.Visibility(.Visible)])?
+    w.add_child(parent, child)?
+    w.clear_trackers()
+    for frame in 0..5 {
+        if frame == 1 { w.insert_spatial(parent, [.Visibility(.Visible)])? }
+        if frame == 3 { w.insert_spatial(parent, [.Visibility(.Hidden)])? }
+        w.begin_visibility_frame()
+        if frame == 0 || frame == 1 || frame == 4 {
+            assert w.set_view_visible(child)
+            assert w.set_view_visible(child)
+        }
+        w.finish_visibility_frame()
+        assert w.inherited_visibility(child) is .Some(v) && v.get()
+        assert w.view_visibility(child) is .Some(c) && c.get() == (frame < 2 || frame == 4)
+        assert w.view_visibility(parent) is .Some(p) && p.get() == (frame == 1 || frame == 2)
+        assert w.is_changed(child, VIEW_VISIBILITY) == (frame == 0 || frame == 2 || frame == 4)
+        assert w.is_changed(parent, VIEW_VISIBILITY) == (frame == 1 || frame == 3)
+        w.clear_trackers()
+    }
+}
+
+test "spatial propagation handles a long reversed hierarchy without recursion" {
+    let w = World.new<u32>()?
+    let tip = w.spawn_empty()?
+    w.insert_spatial(tip, [translated(1.0), .Visibility(.Inherited)])?
+    let parent = tip
+    for _ in 0..4095 {
+        let next = w.spawn_empty()?
+        w.insert_spatial(next, [translated(1.0), .Visibility(.Inherited)])?
+        w.add_child(next, parent)?
+        parent = next
+    }
+    w.propagate_transforms()
+    w.propagate_visibility()
+    assert w.global_transform(tip) is .Some(t) && t.translation.x == 4096.0
+    assert w.inherited_visibility(tip) is .Some(v) && v.get()
+    w.insert_spatial(parent, [translated(4.0), .Visibility(.Hidden)])?
+    w.propagate_transforms()
+    w.propagate_visibility()
+    assert w.global_transform(tip) is .Some(moved) && moved.translation.x == 4099.0
+    assert w.inherited_visibility(tip) is .Some(hidden) && !hidden.get()
+}
