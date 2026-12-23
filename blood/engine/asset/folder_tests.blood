@@ -113,3 +113,56 @@ test "folder metadata failures stop before child allocation and retry without le
     retry.release()
     app.deinit()
 }
+
+test "folder readiness waits for members of another type with equal index bits" {
+    let path = AssetPath.parse("forest")?
+    let leaf = AssetPath.parse("forest/tree.bin")?
+    let source = MemorySource.new()
+    source.insert(leaf.path, .Asset, [2])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 0)
+    let (child, _) = app.server.request(leaf)
+    let dependency = app.server.reserve_load()
+    let h = app.load_folder(path)
+    let id = h.id()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("unexpected second read") })
+    assert app.folders.is_loaded(id) && !app.folders.is_loaded_with_direct_dependencies(id)
+    assert app.folders.events.drain() == [AssetEvent.Added(id)]
+    assert app.server.complete(child.id(), 2, [dependency.id()])
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("unexpected") })
+    assert app.folders.is_loaded_with_direct_dependencies(id) && !app.folders.is_loaded_with_dependencies(id)
+    assert app.folders.events.len() == 0
+    assert app.server.complete(dependency.id(), 3, [])
+    app.update(bevy.ecs.Tick { value: 3 }, { _, _, _ => .Err("unexpected") })
+    assert app.folders.events.drain() == [AssetEvent.LoadedWithDependencies(id)]
+    assert app.folders.is_loaded_with_dependencies(id)
+    app.update(bevy.ecs.Tick { value: 4 }, { _, _, _ => .Err("unexpected") })
+    assert app.folders.events.len() == 0
+    h.release()
+    child.release()
+    dependency.release()
+    app.deinit()
+}
+
+test "folder dependency failure preserves the member and the original failed index" {
+    let path = AssetPath.parse("forest")?
+    let source = MemorySource.new()
+    source.insert("forest/tree.bin", .Asset, [2])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 0)
+    let dependency = app.server.reserve_load()
+    let child = dependency.id()
+    let h = app.load_folder(path)
+    let id = h.id()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0], dependencies: [child] }) })
+    assert app.folders.recursive_dependency_load_state(id) == .Loading
+    assert app.server.fail_load(child, "bad data")
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("unexpected") })
+    assert app.folders.is_loaded_with_direct_dependencies(id)
+    assert app.folders.recursive_dependency_load_state(id) == app.server.load_state(child)
+    assert app.folders.events.drain() == [AssetEvent.Added(id)]
+    assert app.folders.failures.len() == 0
+    h.release()
+    dependency.release()
+    app.deinit()
+}

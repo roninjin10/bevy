@@ -1,0 +1,67 @@
+namespace parity
+
+priv fn folder_snapshot(
+    mut app: bevy.asset.MemoryAssetServer<u32, u8>,
+    id: bevy.asset.AssetId<bevy.asset.LoadedFolder<u32>>, mut out: Vec<u8>
+) {
+    app.update(bevy.ecs.Tick { value: out.len().to_u32() }, { _, _, _ => .Err("duplicate load") })
+    assert app.folders.is_loaded(id)
+    out.push(state_byte(app.folders.dependency_load_state(id)))
+    out.push(state_byte(app.folders.recursive_dependency_load_state(id)))
+    let ready: u8 = 0
+    for event in app.folders.events.drain() {
+        if event is .LoadedWithDependencies(key) {
+            assert key == id
+            ready += 1
+        }
+    }
+    out.push(ready)
+}
+
+priv fn folder_wait_round(round: u64, mut out: Vec<u8>) fails { VerificationError } {
+    let source = bevy.asset.MemorySource.new()
+    let root = bevy.asset.AssetPath { path: "files" }
+    let a = bevy.asset.AssetPath { path: "files/a.bin" }
+    let b = bevy.asset.AssetPath { path: "files/b.bin" }
+    if (try source.insert(a.path, .Asset, [1])) is .Err(_) { fail .FolderWaitMismatch }
+    if (try source.insert(b.path, .Asset, [2])) is .Err(_) { fail .FolderWaitMismatch }
+    let app = bevy.asset.MemoryAssetServer.new<u32, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let (first, _) = app.server.request(a)
+    let (second, _) = app.server.request(b)
+    let left = app.server.reserve_load()
+    let right = app.server.reserve_load()
+    let ids = [first.id(), second.id(), left.id(), right.id()]
+    let folder = app.load_folder(root)
+    folder_snapshot(mut app, folder.id(), mut out)
+    let stride: u64 = if round < 20 { 1 } else { 3 }
+    for step in 0..4 {
+        let i = (round / 5 + stride * step) % 4
+        if i == round % 5 {
+            let _ = app.server.fail_load(ids[i], "fixture")
+        } else if i < 2 {
+            let _ = app.server.complete(ids[i], 1, [ids[i + 2]])
+        } else {
+            let _ = app.server.complete(ids[i], 1, [])
+        }
+        folder_snapshot(mut app, folder.id(), mut out)
+    }
+    folder.release()
+    first.release()
+    second.release()
+    left.release()
+    right.release()
+    app.deinit()
+}
+
+priv fn folder_waits(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let actual: Vec<u8> = []
+    for round in 0..40 { folder_wait_round(round, mut actual)? }
+    assert data.len() == 600 && actual.len() == data.len()
+    for i in 0..600 {
+        if actual[i] != data[i] {
+            std.sys.Stdio.eprintln("folder round ${i / 15} step ${(i / 3) % 5} field ${i % 3} expected ${data[i]} got ${actual[i]}")
+            fail .FolderWaitMismatch
+        }
+    }
+}

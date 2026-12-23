@@ -98,12 +98,52 @@ priv fn update_folders<A: std.Storable, L, S>(
             .Ok(false) => app.folder_reads.push(move task),
             .Ok(true) => {
                 let ids = std.mem.take(mut task.members)
-                let _ = app.folders.complete(task.id, LoadedFolder { ids: move ids }, [])
+                let .Index(key) = task.id else { continue }
+                let members: Vec<AssetIndex> = []
+                for id in ids {
+                    if id is .Index(index) { members.push(index) }
+                }
+                let inserted = try app.folders.store.insert(task.id, LoadedFolder { ids: move ids })
+                assert inserted is .Ok(_)
+                app.folder_waits.push(FolderWait { key, members: move members })
             },
             .Err(reason) => {
                 release_members(app.server.store.drops, task.members)
                 let _ = report_failure(mut app.folders, task.id, reason.clone())
             },
+        }
+    }
+}
+
+// Folder and member indices belong to distinct stores. Only unresolved
+// member keys cross that boundary, and resolved folders leave this list.
+priv struct FolderWait {
+    key: AssetIndex
+    members: Vec<AssetIndex>
+}
+
+priv fn poll_members<A, L>(mut app: MemoryAssetServer<A, L>) {
+    let waits = std.mem.take(mut app.folder_waits)
+    for wait in move waits {
+        let .Some(prior) = app.folders.loads.states(wait.key) else { continue }
+        let states = LoadStates.uniform(.Loaded)
+        if prior.direct is .Failed(_) { states.direct = prior.direct }
+        if prior.recursive is .Failed(_) { states.recursive = prior.recursive }
+        let keep: u64 = 0
+        for i in 0..wait.members.len() {
+            let member = wait.members[i]
+            let child = app.server.loads.states(member) ?? LoadStates.uniform(.NotLoaded)
+            dependency_state(child.asset, mut states.direct)
+            dependency_state(child.recursive, mut states.recursive)
+            if pending(child.asset) || pending(child.recursive) {
+                wait.members[keep] = member
+                keep += 1
+            }
+        }
+        resolve_external(mut app.folders.loads, wait.key, states)
+        if pending(states.direct) || pending(states.recursive) {
+            wait.members.truncate(keep)
+            app.folder_waits.push(move wait)
         }
     }
 }
