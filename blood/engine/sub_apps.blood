@@ -1,0 +1,85 @@
+namespace bevy.app
+
+priv struct SubApp<L, S, B> {
+    label: L
+    schedule: Option<Stage>
+    game: RunningApp<S, B>
+}
+
+/// A primary app and independently scheduled worlds. Extraction may mutate
+/// both worlds, and always precedes the selected sub-app's own schedule.
+pub struct SubApps<L, S, B> {
+    pub main: RunningApp<S, B>
+    priv children: Vec<SubApp<L, S, B>>
+}
+
+pub fn SubApps.new<L, S, B>(move main: RunningApp<S, B>) -> SubApps<L, S, B> {
+    SubApps { main: move main, children: [] }
+}
+
+priv fn SubApps.index<L: Eq, S, B>(apps: SubApps<L, S, B>, label: L) -> Option<u64> {
+    apps.children.find_index({ child => child.label == label })
+}
+
+pub fn SubApps.insert<L: Eq + std.Copy, S, B>(
+    mut apps: SubApps<L, S, B>, label: L, move game: RunningApp<S, B>, schedule: Option<Stage>
+) {
+    let entry = SubApp { label, schedule, game: move game }
+    if apps.index(label) is .Some(i) { apps.children[i] = move entry }
+    else { apps.children.push(move entry) }
+}
+
+pub fn SubApps.remove<L: Eq, S, B>(mut apps: SubApps<L, S, B>, label: L) -> Option<RunningApp<S, B>> {
+    let .Some(i) = apps.index(label) else { return .None }
+    match apps.children.try_remove(i) {
+        .Some(entry) => .Some(move entry.game),
+        .None => .None,
+    }
+}
+
+pub fn SubApps.get<L: Eq, S, B>(apps: SubApps<L, S, B>, label: L) -> Option<view RunningApp<S, B>> from { apps } {
+    let .Some(i) = apps.index(label) else { return .None }
+    .Some(apps.children[i].game)
+}
+
+priv fn update_child<L: std.Copy, S: std.Copy, B: std.Storable>(
+    mut src: bevy.ecs.World<B>, mut child: SubApp<L, S, B>,
+    extract: (L, mut bevy.ecs.World<B>, mut bevy.ecs.World<B>) -> Result<(), AppError> from {},
+    check: (Option<L>, Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Option<L>, Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError } {
+    let label = child.label
+    extract(label, mut src, mut child.game.world)?
+    if child.schedule is .Some(stage) {
+        child.game.run_stage(stage,
+            { call, w => check(.Some(label), call, w) },
+            { call, mut w, mut q => execute(.Some(label), call, mut w, mut q) })?
+    }
+    child.game.world.clear_trackers()
+}
+
+/// An absent label is a no-op. Updating one child does not reset the main world.
+pub fn SubApps.update_sub_app<L: Eq + std.Copy, S: std.Copy, B: std.Storable>(
+    mut apps: SubApps<L, S, B>, label: L,
+    extract: (L, mut bevy.ecs.World<B>, mut bevy.ecs.World<B>) -> Result<(), AppError> from {},
+    check: (Option<L>, Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Option<L>, Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError } {
+    let .Some(i) = apps.index(label) else { return }
+    update_child(mut apps.main.world, mut apps.children[i], extract, check, execute)?
+}
+
+pub fn SubApps.update<L: std.Copy, S: std.Copy, B: std.Storable>(
+    mut apps: SubApps<L, S, B>, step: Step,
+    extract: (L, mut bevy.ecs.World<B>, mut bevy.ecs.World<B>) -> Result<(), AppError> from {},
+    check: (Option<L>, Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Option<L>, Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError, bevy.time.TimeError } {
+    apps.main.run_default_schedule(step,
+        { call, w => check(.None, call, w) },
+        { call, mut w, mut q => execute(.None, call, mut w, mut q) })?
+    for i in 0..apps.children.len() {
+        update_child(mut apps.main.world, mut apps.children[i], extract, check, execute)?
+    }
+    apps.main.world.clear_trackers()
+}

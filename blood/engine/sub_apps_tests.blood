@@ -1,0 +1,83 @@
+namespace bevy.app
+
+@derive(Copy, Eq)
+priv enum Label { Render, Metrics }
+
+priv fn child(code: u8) -> RunningApp<u8, u32> fails { AppError, bevy.ecs.EntityError } {
+    let config = App.new<u8>()
+    config.add_system(.Update, code)
+    RunningApp.new(move config, bevy.ecs.World.new<u32>()?)?
+}
+
+test "sub apps extract after the main schedule before its trackers clear" {
+    let main = child(1)?
+    let key = main.world.register_component("Position", .Table)?
+    let id = main.world.spawn_empty()?
+    let apps = SubApps.new<Label, u8, u32>(move main)
+    apps.insert(.Render, child(2)?, .Some(.Update))
+    let seen: Vec<u32> = []
+    for i in 0..3 {
+        apps.update(.FixedTimesteps(0), { label, mut src, mut dst =>
+            assert label == .Render && src.is_changed(id, key)
+            let .Some(value) = src.find_component(id, key) else { return .Err(.SystemFailed) }
+            if (try dst.insert_resource("copy", value.value)) is .Err(_) { return .Err(.SystemFailed) }
+            .Ok(())
+        }, { _, _, _ => .Ok(true) }, { label, call, mut w, mut _ =>
+            if label.is_none() {
+                assert call.system == 1
+                if (try w.insert_component(id, key, i.to_u32())) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+            } else {
+                assert label == .Some(.Render) && call.system == 2
+                let .Ok(copy) = try w.resource("copy") else { return .Err(.DispatchFailed(call.node)) }
+                seen.push(copy.to_owned())
+            }
+            .Ok(())
+        })?
+        assert !apps.main.world.is_changed(id, key)
+    }
+    assert seen == [0, 1, 2]
+}
+
+test "targeted updates skip the main schedule and still extract into a dormant sub app" {
+    let main = child(10)?
+    let key = main.world.register_component("x", .Table)?
+    let id = main.world.spawn_empty()?
+    let _ = main.world.insert_component(id, key, 4)?
+    let apps = SubApps.new<Label, u8, u32>(move main)
+    apps.insert(.Render, child(20)?, .Some(.Update))
+    apps.insert(.Metrics, child(30)?, .None)
+    let selected: Vec<Label> = []
+    for label in [Label.Metrics, .Render] {
+        apps.update_sub_app(label, { name, mut _, mut dst =>
+            selected.push(name)
+            if (try dst.insert_resource("value", 4)) is .Err(_) { return .Err(.SystemFailed) }
+            .Ok(())
+        }, { _, _, _ => .Ok(true) }, { name, call, mut _, mut _ =>
+            assert name == .Some(.Render) && call.system == 20
+            .Ok(())
+        })?
+    }
+    assert selected == [Label.Metrics, .Render]
+    assert apps.main.world.is_added(id, key)
+    let .Some(metrics) = apps.remove(.Metrics) else { assert false; return }
+    assert metrics.world.resource("value")? == 4
+    assert apps.remove(.Metrics).is_none()
+    apps.update_sub_app(.Metrics, { _, mut _, mut _ => assert false; .Ok(()) },
+        { _, _, _ => .Ok(true) }, { _, _, mut _, mut _ => assert false; .Ok(()) })?
+}
+
+test "sub app replacement keeps the label unique and errors leave trackers intact" {
+    let apps = SubApps.new<Label, u8, u32>(child(1)?)
+    apps.insert(.Render, child(2)?, .Some(.Update))
+    apps.insert(.Render, child(3)?, .Some(.Update))
+    let log: Vec<u8> = []
+    apps.update_sub_app(.Render, { _, mut _, mut _ => .Ok(()) },
+        { _, _, _ => .Ok(true) }, { _, call, mut _, mut _ => log.push(call.system); .Ok(()) })?
+    assert log == [3]
+    let key = apps.main.world.register_component("x", .SparseSet)?
+    let id = apps.main.world.spawn_empty()?
+    let _ = apps.main.world.insert_component(id, key, 3)?
+    let result: Option<()> = try apps.update(.FixedTimesteps(0), { _, mut _, mut _ => .Err(.SystemFailed) },
+        { _, _, _ => .Ok(true) }, { _, _, mut _, mut _ => .Ok(()) })
+    assert result.is_none() && apps.main.world.is_changed(id, key)
+}

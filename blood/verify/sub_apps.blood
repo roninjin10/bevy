@@ -1,0 +1,99 @@
+namespace parity
+
+@derive(Copy)
+priv struct Target { id: bevy.ecs.Entity, x: bevy.ecs.ComponentId }
+
+priv fn target(mut w: bevy.ecs.World<u32>, initial: u32) -> Target fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let id = w.spawn_empty()?
+    let x = w.register_component("X", .Table)?
+    let _ = w.insert_component(id, x, initial)?
+    Target { id, x }
+}
+
+priv fn extract(
+    mut counts: [u32; 2], src: Target, dst: Target, main: bevy.ecs.World<u32>, mut child: bevy.ecs.World<u32>
+) -> Result<(), bevy.app.AppError> from {} {
+    counts[0] += 1
+    if main.is_changed(src.id, src.x) {
+        let .Some(cell) = main.find_component(src.id, src.x) else { return .Err(.SystemFailed) }
+        if (try child.insert_component(dst.id, dst.x, cell.value)) is .Err(_) { return .Err(.SystemFailed) }
+        counts[1] += 1
+    }
+    .Ok(())
+}
+
+priv fn consume(mut counts: [u32; 3], dst: Target, child: bevy.ecs.World<u32>) -> Result<(), bevy.ecs.ScheduleError> from {} {
+    counts[0] += 1
+    if child.is_changed(dst.id, dst.x) { counts[1] += 1 }
+    if child.is_added(dst.id, dst.x) { counts[2] += 1 }
+    .Ok(())
+}
+
+priv fn sub_apps(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.app.AppError, bevy.time.TimeError, bevy.ecs.EntityError, bevy.ecs.ComponentError
+} {
+    assert data.len() == 512 * 51
+    let w = bevy.ecs.World.new<u32>()?
+    let src = target(mut w, 4)?
+    let main = bevy.app.RunningApp.new(bevy.app.App.new<u8>(), move w)?
+    let apps = bevy.app.SubApps.new<u64, u8, u32>(move main)
+    let targets: Vec<Target> = []
+    for i in 0..2 {
+        let child = bevy.ecs.World.new<u32>()?
+        targets.push(target(mut child, 0)?)
+        let config = bevy.app.App.new<u8>()
+        config.add_system(.Update, 1)
+        let schedule: Option<bevy.app.Stage> = if i == 0 { .Some(.Update) } else { .None }
+        apps.insert(i, bevy.app.RunningApp.new(move config, move child)?, schedule)
+    }
+    let copies: [[u32; 2]; 2] = [[0, 0], [0, 0]]
+    let calls: [[u32; 3]; 2] = [[0, 0, 0], [0, 0, 0]]
+    for frame in 0..512 {
+        if frame % 4 == 1 || frame % 5 == 3 {
+            let _ = apps.main.world.modify_component(src.id, src.x, { mut x, _ => x += 7 })
+        }
+        let selected: Option<u64> = match frame % 7 {
+            1 | 2 => .Some(0), 3 => .Some(1), 5 => .Some(2), _ => .None,
+        }
+        if selected is .Some(index) {
+            apps.update_sub_app(index,
+                { i, mut a, mut b => extract(mut copies[i], src, targets[i], a, mut b) },
+                { _, _, _ => .Ok(true) },
+                { label, _, mut b, mut _ =>
+                    let i = label ?? 2
+                    consume(mut calls[i], targets[i], b)
+                })?
+        } else {
+            apps.update(.FixedTimesteps(0),
+                { i, mut a, mut b => extract(mut copies[i], src, targets[i], a, mut b) },
+                { _, _, _ => .Ok(true) },
+                { label, _, mut b, mut _ =>
+                    let i = label ?? 2
+                    consume(mut calls[i], targets[i], b)
+                })?
+        }
+        let base = frame * 51
+        if apps.main.world.is_changed(src.id, src.x) != (data[base] != 0) {
+            std.sys.Stdio.eprintln("sub app frame $frame main tracker mismatch")
+            fail .SubAppMismatch
+        }
+        for i in 0..2 {
+            let .Some(child) = apps.get(i) else { fail .SubAppMismatch }
+            let dst = targets[i]
+            let x = child.world.component(dst.id, dst.x)?.value
+            let values = [copies[i][0], copies[i][1], calls[i][0], calls[i][1], calls[i][2], x]
+            let at = base + 1 + 25 * i
+            for field in 0..6 {
+                let expected = std.bytes.load_u32_le(data, at + field * 4)
+                if values[field] != expected {
+                    std.sys.Stdio.eprintln("sub app frame $frame child $i field $field expected $expected got ${values[field]}")
+                    fail .SubAppMismatch
+                }
+            }
+            if child.world.is_changed(dst.id, dst.x) != (data[at + 24] != 0) {
+                std.sys.Stdio.eprintln("sub app frame $frame child $i tracker mismatch")
+                fail .SubAppMismatch
+            }
+        }
+    }
+}
