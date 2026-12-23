@@ -8,8 +8,10 @@ pub fn accept_all(_: u32) -> bool { true }
 pub enum TextEdit {
     Copy, Cut, Paste, Insert(str), Backspace, Delete,
     Left(bool), Right(bool), TextStart(bool), TextEnd(bool),
+    WordLeft(bool), WordRight(bool), DeleteWord, BackspaceWord,
     Up(bool), Down(bool), LineStart(bool), LineEnd(bool), HardLineStart(bool), HardLineEnd(bool),
-    MoveToPoint(bevy.math.Vec2), ExtendSelectionToPoint(bevy.math.Vec2),
+    SelectWordAtPoint(bevy.math.Vec2), SelectLineAtPoint(bevy.math.Vec2), SelectedHardLineAtPoint(bevy.math.Vec2),
+    ShiftClickExtension(bevy.math.Vec2), MoveToPoint(bevy.math.Vec2), ExtendSelectionToPoint(bevy.math.Vec2),
     ScrollByLines(f32), ScrollTo(bevy.math.Vec2), ScrollBy(bevy.math.Vec2),
     CollapseSelection, SelectAll, SelectAllIfCollapsed,
     ImeSetCompose(str, Option<ImeCursor>), ImeCommit(str)
@@ -17,6 +19,7 @@ pub enum TextEdit {
 
 pub struct EditableText {
     priv pending_paste: Option<bevy.clipboard.ClipboardRead> = .None
+    priv drag_origin: Option<DragOrigin> = .None
     priv preferred_x: Option<f32> = .None
     priv masked: Option<Masked> = .None
     priv buffer: str = ""
@@ -48,6 +51,7 @@ pub fn EditableText.clear(mut input: EditableText) {
         input.masked = .Some(move masked)
     }
     input.buffer = ""
+    input.drag_origin = .None
     input.pending_edits.clear()
     input.pending_paste = .None
     input.state.compose = .None
@@ -115,6 +119,10 @@ priv fn horizontal(input: EditableText, block: ShapedText, right: bool, extend: 
         if (focus.index > anchor.index) == right { return focus }
         return anchor
     }
+    adjacent_cluster(block, focus, right)
+}
+
+priv fn adjacent_cluster(block: ShapedText, focus: TextCursor, right: bool) -> TextCursor {
     let i = focus.index
     let row = cursor_line(block, focus)
     if right {
@@ -122,11 +130,11 @@ priv fn horizontal(input: EditableText, block: ShapedText, right: bool, extend: 
         if row + 1 < block.lines.len() && block.lines[row + 1].start == i {
             return TextCursor { index: i }
         }
-        return block.cursor_at_byte(next_scalar(input.buffer, i), .Upstream)
+        return block.cursor_at_byte(block.graphemes[boundary_index(block.graphemes, i) + 1], .Upstream)
     }
     if i == 0 { return focus }
     if row > 0 && block.lines[row - 1].end == i { return TextCursor { index: i, affinity: .Upstream } }
-    block.cursor_at_byte(input.buffer.floor_char_boundary(i - 1), .Downstream)
+    block.cursor_at_byte(i - 1, .Downstream)
 }
 
 priv fn line_boundary(block: ShapedText, row: u64, end: bool, hard: bool) -> TextCursor {
@@ -240,6 +248,7 @@ priv fn EditableText.apply(
 ) -> EditEffect {
     let range = input.state.range()
     let previous = input.preferred_x.take()
+    let origin = input.drag_origin.take()
     match edit {
         .Paste => {
             input.preferred_x = previous
@@ -282,8 +291,43 @@ priv fn EditableText.apply(
             input.state.go(line_boundary(block, row, end, hard), extend)
         },
         .Up(extend) | .Down(extend) => input.vertical(block, edit is .Down(_), extend, previous),
-        .MoveToPoint(point) | .ExtendSelectionToPoint(point) => {
-            input.state.go(block.cursor_at_point(point), edit is .ExtendSelectionToPoint(_))
+        .WordLeft(extend) | .WordRight(extend) => {
+            let cursor = visual_word(input.buffer, block, input.state.focus, edit is .WordRight(_))
+            input.state.go(cursor, extend)
+        },
+        .BackspaceWord | .DeleteWord => {
+            let collapsed = range.start == range.end
+            if collapsed {
+                if edit is .DeleteWord {
+                    range.end = if input.masked.is_some() { input.buffer.len() } else {
+                        logical_word(input.buffer, block, range.end, true)
+                    }
+                } else {
+                    range.start = if input.masked.is_some() { 0 } else {
+                        logical_word(input.buffer, block, range.start, false)
+                    }
+                }
+            }
+            input.replace_range(range, "", if collapsed { .Downstream } else { .Upstream })
+            return .Reshape
+        },
+        .SelectWordAtPoint(point) | .SelectLineAtPoint(point) | .SelectedHardLineAtPoint(point) => {
+            let hit = block.cursor_at_point(point)
+            let span = hit_span(input.buffer, block, hit, edit is .SelectWordAtPoint(_), edit is .SelectedHardLineAtPoint(_))
+            if !span.word || hit.index < block.text_len || !block.lines[cursor_line(block, hit)].stops.is_empty() {
+                input.drag_origin = .Some(span)
+            }
+            input.state.anchor = span.first
+            input.state.focus = span.last
+            return .KeepViewport
+        },
+        .MoveToPoint(point) | .ExtendSelectionToPoint(point) | .ShiftClickExtension(point) => {
+            let hit = block.cursor_at_point(point)
+            if edit is .MoveToPoint(_) { input.state.go(hit, false) }
+            else if origin is .Some(base) {
+                drag_to(mut input, block, hit, base, edit is .ShiftClickExtension(_))
+                input.drag_origin = origin
+            } else { input.state.go(hit, true) }
             return .KeepViewport
         },
         .Left(extend) => {
@@ -309,10 +353,10 @@ priv fn EditableText.apply(
                 affinity = .Downstream
                 if edit is .Backspace {
                     if range.start == 0 { return .Reveal }
-                    range.start = input.buffer.floor_char_boundary(range.start - 1)
+                    range.start = backspace_start(input.buffer, block.graphemes, range.start)
                 } else {
                     if range.end >= input.buffer.len() { return .Reveal }
-                    range.end = next_scalar(input.buffer, range.end)
+                    range.end = block.graphemes[boundary_index(block.graphemes, range.end) + 1]
                     affinity = input.state.focus.affinity
                 }
             }

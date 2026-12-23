@@ -25,16 +25,18 @@ priv struct TextRow {
 
 // Preserve whitespace on the previous line. A line narrower than its first
 // character must still consume that character to make forward progress.
-priv fn next_row(glyphs: [NominalGlyph], start: u64, limit: f32, mode: LineBreak) -> TextRow {
+priv fn next_row(glyphs: [NominalGlyph], starts: [u64], start: u64, limit: f32, mode: LineBreak) -> TextRow {
     let end = start
     let x = 0.0f32
     let word = start
     let allowed = start
     while end < glyphs.len() && glyphs[end].code != 10 {
         let g = glyphs[end]
-        if end > start && g.code != 32 {
-            if glyphs[end - 1].code == 32 || glyphs[end - 1].code == 45 { word = end }
-            if g.code != 33 && g.code != 63 && g.code != 44 && g.code != 46 { allowed = end }
+        if end > start && g.code != 32 && starts[boundary_index(starts, g.byte)] == g.byte {
+            if g.code != 33 && g.code != 63 && g.code != 44 && g.code != 46 {
+                if glyphs[end - 1].code == 32 || glyphs[end - 1].code == 45 { word = end }
+                allowed = end
+            }
             if mode != .NoWrap && x + g.advance > limit {
                 if mode == .AnyCharacter {
                     if allowed > start { end = allowed; break }
@@ -63,7 +65,7 @@ priv fn next_row(glyphs: [NominalGlyph], start: u64, limit: f32, mode: LineBreak
 
 priv fn position_row(
     row: TextRow, glyphs: [NominalGlyph], justify: Justify, width: f32, baseline: f32,
-    text: str, mut line: VisualLine
+    starts: [u64], mut line: VisualLine
 ) -> (Vec<RunGlyph>, f32, f32) from {} {
     let free = (width - row.width + row.hanging).max(0.0)
     let offset = match justify { .Center => 0.5 * free, .Right | .End => free, _ => 0.0f32 }
@@ -81,7 +83,7 @@ priv fn position_row(
         let g = glyphs[j]
         positioned.push(RunGlyph { id: g.id, position: bevy.math.Vec2.new(x, baseline) })
         let delta = if j < row.visible_end && g.code == 32 { g.advance + extra } else { g.advance }
-        append_stops(mut line, text, g.byte, g.end, delta)
+        append_stops(mut line, starts, g.byte, g.end, delta)
         x += delta
         advance += delta
     }
@@ -104,6 +106,7 @@ pub fn FontFace.layout_simple(
     let above = ascent + ((height - (ascent + descent)) * 0.5).floor()
     let below = height - above
     let block = ShapedText { text_len: text.len(), size: bevy.math.Vec2.splat(0.0) }
+    block.graphemes = grapheme_boundaries(text)
     block.font_size = px
     block.reveal_advance = px * 0.6
     let zero = face.glyph_id(48)
@@ -117,7 +120,7 @@ pub fn FontFace.layout_simple(
     let start = 0u64
     let measured = 0.0f32
     while start <= nominal.len() {
-        let row = next_row(nominal, start, limit, settings.layout.linebreak)
+        let row = next_row(nominal, block.graphemes, start, limit, settings.layout.linebreak)
         rows.push(row)
         block.size.x = block.size.x.max(row.width)
         measured = measured.max(row.width - row.hanging)
@@ -138,7 +141,7 @@ pub fn FontFace.layout_simple(
                 ((face.ascent.to_f32() * scale).to_f64() - (face.descent.to_f32() * scale).to_f64()) * 0.25
             }
         }
-        let (glyphs, left, right) = position_row(row, nominal, settings.layout.justify, width, baseline, text, mut line)
+        let (glyphs, left, right) = position_row(row, nominal, settings.layout.justify, width, baseline, block.graphemes, mut line)
         block.lines.push(move line)
         if !glyphs.is_empty() {
             let geometry = RunGeometry {

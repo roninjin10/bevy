@@ -1,0 +1,72 @@
+namespace bevy.text
+
+priv fn word_space(text: str, byte: u64) -> bool {
+    let code = std.text.scalar_at(text, byte)
+    code == 32 || code == 160
+}
+
+// Parley moves to the end of a word when moving right, and to its
+// beginning when moving left. A soft wrap may add an affinity-only step.
+priv fn visual_word(text: str, block: ShapedText, focus: TextCursor, right: bool) -> TextCursor {
+    let words = word_boundaries(text)
+    let current = focus
+    while (right && current.index < text.len()) || (!right && current.index > 0) {
+        let next = adjacent_cluster(block, current, right)
+        if current == next || next.index == 0 || next.index == text.len() { return next }
+        current = next
+        if words[boundary_index(words, next.index)] != next.index { continue }
+        let byte = if right { text.floor_char_boundary(next.index - 1) } else { next.index }
+        if !word_space(text, byte) { return next }
+    }
+    current
+}
+
+priv fn logical_word(text: str, block: ShapedText, index: u64, right: bool) -> u64 {
+    if text.is_empty() { return 0 }
+    let words = word_boundaries(text)
+    let start = if index == text.len() { block.graphemes[block.graphemes.len() - 2] } else { index }
+    if right {
+        for i in (boundary_index(words, start) + 1)..words.len() {
+            let at = words[i]
+            if at == text.len() || !std.text.is_whitespace(std.text.Char(std.text.scalar_at(text, at))) { return at }
+        }
+        return text.len()
+    }
+    if start == 0 { return 0 }
+    let i = boundary_index(words, start - 1)
+    while i > 0 && std.text.is_whitespace(std.text.Char(std.text.scalar_at(text, words[i]))) { i -= 1 }
+    words[i]
+}
+
+@derive(Copy)
+priv struct DragOrigin { first: TextCursor, last: TextCursor, word: bool }
+
+priv fn hit_span(text: str, block: ShapedText, hit: TextCursor, word: bool, hard: bool) -> DragOrigin {
+    let row = cursor_line(block, hit)
+    if !word {
+        return DragOrigin { first: line_boundary(block, row, false, hard), last: line_boundary(block, row, true, hard), word }
+    }
+    if text.is_empty() || (hit.index == text.len() && block.lines[row].stops.is_empty()) {
+        let end = block.cursor_at_byte(text.len(), .Upstream)
+        return DragOrigin { first: end, last: end, word }
+    }
+    let byte = if hit.affinity == .Upstream && hit.index > 0 { hit.index - 1 } else { hit.index }
+    let words = word_boundaries(text)
+    let i = boundary_index(words, byte)
+    let end = if i + 1 < words.len() { words[i + 1] } else { text.len() }
+    DragOrigin { first: block.cursor_at_byte(words[i], .Upstream), last: block.cursor_at_byte(end, .Upstream), word }
+}
+
+priv fn drag_to(mut input: EditableText, block: ShapedText, hit: TextCursor, origin: DragOrigin, shift: bool) {
+    if shift {
+        input.state.anchor = if hit.index < origin.first.index { origin.last } else { origin.first }
+        input.state.focus = hit
+        return
+    }
+    let target = hit_span(input.buffer, block, hit, origin.word, false)
+    let first = if target.first.index <= origin.first.index { target.first } else { origin.first }
+    let last = if target.last.index >= origin.last.index { target.last } else { origin.last }
+    let right = target.first.index >= origin.first.index
+    input.state.anchor = if right { first } else { last }
+    input.state.focus = if right { last } else { first }
+}

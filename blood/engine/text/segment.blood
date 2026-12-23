@@ -1,0 +1,188 @@
+namespace bevy.text
+
+// Unicode 17.0.0, UAX #29 revision 47. Property order is shared with
+// tools/segment_data. Each transition stores a start scalar and a bit field.
+priv fn digits(offset: u64, n: u64) -> u32 {
+    let value = 0u32
+    for i in offset..(offset + n) { value = value * 26 + (SEGMENT_RANGES.byte(i).to_u32() - 65) }
+    value
+}
+
+priv fn properties(code: u32) -> u32 {
+    let lo = 0u64
+    let hi = SEGMENT_RANGES.len() / 8
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if digits(mid * 8, 5) <= code { lo = mid } else { hi = mid }
+    }
+    digits(lo * 8 + 5, 3)
+}
+
+@derive(Copy, Eq)
+priv enum Gcb { Other, Cr, Lf, Control, Extend, Zwj, Regional, Prepend, SpacingMark, L, V, T, Lv, Lvt }
+
+priv const GRAPHEME: [Gcb; 14] = [
+    .Other, .Cr, .Lf, .Control, .Extend, .Zwj, .Regional, .Prepend, .SpacingMark, .L, .V, .T, .Lv, .Lvt
+]
+
+@derive(Copy)
+priv struct GraphemeState {
+    previous: Gcb = .Other
+    odd_regional: bool = false
+    pictograph: bool = false
+    joined: bool = false
+    consonant: bool = false
+    linked: bool = false
+}
+
+priv fn control(g: Gcb) -> bool { g == .Cr || g == .Lf || g == .Control }
+
+priv fn breaks_cluster(s: GraphemeState, b: Gcb, pictograph: bool, indic: u32) -> bool {
+    let a = s.previous
+    if a == .Cr && b == .Lf { return false }
+    if control(a) || control(b) { return true }
+    if a == .L && (b == .L || b == .V || b == .Lv || b == .Lvt) { return false }
+    if (a == .Lv || a == .V) && (b == .V || b == .T) { return false }
+    if (a == .Lvt || a == .T) && b == .T { return false }
+    if b == .Extend || b == .Zwj || b == .SpacingMark || a == .Prepend { return false }
+    if s.linked && indic == 1 { return false }
+    if s.joined && pictograph { return false }
+    !(b == .Regional && s.odd_regional)
+}
+
+priv fn GraphemeState.advance(mut s: GraphemeState, code: u32) -> bool {
+    let props = properties(code)
+    let g = GRAPHEME[((props / 32) % 16).to_u64()]
+    let indic = (props / 512) % 4
+    let pictograph = props >= 2048
+    let split = breaks_cluster(s, g, pictograph, indic)
+    s.odd_regional = g == .Regional && !s.odd_regional
+    s.joined = g == .Zwj && s.pictograph
+    s.pictograph = pictograph || (s.pictograph && g == .Extend)
+    if indic == 0 || indic == 1 {
+        s.consonant = indic == 1
+        s.linked = false
+    } else if indic == 2 { s.linked = s.consonant }
+    s.previous = g
+    split
+}
+
+/// UTF-8 offsets including start and end. An empty string has one boundary.
+pub fn grapheme_boundaries(text: str) -> Vec<u64> from {} {
+    let result: Vec<u64> = [0]
+    let state = GraphemeState {}
+    let byte = 0u64
+    for code in text.chars() {
+        if state.advance(code) && byte > 0 { result.push(byte) }
+        byte = next_scalar(text, byte)
+    }
+    if byte > 0 { result.push(byte) }
+    result
+}
+
+@derive(Copy, Eq)
+priv enum Wb {
+    Other, Cr, Lf, Newline, Extend, Format, Zwj, Space, Letter, Hebrew, Single, Double,
+    MidLetter, MidNumLet, MidNum, Numeric, Katakana, ExtendNumLet, Regional
+}
+
+priv const WORD: [Wb; 19] = [
+    .Other, .Cr, .Lf, .Newline, .Extend, .Format, .Zwj, .Space, .Letter, .Hebrew, .Single, .Double,
+    .MidLetter, .MidNumLet, .MidNum, .Numeric, .Katakana, .ExtendNumLet, .Regional
+]
+
+priv fn word_class(props: u32) -> Wb { WORD[(props % 32).to_u64()] }
+
+priv fn ignored(w: Wb) -> bool { w == .Extend || w == .Format || w == .Zwj }
+priv fn separator(w: Wb) -> bool { w == .Cr || w == .Lf || w == .Newline }
+priv fn letter(w: Wb) -> bool { w == .Letter || w == .Hebrew }
+priv fn mid_letter(w: Wb) -> bool { w == .MidLetter || w == .MidNumLet || w == .Single }
+priv fn mid_number(w: Wb) -> bool { w == .MidNum || w == .MidNumLet || w == .Single }
+priv fn word_part(w: Wb) -> bool { letter(w) || w == .Numeric || w == .Katakana }
+
+priv fn following(text: str, offset: u64) -> Wb {
+    let at = offset
+    while at < text.len() {
+        let w = word_class(properties(std.text.scalar_at(text, at)))
+        if !ignored(w) { return w }
+        at = next_scalar(text, at)
+    }
+    .Other
+}
+
+@derive(Copy)
+priv struct WordState {
+    previous: Wb = .Other
+    left: Wb = .Other
+    before: Wb = .Other
+    odd_regional: bool = false
+}
+
+priv fn breaks_word(s: WordState, b: Wb, pictograph: bool, text: str, next: u64) -> bool {
+    if s.previous == .Cr && b == .Lf { return false }
+    if separator(s.previous) || separator(b) { return true }
+    if s.previous == .Zwj && pictograph { return false }
+    if s.previous == .Space && b == .Space { return false }
+    if ignored(b) { return false }
+
+    let a = s.left
+    if letter(a) && letter(b) { return false }
+    if letter(a) && mid_letter(b) && letter(following(text, next)) { return false }
+    if letter(s.before) && mid_letter(a) && letter(b) { return false }
+    if a == .Hebrew && b == .Single { return false }
+    if a == .Hebrew && b == .Double && following(text, next) == .Hebrew { return false }
+    if s.before == .Hebrew && a == .Double && b == .Hebrew { return false }
+    if a == .Numeric && (letter(b) || b == .Numeric) { return false }
+    if letter(a) && b == .Numeric { return false }
+    if s.before == .Numeric && mid_number(a) && b == .Numeric { return false }
+    if a == .Numeric && mid_number(b) && following(text, next) == .Numeric { return false }
+    if a == .Katakana && b == .Katakana { return false }
+    if (word_part(a) || a == .ExtendNumLet) && b == .ExtendNumLet { return false }
+    if a == .ExtendNumLet && word_part(b) { return false }
+    !(b == .Regional && s.odd_regional)
+}
+
+/// Default Unicode word boundaries, including punctuation and whitespace
+/// segments. The editor decides which of these stops to skip for each action.
+pub fn word_boundaries(text: str) -> Vec<u64> from {} {
+    let result: Vec<u64> = [0]
+    let s = WordState {}
+    let byte = 0u64
+    for code in text.chars() {
+        let props = properties(code)
+        let w = word_class(props)
+        let next = next_scalar(text, byte)
+        if byte != 0 && breaks_word(s, w, props >= 2048, text, next) { result.push(byte) }
+        if !ignored(w) {
+            s.before = s.left
+            s.left = w
+            s.odd_regional = w == .Regional && !s.odd_regional
+        }
+        s.previous = w
+        byte = next
+    }
+    if byte > 0 { result.push(byte) }
+    result
+}
+
+priv fn boundary_index(starts: [u64], offset: u64) -> u64 {
+    let lo = 0u64
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= offset { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+priv fn backspace_start(text: str, starts: [u64], end: u64) -> u64 {
+    let start = starts[boundary_index(starts, end - 1)]
+    let last = text.floor_char_boundary(end - 1)
+    if last == start { return start }
+    let first = std.text.scalar_at(text, start)
+    let flags = properties(first)
+    if first == 13 || flags >= 2048 || word_class(flags) == .Regional || std.text.scalar_at(text, last) == 0x20e3 {
+        return start
+    }
+    last
+}
