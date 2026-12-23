@@ -1,0 +1,113 @@
+namespace parity
+
+priv fn cast_scene(
+    mut w: bevy.ecs.World<u8>, mut meshes: bevy.ecs.Meshes,
+    owner: bevy.asset.Handle<bevy.mesh.Mesh>, proxy: bevy.asset.Handle<bevy.mesh.Mesh>
+) -> Vec<bevy.ecs.Entity> fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let ids: Vec<bevy.ecs.Entity> = []
+    for n in 0..16 {
+        let id = w.spawn_empty()?
+        ids.push(id)
+        meshes.insert(mut w, id, if n % 4 == 2 { .Mesh2d } else { .Mesh3d }, owner.share())?
+        let hi = if n == 0 { bevy.math.ONE.scale(33.0) } else { bevy.math.ONE }
+        w.insert_spatial(id, [
+            .GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(2.0 * n.to_f32()) }),
+            .Aabb(bevy.camera.Aabb.from_min_max(bevy.math.ZERO, hi)),
+            .InheritedVisibility(bevy.camera.InheritedVisibility { visible: n % 3 != 0 }),
+            .ViewVisibility(if n % 4 == 0 { bevy.camera.ViewVisibility.hidden() } else { bevy.camera.ViewVisibility.visible() })
+        ])?
+        if n % 5 == 0 { w.insert_picking(id, [.RayCastBackfaces])? }
+        if n % 3 == 2 { meshes.insert_simplified(mut w, id, proxy.share())? }
+        if n % 3 == 1 { w.insert_spatial(id, [.RenderLayers(bevy.camera.RenderLayers.from_layers([65]))])? }
+        if n == 14 { let _ = w.set_disabled(id, true) }
+    }
+    move ids
+}
+
+priv fn cast_settings(
+    mut w: bevy.ecs.World<u8>, ids: [bevy.ecs.Entity], camera: bevy.ecs.Entity, flags: u64
+) fails { bevy.ecs.ComponentError } {
+    if flags & 2 != 0 { w.insert_picking(camera, [.MeshPickingCamera])? }
+    else { let _ = w.remove_picking(camera, bevy.ecs.MESH_PICKING_CAMERA) }
+    let layers = match flags / 4 % 4 {
+        0 => bevy.camera.RenderLayers.default_layers(),
+        1 => bevy.camera.RenderLayers.from_layers([65]),
+        2 => bevy.camera.RenderLayers.from_layers([0, 65]),
+        _ => bevy.camera.RenderLayers.none()
+    }
+    w.insert_spatial(camera, [.RenderLayers(move layers)])?
+    for n in 0..ids.len() {
+        let kind = (n + flags / 32) % 7
+        if kind == 0 { let _ = w.remove_picking(ids[n], bevy.ecs.PICKABLE) }
+        else {
+            w.insert_picking(ids[n], [.Pickable(bevy.picking.Pickable {
+                is_hoverable: kind != 2, should_block_lower: kind <= 2 && flags & 256 == 0
+            })])?
+        }
+    }
+}
+
+priv fn same_mesh_hits(
+    data: [u8], mut at: u64, batches: [bevy.picking.PointerHits], ids: [bevy.ecs.Entity], camera: bevy.ecs.Entity
+) -> bool {
+    if at >= data.len() { return false }
+    let count = data[at].to_u64()
+    at += 1
+    if count == 0 { return batches.len() == 0 }
+    if batches.len() != 1 || batches[0].pointer != .Mouse || batches[0].picks.len() != count { return false }
+    if !same_ray_value(data, mut at, batches[0].order) { return false }
+    for pair in batches[0].picks {
+        let (id, hit) = pair
+        if at >= data.len() || data[at].to_u64() >= ids.len() || id != ids[data[at].to_u64()] { return false }
+        at += 1
+        if camera != hit.camera || !same_ray_value(data, mut at, hit.depth) { return false }
+        let .Some(point) = hit.position else { return false }
+        let .Some(normal) = hit.normal else { return false }
+        if !same_triple(data, mut at, point) || !same_triple(data, mut at, normal) { return false }
+    }
+    true
+}
+
+priv fn mesh_cast_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .MeshCastMismatch }
+    let .Ok(camera) = try w.spawn_empty() else { fail .MeshCastMismatch }
+    let cameras = [bevy.picking.PickingCamera {
+        entity: camera, camera: bevy.camera.Camera { order: -7 }, target: .None,
+        transform: bevy.transform.GlobalTransform {}, projection: .Perspective(bevy.camera.PerspectiveProjection {})
+    }]
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let .Ok(mesh) = try intersection_mesh(0) else { fail .MeshCastMismatch }
+    let owner = assets.add(mesh.clone())
+    defer { owner.release() }
+    if (try mesh.insert_indices(.U16([3, 4, 5]))) is .Err(_) { fail .MeshCastMismatch }
+    let proxy = assets.add(move mesh)
+    defer { proxy.release() }
+    let scene: Option<Vec<bevy.ecs.Entity>> = try cast_scene(mut w, mut meshes, owner, proxy)
+    let .Some(ids) = scene else { fail .MeshCastMismatch }
+    let caster = bevy.picking.MeshRayCast.new()
+    let picking = bevy.picking.PickingState.new()
+    let at: u64 = 0
+    for i in 0..3072 {
+        let flags = i / 3
+        if (try cast_settings(mut w, ids, camera, flags)) is .Err(_) { fail .MeshCastMismatch }
+        let settings = bevy.picking.MeshPickingSettings {
+            require_markers: flags & 1 != 0,
+            ray_cast_visibility: match i % 3 { 0 => .Any, 1 => .Visible, _ => .VisibleInView }
+        }
+        let forward = flags & 16 == 0
+        let z: f32 = if flags & 512 != 0 { 15.5 } else if forward { 40.0 } else { -2.0 }
+        picking.rays.map.insert(bevy.picking.RayId { camera, pointer: .Mouse }, bevy.math.Ray3d {
+            origin: bevy.math.Vec3.new(0.25, 0.25, z),
+            direction: if forward { bevy.math.Vec3.new(0.0, 0.0, -1.0) } else { bevy.math.Z }
+        })
+        settings.run(w, assets, cameras, mut caster, mut picking)
+        if !same_mesh_hits(data, mut at, picking.hits.drain(), ids, camera) {
+            std.sys.Stdio.write_out("Mesh picking differs in frame $i at byte $at\n")?
+            fail .MeshCastMismatch
+        }
+    }
+    if at != data.len() { fail .MeshCastMismatch }
+}

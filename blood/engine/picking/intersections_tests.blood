@@ -1,0 +1,91 @@
+namespace bevy.picking
+
+priv fn ray_mesh() -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.ZERO, bevy.math.X, bevy.math.Y, bevy.math.Z, bevy.math.Z.add(bevy.math.X), bevy.math.Z.add(bevy.math.Y)
+    ]))?
+    move mesh
+}
+
+test "mesh ray returns the closest face with world-space distance, point and triangle under nonuniform scale" {
+    let mesh = ray_mesh()?
+    let t = bevy.transform.Transform { translation: bevy.math.X, scale: bevy.math.Vec3.new(2.0, 2.0, 3.0) }.compute_affine()
+    let ray = bevy.math.Ray3d { origin: bevy.math.Vec3.new(1.5, 0.5, 5.0), direction: bevy.math.Z.neg() }
+    let hit = ray_mesh_intersection(ray, t, mesh, .Cull).get()?
+    assert hit.distance.to_bits() == 0x40000001 && hit.triangle_index == .Some(1)
+    assert hit.point == bevy.math.Vec3.new(1.5, 0.5, 3.0)
+    assert hit.normal == bevy.math.Z.scale(3.0) && hit.uv.is_none()
+    assert hit.barycentric_coords == bevy.math.Vec3.new(0.5, 0.25, 0.25)
+    assert hit.triangle is .Some(tri) && tri[2] == bevy.math.Vec3.new(1.0, 2.0, 3.0)
+    mesh.insert_indices(.U16([0, 1, 2, 3, 4, 5]))?
+    assert ray_mesh_intersection(ray, t, mesh, .Cull) == .Some(hit)
+    mesh.insert_indices(.U32([0, 1, 2, 3, 4, 5, 0]))?
+    assert ray_mesh_intersection(ray, t, mesh, .Cull).is_none()
+}
+
+test "mesh ray skips invalid references, preserves first hit ties and interpolates per-vertex data" {
+    let mesh = ray_mesh()?
+    let ray = bevy.math.Ray3d { origin: bevy.math.Vec3.new(0.25, 0.5, -2.0), direction: bevy.math.Z }
+    let t = bevy.transform.GlobalTransform {}
+    mesh.insert_indices(.U32([0, 1, 9, 0, 1, 2, 0, 1, 2]))?
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_NORMAL, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.X, bevy.math.Y, bevy.math.Z
+    ]))?
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_UV_0, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>([
+        bevy.math.ZERO.xy(), bevy.math.X.xy(), bevy.math.Y.xy()
+    ]))?
+    assert ray_mesh_intersection(ray, t, mesh, .Cull).is_none()
+    let hit = ray_mesh_intersection(ray, t, mesh, .Include).get()?
+    assert hit.distance == 2.0 && hit.triangle_index == .Some(1)
+    assert hit.normal == bevy.math.Vec3.new(0.25, 0.25, 0.5)
+    assert hit.uv == .Some(bevy.math.Vec2.new(0.25, 0.5))
+    let _ = mesh.take_gpu_data()?
+    assert ray_mesh_intersection(ray, t, mesh, .Include).is_none()
+}
+
+test "mesh ray box intervals handle parallel directions, inside origins and reflected transforms" {
+    let box = bevy.shape.Aabb3d.from_min_max(bevy.math.ONE.neg(), bevy.math.ONE)
+    let t = bevy.transform.GlobalTransform { x: bevy.math.X.scale(-2.0), translation: bevy.math.X.scale(5.0) }
+    let ray = bevy.math.Ray3d { origin: bevy.math.ZERO, direction: bevy.math.X }
+    assert ray_aabb_intersection_3d(ray, box, t) == .Some(3.0)
+    ray.origin = bevy.math.X.scale(5.0)
+    assert ray_aabb_intersection_3d(ray, box, t) == .Some(0.0)
+    ray.origin = bevy.math.Y.scale(2.0)
+    assert ray_aabb_intersection_3d(ray, box, t).is_none()
+    ray.origin = bevy.math.ZERO
+    ray.direction = bevy.math.X.neg()
+    assert ray_aabb_intersection_3d(ray, box, t).is_none()
+}
+
+test "mesh ray box follows glam operand order on a parallel slab boundary" {
+    let t = bevy.transform.GlobalTransform {
+        x: bevy.math.X.scale(2.0), y: bevy.math.Y.scale(0.5), z: bevy.math.Z.scale(4.0),
+        translation: bevy.math.Vec3.new(3.0, -2.0, 0.0)
+    }
+    let box = bevy.shape.Aabb3d.from_min_max(bevy.math.ZERO, bevy.math.ONE)
+    let ray = bevy.math.Ray3d { origin: bevy.math.Vec3.new(2.5, -2.0, 8.0), direction: bevy.math.Z.neg() }
+    // The conservative broad phase includes this case. No triangle is hit.
+    assert ray_aabb_intersection_3d(ray, box, t) == .Some(4.0)
+    assert ray_mesh_intersection(ray, t, ray_mesh()?, .Cull).is_none()
+}
+
+test "mesh ray reversed face preserves the sign of a zero barycentric component" {
+    let mesh = ray_mesh()?
+    mesh.insert_indices(.U32([0, 1, 8, 3, 5, 4]))?
+    let model = bevy.transform.GlobalTransform {
+        x: bevy.math.X.scale(2.0), y: bevy.math.Y.scale(0.5), translation: bevy.math.Vec3.new(3.0, -2.0, 0.0)
+    }
+    let ray = bevy.math.Ray3d { origin: bevy.math.Vec3.new(3.0, -1.6875, 1.0), direction: bevy.math.Vec3.new(0.0, 0.0, -1.0) }
+    let hit = ray_mesh_intersection(ray, model, mesh, .Include).get()?
+    assert hit.barycentric_coords.z.to_bits() == 0x80000000
+}
+
+test "mesh ray keeps the hit when a short UV column omits the selected triangle" {
+    let mesh = ray_mesh()?
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_UV_0, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>([
+        bevy.math.ZERO.xy(), bevy.math.X.xy(), bevy.math.Y.xy()
+    ]))?
+    let hit = ray_mesh_intersection(forward_ray(), bevy.transform.GlobalTransform {}, mesh, .Cull).get()?
+    assert hit.triangle_index == .Some(1) && hit.uv.is_none()
+}

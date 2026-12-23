@@ -1,0 +1,126 @@
+namespace bevy.picking
+
+@derive(Copy, Eq)
+pub enum RayCastVisibility { Any, Visible, VisibleInView }
+
+@derive(Eq)
+pub struct MeshHit { pub entity: bevy.ecs.Entity, pub hit: RayMeshHit }
+
+@derive(Copy, Eq, Ord)
+priv struct CastRank { depth: bevy.math.FloatOrd, index: u64 }
+
+/// Buffers are retained across casts. The returned view borrows this caster.
+pub struct MeshRayCast {
+    priv candidates: Vec<CastRank> = []
+    priv ranks: Vec<CastRank> = []
+    priv hits: Vec<MeshHit> = []
+    priv output: Vec<MeshHit> = []
+}
+
+pub fn MeshRayCast.new() -> MeshRayCast { MeshRayCast {} }
+
+priv fn candidate_depth<B>(
+    w: bevy.ecs.World<B>, id: bevy.ecs.Entity, ray: bevy.math.Ray3d, visibility: RayCastVisibility
+) -> Option<f32> {
+    let inherited = w.inherited_visibility(id)?
+    let view_visibility = w.view_visibility(id)?
+    if visibility == .Visible && !inherited.get() { return .None }
+    if visibility == .VisibleInView && !view_visibility.get() { return .None }
+    let box = w.aabb(id)?
+    ray_aabb_intersection_3d(ray, bevy.shape.Aabb3d.from_min_max(box.min(), box.max()), w.global_transform(id)?)
+}
+
+priv fn cast_geometry<B>(
+    w: bevy.ecs.World<B>, assets: bevy.asset.Assets<bevy.mesh.Mesh>, ray: bevy.math.Ray3d, id: bevy.ecs.Entity
+) -> Option<RayMeshHit> {
+    let key = w.simplified_mesh(id) ?? w.mesh_id(id, .Mesh3d) ?? w.mesh_id(id, .Mesh2d)?
+    let mesh = assets.get(key)?
+    let two_sided = w.has_component(id, bevy.ecs.MESH_2D) || w.has_component(id, bevy.ecs.RAY_CAST_BACKFACES)
+    ray_mesh_intersection(ray, w.global_transform(id)?, mesh, if two_sided { .Include } else { .Cull })
+}
+
+pub fn MeshRayCast.cast_ray<B>(
+    mut caster: MeshRayCast, w: bevy.ecs.World<B>, assets: bevy.asset.Assets<bevy.mesh.Mesh>, ray: bevy.math.Ray3d
+) -> [MeshHit] from { caster } {
+    caster.cast_ray_with(w, assets, ray, .VisibleInView, { _ => true }, { _ => true })
+}
+
+pub fn MeshRayCast.cast_ray_with<B>(
+    mut caster: MeshRayCast, w: bevy.ecs.World<B>, assets: bevy.asset.Assets<bevy.mesh.Mesh>, ray: bevy.math.Ray3d,
+    visibility: RayCastVisibility, filter: (bevy.ecs.Entity) -> bool from {}, early_exit: (bevy.ecs.Entity) -> bool from {}
+) -> [MeshHit] from { caster } {
+    caster.candidates.clear()
+    caster.ranks.clear()
+    caster.hits.clear()
+    caster.output.clear()
+    let ids = w.query(bevy.ecs.Query { filter: .Or([
+        .With(bevy.ecs.MESH_2D), .With(bevy.ecs.MESH_3D), .With(bevy.ecs.SIMPLIFIED_MESH)
+    ]) })
+    for i in 0..ids.len() {
+        let .Some(depth) = candidate_depth(w, ids[i], ray, visibility) else { continue }
+        caster.candidates.push(CastRank { depth: bevy.math.FloatOrd.new(depth), index: i })
+    }
+    caster.candidates.sort()
+    // A box gives only a lower bound. Later boxes can contain closer triangles.
+    let nearest = bevy.math.FloatOrd.new(std.f32.INFINITY)
+    for candidate in caster.candidates {
+        let id = ids[candidate.index]
+        if !filter(id) || candidate.depth > nearest { continue }
+        let .Some(hit) = cast_geometry(w, assets, ray, id) else { continue }
+        let depth = bevy.math.FloatOrd.new(hit.distance)
+        if early_exit(id) && depth < nearest { nearest = depth }
+        caster.ranks.push(CastRank { depth, index: caster.hits.len() })
+        caster.hits.push(MeshHit { entity: id, hit: move hit })
+    }
+    caster.ranks.sort()
+    for rank in caster.ranks {
+        if rank.depth > nearest { break }
+        caster.output.push(caster.hits[rank.index].clone())
+    }
+    caster.output[..]
+}
+
+@derive(Copy, Eq)
+pub struct MeshPickingSettings {
+    pub require_markers: bool = false
+    pub ray_cast_visibility: RayCastVisibility = .VisibleInView
+}
+
+pub fn MeshPickingSettings.run<B>(
+    settings: MeshPickingSettings, w: bevy.ecs.World<B>, assets: bevy.asset.Assets<bevy.mesh.Mesh>,
+    cameras: [PickingCamera], mut caster: MeshRayCast, mut picking: PickingState
+) {
+    let base = bevy.camera.RenderLayers.default_layers()
+    let keys = picking.rays.map.keys_view()
+    let values = picking.rays.map.values_view()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(c) = camera_for(cameras, key.camera) else { continue }
+        if !w.contains(c.entity) || w.is_disabled(c.entity) { continue }
+        if settings.require_markers && !w.has_component(c.entity, bevy.ecs.MESH_PICKING_CAMERA) { continue }
+        let hits = caster.cast_ray_with(w, assets, values[i], settings.ray_cast_visibility, { id =>
+            if !shared_layers(w, c.entity, id, base) { return false }
+            if w.pickable(id) is .Some(p) { p.is_hoverable } else { !settings.require_markers }
+        }, { id =>
+            w.pickable(id) is .Some(p) && p.should_block_lower
+        })
+        if hits.len() == 0 { continue }
+        let batch = PointerHits { pointer: key.pointer, order: c.camera.order.to_f32() }
+        for entry in hits {
+            batch.picks.push((entry.entity, HitData {
+                camera: key.camera, depth: entry.hit.distance,
+                position: .Some(entry.hit.point), normal: .Some(entry.hit.normal)
+            }))
+        }
+        let _ = picking.hits.write(move batch)
+    }
+}
+
+@derive(Copy)
+pub struct MeshPickingPlugin {}
+
+pub fn MeshPickingPlugin.build<S>(mut app: bevy.app.App<S>, move system: S) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.mesh.picking", move system, { mut a, move backend =>
+        try a.add_system_in_set(.PreUpdate, BACKEND, move backend)
+    })?
+}

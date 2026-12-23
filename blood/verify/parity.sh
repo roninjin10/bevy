@@ -50,7 +50,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

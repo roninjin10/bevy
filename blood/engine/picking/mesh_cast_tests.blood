@@ -1,0 +1,173 @@
+namespace bevy.picking
+
+priv fn forward_ray() -> bevy.math.Ray3d {
+    bevy.math.Ray3d { origin: bevy.math.Vec3.new(0.25, 0.25, 10.0), direction: bevy.math.Z.neg() }
+}
+
+priv fn setup_cast_entity(
+    mut w: bevy.ecs.World<u8>, id: bevy.ecs.Entity, z: f32
+) fails { bevy.ecs.ComponentError } {
+    w.insert_spatial(id, [
+        .GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(z) }),
+        .Aabb(bevy.camera.Aabb.from_min_max(bevy.math.ZERO, bevy.math.ONE)),
+        .InheritedVisibility(bevy.camera.InheritedVisibility { visible: true }),
+        .ViewVisibility(bevy.camera.ViewVisibility.visible())
+    ])?
+}
+
+test "mesh ray cast sorts actual hits, discards hits behind a blocker and filters candidates" {
+    let w = bevy.ecs.World.new<u8>()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let owner = assets.add(ray_mesh()?)
+    defer { owner.release() }
+    let ids: Vec<bevy.ecs.Entity> = []
+    for z in [1.0f32, 3.0f32, 6.0f32, -2.0f32] {
+        let id = w.spawn_empty()?
+        ids.push(id)
+        meshes.insert(mut w, id, .Mesh3d, owner.share())?
+        setup_cast_entity(mut w, id, z)?
+    }
+    // Force the farthest triangle to be tested first.
+    w.insert_spatial(ids[3], [.Aabb(bevy.camera.Aabb.from_min_max(bevy.math.ZERO, bevy.math.ONE.scale(15.0)))])?
+    let caster = MeshRayCast.new()
+    let nearest = caster.cast_ray(w, assets, forward_ray())
+    assert nearest.len() == 1 && nearest[0].entity == ids[2] && nearest[0].hit.distance == 3.0
+    let filtered = caster.cast_ray_with(w, assets, forward_ray(), .Any, { id => id != ids[2] }, { id => id == ids[0] })
+    assert filtered.len() == 2 && filtered[0].entity == ids[1] && filtered[1].entity == ids[0]
+    let all = caster.cast_ray_with(w, assets, forward_ray(), .Visible, { _ => true }, { _ => false })
+    assert all.len() == 4 && all[2].hit.distance == 8.0 && all[3].entity == ids[3]
+    let _ = w.set_disabled(ids[2], true)
+    w.insert_spatial(ids[1], [.ViewVisibility(bevy.camera.ViewVisibility.hidden())])?
+    w.insert_spatial(ids[0], [.InheritedVisibility(bevy.camera.InheritedVisibility {})])?
+    assert caster.cast_ray(w, assets, forward_ray())[0].entity == ids[0]
+    assert caster.cast_ray_with(w, assets, forward_ray(), .Visible, { _ => true }, { _ => true })[0].entity == ids[1]
+    assert w.remove_spatial(ids[1], bevy.ecs.AABB)
+    let rest = caster.cast_ray_with(w, assets, forward_ray(), .Any, { _ => true }, { _ => false })
+    assert rest.len() == 2 && rest[0].entity == ids[0]
+}
+
+test "mesh ray cast includes backfaces on 2d and prefers simplified geometry over 3d and 2d handles" {
+    let w = bevy.ecs.World.new<u8>()?
+    let id = w.spawn_empty()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let ray = bevy.math.Ray3d { origin: bevy.math.Vec3.new(0.25, 0.25, -2.0), direction: bevy.math.Z }
+    let caster = MeshRayCast.new()
+    meshes.insert(mut w, id, .Mesh3d, assets.add(ray_mesh()?))?
+    setup_cast_entity(mut w, id, 0.0)?
+    assert caster.cast_ray(w, assets, ray).len() == 0
+    w.insert_picking(id, [.RayCastBackfaces])?
+    assert caster.cast_ray(w, assets, ray)[0].hit.distance == 2.0
+    assert w.remove_picking(id, bevy.ecs.RAY_CAST_BACKFACES)
+    let second = ray_mesh()?
+    second.insert_indices(.U16([3, 4, 5]))?
+    meshes.insert(mut w, id, .Mesh2d, assets.add(move second))?
+    assert caster.cast_ray(w, assets, ray)[0].hit.distance == 2.0
+    let proxy = ray_mesh()?
+    proxy.insert_indices(.U32([3, 4, 5]))?
+    meshes.insert_simplified(mut w, id, assets.add(move proxy))?
+    assert w.is_added(id, bevy.ecs.SIMPLIFIED_MESH)
+    assert caster.cast_ray(w, assets, ray)[0].hit.distance == 3.0
+    meshes.insert_simplified(mut w, id, assets.reserve_handle())?
+    assert caster.cast_ray(w, assets, ray).len() == 0
+    assert meshes.remove_simplified(mut w, id) && w.removed(bevy.ecs.SIMPLIFIED_MESH) == [id]
+    assets.track()
+    assert assets.len() == 2
+    assert w.despawn(id)
+    assert (try meshes.insert_simplified(mut w, id, assets.add(ray_mesh()?))) is .Err(.NotSpawned)
+    meshes.track(w)
+    assets.track()
+    assert assets.is_empty()
+}
+
+test "mesh ray camera backend honors opt-in markers, layers, unmarked nonblocking entities and empty hits" {
+    let w = bevy.ecs.World.new<u8>()?
+    let camera = w.spawn_empty()?
+    let cameras = [PickingCamera {
+        entity: camera, camera: bevy.camera.Camera { order: 5 }, target: .None,
+        transform: bevy.transform.GlobalTransform {}, projection: .Perspective(bevy.camera.PerspectiveProjection {})
+    }]
+    let picking = PickingState.new()
+    picking.rays.map.insert(RayId { camera, pointer: .Mouse }, forward_ray())
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let owner = assets.add(ray_mesh()?)
+    defer { owner.release() }
+    let ids: Vec<bevy.ecs.Entity> = []
+    for z in [8.0f32, 7.0f32, 6.0f32, 5.0f32, 4.0f32, 3.0f32] {
+        let id = w.spawn_empty()?
+        ids.push(id)
+        meshes.insert(mut w, id, .Mesh3d, owner.share())?
+        setup_cast_entity(mut w, id, z)?
+    }
+    w.insert_spatial(ids[0], [.RenderLayers(bevy.camera.RenderLayers.from_layers([65]))])?
+    w.insert_picking(ids[1], [.Pickable(Pickable { is_hoverable: false })])?
+    w.insert_picking(ids[3], [.Pickable(Pickable { should_block_lower: false })])?
+    w.insert_picking(ids[4], [.Pickable(Pickable {})])?
+    let settings = MeshPickingSettings {}
+    let caster = MeshRayCast.new()
+    settings.run(w, assets, cameras, mut caster, mut picking)
+    let batch = picking.hits.drain()
+    assert batch.len() == 1 && batch[0].pointer == .Mouse && batch[0].order == 5.0
+    let picks = batch[0].picks
+    assert picks.len() == 3 && picks[0].0 == ids[2] && picks[1].0 == ids[3] && picks[2].0 == ids[4]
+    assert picks[0].1.depth == 3.0 && picks[0].1.camera == camera
+    assert picks[0].1.normal == .Some(bevy.math.Z)
+    settings.require_markers = true
+    settings.run(w, assets, cameras, mut caster, mut picking)
+    assert picking.hits.len() == 0
+    w.insert_picking(camera, [.MeshPickingCamera])?
+    settings.run(w, assets, cameras, mut caster, mut picking)
+    let marked = picking.hits.drain()
+    assert marked.len() == 1 && marked[0].picks.len() == 2
+    w.insert_spatial(camera, [.RenderLayers(bevy.camera.RenderLayers.from_layers([65]))])?
+    settings.run(w, assets, cameras, mut caster, mut picking)
+    assert picking.hits.len() == 0
+    w.insert_picking(ids[0], [.Pickable(Pickable {})])?
+    settings.run(w, assets, cameras, mut caster, mut picking)
+    let high = picking.hits.drain()
+    assert high.len() == 1 && high[0].picks.len() == 1 && high[0].picks[0].0 == ids[0]
+}
+
+test "mesh picking plugin schedules the backend after ray preparation and before hover" {
+    let app = bevy.app.App.new<u8>()
+    app.add_system_in_set(.PreUpdate, HOVER, 3u8)?
+    MeshPickingPlugin.build(mut app, 2u8)?
+    PickingPlugin.build(mut app, 1u8, 4u8)?
+    let order: Vec<u8> = []
+    app.update(.FixedTimesteps(0), { system, _ => order.push(system); .Ok(()) })?
+    assert order == [1, 2, 4, 3] || order == [1, 4, 2, 3]
+    assert (try MeshPickingPlugin.build(mut app, 2u8)) is .Err(.DuplicatePlugin)
+}
+
+test "mesh ray accepts a standalone proxy only when spatial columns exist and includes tied blockers" {
+    let w = bevy.ecs.World.new<u8>()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let owner = assets.add(ray_mesh()?)
+    defer { owner.release() }
+    let first = w.spawn_empty()?
+    let second = w.spawn_empty()?
+    let caster = MeshRayCast.new()
+    meshes.insert_simplified(mut w, first, owner.share())?
+    assert !w.has_component(first, bevy.ecs.GLOBAL_TRANSFORM)
+    assert caster.cast_ray_with(w, assets, forward_ray(), .Any, { _ => true }, { _ => false }).len() == 0
+    meshes.insert(mut w, second, .Mesh3d, owner.share())?
+    setup_cast_entity(mut w, first, 2.0)?
+    setup_cast_entity(mut w, second, 2.0)?
+    let both = caster.cast_ray(w, assets, forward_ray())
+    assert both.len() == 2 && both[0].entity != both[1].entity
+    assert both[0].hit.distance == 7.0 && both[1].hit.distance == 7.0
+    assert w.remove_spatial(first, bevy.ecs.VIEW_VISIBILITY)
+    let single = caster.cast_ray_with(w, assets, forward_ray(), .Any, { _ => true }, { _ => false })
+    assert single.len() == 1 && single[0].entity == second
+}

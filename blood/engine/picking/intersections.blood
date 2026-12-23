@@ -1,0 +1,141 @@
+namespace bevy.picking
+
+@derive(Copy, Eq)
+pub enum Backfaces { Cull, Include }
+
+@derive(Eq)
+pub struct RayMeshHit {
+    pub point: bevy.math.Vec3
+    pub normal: bevy.math.Vec3
+    pub barycentric_coords: bevy.math.Vec3
+    pub distance: f32
+    pub triangle: Option<[bevy.math.Vec3; 3]>
+    pub uv: Option<bevy.math.Vec2>
+    pub triangle_index: Option<u64>
+}
+
+@derive(Copy, Eq)
+pub struct RayTriangleHit { pub distance: f32, pub barycentric_coords: (f32, f32) }
+
+priv fn slab(origin: f32, direction: f32, lo: f32, hi: f32) -> (f32, f32) {
+    let inverse = 1.0 / direction
+    let a = (lo - origin) * inverse
+    let b = (hi - origin) * inverse
+    if direction.to_bits() >> 31 == 0 { (a, b) } else { (b, a) }
+}
+
+/// Preserve the ray parameter through the inverse transform. Match glam's
+/// SIMD comparisons, which select the second operand on unordered lanes.
+pub fn ray_aabb_intersection_3d(
+    ray: bevy.math.Ray3d, box: bevy.shape.Aabb3d, model: bevy.transform.GlobalTransform
+) -> Option<f32> {
+    let inverse = model.inverse()
+    let d = inverse.transform_vector(ray.direction)
+    let p = inverse.transform_point(ray.origin)
+    let x = slab(p.x, d.x, box.min.x, box.max.x)
+    let y = slab(p.y, d.y, box.min.y, box.max.y)
+    let z = slab(p.z, d.z, box.min.z, box.max.z)
+    let enter = if x.0 > y.0 { x.0 } else { y.0 }
+    let leave = if x.1 < y.1 { x.1 } else { y.1 }
+    let near = (if enter > z.0 { enter } else { z.0 }).max(0.0)
+    let far = if leave < z.1 { leave } else { z.1 }
+    if near <= far { .Some(near) } else { .None }
+}
+
+priv fn ray_triangle_intersection(
+    ray: bevy.math.Ray3d, points: [bevy.math.Vec3; 3], faces: Backfaces
+) -> Option<RayTriangleHit> {
+    let ab = points[1].sub(points[0])
+    let ac = points[2].sub(points[0])
+    let p = ray.direction.cross(ac)
+    let det = ab.dot(p)
+    let test_det = if faces == .Cull { det } else { det.abs() }
+    if test_det < std.f32.EPSILON { return .None }
+    let inverse = 1.0 / det
+    let offset = ray.origin.sub(points[0])
+    let u = offset.dot(p) * inverse
+    if !(u >= 0.0 && u <= 1.0) { return .None }
+    let q = offset.cross(ab)
+    let v = ray.direction.dot(q) * inverse
+    if v < 0.0 || u + v > 1.0 { return .None }
+    .Some(RayTriangleHit { distance: ac.dot(q) * inverse, barycentric_coords: (u, v) })
+}
+
+priv fn face_values<T: bevy.mesh.VertexElement + std.Copy>(
+    column: bevy.mesh.VertexAttributeValues, indices: [u64; 3]
+) -> Option<[T; 3]> from {} {
+    .Some([column.get<T>(indices[0])?, column.get<T>(indices[1])?, column.get<T>(indices[2])?])
+}
+
+priv fn face_uv(mesh: bevy.mesh.Mesh, indices: [u64; 3], weights: bevy.math.Vec3) -> Option<bevy.math.Vec2> {
+    let .Ok(column) = try mesh.try_attribute(bevy.mesh.ATTRIBUTE_UV_0.id) else { return .None }
+    let uv = face_values<bevy.math.Vec2>(column, indices)?
+    .Some(uv[0].scale(weights.x).add(uv[1].scale(weights.y)).add(uv[2].scale(weights.z)))
+}
+
+priv fn face_normal(
+    mesh: bevy.mesh.Mesh, indices: [u64; 3], weights: bevy.math.Vec3, points: [bevy.math.Vec3; 3]
+) -> bevy.math.Vec3 {
+    if (try mesh.try_attribute(bevy.mesh.ATTRIBUTE_NORMAL.id)) is .Ok(column) &&
+        face_values<bevy.math.Vec3>(column, indices) is .Some(normals) {
+        return normals[1].scale(weights.y).add(normals[2].scale(weights.z)).add(normals[0].scale(weights.x))
+    }
+    let n = bevy.mesh.triangle_area_normal(points[0], points[1], points[2])
+    n.scale(1.0 / n.length())
+}
+
+/// Return the closest forward hit. Ties retain the first triangle in the
+/// source buffer, even when earlier triangles have invalid vertex indices.
+pub fn ray_mesh_intersection(
+    ray: bevy.math.Ray3d, model: bevy.transform.GlobalTransform, mesh: bevy.mesh.Mesh, faces: Backfaces
+) -> Option<RayMeshHit> {
+    if mesh.primitive_topology() != .TriangleList { return .None }
+    let .Ok(vertices) = try mesh.try_attribute(bevy.mesh.ATTRIBUTE_POSITION.id) else { return .None }
+    if vertices.format() != .Float32x3 { return .None }
+    let .Ok(indices) = try mesh.indices() else { return .None }
+    let count = vertices.len()
+    if indices is .Some(buffer) {
+        if buffer.len() % 3 != 0 { return .None }
+        count = buffer.len()
+    }
+    let inverse = model.inverse()
+    let d = inverse.transform_vector(ray.direction)
+    let len = d.length()
+    if !len.is_finite() || len <= 0.0 { return .None }
+    let local = bevy.math.Ray3d {
+        origin: inverse.transform_point(ray.origin),
+        direction: bevy.math.Vec3.new(d.x / len, d.y / len, d.z / len)
+    }
+    let nearest = std.f32.from_bits(0x7f7fffff)
+    let best: Option<RayTriangleHit> = .None
+    let face: u64 = 0
+    let selected: [u64; 3] = [0, 0, 0]
+    for i in 0..(count / 3) {
+        let start = i * 3
+        let ids: [u64; 3] = [start, start + 1, start + 2]
+        if indices is .Some(buffer) {
+            for j in 0..3 { ids[j] = buffer.get(start + j)?.to_u64() }
+        }
+        let .Some(points) = face_values<bevy.math.Vec3>(vertices, ids) else { continue }
+        let .Some(hit) = ray_triangle_intersection(local, points, faces) else { continue }
+        if hit.distance >= 0.0 && hit.distance < nearest {
+            nearest = hit.distance
+            best = .Some(hit)
+            selected = ids
+            face = i
+        }
+    }
+    let (u, v) = best?.barycentric_coords
+    let weights = bevy.math.Vec3.new(1.0 - u - v, u, v)
+    let points = face_values<bevy.math.Vec3>(vertices, selected)?
+    let offset = local.direction.scale(nearest)
+    .Some(RayMeshHit {
+        distance: model.transform_vector(offset).length(),
+        point: model.transform_point(local.origin.add(offset)),
+        normal: model.transform_vector(face_normal(mesh, selected, weights, points)),
+        uv: face_uv(mesh, selected, weights),
+        barycentric_coords: weights,
+        triangle_index: .Some(face),
+        triangle: .Some([model.transform_point(points[0]), model.transform_point(points[1]), model.transform_point(points[2])])
+    })
+}

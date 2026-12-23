@@ -1,0 +1,89 @@
+namespace parity
+
+priv fn intersection_mesh(i: u64) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    let x = bevy.math.X
+    let y = bevy.math.Y
+    let z = bevy.math.Z
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.ZERO, x, y, z, z.add(x), z.add(y)
+    ]))?
+    let normals = [x, y, z, x, y, bevy.math.Vec3.new(0.0, 0.0, -1.0)]
+    let n = i / 80 % 3
+    if n != 0 {
+        let len: u64 = if n == 1 { 6 } else { 3 }
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_NORMAL, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>(normals[0..len]))?
+    }
+    if i & 256 != 0 {
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_UV_0, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>([
+            bevy.math.ZERO.xy(), x.xy(), y.xy(), bevy.math.ONE.xy(), x.xy(), y.xy()
+        ]))?
+    }
+    match i / 16 % 5 {
+        0 => {},
+        1 => mesh.insert_indices(.U16([0, 1, 2, 3, 4, 5]))?,
+        2 => mesh.insert_indices(.U32([0, 1, 8, 3, 5, 4]))?,
+        3 => mesh.insert_indices(.U16([0, 1, 2, 3]))?,
+        _ => mesh.insert_indices(.U32([0, 1, 2, 0, 1, 2]))?
+    }
+    move mesh
+}
+
+priv fn same_ray_value(data: [u8], mut at: u64, f: f32) -> bool {
+    if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != f.to_bits() { return false }
+    at += 4
+    true
+}
+
+priv fn mesh_ray_case(i: u64, data: [u8], mut at: u64) -> bool {
+    let depths: [f32; 5] = [2.0, -1.0, 0.5, 1.0, 0.0]
+    let x = ((i % 13).to_f32() - 2.0) * 0.125
+    let y = ((i / 13 % 13).to_f32() - 2.0) * 0.125
+    let model = bevy.transform.GlobalTransform {
+        x: bevy.math.Vec3.new(if i & 1 == 0 { 2.0 } else { -1.0 }, 0.0, 0.0),
+        y: bevy.math.Y.scale(0.5),
+        z: bevy.math.Z.scale(if i & 2 == 0 { 1.0 } else { 4.0 }),
+        translation: bevy.math.Vec3.new(3.0, -2.0, 0.0)
+    }
+    let ray = bevy.math.Ray3d {
+        origin: model.transform_point(bevy.math.Vec3.new(x, y, depths[i / 169 % 5])),
+        direction: if i & 4 == 0 { bevy.math.Vec3.new(0.0, 0.0, -1.0) } else { bevy.math.Z }
+    }
+    let box = bevy.shape.Aabb3d.from_min_max(bevy.math.ZERO, bevy.math.ONE)
+    let near = bevy.picking.ray_aabb_intersection_3d(ray, box, model)
+    let .Ok(mesh) = try intersection_mesh(i) else { return false }
+    let hit = bevy.picking.ray_mesh_intersection(ray, model, mesh, if i & 8 == 0 { .Cull } else { .Include })
+    if at + 2 > data.len() || near.is_some() != (data[at] != 0) { return false }
+    at += 1
+    if hit.is_some() != (data[at] != 0) { return false }
+    at += 1
+    if near is .Some(d) && !same_ray_value(data, mut at, d) { return false }
+    if hit is .Some(h) {
+        if at >= data.len() || h.triangle_index != .Some(data[at].to_u64()) { return false }
+        at += 1
+        if !same_ray_value(data, mut at, h.distance) { return false }
+        let .Some(tri) = h.triangle else { return false }
+        for v in [h.point, h.normal, h.barycentric_coords, tri[0], tri[1], tri[2]] {
+            if !same_triple(data, mut at, v) { return false }
+        }
+        if h.uv.is_some() != (i & 256 != 0) { return false }
+        if h.uv is .Some(uv) && (!same_ray_value(data, mut at, uv.x) || !same_ray_value(data, mut at, uv.y)) { return false }
+    }
+    true
+}
+
+priv fn mesh_ray_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..4096 {
+        if !mesh_ray_case(i, data, mut at) {
+            std.sys.Stdio.write_out("Mesh ray $i differs at byte $at\n")?
+            fail .MeshRayMismatch
+        }
+    }
+    let model = bevy.transform.Transform { translation: bevy.math.X, scale: bevy.math.Vec3.new(2.0, 2.0, 3.0) }.compute_affine()
+    let ray = bevy.math.Ray3d { origin: bevy.math.Vec3.new(1.5, 0.5, 5.0), direction: bevy.math.Vec3.new(0.0, 0.0, -1.0) }
+    let .Ok(mesh) = try intersection_mesh(0) else { fail .MeshRayMismatch }
+    let .Some(h) = bevy.picking.ray_mesh_intersection(ray, model, mesh, .Cull) else { fail .MeshRayMismatch }
+    if !same_ray_value(data, mut at, h.distance) { fail .MeshRayMismatch }
+    if at != data.len() { fail .MeshRayMismatch }
+}
