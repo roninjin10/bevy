@@ -1,0 +1,94 @@
+namespace bevy.app
+
+test "exit requests choose the earliest error across both buffers without consuming it" {
+    let game = RunningApp.new(App.new<u8>(), bevy.ecs.World.new<u8>()?)?
+    assert game.should_exit({ code => AppExit.from_code(code) }).is_none()
+    let _ = game.world.write_message(APP_EXIT, 0)
+    assert game.should_exit({ code => AppExit.from_code(code) }) == .Some(AppExit.success())
+    let _ = game.world.write_message(APP_EXIT, 255)
+    game.world.update_messages()
+    let _ = game.world.write_message(APP_EXIT, 73)
+    assert game.should_exit({ code => AppExit.from_code(code) }) == .Some(AppExit.from_code(255))
+    assert game.should_exit({ code => AppExit.from_code(code) }) == .Some(AppExit.from_code(255))
+    game.world.update_messages()
+    assert game.should_exit({ code => AppExit.from_code(code) }) == .Some(AppExit.from_code(73))
+    game.world.update_messages()
+    assert game.should_exit({ code => AppExit.from_code(code) }).is_none()
+    assert AppExit.success().is_success() && AppExit.error().is_error() && AppExit.error().code == 1
+}
+
+test "run once returns success by default and includes commands from Last" {
+    provide { std.sys.Clock.Test } {
+        let app = App.new<u8>()
+        let last = bevy.ecs.Schedule.new<u8>()
+        let _ = last.add_deferred_system(1)
+        app.set_schedule(.Last, move last)?
+        let game = RunningApp.new(move app, bevy.ecs.World.new<u8>()?)?
+        let first = game.run(.Once, { code => AppExit.from_code(code) }, { _, _ => .Ok(true) },
+            { _, mut _, mut _ => .Ok(()) })?
+        assert first.is_success()
+        let second = game.run(.Once, { code => AppExit.from_code(code) }, { _, _ => .Ok(true) },
+            { _, mut _, mut q =>
+                q.write_message(APP_EXIT, 0)
+                q.write_message(APP_EXIT, 42)
+                .Ok(())
+            })?
+        assert second.code == 42
+    }
+}
+
+test "loop runner accounts for frame work and never sleeps after exit" {
+    provide { std.sys.Clock.Test } {
+        let app = App.new<u8>()
+        app.add_time()?
+        app.add_system(.Update, 1)
+        let game = RunningApp.new(move app, bevy.ecs.World.new<u8>()?)?
+        let times: Vec<u64> = []
+        let result = game.run(.Loop(.Some(std.time.Duration { ns: 1000 })),
+            { code => AppExit.from_code(code) }, { _, _ => .Ok(true) },
+            { call, mut world, mut _ =>
+                times.push(call.time.elapsed.low_nanos())
+                if times.len() == 4 { let _ = world.write_message(APP_EXIT, 7) }
+                .Ok(())
+            })?
+        assert times == [0, 1000, 2000, 3000]
+        assert std.sys.Clock.Test.reading() == 3000 && result.code == 7
+    }
+}
+
+test "runner subtracts elapsed work and skips sleep on overrun" {
+    for work in [400i64, 1500i64] {
+        provide { std.sys.Clock.Test } {
+            std.sys.Clock.Test.set_step(std.time.Duration { ns: work })
+            let app = App.new<u8>()
+            app.add_system(.Update, 1)
+            let game = RunningApp.new(move app, bevy.ecs.World.new<u8>()?)?
+            let count: u32 = 0
+            let result = game.run(.Loop(.Some(std.time.Duration { ns: 1000 })),
+                { code => AppExit.from_code(code) }, { _, _ => .Ok(true) },
+                { _, mut world, mut _ =>
+                    count += 1
+                    if count == 2 { let _ = world.write_message(APP_EXIT, 0) }
+                    .Ok(())
+                })?
+            assert result.is_success() && count == 2
+            let sleep = if work < 1000 { 1000 - work } else { 0i64 }
+            assert std.sys.Clock.Test.reading() == (work * 3 + sleep).to_u64()
+        }
+    }
+}
+
+test "negative runner interval fails before startup" {
+    provide { std.sys.Clock.Test } {
+        let app = App.new<u8>()
+        app.add_system(.Startup, 1)
+        let game = RunningApp.new(move app, bevy.ecs.World.new<u8>()?)?
+        let result: Option<AppExit> = try game.run(.Loop(.Some(std.time.Duration { ns: -1 })),
+            { code => AppExit.from_code(code) }, { _, _ => .Ok(true) },
+            { _, mut world, mut _ =>
+                let _ = world.write_message(APP_EXIT, 1)
+                .Ok(())
+            })
+        assert result.is_none() && !game.app.started
+    }
+}

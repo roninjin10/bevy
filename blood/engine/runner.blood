@@ -1,0 +1,52 @@
+namespace bevy.app
+
+pub const APP_EXIT: str = "bevy.app.AppExit"
+
+@derive(Copy, Eq)
+pub struct AppExit { priv code: u8 }
+
+pub fn AppExit.success() -> AppExit { AppExit { code: 0 } }
+pub fn AppExit.error() -> AppExit { AppExit { code: 1 } }
+pub fn AppExit.from_code(code: u8) -> AppExit { AppExit { code } }
+pub fn AppExit.is_error(exit: AppExit) -> bool { exit.code != 0 }
+pub fn AppExit.is_success(exit: AppExit) -> bool { exit.code == 0 }
+
+@derive(Copy)
+pub enum RunMode { Once, Loop(Option<std.time.Duration>) }
+
+/// Project the world's payload type onto AppExit. Scan in delivery order
+/// using a fresh cursor so polling does not consume another reader's exits.
+pub fn RunningApp.should_exit<S, B>(game: RunningApp<S, B>, project: B -> AppExit from {}) -> Option<AppExit> {
+    let .Some(messages) = game.world.messages(APP_EXIT) else { return .None }
+    if messages.len() == 0 { return .None }
+    let cursor = messages.cursor()
+    while cursor.next_id(messages) is .Some(id) {
+        let .Some(value) = messages.get_view(id) else { continue }
+        let exit = project(value)
+        if exit.is_error() { return .Some(exit) }
+    }
+    .Some(AppExit.success())
+}
+
+pub fn RunningApp.run<S: std.Copy, B: std.Storable>(
+    mut game: RunningApp<S, B>, mode: RunMode, project: B -> AppExit from {},
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) -> AppExit needs { std.sys.Clock } fails { AppError, bevy.time.TimeError } {
+    if mode is .Loop(.Some(period)) && period.ns < 0 { fail .InvalidDuration }
+    loop {
+        let start = std.sys.Clock.now()
+        game.update(.Instant(bevy.time.Duration.from_nanos(start)), check, execute)?
+        if game.should_exit(project) is .Some(exit) { return exit }
+        match mode {
+            .Once => { return AppExit.success() },
+            .Loop(.None) => {},
+            .Loop(.Some(wait)) => {
+                let elapsed = std.sys.Clock.now().saturating_sub(start)
+                if elapsed < wait.ns.to_u64() {
+                    std.sys.Clock.sleep(std.time.Duration { ns: wait.ns - elapsed.to_i64() })
+                }
+            },
+        }
+    }
+}
