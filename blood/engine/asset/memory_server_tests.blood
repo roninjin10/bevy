@@ -113,3 +113,57 @@ test "path policy runs before handle lookup and never overrides empty paths" {
     accepted.release()
     app.deinit()
 }
+
+test "reload replaces a live asset without changing the handle or clearing a good value on failure" {
+    let path = AssetPath.parse("t.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [2])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    app.reload(path)
+    assert app.pending.is_empty()
+    let h = app.load(path)
+    let id = h.id()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    let _ = app.server.events.drain()
+    assert (try app.source.remove(path.path, .Asset)) is .Ok(_)
+    app.reload(path)
+    assert app.server.is_loaded(id)
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, _ => .Err("no bytes expected") })
+    assert app.server.load_state(id) is .Failed(_) && app.server.failures.len() == 1
+    if app.server.get(id) is .Some(value) { assert value == 2 } else { assert false }
+    assert (try app.source.insert(path.path, .Asset, [9])) is .Ok(_)
+    app.reload(path)
+    app.update(bevy.ecs.Tick { value: 3 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert app.server.is_loaded(id) && app.server.id_for_path(path) == .Some(id)
+    assert app.server.events.drain() == [AssetEvent.LoadedWithDependencies(id), .Modified(id)]
+    if app.server.get(id) is .Some(value) { assert value == 9 } else { assert false }
+    h.release()
+    app.reload(path)
+    assert app.pending.is_empty()
+    app.deinit()
+}
+
+test "a failed reload retries decoding and publishes a recovered value under the original ID" {
+    let path = AssetPath.parse("c.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [7])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Ok(LoadedAsset { value: 1 }) })
+    let _ = app.server.events.drain()
+    app.reload(path)
+    let attempts: u32 = 0
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes =>
+        attempts += 1
+        if attempts == 1 { return .Err("first attempt") }
+        .Ok(LoadedAsset { value: bytes[0] })
+    })
+    assert attempts == 2 && app.server.failures.len() == 1
+    assert app.server.is_loaded(h.id())
+    if app.server.get(h.id()) is .Some(value) { assert value == 7 } else { assert false }
+    assert app.server.events.drain() == [AssetEvent.LoadedWithDependencies(h.id()), .Modified(h.id())]
+    h.release()
+    app.deinit()
+}

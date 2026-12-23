@@ -14,6 +14,7 @@ priv struct PendingRead<A> {
     id: AssetId<A>
     path: AssetPath
     selection: Result<Selection, AssetLoadError>
+    reload: bool
 }
 
 /// Drive memory-backed loads on updates. The loader value can be an enum
@@ -53,11 +54,20 @@ priv fn request_read<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath, ov
         return Handle.uuid<A>(DEFAULT_UUID)
     }
     let (handle, start) = app.server.request(path)
-    if start {
-        let selection = prepare_read(app, path)
-        app.pending.push(PendingRead { id: handle.id(), path: path.clone(), selection: move selection })
-    }
+    if start { enqueue_read(mut app, handle.id(), path, false) }
     move handle
+}
+
+/// Force a fresh loader selection for an active path. The old value and
+/// load state remain available until the new result is published.
+pub fn MemoryAssetServer.reload<A, L>(mut app: MemoryAssetServer<A, L>, path: AssetPath) {
+    let .Some(.Index(key)) = app.server.id_for_path(path) else { return }
+    if is_live(app.server, key) { enqueue_read(mut app, .Index(key), path, true) }
+}
+
+priv fn enqueue_read<A, L>(mut app: MemoryAssetServer<A, L>, id: AssetId<A>, path: AssetPath, reload: bool) {
+    let selection = prepare_read(app, path)
+    app.pending.push(PendingRead { id, path: path.clone(), selection: move selection, reload })
 }
 
 priv fn memory_source<A, L>(app: MemoryAssetServer<A, L>, path: AssetPath) -> Option<view MemorySource> from { app } {
@@ -120,7 +130,15 @@ pub fn MemoryAssetServer.update_typed<A: std.Storable, L, S>(
         if app.server.states(request.id).is_none() { continue }
         match decode_memory(app, request, configure, decode) {
             .None => app.pending.push(move request),
-            .Some(result) => publish_result(mut app.server, request.id, request.path, move result),
+            .Some(result) => {
+                let outcome = publish_result(mut app.server, request.id, request.path, move result)
+                if !request.reload || !(outcome is .DecodeFailed) { continue }
+                let .Index(key) = request.id else { continue }
+                if !is_live(app.server, key) { continue }
+                if decode_memory(app, request, configure, decode) is .Some(fallback) {
+                    let _ = publish_result(mut app.server, request.id, request.path, move fallback)
+                }
+            },
         }
     }
     app.server.update(tick)

@@ -78,25 +78,31 @@ priv fn reserve_base<A>(mut server: AssetServer<A>, base: AssetPath) -> Handle<A
     make_strong<A>(server.store.drops, key, .Some(base.clone()))
 }
 
+// Only failures after the reader and loader are ready can report a second
+// failure through Bevy's untyped fallback. Earlier errors have no fallback ID.
+@derive(Copy)
+priv enum Publication { Published, ReadFailed, DecodeFailed }
+
 priv fn publish_result<A>(
     mut server: AssetServer<A>, id: AssetId<A>, path: AssetPath, move result: Result<LoadedAsset<A>, AssetLoadError>
-) {
+) -> Publication {
     // Bevy forces a base reload for a labeled request once the reader and
     // settings are ready, including when the decoder subsequently fails.
     let asset = match move result {
         .Err(reason) => {
-            if reason is .AssetLoaderError(_) && path.label.is_some() {
+            let decoded = reason is .AssetLoaderError(_)
+            if decoded && path.label.is_some() {
                 let parent = reserve_base(mut server, path.without_label())
                 parent.release()
             }
             let _ = report_failure(mut server, id, move reason)
-            return
+            return if decoded { .DecodeFailed } else { .ReadFailed }
         },
         .Ok(decoded) => move decoded,
     }
     let .Some(label) = path.label else {
         publish_tree(mut server, id, path, move asset, true)
-        return
+        return .Published
     }
     let base = path.without_label()
     let parent = reserve_base(mut server, base)
@@ -107,10 +113,11 @@ priv fn publish_result<A>(
         parent.release()
         names.sort()
         let _ = report_failure(mut server, id, .MissingLabel(move base, label.clone(), move names))
-        return
+        return .DecodeFailed
     }
     // Success drops the temporary base handle before the internal event
     // queue publishes its children. The order controls FIFO recycling.
     parent.release()
     publish_tree(mut server, base_id, base, move asset, true)
+    .Published
 }

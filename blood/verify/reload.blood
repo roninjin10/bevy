@@ -1,0 +1,62 @@
+namespace parity
+
+priv fn reload_trial(
+    mut app: bevy.asset.MemoryAssetServer<u32, u8>, id: bevy.asset.AssetId<u32>, path: bevy.asset.AssetPath, i: u64
+) -> str {
+    if i != 0 {
+        if i % 12 == 7 { assert (try app.source.remove(path.path, .Metadata)) is .Ok(_) }
+        let n = if i % 12 == 3 { 128u8 } else { i.to_u8() }
+        assert (try app.source.insert(path.path, .Asset, [n])) is .Ok(_)
+        if i % 12 == 1 { assert (try app.source.remove(path.path, .Asset)) is .Ok(_) }
+        if i % 12 == 6 {
+            let meta: Vec<u8> = []
+            meta.push_str("(asset: Ignore)")
+            assert (try app.source.insert(path.path, .Metadata, move meta)) is .Ok(_)
+        }
+        app.reload(path)
+    }
+    decode_scene(mut app, i.to_u32())
+    let state = match app.server.load_state(id) {
+        .Loaded => "ok",
+        .Failed(_) => "error",
+        _ => "pending",
+    }
+    let value = if app.server.get(id) is .Some(item) { "$item" } else { "absent" }
+    let errors = std.text.Builder.new()
+    for failure in app.server.failures.drain() {
+        assert failure.id == id
+        errors.push_str(match failure.error {
+            .AssetLoaderError(_) => "D",
+            .MissingLabel(_, _, _) => "L",
+            .AssetReaderError(_) => "R",
+            .CannotLoadIgnoredAsset => "I",
+            _ => "?",
+        })
+    }
+    let changes = label_events(mut app.server)
+    "${path.display()}\t$i\t${asset_bits(id)}\t$state\t$value\t${errors.finish()}\t$changes"
+}
+
+priv fn reloads(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .ReloadMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 193
+    let actual: Vec<str> = []
+    for target in ["root.bundle", "root.bundle#Z"] {
+        let .Ok(path) = try bevy.asset.AssetPath.parse(target) else { fail .ReloadMismatch }
+        let source = bevy.asset.MemorySource.new()
+        assert (try source.insert(path.path, .Asset, [1])) is .Ok(_)
+        let app = bevy.asset.MemoryAssetServer.new<u32, u8>(move source)
+        let _ = app.loaders.register("scene::Loader", ["bundle"], 1)
+        let h = app.load(path)
+        for i in 0..96 { actual.push(reload_trial(mut app, h.id(), path, i)) }
+        h.release()
+        app.deinit()
+    }
+    for i in 0..192 {
+        if actual[i] != rows[i] {
+            std.sys.Stdio.eprintln("reload $i expected ${rows[i]} got ${actual[i]}")
+            fail .ReloadMismatch
+        }
+    }
+}
