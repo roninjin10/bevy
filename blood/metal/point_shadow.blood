@@ -94,6 +94,33 @@ pub fn Device.standard_pipeline_for_view(
     move main
 }
 
+priv fn shadow_face(
+    commands: Object, maps: PointShadowMaps, i: u64, j: u64, load: bevy.camera.Camera3dDepthLoadOp
+) -> (Object, bevy.math.Mat4) from {} needs { Metal } fails { MetalError } {
+    let v = maps.views[i]
+    let projection = bevy.light.spot_light_clip_from_view(std.f32.PI / 4.0, v.near_z)
+    let face = bevy.camera.CUBE_MAP_FACES[j]
+    let eye = bevy.transform.Transform { translation: v.position }
+    eye.look_to(face.target, face.up)
+    let pass = Metal.pass(Metal.pass_class())
+    attach_depth(pass, DepthBinding { handle: maps.cubes, load })
+    Metal.set_slice(Metal.depth_attachment(pass), i * 6 + j)
+    let .Some(encoder) = Metal.render(commands, pass) else { fail .RenderEncoder }
+    Metal.bind_pipeline(encoder, maps.pipeline)
+    Metal.bind_depth(encoder, maps.depth)
+    (encoder, projection.mul(eye.compute_affine().inverse().to_matrix()))
+}
+
+priv fn encode_shadow(
+    encoder: Object, clip_from_world: bevy.math.Mat4, model: bevy.math.Mat4, gpu: GpuMesh
+) needs { Metal } fails { MetalError } {
+    let draw = ShadowDraw { clip_from_local: clip_from_world.mul(model), stride: gpu.stride, position: gpu.position }
+    let .Ok(words) = try bevy.render.shader_words(draw, .Uniform) else { fail .InvalidLayout }
+    Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
+    Metal.bind_params(encoder, words, words.len() * 4, 1)
+    issue_mesh(encoder, gpu)
+}
+
 /// Render an opaque mesh into all six faces of each prepared point light.
 /// Clear on the first caster and load for subsequent casters.
 pub fn Device.draw_point_shadows(
@@ -108,27 +135,10 @@ pub fn Device.draw_point_shadows(
     let .Some(commands) = Metal.commands(d.queue) else { fail .CommandBuffer }
     let model = transform.to_matrix()
     for i in 0..maps.views.len() {
-        let v = maps.views[i]
-        let projection = bevy.light.spot_light_clip_from_view(std.f32.PI / 4.0, v.near_z)
         for j in 0..6 {
-            let face = bevy.camera.CUBE_MAP_FACES[j]
-            let eye = bevy.transform.Transform { translation: v.position }
-            eye.look_to(face.target, face.up)
-            let draw = ShadowDraw {
-                clip_from_local: projection.mul(eye.compute_affine().inverse().to_matrix()).mul(model),
-                stride: gpu.stride, position: gpu.position
-            }
-            let .Ok(words) = try bevy.render.shader_words(draw, .Uniform) else { fail .InvalidLayout }
-            let pass = Metal.pass(Metal.pass_class())
-            attach_depth(pass, DepthBinding { handle: maps.cubes, load })
-            Metal.set_slice(Metal.depth_attachment(pass), i * 6 + j)
-            let .Some(encoder) = Metal.render(commands, pass) else { fail .RenderEncoder }
-            Metal.bind_pipeline(encoder, maps.pipeline)
-            Metal.bind_depth(encoder, maps.depth)
-            Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
-            Metal.bind_params(encoder, words, words.len() * 4, 1)
-            issue_mesh(encoder, gpu)
-            Metal.end(encoder)
+            let (encoder, clip) = shadow_face(commands, maps, i, j, load)?
+            defer { Metal.end(encoder) }
+            encode_shadow(encoder, clip, model, gpu)?
         }
     }
     pipeline.shadows_ready = false

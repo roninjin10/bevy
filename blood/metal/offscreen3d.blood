@@ -1,0 +1,151 @@
+namespace bevy_metal
+
+@derive(Copy, Eq)
+pub struct ForwardReport {
+    pub draws: u64 = 0
+    pub shadow_draws: u64 = 0
+    pub missing_meshes: u64 = 0
+    pub missing_images: u64 = 0
+    pub missing_materials: u64 = 0
+}
+
+/// A persistent single-camera forward renderer. Keep one per world and device.
+pub linear struct Offscreen3d {
+    pub meshes: bevy.ecs.Meshes
+    pub geometry: bevy.asset.Assets<bevy.mesh.Mesh>
+    pub assignments: bevy.pbr.MeshMaterials
+    pub materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>
+    pub images: bevy.asset.Assets<bevy.image.Image>
+    pub loaders: bevy.asset.AssetLoaders<bevy.image.ImageLoader>
+    pub limiter: bevy.render.RenderAssetBytesPerFrameLimiter = bevy.render.RenderAssetBytesPerFrameLimiter {}
+    pub settings: bevy.pbr.LightBufferSettings = bevy.pbr.LightBufferSettings {}
+    pub ambient: bevy.light.GlobalAmbientLight = bevy.light.GlobalAmbientLight {}
+    pub exposure: bevy.camera.Exposure = bevy.camera.Exposure {}
+    pub filter: bevy.light.ShadowFilteringMethod = .Gaussian
+    pub clear: bevy.camera.ClearColor = bevy.camera.ClearColor.default()
+    priv frame_count: u32 = 0
+    priv changes: bevy.asset.AssetChanges<bevy.mesh.Mesh>
+    priv mesh_events: Vec<bevy.asset.AssetEvent<bevy.mesh.Mesh>> = []
+    priv image_events: Vec<bevy.asset.AssetEvent<bevy.image.Image>> = []
+    priv plugin: bevy.image.ImagePlugin
+    priv textures: GpuImages
+    priv gpu: GpuMeshes
+    priv target: GpuImage
+    priv depth: ViewDepthTexture
+    priv pipeline: MeshPipeline
+}
+
+pub fn Device.offscreen_3d<S>(
+    d: Device, mut app: bevy.app.App<S>, width: u32, height: u32, move plugin: bevy.image.ImagePlugin
+) -> Offscreen3d needs { Metal } fails { MetalError, bevy.app.AppError, bevy.image.TextureAccessError } {
+    let depth = d.create_depth(width, height)?
+    errdefer { depth.release() }
+    let image = bevy.image.Image.new_target_texture(width, height, .Rgba8UnormSrgb, .None)?
+    let target = d.create_image(image, plugin)?
+    errdefer { target.release() }
+    let pipeline = d.standard_pipeline(.Rgba8UnormSrgb)?
+    errdefer { pipeline.release() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    errdefer { images.deinit() }
+    let loaders = bevy.asset.AssetLoaders.new<bevy.image.ImageLoader>()
+    let _ = plugin.build(mut app, mut images, mut loaders, bevy.image.ImageLoader.extensions())?
+    let _ = bevy.image.ImageLoader.new(bevy.image.CompressedImageFormats {}).register(mut loaders)
+    Offscreen3d {
+        meshes: bevy.ecs.Meshes.new(), geometry: bevy.asset.Assets.new(), assignments: bevy.pbr.MeshMaterials.new(),
+        materials: bevy.asset.LinearAssets.new(), images: move images, loaders: move loaders, plugin: move plugin,
+        gpu: GpuMeshes.new(), textures: GpuImages.new(), target: move target, depth: move depth,
+        changes: bevy.asset.AssetChanges.new(), pipeline: move pipeline
+    }
+}
+
+pub fn Offscreen3d.release(move scene: Offscreen3d) needs { Metal } {
+    let Offscreen3d { meshes, geometry, assignments, materials, images, textures, gpu, target, depth, pipeline, .. } = move scene
+    pipeline.release()
+    depth.release()
+    target.release()
+    gpu.release()
+    textures.release()
+    assignments.deinit()
+    materials.deinit()
+    meshes.deinit()
+    geometry.deinit()
+    images.deinit()
+}
+
+pub fn Offscreen3d.read(scene: Offscreen3d) -> Vec<u8> from {} needs { Metal } fails { MetalError } {
+    scene.target.read(0, 0)?
+}
+
+priv fn update_assets(
+    mut s: Offscreen3d, d: Device, mut w: bevy.ecs.World<bevy.gltf.SceneComponent>
+) needs { Metal } fails { MetalError, bevy.ecs.ComponentError } {
+    s.meshes.track(w)
+    s.assignments.track(w)
+    s.materials.track()
+    let _ = s.materials.drain_events()
+    s.geometry.track()
+    let messages = bevy.ecs.Messages.new<bevy.asset.AssetEvent<bevy.mesh.Mesh>>()
+    s.geometry.flush_events(mut messages, mut s.changes, w.advance_tick())
+    let fresh = messages.drain()
+    w.mark_meshes_changed(.Mesh3d, fresh)
+    for event in move fresh { s.mesh_events.push(event) }
+    // Compute bounds while render-only vertex data still exists on the CPU.
+    s.meshes.calculate_bounds(mut w, .Mesh3d, s.geometry, s.changes)?
+    s.images.track()
+    for event in move s.images.drain_events() { s.image_events.push(event) }
+    s.limiter.reset()
+    s.textures.sync_limited(d, s.plugin, mut s.images, s.image_events, mut s.limiter)?
+    s.image_events.clear()
+    s.gpu.sync_limited(d, mut s.geometry, s.mesh_events, mut s.limiter)?
+    s.mesh_events.clear()
+}
+
+priv fn update_camera(
+    mut w: bevy.ecs.World<bevy.gltf.SceneComponent>, id: bevy.ecs.Entity, size: bevy.math.UVec2
+) -> View3d from {} fails { MetalError, bevy.ecs.ComponentError } {
+    if !w.matches_default_filters(id) { fail .InvalidTarget }
+    let .Some(.Camera(value)) = w.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { fail .InvalidTarget }
+    let camera = value.clone()
+    let .Some(.Camera3d(config)) = w.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Camera3d>()) else { fail .InvalidTarget }
+    let settings = config
+    let .Some(.Projection(p)) = w.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Projection>()) else { fail .InvalidTarget }
+    let projection = p
+    camera.update_target(mut projection, bevy.camera.RenderTargetInfo { physical_size: size }, false)
+    let changed = projection != p
+    if camera != value { w.insert_lighting(id, .Camera(camera.clone()))? }
+    if changed { w.insert_lighting(id, .Projection(projection))? }
+    let .Some(t) = w.global_transform(id) else { fail .InvalidTarget }
+    View3d { camera: move camera, camera_3d: settings, world_from_view: t }
+}
+
+pub fn Offscreen3d.frame(
+    mut s: Offscreen3d, d: Device, mut w: bevy.ecs.World<bevy.gltf.SceneComponent>, camera: bevy.ecs.Entity
+) -> ForwardReport needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails {
+    MetalError, bevy.ecs.ComponentError, bevy.light.CascadeError, bevy.light.ClusterError,
+    bevy.pbr.LightBufferError, bevy.pbr.SunError
+} {
+    if s.depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    update_assets(mut s, d, mut w)?
+    w.propagate_transforms()
+    let view = update_camera(mut w, camera, s.depth.size)?
+    if !view.camera.is_active { return ForwardReport {} }
+    view.global = s.clear
+    w.update_light_bounds()?
+    w.update_camera_frusta()
+    let .Some(f) = w.frustum(camera) else { fail .InvalidTarget }
+    let culling = bevy.camera.CameraView.new(f.to_owned())
+    culling.camera = view.camera.clone()
+    if w.render_layers(camera) is .Some(layers) { culling.layers = layers.to_owned() }
+    w.begin_visibility_frame()
+    culling.check_visibility(mut w)
+    w.assign_lights_to_clusters()?
+    w.update_shadow_frusta(s.settings.directional_map)?
+    let views = [move culling.visible]
+    w.check_light_visibility(views)
+    w.finish_visibility_frame()
+    let indices = bevy.pbr.ClusterIndices.new()
+    let lighting = extract_view(s, w, camera, move view, mut indices)?
+    let result = render_forward(mut s, d, w, views[0], lighting, indices)?
+    s.frame_count = s.frame_count.wrapping_add(1)
+    result
+}

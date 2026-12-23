@@ -70,19 +70,20 @@ priv fn direct_lights(scene: PbrView) -> DirectLights fails { MetalError } {
 @derive(Copy)
 priv struct TextureBinding { texture: Object, sampler: Object }
 
+priv const PBR_MAPS: [bevy.pbr.MaterialSlot; 10] = [
+    .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint,
+    .Normal, .ClearcoatNormal, .Occlusion
+]
+
 priv fn resolve_textures(
     d: Device, images: GpuImages, material: bevy.pbr.StandardMaterial, gpu: GpuMesh, mut lighting: DirectLights
 ) -> [TextureBinding; 10] from {} fails { MetalError } {
-    let slots: [bevy.pbr.MaterialSlot; 10] = [
-        .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint,
-        .Normal, .ClearcoatNormal, .Occlusion
-    ]
     let empty = Object { ptr: 0 }
     let bindings = [TextureBinding { texture: empty, sampler: empty }; 10]
     let bound = 0u64
     let has_uv = gpu.uv != std.u32.MAX || gpu.uv1 != std.u32.MAX
-    for i in 0..slots.len() {
-        let slot = slots[i]
+    for i in 0..PBR_MAPS.len() {
+        let slot = PBR_MAPS[i]
         let id = material.texture(slot)
         if id.is_some() {
             bound += 1
@@ -128,6 +129,27 @@ pub fn Device.draw_standard(
 ) -> bool needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails { MetalError } {
     let camera: view bevy.camera.Camera = scene.scene.camera
     if !camera.is_active { return false }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let view_transform = scene.scene.world_from_view
+    let ViewPass { commands, encoder, clip_from_world } = begin_view(
+        d, target, depth, scene.scene.camera_3d.depth_load_op, camera, scene.scene.global, view_transform
+    )?
+    {
+        errdefer { Metal.end(encoder) }
+        encode_standard(d, target, depth, pipeline, gpu, transform, scene, material, images, encoder, clip_from_world)?
+    }
+    submit(encoder, commands)?
+    true
+}
+
+priv fn encode_standard(
+    d: Device, target: GpuImage, depth: ViewDepthTexture, pipeline: MeshPipeline, gpu: GpuMesh,
+    transform: bevy.transform.GlobalTransform, scene: PbrView, material: bevy.pbr.StandardMaterial,
+    images: GpuImages, encoder: Object, clip_from_world: bevy.math.Mat4
+) needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails { MetalError } {
+    let camera: view bevy.camera.Camera = scene.scene.camera
+    let view_transform = scene.scene.world_from_view
     let casters = scene.local_lights.point_shadows()
     if pipeline.shadows is .Some(maps) {
         if maps.views[..] != casters { fail .StaleShadow }
@@ -148,12 +170,6 @@ pub fn Device.draw_standard(
     let lighting = direct_lights(scene)?
     let bindings = resolve_textures(d, images, material, gpu, mut lighting)?
     let .Ok(lights) = try bevy.render.shader_words(lighting, .Uniform) else { fail .InvalidLayout }
-    let pool = Metal.push_pool()
-    defer { Metal.pop_pool(pool) }
-    let view_transform = scene.scene.world_from_view
-    let ViewPass { commands, encoder, clip_from_world } = begin_view(
-        d, target, depth, scene.scene.camera_3d.depth_load_op, camera, scene.scene.global, view_transform
-    )?
     let model = transform.to_matrix()
     let params = StandardDraw {
         clip_from_local: clip_from_world.mul(model), world_from_local: model,
@@ -165,7 +181,7 @@ pub fn Device.draw_standard(
         uv1: if gpu.uv1 == std.u32.MAX { gpu.uv } else { gpu.uv1 },
         tangent: gpu.tangent, orientation: if transform.x.dot(transform.y.cross_fused(transform.z)) > 0.0 { 1.0 } else { -1.0 }
     }
-    let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { Metal.end(encoder); fail .InvalidLayout }
+    let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { fail .InvalidLayout }
     Metal.bind_pipeline(encoder, pipeline.state)
     Metal.bind_depth(encoder, depth.state)
     Metal.winding(encoder, 1)
@@ -180,11 +196,6 @@ pub fn Device.draw_standard(
     }
     if pipeline.shadows is .Some(maps) { Metal.bind_texture(encoder, maps.cubes, 10) }
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
-    {
-        errdefer { Metal.end(encoder) }
-        bind_local_lights(d, encoder, scene.local_lights, lighting.local_count)?
-    }
+    bind_local_lights(d, encoder, scene.local_lights, lighting.local_count)?
     issue_mesh(encoder, gpu)
-    submit(encoder, commands)?
-    true
 }

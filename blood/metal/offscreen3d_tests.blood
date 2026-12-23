@@ -1,0 +1,113 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "offscreen 3d draws shared assets in one pass, culls hidden geometry and retires despawned handles" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 17, 17, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let a = world.spawn_empty()?
+        let b = world.spawn_empty()?
+        let red = bevy.pbr.StandardMaterial.from_color(.LinearRgba(bevy.color.LinearRgba { red: 1.0, green: 0.0, blue: 0.0 }))
+        red.properties.unlit = true
+        let material = scene.materials.add(move red)
+        let key = material.id()
+        {
+            errdefer { material.release() }
+            let _ = scene.assignments.insert(mut world, a, material.share())?
+        }
+        let _ = scene.assignments.insert(mut world, b, move material)?
+        let quad = scene.geometry.add(bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(1.0, 1.0))?)
+        let id = quad.id()
+        {
+            errdefer { quad.release() }
+            scene.meshes.insert(mut world, a, .Mesh3d, quad.share())?
+        }
+        scene.meshes.insert(mut world, b, .Mesh3d, move quad)?
+        world.insert_spatial(a, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-2.0) })])?
+        world.insert_spatial(b, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-3.0) })])?
+        let first = scene.frame(d, mut world, camera)?
+        assert first.draws == 2 && scene.gpu.len() == 1
+        let pixels = scene.read()?
+        assert pixels[576..580] == [255u8, 0, 0, 255] && pixels[..4] == [43u8, 44, 47, 255]
+        world.insert_spatial(a, [.Visibility(.Hidden)])?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        assert world.despawn(a)
+        assert scene.geometry.modify(id, { mut m => m.translate_by(bevy.math.X.scale(8.0))? })?
+        assert scene.frame(d, mut world, camera)?.draws == 0
+        let clear = scene.read()?
+        assert clear[576..580] == pixels[..4]
+        assert scene.geometry.contains(id) && scene.materials.get(key).is_some()
+        assert world.despawn(b)
+        assert scene.frame(d, mut world, camera)?.draws == 0
+        assert !scene.geometry.contains(id) && scene.materials.get(key).is_none() && scene.gpu.len() == 0
+        let invalid: Option<ForwardReport> = try scene.frame(d, mut world, b)
+        assert invalid.is_none()
+    }
+}
+
+@target(os: "macos")
+test "offscreen 3d shadow faces follow ECS caster lists, moving lights and empty clears" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        scene.settings.point_map.size = 128
+        scene.ambient.brightness = 0.0
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let lamp = world.spawn_empty()?
+        world.insert_lighting(lamp, .Point(bevy.light.PointLight { shadow_maps_enabled: true }))?
+        world.insert_spatial(lamp, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(1.5, 0.0, -1.0) })])?
+        let receiver = world.spawn_empty()?
+        let blocker = world.spawn_empty()?
+        for entity in [receiver, blocker] {
+            let size = if entity == receiver { 2.0f32 } else { 0.32f32 }
+            let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(size, size))?
+            scene.meshes.insert(mut world, entity, .Mesh3d, scene.geometry.add(move mesh))?
+            let _ = scene.assignments.insert(mut world, entity, scene.materials.add(bevy.pbr.StandardMaterial.default()))?
+        }
+        world.insert_spatial(receiver, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-3.0) })])?
+        world.set_not_shadow_caster(receiver, true)?
+        world.insert_spatial(blocker, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(0.75, 0.0, -2.0) })])?
+        let first = scene.frame(d, mut world, camera)?
+        assert first.shadow_draws == 1 && first.draws == 2
+        let dark = scene.read()?
+        assert dark[2176] < 5
+        let handle = scene.images.reserve_handle()
+        let image_id = handle.id()
+        let _ = scene.assignments.insert(mut world, blocker, scene.materials.add(bevy.pbr.StandardMaterial.from_texture(move handle)))?
+        let missing = scene.frame(d, mut world, camera)?
+        assert missing.draws == 1 && missing.missing_images == 1 && missing.shadow_draws == 0
+        assert scene.read()?[2176] > 60
+        scene.images.insert(image_id, bevy.image.Image.default())?
+        scene.limiter.max_bytes = .Some(0)
+        assert scene.frame(d, mut world, camera)?.missing_images == 1
+        scene.limiter.max_bytes = .Some(1)
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 1
+        assert scene.limiter.bytes_written == 4 && scene.read()?[2176] < 5
+        world.set_not_shadow_caster(blocker, true)?
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 0
+        let lit = scene.read()?
+        assert lit[2176] > 60
+        world.set_not_shadow_caster(blocker, false)?
+        world.insert_spatial(lamp, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(-1.5, 0.0, -1.0) })])?
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 1
+        assert scene.read()?[2176] == lit[2176]
+        assert world.despawn(lamp)
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 0
+        assert scene.read()?[2176] == 0
+    }
+}
