@@ -18,6 +18,13 @@ mkdir -p .blood/reference
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
+# Compile the frame limiter directly without a graphics device.
+sed -n -e '/^pub struct RenderAssetBytesPerFrameLimiter {/,/^}/p' \
+    -e '/^impl RenderAssetBytesPerFrameLimiter {/,/^}/p' \
+    ../crates/bevy_render/src/render_asset.rs > .blood/reference/limiter.rs
+rustc --edition=2024 verify/upload_budget.rs -o .blood/reference/upload_budget
+.blood/reference/upload_budget > .blood/reference/upload_budget.bin
+
 # Compile Bevy's private, device-independent uniform packing function as-is.
 sed -n -e '/^const CLUSTER_.*: u32 =/p' -e '/^fn pack_offset_and_counts(/,/^}/p' \
     ../crates/bevy_pbr/src/cluster/mod.rs > .blood/reference/pack.rs

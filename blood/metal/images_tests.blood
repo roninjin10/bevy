@@ -1,0 +1,81 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "upload budget hides deferred replacements, preserves extracted bytes and admits unsized images" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let limiter = bevy.render.RenderAssetBytesPerFrameLimiter { max_bytes: .Some(1) }
+        let h = images.add(bevy.image.Image.default())
+        defer { h.release() }
+        let id = h.id()
+        let initial = images.drain_events()
+        textures.sync_limited(d, plugin, mut images, initial, mut limiter)?
+        assert limiter.bytes_written == 4 && textures.len() == 1 && textures.pending_count() == 0
+        assert images.modify(id, { mut image => image.data = .Some([17, 22, 33, 44]) })
+        let target = images.add(bevy.image.Image.default_uninit())
+        defer { target.release() }
+        let changed = images.drain_events()
+        textures.sync_limited(d, plugin, mut images, changed, mut limiter)?
+        assert textures.pending_count() == 1 && textures.get(id).is_none()
+        assert textures.get(target.id()).is_some() && limiter.bytes_written == 4
+        let _ = images.remove(id)
+        let removed = images.drain_events()
+        limiter.reset()
+        textures.sync_limited(d, plugin, mut images, removed, mut limiter)?
+        assert textures.pending_count() == 0 && limiter.bytes_written == 4
+        let .Some(resident) = textures.get(id) else { assert false; return }
+        assert resident.read(0, 0)? == [17u8, 22, 33, 44]
+    }
+}
+
+@target(os: "macos")
+test "upload budget drops stale work on unused and gives prior jobs precedence over new uploads" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let limiter = bevy.render.RenderAssetBytesPerFrameLimiter { max_bytes: .Some(0) }
+        let gpu = bevy.image.Image.default()
+        gpu.asset_usage.main_world = false
+        let h = images.add(move gpu)
+        defer { h.release() }
+        let id = h.id()
+        {
+            let discarded = images.add(bevy.image.Image.default())
+            defer { discarded.release() }
+            let added = images.drain_events()
+            textures.sync_limited(d, plugin, mut images, added, mut limiter)?
+            assert textures.pending_count() == 2 && textures.len() == 0
+            assert images.get(id) is .Some(i) && i.data.is_none()
+            // Retrying an event batch must not overwrite a consumed snapshot with an empty source.
+            textures.sync_limited(d, plugin, mut images, added, mut limiter)?
+            assert textures.pending_count() == 2 && textures.len() == 0
+        }
+        images.track()
+        assert images.modify(id, { mut image => image.data = .Some([9, 8, 7, 6]) })
+        let changed = images.drain_events()
+        textures.sync_limited(d, plugin, mut images, changed, mut limiter)?
+        assert textures.pending_count() == 1
+        let newer = images.add(bevy.image.Image.default())
+        defer { newer.release() }
+        let latest = images.drain_events()
+        limiter.max_bytes = .Some(4)
+        textures.sync_limited(d, plugin, mut images, latest, mut limiter)?
+        assert textures.pending_count() == 1 && textures.get(newer.id()).is_none()
+        let .Some(resident) = textures.get(id) else { assert false; return }
+        assert resident.read(0, 0)? == [9u8, 8, 7, 6]
+        limiter.reset()
+        textures.sync_limited(d, plugin, mut images, [], mut limiter)?
+        assert textures.pending_count() == 0 && textures.len() == 2 && limiter.bytes_written == 4
+    }
+}

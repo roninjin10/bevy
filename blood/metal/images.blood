@@ -5,7 +5,14 @@ priv linear struct TextureEntry {
     gpu: GpuImage
 }
 
+priv struct PendingImage {
+    id: bevy.asset.AssetId<bevy.image.Image>
+    image: bevy.image.Image
+    prepared: bool = false
+}
+
 pub linear struct GpuImages {
+    priv pending: Vec<PendingImage> = []
     priv rows: Vec<TextureEntry>
     priv indices: Map<bevy.asset.AssetId<bevy.image.Image>, u64>
 }
@@ -44,32 +51,88 @@ pub fn GpuImages.sync(
     mut store: GpuImages, d: Device, plugin: bevy.image.ImagePlugin,
     mut images: bevy.asset.Assets<bevy.image.Image>, events: [bevy.asset.AssetEvent<bevy.image.Image>]
 ) needs { Metal } fails { MetalError } {
+    let unlimited = bevy.render.RenderAssetBytesPerFrameLimiter {}
+    store.sync_limited(d, plugin, mut images, events, mut unlimited)?
+}
+
+pub fn GpuImages.pending_count(store: GpuImages) -> u64 { store.pending.len() }
+
+priv fn prepare_texture(
+    mut store: GpuImages, d: Device, plugin: bevy.image.ImagePlugin,
+    id: bevy.asset.AssetId<bevy.image.Image>, image: bevy.image.Image,
+    mut limiter: bevy.render.RenderAssetBytesPerFrameLimiter
+) -> bool needs { Metal } fails { MetalError } {
+    let size: Option<u64> = if image.data is .Some(bytes) { .Some(bytes.len()) } else { .None }
+    if !limiter.can_prepare(size) { return false }
+    if store.indices.lookup(id) is .Some(i) {
+        let _ = d.update_image(mut store.rows[i].gpu, image, plugin)?
+    } else {
+        let gpu = d.create_image(image, plugin)?
+        let index = store.len()
+        store.indices.insert(id, index)
+        store.rows.push_linear(TextureEntry { id, gpu: move gpu })
+    }
+    limiter.write_bytes(size ?? 0)
+    true
+}
+
+priv fn can_extract(
+    store: GpuImages, images: bevy.asset.Assets<bevy.image.Image>, id: bevy.asset.AssetId<bevy.image.Image>
+) -> bool {
+    let .Some(image) = images.get(id) else { return false }
+    if !image.asset_usage.render_world { return false }
+    if image.asset_usage.main_world || image.data.is_some() { return true }
+    if store.get(id) is .Some(previous) { return !previous.info.had_data }
+    // A retried batch can refer to an image whose bytes already moved into the queue.
+    for job in store.pending { if job.id == id { return job.image.data.is_none() } }
+    true
+}
+
+/// Prepare previous snapshots first. A fresh extraction supersedes queued
+/// data for the same handle and hides the old texture if it must wait.
+pub fn GpuImages.sync_limited(
+    mut store: GpuImages, d: Device, plugin: bevy.image.ImagePlugin,
+    mut images: bevy.asset.Assets<bevy.image.Image>, events: [bevy.asset.AssetEvent<bevy.image.Image>],
+    mut limiter: bevy.render.RenderAssetBytesPerFrameLimiter
+) needs { Metal } fails { MetalError } {
     let changes = Map.new<bevy.asset.AssetId<bevy.image.Image>, bool>()
     for event in events {
         match event {
-            .Added(id) | .Modified(id) => changes.insert(id, true),
+            .Added(id) | .Modified(id) => {
+                if can_extract(store, images, id) { changes.insert(id, true) }
+            },
             .Unused(id) => changes.insert(id, false),
             .Removed(_) | .LoadedWithDependencies(_) => {}
         }
     }
+    let queue = std.mem.take(mut store.pending)
+    queue.retain({ job => !changes.contains(job.id) })
+    defer {
+        queue.retain({ job => !job.prepared })
+        store.pending = move queue
+    }
+    for i in 0..queue.len() {
+        if limiter.exhausted() { break }
+        queue[i].prepared = prepare_texture(mut store, d, plugin, queue[i].id, queue[i].image, mut limiter)?
+    }
     for id in changes.keys_view() {
-        if changes.lookup(id) == .Some(true) {
-            let .Some(image) = images.get(id) else { continue }
-            if !image.asset_usage.render_world { continue }
-            let consume = !image.asset_usage.main_world
-            if store.indices.lookup(id) is .Some(i) {
-                if consume && image.data.is_none() && store.rows.view_linear()[i].gpu.info.had_data { continue }
-                let _ = d.update_image(mut store.rows[i].gpu, image, plugin)?
-            } else {
-                let gpu = d.create_image(image, plugin)?
-                let index = store.len()
-                store.indices.insert(id, index)
-                store.rows.push_linear(TextureEntry { id, gpu: move gpu })
-            }
-            // Defer discarding render-only bytes until a failed upload can no longer lose them.
-            if consume { let _ = images.modify_untracked(id, { mut src => src.data = .None }) }
-        } else {
+        if changes.lookup(id) == .Some(false) {
             remove_texture(mut store, id)
+            continue
         }
+        let .Some(image) = images.get(id) else { continue }
+        let consume = !image.asset_usage.main_world
+        if !prepare_texture(mut store, d, plugin, id, image, mut limiter)? {
+            remove_texture(mut store, id)
+            if consume {
+                let _ = images.modify_untracked(id, { mut src =>
+                    let .Ok(snapshot) = try bevy.render.take_gpu_data(mut src, .None) else { assert false; return }
+                    queue.push(PendingImage { id, image: move snapshot })
+                })
+                continue
+            }
+            queue.push(PendingImage { id, image: image.to_owned() })
+        }
+        if consume { let _ = images.modify_untracked(id, { mut src => src.data = .None }) }
     }
 }
