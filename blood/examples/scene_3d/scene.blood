@@ -1,0 +1,92 @@
+namespace scene_3d
+
+priv fn scene_view(size: bevy.math.UVec2, shadows: bool) -> bevy_metal.PbrView
+    needs { bevy.color.ColorMath, bevy.math.Trigonometry }
+    fails { bevy.ecs.EntityError, bevy.pbr.LightBufferError } {
+    let camera = bevy.camera.Camera {}
+    let projection = bevy.camera.PerspectiveProjection {}
+    camera.update_target(mut projection, bevy.camera.RenderTargetInfo { physical_size: size }, false)
+    let eye = bevy.transform.Transform { translation: bevy.math.Vec3.new(-2.5, 4.5, 9.0) }
+    eye.look_at(bevy.math.ZERO, bevy.math.Y)
+    let ambient = bevy.light.GlobalAmbientLight {}
+    let view = bevy_metal.PbrView {
+        scene: bevy_metal.View3d { camera, world_from_view: eye.compute_affine() },
+        ambient: bevy.math.ONE.scale(ambient.brightness),
+        exposure: bevy.camera.Exposure {}.exposure()
+    }
+    let light = bevy.pbr.ClusterLight {
+        entity: bevy.ecs.Entity.new(0, 0)?,
+        transform: bevy.transform.GlobalTransform { translation: bevy.math.Vec3.new(4.0, 8.0, 4.0) },
+        source: .Point(bevy.light.PointLight { shadow_maps_enabled: shadows })
+    }
+    let indices = bevy.pbr.ClusterIndices.new()
+    let _ = view.local_lights.prepare([light], bevy.pbr.LightBufferSettings {}, mut indices)?
+    move view
+}
+
+/// Headless version of examples/3d/3d_scene.rs.
+priv fn render(reverse: bool, shadows: bool) -> bevy.image.DynamicImage
+    needs { bevy_metal.Metal, bevy.color.ColorMath, bevy.math.Trigonometry }
+    fails { bevy_metal.MetalError, bevy.image.TextureAccessError, bevy.mesh.MeshAccessError,
+        bevy.ecs.EntityError, bevy.pbr.LightBufferError, bevy.asset.InvalidGenerationError } {
+    let device = bevy_metal.Device.open()?
+    defer { device.release() }
+    let plugin = bevy.image.ImagePlugin.default_linear()
+    let image = bevy.image.Image.new_target_texture(640, 360, .Rgba8UnormSrgb, .None)?
+    let view = scene_view(image.size(), shadows)?
+    let target = device.create_image(image, plugin)?
+    defer { target.release() }
+    let depth = device.create_depth(640, 360)?
+    defer { depth.release() }
+    let pipeline = device.standard_pipeline_for_view(.Rgba8UnormSrgb, view)?
+    defer { pipeline.release() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+    let textures = bevy_metal.GpuImages.new()
+    defer { textures.release() }
+    let events = images.drain_events()
+    textures.sync(device, plugin, mut images, events)?
+
+    let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+    let circle = bevy.mesh.Mesh.from_radial(bevy.shape.Circle.new(4.0))?
+    let floor = device.upload_mesh(circle, mut layouts)?
+    defer { floor.release() }
+    let white = bevy.pbr.StandardMaterial.default()
+    defer { white.release() }
+    let base = bevy.transform.Transform { rotation: bevy.math.Quat.axis_angle(bevy.math.X, -std.f32.PI / 2.0) }
+
+    let block = bevy.mesh.Mesh.from_shape(bevy.shape.Cuboid.new(1.0, 1.0, 1.0))?
+    let cube = device.upload_mesh(block, mut layouts)?
+    defer { cube.release() }
+    let blue = bevy.pbr.StandardMaterial.from_color(.Srgba(bevy.color.Srgba.rgba_u8(124, 144, 255, 255)))
+    defer { blue.release() }
+    let position = bevy.transform.GlobalTransform { translation: bevy.math.Y.scale(0.5) }
+
+    if shadows {
+        device.draw_point_shadows(mut pipeline, floor, base.compute_affine(), .Clear(0.0))?
+        device.draw_point_shadows(mut pipeline, cube, position, .Load)?
+    }
+    for i in 0..2 {
+        if (i == 0) == reverse {
+            let _ = device.draw_standard(mut target, mut depth, pipeline, cube, position, view, blue, textures)?
+        } else {
+            let _ = device.draw_standard(mut target, mut depth, pipeline, floor, base.compute_affine(), view, white, textures)?
+        }
+        view.scene.camera.clear_color = .None
+        view.scene.camera_3d.depth_load_op = .Load
+    }
+    bevy.image.DynamicImage { size: image.size(), format: .Rgba8, data: target.read(0, 0)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let result: Option<bevy.image.DynamicImage> = try render(false, true)
+        let .Some(image) = result else { return 1 }
+        let .Ok(bytes) = try image.encode_png() else { return 2 }
+        let path = ".blood/scene_3d.png"
+        std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => { return 3 } }
+        std.sys.Stdio.write_out("$path\n") catch { std.sys.IoError { .. } => { return 4 } }
+        0
+    }
+}

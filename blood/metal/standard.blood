@@ -4,6 +4,8 @@ pub struct PbrView {
     pub scene: View3d
     pub local_lights: bevy.pbr.GpuClusteredLights = bevy.pbr.GpuClusteredLights.new(.Storage)
     pub lights: Vec<bevy.pbr.GpuSun> = []
+    pub filter: bevy.light.ShadowFilteringMethod = .Gaussian
+    pub frame_count: u32 = 0
     pub exposure: f32 = 1.0
     pub ambient: bevy.math.Vec3 = bevy.math.ZERO
 }
@@ -34,6 +36,8 @@ priv struct DirectLights {
     active_maps: u32 = 0
     ambient: bevy.math.Vec4
     local_count: u32
+    filter: u32
+    frame_count: u32
 }
 
 pub fn Device.standard_pipeline(
@@ -51,6 +55,8 @@ priv fn direct_lights(scene: PbrView) -> DirectLights fails { MetalError } {
     if local_count > std.u32.MAX.to_u64() { fail .OutOfBounds }
     let result = DirectLights {
         local_count: local_count.to_u32(),
+        filter: match scene.filter { .Hardware2x2 => 0, .Gaussian => 1, .Temporal => 2 },
+        frame_count: scene.frame_count,
         colors: [zero; 10], directions: [zero; 10],
         ambient: scene.ambient.extend(0.0), exposure: scene.exposure, count: scene.lights.len().to_u32()
     }
@@ -122,7 +128,12 @@ pub fn Device.draw_standard(
 ) -> bool needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails { MetalError } {
     let camera: view bevy.camera.Camera = scene.scene.camera
     if !camera.is_active { return false }
-    validate_draw(d, target, pipeline, gpu, .Standard)?
+    let casters = scene.local_lights.point_shadows()
+    if pipeline.shadows is .Some(maps) {
+        if maps.views[..] != casters { fail .StaleShadow }
+        if !pipeline.shadows_ready { fail .UninitializedShadow }
+    } else if !casters.is_empty() { fail .UninitializedShadow }
+    validate_draw(d, target, pipeline, gpu, if casters.is_empty() { .Standard } else { .Shadowed })?
     if (scene.scene.camera_3d.depth_texture_usages & 16) == 0 { fail .InvalidTarget }
     let p: view bevy.pbr.MaterialProperties = material.properties
     if p.alpha_mode != .Opaque && !(p.alpha_mode is .Mask(_)) { fail .UnsupportedMaterial }
@@ -167,6 +178,7 @@ pub fn Device.draw_standard(
         Metal.bind_texture(encoder, bindings[i].texture, i)
         Metal.bind_sampler(encoder, bindings[i].sampler, i)
     }
+    if pipeline.shadows is .Some(maps) { Metal.bind_texture(encoder, maps.cubes, 10) }
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
     {
         errdefer { Metal.end(encoder) }

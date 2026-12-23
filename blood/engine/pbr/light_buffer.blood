@@ -22,7 +22,15 @@ pub struct LightReport {
     pub dropped: u64 = 0
 }
 
+@derive(Copy, Eq)
+pub struct PointShadowView {
+    pub position: bevy.math.Vec3
+    pub near_z: f32
+    pub size: u64
+}
+
 pub struct GpuClusteredLights {
+    priv shadows: Vec<PointShadowView> = []
     priv report: LightReport = LightReport {}
     priv binding: ClusterBinding
     priv data: bevy.render.BufferVec<GpuClusteredLight>
@@ -32,6 +40,9 @@ pub struct GpuClusteredLights {
 pub fn GpuClusteredLights.new(binding: ClusterBinding) -> GpuClusteredLights {
     GpuClusteredLights { binding, data: bevy.render.BufferVec.new<GpuClusteredLight>() }
 }
+
+/// Shadowed point records form a prefix. The light index doubles as the cube index.
+pub fn GpuClusteredLights.point_shadows(b: GpuClusteredLights) -> [PointShadowView] from { b } { b.shadows[..] }
 
 /// Counts of prepared sources, excluding GPU alignment and capacity padding.
 pub fn GpuClusteredLights.counts(b: GpuClusteredLights) -> LightReport { b.report }
@@ -50,6 +61,7 @@ priv fn GpuClusteredLights.reset(mut b: GpuClusteredLights, mut indices: Cluster
     b.report = LightReport {}
     b.data.clear()
     b.rects.clear()
+    b.shadows.clear()
     indices.objects.clear()
 }
 
@@ -94,7 +106,13 @@ pub fn GpuClusteredLights.prepare(
             report.spots += 1
             report.spots <= remaining.to_u64()
         }
-        b.append(mut indices, light.entity, light.encode(settings, LightSlots { shadow: slot, volume: slot })?)?
+        let record = light.encode(settings, LightSlots { shadow: slot, volume: slot })?
+        if light.source is .Point(_) && (record.flags & SHADOW_MAPS_ENABLED) != 0 {
+            b.shadows.push(PointShadowView {
+                position: record.position_radius.xyz(), near_z: record.shadow_map_near_z, size: settings.point_map.size
+            })
+        }
+        b.append(mut indices, light.entity, record)?
     }
     for light in lights {
         let .Rect(r) = light.source else { continue }

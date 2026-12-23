@@ -1,0 +1,114 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "point shadow cubemap maps off-axis blockers on all six faces and preserves loaded depth" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let source = GpuImages.new()
+        defer { source.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        source.sync(d, plugin, mut images, events)?
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let mesh = upload_quad(d)?
+        defer { mesh.release() }
+        let scene = pbr_view(image.size())
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        let light = bevy.pbr.ClusterLight {
+            entity: bevy.ecs.Entity.new(0, 0)?,
+            source: .Point(bevy.light.PointLight { intensity: 64.0, shadow_maps_enabled: true })
+        }
+        let settings = bevy.pbr.LightBufferSettings { point_map: bevy.light.PointLightShadowMap { size: 128 } }
+        let indices = bevy.pbr.ClusterIndices.new()
+        scene.lights.clear()
+        let _ = scene.local_lights.prepare([light.clone()], settings, mut indices)?
+        let pipeline = d.standard_pipeline_for_view(.Rgba8Unorm, scene)?
+        defer { pipeline.release() }
+        let identity = bevy.transform.GlobalTransform {}
+        assert (try d.draw_point_shadows(mut pipeline, mesh, identity, .Load)) is .Err(.UninitializedShadow)
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, identity, scene, m, source)) is .Err(.UninitializedShadow)
+        for face in bevy.camera.CUBE_MAP_FACES {
+            let rotation = bevy.transform.Transform {}
+            rotation.look_to(face.target, face.up)
+            let view = rotation.compute_affine()
+            scene.scene.world_from_view = view
+            let receiver = view.mul_transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-2.0) })
+            let blocker = view.mul_transform(bevy.transform.Transform {
+                translation: bevy.math.Vec3.new(0.2, 0.15, -1.0), scale: bevy.math.ONE.scale(0.09)
+            })
+            d.draw_point_shadows(mut pipeline, mesh, blocker, .Clear(0.0))?
+            d.draw_point_shadows(mut pipeline, mesh, receiver, .Load)?
+            assert d.draw_standard(mut target, mut depth, pipeline, mesh, receiver, scene, m, source)?
+            let shadow = target.read(0, 0)?
+            assert shadow[576] > 60 && shadow[388] < 3
+            d.draw_point_shadows(mut pipeline, mesh, receiver, .Clear(0.0))?
+            assert d.draw_standard(mut target, mut depth, pipeline, mesh, receiver, scene, m, source)?
+            let lit = target.read(0, 0)?
+            assert lit[576] == shadow[576] && lit[388] > 60
+        }
+        let edge = bevy.transform.GlobalTransform {
+            translation: bevy.math.Vec3.new(0.25, 0.0, 1.0), x: bevy.math.X.scale(0.25)
+        }
+        let wall = bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(2.0), x: bevy.math.X.neg(), z: bevy.math.Z.neg() }
+        d.draw_point_shadows(mut pipeline, mesh, edge, .Clear(0.0))?
+        assert scene.filter == .Gaussian
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, wall, scene, m, source)?
+        let gaussian = target.read(0, 0)?
+        assert gaussian[576] > 0 && gaussian[576] < 100
+        scene.filter = .Hardware2x2
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, wall, scene, m, source)?
+        let hardware = target.read(0, 0)?
+        assert hardware[576] > 0 && hardware[576] < 100
+        scene.filter = .Temporal
+        scene.frame_count = 3
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, wall, scene, m, source)?
+        let temporal = target.read(0, 0)?
+        scene.frame_count = 4
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, wall, scene, m, source)?
+        assert temporal != target.read(0, 0)?
+        scene.frame_count = 67
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, wall, scene, m, source)?
+        assert temporal == target.read(0, 0)?
+        light.transform.translation = bevy.math.X
+        let _ = scene.local_lights.prepare([light.clone()], settings, mut indices)?
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, identity, scene, m, source)) is .Err(.StaleShadow)
+        assert pipeline.refresh_point_shadows(scene)?
+        assert (try d.draw_point_shadows(mut pipeline, mesh, edge, .Load)) is .Err(.UninitializedShadow)
+        d.draw_point_shadows(mut pipeline, mesh, edge, .Clear(0.0))?
+        assert !pipeline.refresh_point_shadows(scene)?
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, wall, scene, m, source)?
+        let red = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 1.0, green: 0.0, blue: 0.0 })
+        let green = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 1.0, blue: 0.0 })
+        light.source = .Point(bevy.light.PointLight { color: red, intensity: 64.0, shadow_maps_enabled: true })
+        let second = bevy.pbr.ClusterLight {
+            entity: bevy.ecs.Entity.new(1, 0)?,
+            transform: bevy.transform.GlobalTransform { translation: bevy.math.X.neg() },
+            source: .Point(bevy.light.PointLight { color: green, intensity: 64.0, shadow_maps_enabled: true })
+        }
+        let _ = scene.local_lights.prepare([light, second], settings, mut indices)?
+        assert (try pipeline.refresh_point_shadows(scene)) is .Err(.StaleShadow)
+        let pair = d.standard_pipeline_for_view(.Rgba8Unorm, scene)?
+        defer { pair.release() }
+        let cover = bevy.transform.GlobalTransform {
+            translation: bevy.math.Vec3.new(0.5, 0.0, 1.0), x: bevy.math.X.scale(0.12)
+        }
+        d.draw_point_shadows(mut pair, mesh, cover, .Clear(0.0))?
+        assert d.draw_standard(mut target, mut depth, pair, mesh, wall, scene, m, source)?
+        let green_only = target.read(0, 0)?
+        assert green_only[576] == 0 && green_only[577] > 40
+        cover.translation.x = -0.5
+        d.draw_point_shadows(mut pair, mesh, cover, .Clear(0.0))?
+        assert d.draw_standard(mut target, mut depth, pair, mesh, wall, scene, m, source)?
+        let red_only = target.read(0, 0)?
+        assert red_only[576] == green_only[577] && red_only[577] == 0
+    }
+}
