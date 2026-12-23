@@ -1,0 +1,52 @@
+namespace bevy.ecs
+
+test "registered queues preserve owned messages and reader position on duplicate registration" {
+    let w = World.new<str>()?
+    assert w.write_message("log", "unknown").is_none()
+    assert w.register_message("log")
+    let .Some(first) = w.write_message("log", "one") else { assert false; return }
+    assert !w.register_message("log")
+    let .Some(ids) = w.write_message_batch("log", ["two", "three"]) else { assert false; return }
+    assert ids.start == 1 && ids.end == 3
+    assert w.register_message("other")
+    let .Some(q) = w.messages("log") else { assert false; return }
+    let cursor = q.cursor()
+    assert q.get(first) == .Some("one")
+    assert cursor.read_next(q) == .Some("one")
+    w.update_messages()
+    let .Some(after) = w.messages("log") else { assert false; return }
+    assert after.len() == 3 && after.current.is_empty()
+    assert cursor.read_next(after) == .Some("two")
+    w.update_messages()
+    let .Some(expired) = w.messages("log") else { assert false; return }
+    assert expired.len() == 0 && cursor.missed(expired) == 1
+    assert w.deregister_messages("log") && !w.deregister_messages("log")
+    assert w.messages("log").is_none() && w.messages("other").is_some()
+    assert w.register_message("log")
+    let .Some(reset) = w.write_message("log", "new") else { assert false; return }
+    assert reset.value == 0
+}
+
+test "deferred messages resolve registration on flush and remain readable across signals" {
+    let w = World.new<u32>()?
+    let q = Commands.new<u32>()
+    q.write_message("input", 4)
+    q.write_message("missing", 8)
+    assert w.register_message("input")
+    w.wait_for_fixed_messages()
+    q.apply(mut w)?
+    w.update_messages()
+    let .Some(before) = w.messages("input") else { assert false; return }
+    assert before.current == [4]
+    w.signal_message_update()
+    w.signal_message_update()
+    w.update_messages()
+    w.update_messages()
+    let .Some(after) = w.messages("input") else { assert false; return }
+    assert after.previous == [4] && after.current.is_empty()
+    assert w.message_update == .Waiting
+    w.signal_message_update()
+    w.update_messages()
+    let .Some(expired) = w.messages("input") else { assert false; return }
+    assert expired.len() == 0 && q.is_empty()
+}

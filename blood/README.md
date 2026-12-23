@@ -60,6 +60,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Messages](engine/ecs/messages.blood) supports typed message IDs, two update buffers, independent cursors, partial reads, missed-message counts, clearing and draining. Two readers are checked against 4,096 Rust operations.
 
+- [Message registration](engine/ecs/registry.blood) gives each world named queues for its value type. Registration is idempotent. Direct and deferred writes target the queue registered at write time. RunningApp rotates messages in First. With the time plugin, FixedPostUpdate signals that the next First can rotate them. The verifier checks both modes over 1,024 frames, including exact payloads read, buffer lengths, reader runs and update signals.
+
 - [States](engine/state) supports typed pending requests, startup insertion, reentry, suppression and ordered exit, transition and enter hooks. Register a system in the app’s StateTransition stage and call State.apply there. Use run_scoped to apply entity rules and custom predicates after each phase. The reference checks current and previous values, schedule order, recursive visibility, despawns, change detection and scoped message clearing for 1,024 frames.
 
 - [Dependent states](engine/state/plan.blood) support computed values, optional substates and scheduling across types. Pass source events through `derive`, then add changes to a `TransitionPlan` with parents first. Another 1,024 upstream runs compare current and previous resources and hook ordering over three levels.

@@ -1,0 +1,58 @@
+namespace parity
+
+priv fn message_registry(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.app.AppError, bevy.time.TimeError, bevy.ecs.EntityError
+} {
+    let offset: u64 = 0
+    for fixed in [false, true] {
+        let app = bevy.app.App.new<u8>()
+        let emit = bevy.ecs.Schedule.new<u8>()
+        let _ = emit.add_deferred_system(1)
+        app.set_schedule(.Update, move emit)?
+        if fixed { app.add_time()?; app.add_system(.FixedUpdate, 2) }
+        else { app.add_system(.PreUpdate, 2) }
+        let w = bevy.ecs.World.new<u32>()?
+        let _ = w.register_message("input")
+        let _ = w.register_message("input")
+        let .Some(initial) = w.messages("input") else { fail .RegistryMismatch }
+        let reader = initial.cursor()
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        let runs: u32 = 0
+        let values: Vec<u32> = []
+        for frame in 0..512 {
+            let ms = if frame % 17 < 11 { 1u64 } else { (frame * 19) % 73 }
+            if frame % 3 != 0 { let _ = game.world.write_message("input", frame.to_u32() * 2) }
+            game.update(.Duration(bevy.time.Duration.from_nanos(ms * 1000000)),
+                { _, _ => .Ok(true) }, { call, mut world, mut queue =>
+                    if call.system == 1 {
+                        if frame % 5 < 2 { queue.write_message("input", frame.to_u32() * 2 + 1) }
+                    } else {
+                        runs += 1
+                        let .Some(q) = world.messages("input") else { return .Err(.DispatchFailed(call.node)) }
+                        while reader.read_next(q) is .Some(value) { values.push(value) }
+                    }
+                    .Ok(())
+                })?
+            let .Some(q) = game.world.messages("input") else { fail .RegistryMismatch }
+            let signal: u8 = match game.world.message_update { .Always => 0, .Waiting => 1, .Ready => 2 }
+            if offset + 17 > data.len() || signal != data[offset] {
+                std.sys.Stdio.eprintln("message registry signal mismatch fixed $fixed frame $frame offset $offset")
+                fail .RegistryMismatch
+            }
+            offset += 1
+            let fields = [q.len().to_u32(), q.current.len().to_u32(), runs, values.len().to_u32()]
+            for i in 0..(4 + values.len()) {
+                if offset + 4 > data.len() { fail .RegistryMismatch }
+                let expected = std.bytes.load_u32_le(data, offset)
+                let actual = if i < 4 { fields[i] } else { values[i - 4] }
+                if expected != actual {
+                    std.sys.Stdio.eprintln("message registry fixed $fixed frame $frame field $i expected $expected got $actual")
+                    fail .RegistryMismatch
+                }
+                offset += 4
+            }
+            values.clear()
+        }
+    }
+    if offset != data.len() { fail .RegistryMismatch }
+}
