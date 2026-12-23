@@ -1,0 +1,92 @@
+namespace bevy.ecs
+
+pub linear enum ProbeAsset {
+    Environment(bevy.light.EnvironmentMapLight)
+    Irradiance(bevy.light.IrradianceVolume)
+    Decal(bevy.light.ClusteredDecal)
+}
+
+priv fn ProbeAsset.deinit(move asset: ProbeAsset) {
+    match move asset {
+        .Environment(light) => light.deinit(),
+        .Irradiance(volume) => volume.deinit(),
+        .Decal(decal) => decal.deinit()
+    }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct ProbeSlot { id: Entity, key: ComponentId }
+
+priv linear struct ProbeRow { slot: ProbeSlot, value: ProbeAsset }
+
+/// Own the texture handles separately from the world's copyable archetype data.
+pub linear struct ProbeAssets {
+    priv indices: Map<ProbeSlot, u64>
+    priv rows: Vec<ProbeRow>
+}
+
+pub fn ProbeAssets.new() -> ProbeAssets { ProbeAssets { indices: Map.new(), rows: Vec.new_linear() } }
+
+pub fn ProbeAssets.deinit(move store: ProbeAssets) {
+    let ProbeAssets { rows, .. } = move store
+    for row in move rows {
+        let ProbeRow { value, .. } = move row
+        value.deinit()
+    }
+}
+
+priv fn release_probe(mut store: ProbeAssets, slot: ProbeSlot) {
+    let .Some(i) = store.indices.remove(slot) else { return }
+    let .Ok(row) = try store.rows.swap_remove(i) else { assert false; return }
+    if i < store.rows.len_linear() { store.indices.insert(store.rows.view_linear()[i].slot, i) }
+    let ProbeRow { value, .. } = move row
+    value.deinit()
+}
+
+priv fn probe_column(asset: ProbeAsset) -> ProbeColumn {
+    match asset {
+        .Environment(_) => .Environment, .Irradiance(_) => .Irradiance, .Decal(_) => .Decal
+    }
+}
+
+pub fn ProbeAssets.insert<B>(
+    mut store: ProbeAssets, mut w: World<B>, id: Entity, move asset: ProbeAsset
+) fails { ComponentError } {
+    let column = probe_column(asset)
+    let slot = ProbeSlot { id, key: column.builtin_id() }
+    if (try insert_probe(mut w, id, move column)) is .Err(reason) {
+        asset.deinit()
+        fail reason
+    }
+    release_probe(mut store, slot)
+    store.indices.insert(slot, store.rows.len_linear())
+    store.rows.push_linear(ProbeRow { slot, value: move asset })
+}
+
+pub fn ProbeAssets.with_asset(
+    store: ProbeAssets, id: Entity, key: ComponentId, read: (ProbeAsset) -> () from {}
+) -> bool {
+    let .Some(i) = store.indices.lookup(ProbeSlot { id, key }) else { return false }
+    read(store.rows.view_linear()[i].value)
+    true
+}
+
+pub fn ProbeAssets.remove<B>(mut store: ProbeAssets, mut w: World<B>, id: Entity, key: ComponentId) -> bool {
+    let slot = ProbeSlot { id, key }
+    if !store.indices.contains(slot) { return false }
+    release_probe(mut store, slot)
+    remove_builtin(mut w, id, key, { _, _, _ => })
+}
+
+pub fn ProbeAssets.track<B>(mut store: ProbeAssets, w: World<B>) {
+    let i = store.rows.len_linear()
+    while i > 0 {
+        i -= 1
+        let slot = store.rows.view_linear()[i].slot
+        if !w.has_component(slot.id, slot.key) { release_probe(mut store, slot) }
+    }
+}
+
+pub fn ProbeAsset.environment(move light: bevy.light.EnvironmentMapLight) -> ProbeAsset { .Environment(move light) }
+pub fn ProbeAsset.irradiance(move volume: bevy.light.IrradianceVolume) -> ProbeAsset { .Irradiance(move volume) }
+pub fn ProbeAsset.decal(move decal: bevy.light.ClusteredDecal) -> ProbeAsset { .Decal(move decal) }

@@ -1,0 +1,86 @@
+namespace bevy.ecs
+
+test "irradiance and decal insertion provides unit bounds and tracks image lifetimes" {
+    let w = World.new<bevy.gltf.SceneComponent>()?
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let store = ProbeAssets.new()
+    defer { store.deinit() }
+    let volume = w.spawn_empty()?
+    let decal = w.spawn_empty()?
+    let owner = images.add(bevy.image.Image.default())
+    let id = owner.id()
+    store.insert(mut w, volume, .Irradiance(bevy.light.IrradianceVolume.new(owner.share()))) catch { reason => { owner.release(); fail reason } }
+    store.insert(mut w, decal, .Decal(bevy.light.ClusteredDecal.from_image(move owner)))?
+    assert store.with_asset(volume, IRRADIANCE_VOLUME, { value =>
+        assert value is .Irradiance(v) && v.voxels.id() == id
+    })
+    assert !store.with_asset(decal, IRRADIANCE_VOLUME, { _ => assert false })
+    assert w.light_probe(volume) == .Some(bevy.light.LightProbe {}) && w.light_probe(decal).is_none()
+    w.update_light_bounds()?
+    for entity in [volume, decal] {
+        assert w.visibility_class(entity) is .Some(classes) && classes == [bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>()]
+        assert w.aabb(entity) is .Some(box) && box.center == bevy.math.ZERO && box.half_extents == bevy.math.ONE.scale(0.5)
+        assert w.global_transform(entity).is_some()
+    }
+    let custom = bevy.camera.Aabb { center: bevy.math.X, half_extents: bevy.math.ONE }
+    w.insert_spatial(decal, [.Aabb(custom)])?
+    w.clear_trackers()
+    w.update_light_bounds()?
+    assert w.aabb(decal) == .Some(custom) && !w.is_changed(volume, AABB) && !w.is_changed(decal, AABB)
+    assert w.despawn(decal)
+    store.track(w)
+    images.track()
+    assert images.contains(id)
+    assert store.remove(mut w, volume, IRRADIANCE_VOLUME)
+    assert w.light_probe(volume).is_some()
+    images.track()
+    assert !images.contains(id)
+}
+
+test "parallax correction requires both a probe and environment and respects an explicit override" {
+    let w = World.new<bevy.gltf.SceneComponent>()?
+    let store = ProbeAssets.new()
+    defer { store.deinit() }
+    let entity = w.spawn_empty()?
+    store.insert(mut w, entity, .Environment(bevy.light.EnvironmentMapLight.default()))?
+    w.add_parallax_correction()?
+    assert w.parallax_correction(entity).is_none()
+    w.set_light_probe(entity, bevy.light.LightProbe {})?
+    w.add_parallax_correction()?
+    assert w.parallax_correction(entity) == .Some(.Auto)
+    w.set_parallax_correction(entity, .Custom(bevy.math.Y))?
+    w.clear_trackers()
+    w.add_parallax_correction()?
+    assert w.parallax_correction(entity) == .Some(.Custom(bevy.math.Y)) && !w.is_changed(entity, PARALLAX_CORRECTION)
+    assert w.despawn(entity)
+    assert (try store.insert(mut w, entity, .Environment(bevy.light.EnvironmentMapLight.default()))) is .Err(.NotSpawned)
+    store.track(w)
+}
+
+test "replacing a probe texture retires only its old owner and keeps neighboring rows accessible" {
+    let w = World.new<u8>()?
+    let store = ProbeAssets.new()
+    defer { store.deinit() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let original = images.add(bevy.image.Image.default())
+    let first = original.id()
+    store.insert(mut w, a, .Decal(bevy.light.ClusteredDecal.from_image(move original)))?
+    store.insert(mut w, b, .Irradiance(bevy.light.IrradianceVolume.default()))?
+    w.clear_trackers()
+    let fresh = images.add(bevy.image.Image.transparent())
+    let next = fresh.id()
+    store.insert(mut w, a, .Decal(bevy.light.ClusteredDecal.from_image(move fresh)))?
+    images.track()
+    assert !images.contains(first) && images.contains(next)
+    assert w.is_changed(a, CLUSTERED_DECAL) && !w.is_added(a, CLUSTERED_DECAL)
+    assert w.visibility_class(a) is .Some(tags) && tags.len() == 1
+    assert store.with_asset(b, IRRADIANCE_VOLUME, { value => assert value is .Irradiance(_) })
+    assert store.remove(mut w, a, CLUSTERED_DECAL)
+    assert !store.remove(mut w, a, CLUSTERED_DECAL)
+    images.track()
+    assert !images.contains(next)
+}

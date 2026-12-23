@@ -1,0 +1,87 @@
+namespace bevy.light
+
+test "environment gradients retain a shared six-face linear HDR image until the last handle drops" {
+    provide { bevy.color.PortableMath } {
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let top = bevy.color.Color.from_components(.LinearRgba, [4.0, 1.0, 0.5, 1.0])
+        let mid = bevy.color.Color.from_components(.LinearRgba, [0.25, 0.0, 0.0, 0.5])
+        let bottom = bevy.color.Color.from_components(.LinearRgba, [0.0, 0.0, -0.5, 1.0])
+        let light = EnvironmentMapLight.hemispherical_gradient(mut images, top, mid, bottom)?
+        errdefer { light.deinit() }
+        let id = light.diffuse_map.id()
+        assert id == light.specular_map.id() && light.intensity == 1.0
+        assert light.rotation == bevy.math.Quat {} && light.affects_lightmapped_mesh_diffuse
+        let extra = light.specular_map.share()
+        errdefer { extra.release() }
+        let image = images.get(id).get()?
+        assert image.texture_descriptor.size == bevy.image.Extent3d.new(1, 1, 6)
+        assert image.texture_descriptor.format == .Rgba16Float && image.texture_descriptor.dimension == .D2
+        assert image.texture_view_descriptor is .Some(view) && view.dimension == .Some(.Cube)
+        assert !image.asset_usage.main_world && image.asset_usage.render_world
+        let colors = [mid, mid, top, bottom, mid, mid]
+        for i in 0..6 {
+            assert image.get_color_at_3d(0, 0, i.to_u32())?.components() == colors[i].components()
+        }
+        light.deinit()
+        images.track()
+        assert images.contains(id)
+        extra.release()
+        images.track()
+        assert !images.contains(id)
+    }
+}
+
+test "environment defaults use neutral rotation, black ambient override and disabled fog jitter" {
+    let env = EnvironmentMapLight.default()
+    defer { env.deinit() }
+    assert env.diffuse_map.is_uuid() && env.specular_map.is_uuid() && env.intensity == 0.0
+    assert AmbientLight {}.brightness == 80.0 && GlobalAmbientLight {}.brightness == 80.0
+    assert GlobalAmbientLight.none().brightness == 0.0 && GlobalAmbientLight.none().affects_lightmapped_meshes
+    let fog = VolumetricFog {}
+    assert fog.step_count == 64 && fog.ambient_intensity == 0.1 && fog.jitter == 0.0
+    let volume = FogVolume {}
+    defer { volume.deinit() }
+    assert volume.density_texture.is_none() && volume.density_factor == 0.1
+    assert volume.absorption == 0.3 && volume.scattering == 0.3 && volume.scattering_asymmetry == 0.5
+    let atmosphere = AtmosphereEnvironmentMapLight {}
+    assert atmosphere.size == bevy.math.UVec2.new(128, 128) && atmosphere.filtered
+}
+
+test "skyboxes and generated environment maps own their texture handles" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let image = images.add(bevy.image.Image.default())
+    let id = image.id()
+    let sky = Skybox.from_image(image.share())
+    let generated = GeneratedEnvironmentMapLight.new(move image)
+    assert sky.brightness == 0.0 && sky.rotation == bevy.math.Quat {}
+    assert generated.intensity == 0.0 && generated.affects_lightmapped_mesh_diffuse
+    generated.deinit()
+    images.track()
+    assert images.contains(id)
+    sky.deinit()
+    images.track()
+    assert !images.contains(id)
+}
+
+test "light plugin adds parallax correction during Update and probe bounds during PostUpdate" {
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let store = bevy.ecs.ProbeAssets.new()
+    defer { store.deinit() }
+    let id = w.spawn_empty()?
+    w.set_light_probe(id, LightProbe {})?
+    store.insert(mut w, id, bevy.ecs.ProbeAsset.environment(EnvironmentMapLight.default()))?
+    let app = bevy.app.App.new<LightStep>()
+    LightPlugin.build(mut app, { step => step })?
+    let map = DirectionalLightShadowMap {}
+    app.update(.FixedTimesteps(0), { step, _ =>
+        if step == .Bounds {
+            assert w.parallax_correction(id) == .Some(.Auto)
+            assert !w.has_component(id, bevy.ecs.AABB)
+        }
+        step.run(mut w, mut map, []) catch { _ => { return .Err(.SystemFailed) } }
+        .Ok(())
+    })?
+    assert w.aabb(id).is_some()
+}

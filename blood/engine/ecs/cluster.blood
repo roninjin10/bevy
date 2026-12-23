@@ -6,7 +6,11 @@ pub fn World.clusterable_lights<B: ComponentSet + LightingComponent>(
     if settings.gpu_clustering.is_some() { return [] }
     let objects: Vec<bevy.light.ClusterObject> = []
     let marker = w.typed_id(bevy.reflect.TypeId.of<bevy.light.VolumetricLight>())
-    for ty in [bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>()] {
+    let types: Vec<bevy.reflect.TypeId> = [
+        bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>()
+    ]
+    if settings.supports_storage_buffers { types.push(bevy.reflect.TypeId.of<bevy.light.RectLight>()) }
+    for ty in types {
         let .Some(key) = w.typed_id(ty) else { continue }
         let ids = w.query(Query { filter: .All([.With(key), .With(GLOBAL_TRANSFORM), .With(VIEW_VISIBILITY)]) })
         for id in ids {
@@ -25,10 +29,15 @@ pub fn World.clusterable_lights<B: ComponentSet + LightingComponent>(
                     entity: id, transform: t, range: s.range, layers: move layers,
                     kind: .SpotLight { shadows: s.shadow_maps_enabled, volumetric: volume, outer_angle: s.outer_angle }
                 }),
+                .Rect(r) => objects.push(bevy.light.ClusterObject {
+                    entity: id, transform: t, range: r.range, layers: move layers, kind: .RectLight
+                }),
                 _ => {}
             }
         }
     }
+    if settings.supports_storage_buffers { gather_volumes(w, LIGHT_PROBE, mut objects) }
+    if settings.clustered_decals_are_usable { gather_volumes(w, CLUSTERED_DECAL, mut objects) }
     bevy.light.limit_cluster_objects(mut objects, settings)
     move objects
 }
@@ -70,5 +79,27 @@ pub fn World.assign_lights_to_clusters<B: ComponentSet + LightingComponent>(
         let grids = w.storage.builtins.shadows.clusters.values_view_mut()
         grids[index].value.assign(camera, transform, frustum, layers, config, settings, objects)?
         grids[index].changed = w.tick
+    }
+}
+
+priv fn gather_volumes<B>(w: World<B>, key: ComponentId, mut objects: Vec<bevy.light.ClusterObject>) {
+    let ids = w.query(Query { filter: .All([.With(key), .With(GLOBAL_TRANSFORM), .With(VIEW_VISIBILITY)]) })
+    for id in ids {
+        if !(w.view_visibility(id) is .Some(v) && v.get()) { continue }
+        let .Some(t) = w.global_transform(id) else { continue }
+        if key == CLUSTERED_DECAL {
+            let scale = bevy.math.Vec3.new(t.x.length(), t.y.length(), t.z.length())
+            objects.push(bevy.light.ClusterObject {
+                entity: id, transform: t, range: scale.length(), kind: .Decal,
+                layers: bevy.camera.RenderLayers.default_layers()
+            })
+        } else {
+            let layers = if w.render_layers(id) is .Some(mask) { mask.to_owned() }
+                else { bevy.camera.RenderLayers.default_layers() }
+            objects.push(bevy.light.ClusterObject {
+                entity: id, transform: t, range: t.transform_vector(bevy.math.ONE).length(), layers: move layers,
+                kind: if w.has_component(id, ENVIRONMENT_MAP_LIGHT) { .ReflectionProbe } else { .IrradianceVolume }
+            })
+        }
     }
 }

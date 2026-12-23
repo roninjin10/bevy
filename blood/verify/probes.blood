@@ -1,0 +1,96 @@
+namespace parity
+
+priv fn probe_images(data: [u8], mut at: u64) needs {
+    std.sys.Stdio, bevy.color.ColorMath
+} fails { VerificationError, std.sys.IoError, bevy.image.TextureAccessError } {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    for i in 0..512 {
+        let top = bevy.color.Color.from_components(.LinearRgba, [i.to_f32() * 0.03125, 1.0, 0.25, 1.0])
+        let mid = bevy.color.Color.Srgba(bevy.color.Srgba.rgba_u8(
+            (i * 11 % 256).to_u8(), (i * 13 % 256).to_u8(), (i * 27 % 256).to_u8(), (i * 7 % 256).to_u8()
+        ))
+        let base = bevy.color.Color.from_components(.LinearRgba, [-0.125, (i * 31 % 257).to_f32() * 0.125, 0.75, 0.5])
+        let env = if i % 3 == 0 { bevy.light.EnvironmentMapLight.solid_color(mut images, mid)? }
+            else { bevy.light.EnvironmentMapLight.hemispherical_gradient(mut images, top, mid, base)? }
+        defer { env.deinit() }
+        let .Some(image) = images.get(env.diffuse_map.id()) else { fail .ProbeMismatch }
+        let .Some(bytes) = image.data else { fail .ProbeMismatch }
+        if bytes.len() != 48 { fail .ProbeMismatch }
+        for j in 0..48 {
+            if bytes[j] != data[at] {
+                std.sys.Stdio.write_out("Environment $i cubemap byte $j differs\n")?
+                fail .ProbeMismatch
+            }
+            at += 1
+        }
+    }
+}
+
+priv fn probes(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.ComponentError
+} {
+    if data.len() != 25088 { fail .ProbeMismatch }
+    let at: u64 = 0
+    provide { bevy.color.PortableMath } {
+        probe_images(data, mut at) catch { _ => { fail .ProbeMismatch } }
+    }
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let store = bevy.ecs.ProbeAssets.new()
+    defer { store.deinit() }
+    let camera = w.spawn_empty()?
+    let p = bevy.camera.PerspectiveProjection {}
+    let c = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(320, 240) }) }
+    c.computed.clip_from_view = p.get_clip_from_view()
+    w.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+    w.insert_lighting(camera, .Camera(move c))?
+    w.insert_lighting(camera, .Projection(.Perspective(p)))?
+    w.set_cluster_config(camera, .Single)?
+    w.update_camera_frusta()
+    let ids = [w.spawn_empty()?, w.spawn_empty()?, w.spawn_empty()?, w.spawn_empty()?]
+    w.insert_lighting(ids[0], .Rect(bevy.light.RectLight {}))?
+    w.set_light_probe(ids[1], bevy.light.LightProbe {})?
+    store.insert(mut w, ids[1], bevy.ecs.ProbeAsset.environment(bevy.light.EnvironmentMapLight.default()))?
+    store.insert(mut w, ids[2], bevy.ecs.ProbeAsset.irradiance(bevy.light.IrradianceVolume.default()))?
+    store.insert(mut w, ids[3], bevy.ecs.ProbeAsset.decal(bevy.light.ClusteredDecal.default()))?
+    w.add_parallax_correction()?
+    w.update_light_bounds()?
+    if w.parallax_correction(ids[1]) != .Some(.Auto) { fail .ProbeMismatch }
+    for j in 1..4 {
+        let .Some(box) = w.aabb(ids[j]) else { fail .ProbeMismatch }
+        if box.half_extents != bevy.math.ONE.scale(0.5) { fail .ProbeMismatch }
+    }
+    for frame in 0..64 {
+        w.set_cluster_settings(.Some(bevy.light.GlobalClusterSettings {
+            supports_storage_buffers: frame & 1 != 0, clustered_decals_are_usable: frame & 2 != 0,
+            max_uniform_buffer_clusterable_objects: 256, view_cluster_bindings_max_indices: 16384
+        }))
+        for j in 0..4 {
+            let t = bevy.transform.Transform {
+                translation: bevy.math.Z.scale(-6.0 - j.to_f32()),
+                scale: bevy.math.Vec3.new(1.0, 1.0 + j.to_f32(), 2.0)
+            }
+            let v = if frame & (4u64 << j) != 0 { bevy.camera.ViewVisibility.hidden() }
+                else { bevy.camera.ViewVisibility.visible() }
+            w.insert_spatial(ids[j], [.GlobalTransform(t.compute_affine()), .ViewVisibility(v)])?
+        }
+        w.assign_lights_to_clusters() catch { _ => { fail .ProbeMismatch } }
+        let .Some(grid) = w.clusters(camera) else { fail .ProbeMismatch }
+        let .Cpu(lists) = grid.clusterable_objects else { fail .ProbeMismatch }
+        if lists.len() != 1 { fail .ProbeMismatch }
+        let counts = lists[0].counts
+        let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+        if grid.last_frame_farthest_z != .Some(expected) {
+            std.sys.Stdio.write_out("Probe depth differs at frame $frame\n")?
+            fail .ProbeMismatch
+        }
+        at += 4
+        for n in [counts.rect_lights, counts.reflection_probes, counts.irradiance_volumes, counts.decals] {
+            if n != data[at].to_u32() {
+                std.sys.Stdio.write_out("Probe counts differ at frame $frame offset $at\n")?
+                fail .ProbeMismatch
+            }
+            at += 1
+        }
+    }
+}

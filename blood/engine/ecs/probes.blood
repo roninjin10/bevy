@@ -1,0 +1,133 @@
+namespace bevy.ecs
+
+pub const LIGHT_PROBE: ComponentId = ComponentId { index: 61 }
+pub const ENVIRONMENT_MAP_LIGHT: ComponentId = ComponentId { index: 62 }
+pub const IRRADIANCE_VOLUME: ComponentId = ComponentId { index: 63 }
+pub const CLUSTERED_DECAL: ComponentId = ComponentId { index: 64 }
+pub const PARALLAX_CORRECTION: ComponentId = ComponentId { index: 65 }
+
+priv struct ProbeColumns {
+    probes: Map<Entity, Stored<bevy.light.LightProbe>>
+    environment: Map<Entity, Stored<()>>
+    irradiance: Map<Entity, Stored<()>>
+    decals: Map<Entity, Stored<()>>
+    parallax: Map<Entity, Stored<bevy.light.ParallaxCorrection>>
+}
+
+priv fn new_probe_columns() -> ProbeColumns {
+    ProbeColumns {
+        probes: Map.new(), environment: Map.new(), irradiance: Map.new(),
+        decals: Map.new(), parallax: Map.new()
+    }
+}
+
+priv fn probe_tick(s: ProbeColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if key == LIGHT_PROBE { return column_tick(s.probes, id, added) }
+    if key == ENVIRONMENT_MAP_LIGHT { return column_tick(s.environment, id, added) }
+    if key == IRRADIANCE_VOLUME { return column_tick(s.irradiance, id, added) }
+    if key == CLUSTERED_DECAL { return column_tick(s.decals, id, added) }
+    column_tick(s.parallax, id, added)
+}
+
+priv fn clear_probe(mut s: ProbeColumns, id: Entity, key: ComponentId) {
+    if key == LIGHT_PROBE { let _ = s.probes.remove(id) }
+    else if key == ENVIRONMENT_MAP_LIGHT { let _ = s.environment.remove(id) }
+    else if key == IRRADIANCE_VOLUME { let _ = s.irradiance.remove(id) }
+    else if key == CLUSTERED_DECAL { let _ = s.decals.remove(id) }
+    else { let _ = s.parallax.remove(id) }
+}
+
+priv fn clamp_probes(mut s: ProbeColumns, now: Tick) {
+    clamp_column(mut s.probes, now)
+    clamp_column(mut s.environment, now)
+    clamp_column(mut s.irradiance, now)
+    clamp_column(mut s.decals, now)
+    clamp_column(mut s.parallax, now)
+}
+
+priv enum ProbeColumn {
+    Probe(bevy.light.LightProbe)
+    Environment
+    Irradiance
+    Decal
+    Parallax(bevy.light.ParallaxCorrection)
+    Spatial(SpatialComponent)
+}
+
+impl BuiltinComponent for ProbeColumn {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v {
+            .Probe(_) => LIGHT_PROBE, .Environment => ENVIRONMENT_MAP_LIGHT, .Irradiance => IRRADIANCE_VOLUME,
+            .Decal => CLUSTERED_DECAL, .Parallax(_) => PARALLAX_CORRECTION, .Spatial(value) => value.key()
+        }
+    }
+
+    fn required_columns(v: Self) -> Vec<Self> {
+        let result: Vec<Self> = []
+        if v is .Irradiance { result.push(.Probe(bevy.light.LightProbe {})) }
+        if v is .Probe(_) || v is .Irradiance || v is .Decal {
+            for value in move render_requirements([]) { result.push(.Spatial(move value)) }
+        }
+        move result
+    }
+
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Probe(p) => put_builtin_value(mut columns.probes.probes, id, p, now),
+            .Environment => put_builtin_value(mut columns.probes.environment, id, (), now),
+            .Irradiance => put_builtin_value(mut columns.probes.irradiance, id, (), now),
+            .Decal => put_builtin_value(mut columns.probes.decals, id, (), now),
+            .Parallax(p) => put_builtin_value(mut columns.probes.parallax, id, p, now),
+            .Spatial(value) => BuiltinComponent.set_column<SpatialComponent>(move value, mut columns, id, now)
+        }
+    }
+}
+
+priv fn insert_probe<B>(mut w: World<B>, id: Entity, move value: ProbeColumn) fails { ComponentError } {
+    let register = ((value is .Probe(_) || value is .Irradiance) && !w.has_component(id, LIGHT_PROBE)) ||
+        (value is .Decal && !w.has_component(id, CLUSTERED_DECAL))
+    let bundle: Vec<ProbeColumn> = [move value]
+    if register {
+        let classes: Vec<bevy.reflect.TypeId> = []
+        if w.visibility_class(id) is .Some(old) {
+            for ty in old[..] { classes.push(ty.clone()) }
+        }
+        classes.push(bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>())
+        bundle.push(.Spatial(.VisibilityClass(move classes)))
+    }
+    insert_builtin(mut w, id, bundle, { _, _, _ => })?
+}
+
+pub fn World.set_light_probe<B>(mut w: World<B>, id: Entity, probe: bevy.light.LightProbe) fails { ComponentError } {
+    insert_probe(mut w, id, .Probe(probe))?
+}
+
+pub fn World.light_probe<B>(w: World<B>, id: Entity) -> Option<bevy.light.LightProbe> {
+    column_value(w.storage.builtins.probes.probes, id)
+}
+
+pub fn World.set_parallax_correction<B>(
+    mut w: World<B>, id: Entity, correction: bevy.light.ParallaxCorrection
+) fails { ComponentError } {
+    apply_builtin(mut w, id, ProbeColumn.Parallax(correction), { _, _, _ => })?
+}
+
+pub fn World.parallax_correction<B>(w: World<B>, id: Entity) -> Option<bevy.light.ParallaxCorrection> {
+    column_value(w.storage.builtins.probes.parallax, id)
+}
+
+pub fn World.add_parallax_correction<B>(mut w: World<B>) fails { ComponentError } {
+    let ids = w.query(Query { filter: .All([
+        .With(LIGHT_PROBE), .With(ENVIRONMENT_MAP_LIGHT), .Without(PARALLAX_CORRECTION)
+    ]) })
+    for id in ids { w.set_parallax_correction(id, .Auto)? }
+}
+
+priv fn add_probe_bounds<B>(mut w: World<B>) fails { ComponentError } {
+    let ids = w.query(Query { filter: .All([
+        .Or([.With(LIGHT_PROBE), .With(CLUSTERED_DECAL)]), .Without(AABB)
+    ]) })
+    for id in ids {
+        w.insert_spatial(id, [.Aabb(bevy.camera.Aabb { center: bevy.math.ZERO, half_extents: bevy.math.ONE.scale(0.5) })])?
+    }
+}
