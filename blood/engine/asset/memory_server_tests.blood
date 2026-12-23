@@ -50,7 +50,9 @@ test "missing sources, unapproved paths, read errors and decode errors fail befo
     let calls: u32 = 0
     app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => calls += 1; .Err("corrupt data") })
     assert calls == 1 && app.server.events.len() == 0
-    assert app.server.failures.len() == 5
+    assert c.id() == AssetId.default_id<u32>() && c.path().is_none()
+    assert app.server.id_for_path(outside).is_none()
+    assert app.server.failures.len() == 4
     let named = MemorySource.new()
     let inserted = try named.insert("a.bin", .Asset, [42])
     assert inserted is .Ok(_)
@@ -81,5 +83,33 @@ test "a loader reservation delays reading even when the file is initially absent
     app.update(bevy.ecs.Tick { value: 2 }, { decoder, _, bytes => .Ok(LoadedAsset { value: decoder + bytes[0] }) })
     if app.server.get(handle.id()) is .Some(value) { assert value == 13 } else { assert false }
     handle.release()
+    app.deinit()
+}
+
+test "path policy runs before handle lookup and never overrides empty paths" {
+    let path = AssetPath.parse("../test.bin")?
+    let empty = AssetPath.parse("#unit")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [42])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let rejected = app.load_override_unapproved(path)
+    assert rejected.is_uuid() && app.server.id_for_path(path).is_none()
+    rejected.release()
+    app.unapproved_path_mode = .Deny
+    let accepted = app.load_override_unapproved(path)
+    let forbidden = app.load(path)
+    assert accepted.is_strong() && forbidden.is_uuid()
+    forbidden.release()
+    app.unapproved_path_mode = .Allow
+    let joined = app.load(path)
+    let blank = app.load_override_unapproved(empty)
+    assert joined.id() == accepted.id() && blank.is_uuid()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    if app.server.get(accepted.id()) is .Some(value) { assert value == 42 } else { assert false }
+    assert app.server.failures.len() == 0
+    blank.release()
+    joined.release()
+    accepted.release()
     app.deinit()
 }

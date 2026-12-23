@@ -115,3 +115,5 @@ For the VM or a build without native bindings, use `provide { bevy.color.Portabl
 ## Headless example
 
 Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6. Each update joins a dense position with a sparse velocity. The example tests check that a stationary entity and a disabled entity keep their initial positions and that the observer counts all three initial positions once and detects four frames of movement.
+
+- Memory loads check paths before looking up handles. The default `Forbid` rejects paths outside the source even with `load_override_unapproved`. `Deny` requires that explicit override. `Allow` accepts either call. Empty paths always fail. A rejected load returns the default UUID handle without scheduling work. Use `UnapprovedPathMode.validate_path` for a typed error. The verifier checks 96 decisions against Bevy.
