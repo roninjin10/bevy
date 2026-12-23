@@ -1,0 +1,148 @@
+namespace bevy.ecs
+
+/// Prefer an explicit origin, then window cameras, then any other camera.
+/// Cameras have a window target by default. Pass the IDs of offscreen cameras.
+pub fn World.shadow_lod_origin<B: ComponentSet>(w: World<B>, offscreen: [Entity]) -> Option<Entity> {
+    let marked = w.query(Query { filter: .With(SHADOW_LOD_ORIGIN) })
+    marked.sort()
+    if !marked.is_empty() { return .Some(marked[0]) }
+    let .Some(camera) = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return .None }
+    let ids = w.query(Query { filter: .With(camera) })
+    ids.sort()
+    for id in ids {
+        let window = for other in offscreen {
+            if id == other { break false }
+        } else { true }
+        if window { return .Some(id) }
+    }
+    if ids.is_empty() { .None } else { .Some(ids[0]) }
+}
+
+priv fn shadow_candidates<B: ComponentSet>(w: World<B>) -> Vec<Entity> {
+    let filters: Vec<Filter> = [
+        .With(MESH_3D), .With(INHERITED_VISIBILITY), .Without(NOT_SHADOW_CASTER), .Without(NO_CPU_CULLING)
+    ]
+    if w.typed_id(bevy.reflect.TypeId.of<bevy.light.DirectionalLight>()) is .Some(key) {
+        filters.push(.Without(key))
+    }
+    let ids = w.query(Query { filter: .All(move filters) })
+    // Every face and cascade is a subsequence of the same ordered query.
+    ids.sort()
+    move ids
+}
+
+priv fn shadow_layers<B>(w: World<B>, light: Entity, id: Entity, base: bevy.camera.RenderLayers) -> bool {
+    if w.render_layers(light) is .Some(mask) {
+        if w.render_layers(id) is .Some(layers) { return mask.intersects(layers) }
+        return mask.intersects(base)
+    }
+    if w.render_layers(id) is .Some(layers) { return base.intersects(layers) }
+    true
+}
+
+priv fn collect_casters<B>(
+    w: World<B>, ids: [Entity], light: Entity, origin: Option<Entity>,
+    sphere: Option<bevy.camera.Sphere>, planes: [bevy.camera.Frustum],
+    mut lists: [bevy.camera.VisibleMeshEntities], mut seen: Set<Entity>,
+    in_range: (Entity, Option<Entity>) -> bool from {}
+) {
+    let base = bevy.camera.RenderLayers.default_layers()
+    let depth = bevy.camera.DepthPlanes { near: sphere.is_some() }
+    for id in ids {
+        if sphere.is_some() && !w.has_component(id, VIEW_VISIBILITY) { continue }
+        let .Some(inherited) = w.inherited_visibility(id) else { continue }
+        if !inherited.get() || !shadow_layers(w, light, id, base) { continue }
+        if w.has_component(id, VISIBILITY_RANGE) && !in_range(id, origin) { continue }
+        if !w.has_component(id, NO_FRUSTUM_CULLING) && w.aabb(id) is .Some(box) &&
+            w.global_transform(id) is .Some(model) {
+            if sphere is .Some(bounds) && !bounds.intersects_obb(box, model) { continue }
+            for i in 0..planes.len() {
+                if !planes[i].intersects_obb(box, model, depth) { continue }
+                lists[i].entities.push(id)
+                let _ = seen.insert(id)
+            }
+        } else {
+            for list in mut lists { list.entities.push(id) }
+            let _ = seen.insert(id)
+        }
+    }
+}
+
+priv fn sun_visibility<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, ids: [Entity], mut seen: Set<Entity>,
+    in_range: (Entity, Option<Entity>) -> bool from {}
+) {
+    let .Some(key) = w.typed_id(bevy.reflect.TypeId.of<bevy.light.DirectionalLight>()) else { return }
+    let spot = w.typed_id(bevy.reflect.TypeId.of<bevy.light.SpotLight>())
+    let lights = w.query(Query { filter: .All([
+        .With(key), .With(VIEW_VISIBILITY), .With(CASCADE_FRUSTA), .With(CASCADES_VISIBLE_ENTITIES)
+    ]) })
+    for light in lights {
+        if spot is .Some(s) && w.has_component(light, s) { continue }
+        let .Directional(sun) = lighting_value(w, light, key) else { continue }
+        let .Some(frusta) = w.cascade_frusta(light) else { continue }
+        let result = bevy.camera.CascadesVisibleEntities { entities: Map.new() }
+        if sun.shadow_maps_enabled && w.view_visibility(light) is .Some(v) && v.get() {
+            for camera in frusta.views.keys_view() {
+                let .Some(planes) = frusta.views.get_view(camera) else { continue }
+                let lists = Vec.with_capacity<bevy.camera.VisibleMeshEntities>(planes.len())
+                for _ in 0..planes.len() { lists.push(bevy.camera.VisibleMeshEntities {}) }
+                collect_casters(w, ids, light, .Some(camera), .None, planes[..], mut lists, mut seen, in_range)
+                result.entities.insert(camera, move lists)
+            }
+        }
+        put_builtin_value(mut w.storage.builtins.shadows.cascades_visible_entities, light, move result, w.tick)
+    }
+}
+
+priv fn light_visibility<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, views: [bevy.camera.VisibleEntities], origin: Option<Entity>,
+    in_range: (Entity, Option<Entity>) -> bool from {}
+) {
+    let ids = shadow_candidates(w)
+    let seen = Set.new<Entity>()
+    sun_visibility(mut w, ids, mut seen, in_range)
+    let checked = Set.new<Entity>()
+    let class = bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>()
+    let point = w.typed_id(bevy.reflect.TypeId.of<bevy.light.PointLight>())
+    let spot = w.typed_id(bevy.reflect.TypeId.of<bevy.light.SpotLight>())
+    for view in views {
+        for id in view.get(class) {
+            if !checked.insert(id) || (w.contains(w.default_filters) && w.is_disabled(id)) { continue }
+            let .Some(t) = w.global_transform(id) else { continue }
+            if point is .Some(p) && lighting_value(w, id, p) is .Point(light) &&
+                w.has_component(id, CUBEMAP_VISIBLE_ENTITIES) && w.cubemap_frusta(id) is .Some(cube) {
+                if !light.shadow_maps_enabled { continue }
+                let result = bevy.camera.CubemapVisibleEntities.empty()
+                collect_casters(w, ids, id, origin, .Some(light.bounding_sphere(t)), cube.frusta,
+                    mut result.faces, mut seen, in_range)
+                put_builtin_value(mut w.storage.builtins.shadows.cubemap_visible_entities, id, move result, w.tick)
+            }
+            if spot is .Some(s) && lighting_value(w, id, s) is .Spot(cone) &&
+                w.has_component(id, VISIBLE_MESH_ENTITIES) && w.frustum(id) is .Some(f) {
+                if !cone.shadow_maps_enabled { continue }
+                let lists = [bevy.camera.VisibleMeshEntities {}]
+                collect_casters(w, ids, id, origin, .Some(cone.bounding_sphere(t)), [f.to_owned()],
+                    mut lists, mut seen, in_range)
+                let result = std.mem.replace(mut lists[0], bevy.camera.VisibleMeshEntities {})
+                put_builtin_value(mut w.storage.builtins.shadows.visible_mesh_entities, id, move result, w.tick)
+            }
+        }
+    }
+    for id in seen.items_view() { let _ = w.set_view_visible(id) }
+}
+
+pub fn World.check_light_visibility<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, views: [bevy.camera.VisibleEntities]
+) {
+    light_visibility(mut w, views, .None, { _, _ => true })
+}
+
+pub fn World.check_light_visibility_with_ranges<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, views: [bevy.camera.VisibleEntities], ranges: bevy.camera.VisibleEntityRanges, offscreen: [Entity]
+) {
+    let origin = w.shadow_lod_origin(offscreen)
+    light_visibility(mut w, views, origin, { id, camera =>
+        camera is .Some(v) && ranges.entity_is_in_range_of_view(id, v)
+    })
+}

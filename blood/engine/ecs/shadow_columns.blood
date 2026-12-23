@@ -5,6 +5,11 @@ pub const CUBEMAP_FRUSTA: ComponentId = ComponentId { index: 50 }
 pub const CASCADE_SHADOW_CONFIG: ComponentId = ComponentId { index: 51 }
 pub const CASCADES: ComponentId = ComponentId { index: 52 }
 pub const CASCADE_FRUSTA: ComponentId = ComponentId { index: 53 }
+pub const VISIBLE_MESH_ENTITIES: ComponentId = ComponentId { index: 54 }
+pub const CUBEMAP_VISIBLE_ENTITIES: ComponentId = ComponentId { index: 55 }
+pub const CASCADES_VISIBLE_ENTITIES: ComponentId = ComponentId { index: 56 }
+pub const NOT_SHADOW_CASTER: ComponentId = ComponentId { index: 57 }
+pub const SHADOW_LOD_ORIGIN: ComponentId = ComponentId { index: 58 }
 
 priv struct ShadowColumns {
     single: Map<Entity, Stored<bevy.camera.Frustum>>
@@ -12,13 +17,22 @@ priv struct ShadowColumns {
     config: Map<Entity, Stored<bevy.light.CascadeShadowConfig>>
     cascades: Map<Entity, Stored<bevy.light.Cascades>>
     planes: Map<Entity, Stored<bevy.camera.CascadesFrusta>>
+    visible_mesh_entities: Map<Entity, Stored<bevy.camera.VisibleMeshEntities>>
+    cubemap_visible_entities: Map<Entity, Stored<bevy.camera.CubemapVisibleEntities>>
+    cascades_visible_entities: Map<Entity, Stored<bevy.camera.CascadesVisibleEntities>>
+    not_shadow_caster: Map<Entity, Stored<bool>>
+    shadow_lod_origin: Map<Entity, Stored<bool>>
     bounds_run: Tick = Tick { value: 0 }
     camera_run: Tick = Tick { value: 0 }
     shadow_run: Tick = Tick { value: 0 }
 }
 
 priv fn new_shadow_columns() -> ShadowColumns {
-    ShadowColumns { single: Map.new(), cube: Map.new(), config: Map.new(), cascades: Map.new(), planes: Map.new() }
+    ShadowColumns {
+        single: Map.new(), cube: Map.new(), config: Map.new(), cascades: Map.new(), planes: Map.new(),
+        visible_mesh_entities: Map.new(), cubemap_visible_entities: Map.new(), cascades_visible_entities: Map.new(),
+        not_shadow_caster: Map.new(), shadow_lod_origin: Map.new()
+    }
 }
 
 priv fn shadow_tick(s: ShadowColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
@@ -26,7 +40,13 @@ priv fn shadow_tick(s: ShadowColumns, id: Entity, key: ComponentId, added: bool)
     if key == CUBEMAP_FRUSTA { return column_tick(s.cube, id, added) }
     if key == CASCADE_SHADOW_CONFIG { return column_tick(s.config, id, added) }
     if key == CASCADES { return column_tick(s.cascades, id, added) }
-    column_tick(s.planes, id, added)
+    if key == CASCADE_FRUSTA { return column_tick(s.planes, id, added) }
+    if key == VISIBLE_MESH_ENTITIES { return column_tick(s.visible_mesh_entities, id, added) }
+    if key == CUBEMAP_VISIBLE_ENTITIES { return column_tick(s.cubemap_visible_entities, id, added) }
+    if key == CASCADES_VISIBLE_ENTITIES { return column_tick(s.cascades_visible_entities, id, added) }
+    if key == NOT_SHADOW_CASTER { return column_tick(s.not_shadow_caster, id, added) }
+    if key == SHADOW_LOD_ORIGIN { return column_tick(s.shadow_lod_origin, id, added) }
+    .None
 }
 
 priv fn clear_shadow(mut s: ShadowColumns, id: Entity, key: ComponentId) {
@@ -34,7 +54,12 @@ priv fn clear_shadow(mut s: ShadowColumns, id: Entity, key: ComponentId) {
     else if key == CUBEMAP_FRUSTA { let _ = s.cube.remove(id) }
     else if key == CASCADE_SHADOW_CONFIG { let _ = s.config.remove(id) }
     else if key == CASCADES { let _ = s.cascades.remove(id) }
-    else { let _ = s.planes.remove(id) }
+    else if key == CASCADE_FRUSTA { let _ = s.planes.remove(id) }
+    else if key == VISIBLE_MESH_ENTITIES { let _ = s.visible_mesh_entities.remove(id) }
+    else if key == CUBEMAP_VISIBLE_ENTITIES { let _ = s.cubemap_visible_entities.remove(id) }
+    else if key == CASCADES_VISIBLE_ENTITIES { let _ = s.cascades_visible_entities.remove(id) }
+    else if key == NOT_SHADOW_CASTER { let _ = s.not_shadow_caster.remove(id) }
+    else if key == SHADOW_LOD_ORIGIN { let _ = s.shadow_lod_origin.remove(id) }
 }
 
 priv fn clamp_shadows(mut s: ShadowColumns, now: Tick) {
@@ -46,15 +71,22 @@ priv fn clamp_shadows(mut s: ShadowColumns, now: Tick) {
     clamp_column(mut s.config, now)
     clamp_column(mut s.cascades, now)
     clamp_column(mut s.planes, now)
+    clamp_column(mut s.visible_mesh_entities, now)
+    clamp_column(mut s.cubemap_visible_entities, now)
+    clamp_column(mut s.cascades_visible_entities, now)
+    clamp_column(mut s.not_shadow_caster, now)
+    clamp_column(mut s.shadow_lod_origin, now)
 }
 
-priv enum ShadowColumn { Single, Cube, Config(bevy.light.CascadeShadowConfig), Cascades, Planes }
+priv enum ShadowColumn { Single, Cube, Config(bevy.light.CascadeShadowConfig), Cascades, Planes, Meshes, Faces, Levels, Excluded, Origin }
 
 impl BuiltinComponent for ShadowColumn {
     fn builtin_id(v: Self) -> ComponentId {
         match v {
             .Single => FRUSTUM, .Cube => CUBEMAP_FRUSTA, .Config(_) => CASCADE_SHADOW_CONFIG,
-            .Cascades => CASCADES, .Planes => CASCADE_FRUSTA
+            .Cascades => CASCADES, .Planes => CASCADE_FRUSTA,
+            .Meshes => VISIBLE_MESH_ENTITIES, .Faces => CUBEMAP_VISIBLE_ENTITIES, .Levels => CASCADES_VISIBLE_ENTITIES,
+            .Excluded => NOT_SHADOW_CASTER, .Origin => SHADOW_LOD_ORIGIN
         }
     }
 
@@ -66,7 +98,12 @@ impl BuiltinComponent for ShadowColumn {
             .Cube => put_builtin_value(mut columns.shadows.cube, id, bevy.camera.CubemapFrusta.empty(), now),
             .Config(config) => put_builtin_value(mut columns.shadows.config, id, move config, now),
             .Cascades => put_builtin_value(mut columns.shadows.cascades, id, bevy.light.Cascades { views: Map.new() }, now),
-            .Planes => put_builtin_value(mut columns.shadows.planes, id, bevy.camera.CascadesFrusta { views: Map.new() }, now)
+            .Planes => put_builtin_value(mut columns.shadows.planes, id, bevy.camera.CascadesFrusta { views: Map.new() }, now),
+            .Meshes => put_builtin_value(mut columns.shadows.visible_mesh_entities, id, bevy.camera.VisibleMeshEntities {}, now),
+            .Faces => put_builtin_value(mut columns.shadows.cubemap_visible_entities, id, bevy.camera.CubemapVisibleEntities.empty(), now),
+            .Levels => put_builtin_value(mut columns.shadows.cascades_visible_entities, id, bevy.camera.CascadesVisibleEntities { entities: Map.new() }, now),
+            .Excluded => put_builtin_value(mut columns.shadows.not_shadow_caster, id, true, now),
+            .Origin => put_builtin_value(mut columns.shadows.shadow_lod_origin, id, true, now)
         }
     }
 }
@@ -120,8 +157,10 @@ pub fn World.insert_lighting<B: ComponentSet + LightingComponent>(
     let required: Vec<ShadowColumn> = []
     if input is .Camera(_) || input is .Spot(_) {
         if !w.has_component(id, FRUSTUM) { required.push(.Single) }
+        if input is .Spot(_) && !w.has_component(id, VISIBLE_MESH_ENTITIES) { required.push(.Meshes) }
     } else if input is .Point(_) {
         if !w.has_component(id, CUBEMAP_FRUSTA) { required.push(.Cube) }
+        if !w.has_component(id, CUBEMAP_VISIBLE_ENTITIES) { required.push(.Faces) }
     } else if input is .Directional(_) {
         if !w.has_component(id, CASCADE_SHADOW_CONFIG) {
             let settings = bevy.light.CascadeShadowConfigBuilder {}
@@ -130,6 +169,7 @@ pub fn World.insert_lighting<B: ComponentSet + LightingComponent>(
         }
         if !w.has_component(id, CASCADES) { required.push(.Cascades) }
         if !w.has_component(id, CASCADE_FRUSTA) { required.push(.Planes) }
+        if !w.has_component(id, CASCADES_VISIBLE_ENTITIES) { required.push(.Levels) }
     } else { return }
     if !required.is_empty() { insert_builtin(mut w, id, required, { _, _, _ => })? }
     let spatial: Vec<SpatialComponent> = []
@@ -146,4 +186,32 @@ pub fn World.insert_lighting<B: ComponentSet + LightingComponent>(
         }
     }
     if !spatial.is_empty() { w.insert_spatial(id, spatial)? }
+}
+
+pub fn World.visible_mesh_entities<B>(
+    w: World<B>, id: Entity
+) -> Option<view bevy.camera.VisibleMeshEntities> from { w } {
+    .Some(w.storage.builtins.shadows.visible_mesh_entities.get_view(id)?.value)
+}
+
+pub fn World.cubemap_visible_entities<B>(
+    w: World<B>, id: Entity
+) -> Option<view bevy.camera.CubemapVisibleEntities> from { w } {
+    .Some(w.storage.builtins.shadows.cubemap_visible_entities.get_view(id)?.value)
+}
+
+pub fn World.cascades_visible_entities<B>(
+    w: World<B>, id: Entity
+) -> Option<view bevy.camera.CascadesVisibleEntities> from { w } {
+    .Some(w.storage.builtins.shadows.cascades_visible_entities.get_view(id)?.value)
+}
+
+pub fn World.set_not_shadow_caster<B>(mut w: World<B>, id: Entity, enabled: bool) fails { ComponentError } {
+    if enabled { apply_builtin(mut w, id, ShadowColumn.Excluded, { _, _, _ => })? }
+    else { let _ = remove_builtin(mut w, id, NOT_SHADOW_CASTER, { _, _, _ => }) }
+}
+
+pub fn World.set_shadow_lod_origin<B>(mut w: World<B>, id: Entity, enabled: bool) fails { ComponentError } {
+    if enabled { apply_builtin(mut w, id, ShadowColumn.Origin, { _, _, _ => })? }
+    else { let _ = remove_builtin(mut w, id, SHADOW_LOD_ORIGIN, { _, _, _ => }) }
 }

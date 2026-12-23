@@ -1,0 +1,64 @@
+namespace bevy.light
+
+@derive(Copy, Eq)
+priv enum FrameStep { Propagate, Begin, Check, Finish, Light(LightStep) }
+
+test "light plugin checks shadow casters before hiding offscreen meshes" {
+    let app = bevy.app.App.new<FrameStep>()
+    LightPlugin.build(mut app, { step => FrameStep.Light(step) })?
+    bevy.camera.VisibilityPlugin.build(mut app, .Begin, .Check, .Finish)?
+    bevy.transform.TransformPlugin.build(mut app, .Propagate)?
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let handle = assets.reserve_handle()
+    defer { handle.release() }
+    let camera = w.spawn_empty()?
+    let point = w.spawn_empty()?
+    let mesh = w.spawn_empty()?
+    w.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+    w.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+    w.insert_lighting(point, .Point(PointLight { shadow_maps_enabled: true }))?
+    meshes.insert(mut w, mesh, .Mesh3d, handle.share())?
+    w.insert_spatial(mesh, [
+        .Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(3.0) }),
+        .Aabb(bevy.camera.Aabb { center: bevy.math.ZERO, half_extents: bevy.math.ONE })
+    ])?
+    let views: Vec<bevy.camera.VisibleEntities> = []
+    let map = DirectionalLightShadowMap { size: 1500 }
+    for frame in 0..3 {
+        w.clear_trackers()
+        if frame == 2 { w.set_not_shadow_caster(mesh, true)? }
+        views.clear()
+        let finished = false
+        app.update(.FixedTimesteps(0), { step, _ =>
+            match step {
+                .Propagate => w.propagate_transforms(),
+                .Begin => w.begin_visibility_frame(),
+                .Check => {
+                    assert w.sphere(point).is_some()
+                    let .Some(f) = w.frustum(camera) else { return .Err(.SystemFailed) }
+                    let view = bevy.camera.CameraView.new(f.to_owned())
+                    view.check_visibility(mut w)
+                    assert view.visible.get(bevy.reflect.TypeId.of<bevy.mesh.Mesh3d>()).is_empty()
+                    views.push(move view.visible)
+                },
+                .Finish => {
+                    assert w.view_visibility(mesh) is .Some(v) && v.get() == (frame != 2)
+                    w.finish_visibility_frame()
+                    finished = true
+                },
+                .Light(action) => {
+                    action.run(mut w, mut map, views) catch { _ => { return .Err(.SystemFailed) } }
+                }
+            }
+            .Ok(())
+        })?
+        assert finished && map.size == 2048
+        assert w.is_changed(mesh, bevy.ecs.VIEW_VISIBILITY) == (frame != 1)
+        assert w.cubemap_visible_entities(point) is .Some(faces) && faces.faces[5].entities.is_empty() == (frame == 2)
+    }
+    assert (try LightPlugin.build(mut app, { step => FrameStep.Light(step) })) is .Err(.DuplicatePlugin)
+}

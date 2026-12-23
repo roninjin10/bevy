@@ -1,0 +1,98 @@
+namespace bevy.ecs
+
+test "shadow casters are sorted once per face across views and culled by markers" {
+    let w = World.new<bevy.gltf.SceneComponent>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let handle = assets.reserve_handle()
+    defer { handle.release() }
+    let point = w.spawn_empty()?
+    let spot = w.spawn_empty()?
+    w.insert_lighting(point, .Point(bevy.light.PointLight { shadow_maps_enabled: true }))?
+    w.insert_lighting(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+    let view = bevy.camera.VisibleEntities.new()
+    let class = bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>()
+    for id in [point, spot] {
+        assert w.set_view_visible(id)
+        view.push(id, class)
+    }
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    for id in [a, b, c] {
+        meshes.insert(mut w, id, .Mesh3d, handle.share())?
+        w.insert_spatial(id, [.InheritedVisibility(bevy.camera.InheritedVisibility { visible: true })])?
+    }
+    w.set_not_shadow_caster(c, true)?
+    w.update_shadow_frusta(bevy.light.DirectionalLightShadowMap {})?
+    let views = [view.clone(), move view]
+    w.check_light_visibility(views)
+    assert w.visible_mesh_entities(spot) is .Some(list) && list.entities == [b, a]
+    let faces = w.cubemap_visible_entities(point).get()?
+    for face in faces.faces { assert face.entities == [b, a] }
+    assert w.view_visibility(a) is .Some(v) && v.get()
+    assert w.view_visibility(c) is .Some(hidden) && !hidden.get()
+    w.set_not_shadow_caster(c, false)?
+    assert w.set_disabled(b, true)
+    w.insert_spatial(a, [.NoCpuCulling])?
+    w.check_light_visibility(views)
+    assert w.visible_mesh_entities(spot) is .Some(next) && next.entities == [c]
+    assert w.despawn(spot) && w.visible_mesh_entities(spot).is_none()
+    assert w.despawn(point) && w.cubemap_visible_entities(point).is_none()
+}
+
+test "shadow casters use each sun view and a shared local light origin for range masks" {
+    let w = World.new<bevy.gltf.SceneComponent>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let handle = assets.reserve_handle()
+    defer { handle.release() }
+    let sun = w.spawn_empty()?
+    let spot = w.spawn_empty()?
+    w.insert_lighting(sun, .Directional(bevy.light.DirectionalLight { shadow_maps_enabled: true }))?
+    w.insert_lighting(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+    assert w.set_view_visible(sun) && w.set_view_visible(spot)
+    let view = bevy.camera.VisibleEntities.new()
+    view.push(spot, bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>())
+    let views = [move view]
+    let id = w.spawn_empty()?
+    meshes.insert(mut w, id, .Mesh3d, handle.share())?
+    w.insert_spatial(id, [
+        .InheritedVisibility(bevy.camera.InheritedVisibility { visible: true }),
+        .VisibilityRange(bevy.camera.VisibilityRange.abrupt(0.0, 1.0))
+    ])?
+    let ranges = bevy.camera.VisibleEntityRanges.new()
+    assert w.shadow_lod_origin([]).is_none()
+    w.check_light_visibility_with_ranges(views, ranges, [])
+    assert w.visible_mesh_entities(spot) is .Some(empty) && empty.entities.is_empty()
+    let near = w.spawn_empty()?
+    let far = w.spawn_empty()?
+    for camera in [near, far] {
+        w.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+        w.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+    }
+    assert w.shadow_lod_origin([]) == .Some(far)
+    assert w.shadow_lod_origin([far]) == .Some(near)
+    assert w.shadow_lod_origin([near, far]) == .Some(far)
+    w.set_shadow_lod_origin(near, true)?
+    assert w.shadow_lod_origin([]) == .Some(near)
+    ranges.update(w, [
+        bevy.camera.RangeView { entity: near, position: bevy.math.ZERO },
+        bevy.camera.RangeView { entity: far, position: bevy.math.X }
+    ])
+    w.update_shadow_frusta(bevy.light.DirectionalLightShadowMap {})?
+    w.check_light_visibility_with_ranges(views, ranges, [])
+    assert w.visible_mesh_entities(spot) is .Some(local) && local.entities == [id]
+    assert w.cascades_visible_entities(sun) is .Some(lists) &&
+        lists.entities.get_view(near) is .Some(a) && a[0].entities == [id] &&
+        lists.entities.get_view(far) is .Some(b) && b[0].entities.is_empty()
+    w.set_shadow_lod_origin(near, false)?
+    w.insert_lighting(sun, .Directional(bevy.light.DirectionalLight {}))?
+    w.check_light_visibility_with_ranges(views, ranges, [])
+    assert w.cascades_visible_entities(sun) is .Some(stale) && stale.entities.is_empty()
+    assert w.visible_mesh_entities(spot) is .Some(outside) && outside.entities.is_empty()
+}

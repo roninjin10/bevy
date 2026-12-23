@@ -1,0 +1,104 @@
+namespace parity
+
+priv fn caster_list(
+    data: [u8], mut at: u64, frame: u64, list: u64,
+    labels: Map<bevy.ecs.Entity, u8>, actual: bevy.camera.VisibleMeshEntities
+) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if at >= data.len() { fail .CasterMismatch }
+    let count = data[at].to_u64()
+    at += 1
+    let got = actual.entities.len()
+    if got != count || at + count > data.len() {
+        std.sys.Stdio.write_out("Shadow frame $frame list $list expected $count meshes, got $got\n")?
+        fail .CasterMismatch
+    }
+    for i in 0..count {
+        let .Some(label) = labels.get_view(actual.entities[i]) else { fail .CasterMismatch }
+        let expected = data[at]
+        if expected != label {
+            std.sys.Stdio.write_out("Shadow frame $frame list $list index $i expected mesh $expected, got $label\n")?
+            fail .CasterMismatch
+        }
+        at += 1
+    }
+}
+
+priv fn casters(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.ComponentError, bevy.ecs.EntityError
+} {
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let point = w.spawn_empty()?
+    let spot = w.spawn_empty()?
+    let sun = w.spawn_empty()?
+    let camera = w.spawn_empty()?
+    w.insert_lighting(point, .Point(bevy.light.PointLight { shadow_maps_enabled: true }))?
+    w.insert_lighting(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+    w.insert_lighting(sun, .Directional(bevy.light.DirectionalLight { shadow_maps_enabled: true }))?
+    w.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+    w.insert_lighting(camera, .Projection(.Orthographic(bevy.camera.OrthographicProjection.default_3d())))?
+    let visible = bevy.camera.VisibleEntities.new()
+    let class = bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>()
+    for id in [point, spot, sun, point] {
+        if !w.set_view_visible(id) { fail .CasterMismatch }
+        visible.push(id, class)
+    }
+    let views = [move visible]
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let handle = assets.reserve_handle()
+    defer { handle.release() }
+    let ids: Vec<bevy.ecs.Entity> = []
+    let labels = Map.new<bevy.ecs.Entity, u8>()
+    for i in 0..192 {
+        let id = w.spawn_empty()?
+        meshes.insert(mut w, id, .Mesh3d, handle.share())?
+        let columns: Vec<bevy.ecs.SpatialComponent> = [
+            .InheritedVisibility(bevy.camera.InheritedVisibility { visible: i % 17 != 0 })
+        ]
+        if i % 11 != 0 {
+            columns.push(.Aabb(bevy.camera.Aabb { center: bevy.math.ZERO, half_extents: bevy.math.ONE.scale(0.375) }))
+        }
+        if i % 13 == 0 { columns.push(.NoFrustumCulling) }
+        if i % 19 == 0 { columns.push(.NoCpuCulling) }
+        if i % 23 == 0 { w.set_not_shadow_caster(id, true)? }
+        if i % 7 == 0 { columns.push(.RenderLayers(bevy.camera.RenderLayers.layer(1))) }
+        w.insert_spatial(id, columns)?
+        ids.push(id)
+        labels.insert(id, i.to_u8())
+    }
+    let at: u64 = 0
+    for frame in 0..64 {
+        for i in 0..ids.len() {
+            let v = bevy.math.Vec3.new(
+                ((i * 13 + frame * 7) % 53).to_f32() * 0.25 - 6.5,
+                ((i * 3 + frame) % 43).to_f32() * 0.25 - 5.25,
+                ((i * 17 + frame * 3) % 173).to_f32() * 0.25 - 24.0
+            )
+            w.insert_spatial(ids[i], [
+                .GlobalTransform(bevy.transform.GlobalTransform { translation: v }),
+                .ViewVisibility(bevy.camera.ViewVisibility.hidden())
+            ])?
+        }
+        w.update_shadow_frusta(bevy.light.DirectionalLightShadowMap {}) catch { _ => { fail .CasterMismatch } }
+        w.check_light_visibility(views)
+        let .Some(cube) = w.cubemap_visible_entities(point) else { fail .CasterMismatch }
+        for face in 0..6 { caster_list(data, mut at, frame, face, labels, cube.faces[face])? }
+        let .Some(cone) = w.visible_mesh_entities(spot) else { fail .CasterMismatch }
+        caster_list(data, mut at, frame, 6, labels, cone)?
+        let .Some(lists) = w.cascades_visible_entities(sun) else { fail .CasterMismatch }
+        let .Some(levels) = lists.entities.get_view(camera) else { fail .CasterMismatch }
+        if levels.len() != 4 { fail .CasterMismatch }
+        for i in 0..4 { caster_list(data, mut at, frame, 7 + i, labels, levels[i])? }
+        for i in 0..ids.len() {
+            let .Some(v) = w.view_visibility(ids[i]) else { fail .CasterMismatch }
+            if at >= data.len() || v.get() != (data[at] == 1) {
+                std.sys.Stdio.write_out("Shadow frame $frame mesh $i visibility differs\n")?
+                fail .CasterMismatch
+            }
+            at += 1
+        }
+    }
+    if at != data.len() { fail .CasterMismatch }
+}
