@@ -1,0 +1,147 @@
+namespace bevy.gltf
+
+test "light bounds follow changed global transforms and ranges without writing unchanged spheres" {
+    let doc = gallery()?
+    let data: Vec<u8> = []
+    let scene = doc.load_scene(0, Buffers { bin: data }, SceneSettings {})?
+    defer { scene.deinit() }
+    let parent = scene.nodes.lookup(2).get()?
+    let spot = scene.world.children(parent)[0]
+    let point = scene.world.children(scene.nodes.lookup(1).get()?)[0]
+    let class = bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>()
+    assert scene.world.visibility_class(spot) is .Some(classes) && classes == [class]
+    scene.world.propagate_transforms()
+    scene.world.update_light_bounds()?
+    assert scene.world.sphere(spot) == .Some(bevy.camera.Sphere { center: bevy.math.X, radius: 8.0 })
+    assert scene.world.sphere(point) is .Some(s) && s.radius == 20.0
+    scene.world.clear_trackers()
+    scene.world.update_light_bounds()?
+    assert !scene.world.is_changed(spot, bevy.ecs.SPHERE) && !scene.world.is_changed(point, bevy.ecs.SPHERE)
+    scene.world.insert_spatial(parent, [.Transform(bevy.transform.Transform { translation: bevy.math.Y })])?
+    let _ = scene.world.insert_typed(point, .Point(bevy.light.PointLight { range: 15.0 }))?
+    scene.world.propagate_transforms()
+    scene.world.update_light_bounds()?
+    assert scene.world.sphere(spot) is .Some(s) && s.center == bevy.math.Y && s.radius == 8.0
+    assert scene.world.sphere(point) is .Some(s) && s.radius == 15.0
+}
+
+test "scene shadow updates select active cameras, keep invisible frusta and remove stale views" {
+    let doc = gallery()?
+    let data: Vec<u8> = []
+    let scene = doc.load_scene(0, Buffers { bin: data }, SceneSettings {})?
+    defer { scene.deinit() }
+    let first = scene.nodes.lookup(2).get()?
+    let second = scene.nodes.lookup(1).get()?
+    let sun = scene.world.children(scene.nodes.lookup(0).get()?)[0]
+    let spot = scene.world.children(first)[0]
+    let point = scene.world.children(second)[0]
+    let map = bevy.light.DirectionalLightShadowMap {}
+    assert scene.world.has_component(sun, bevy.ecs.CASCADE_SHADOW_CONFIG)
+    assert scene.world.has_component(spot, bevy.ecs.FRUSTUM)
+    assert scene.world.has_component(point, bevy.ecs.CUBEMAP_FRUSTA)
+    let _ = scene.world.insert_typed(sun, .Directional(bevy.light.DirectionalLight { shadow_maps_enabled: true }))?
+    let _ = scene.world.insert_typed(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+    let _ = scene.world.insert_typed(point, .Point(bevy.light.PointLight { shadow_maps_enabled: true }))?
+    scene.world.propagate_transforms()
+    scene.world.update_camera_frusta()
+    assert scene.world.frustum(first) is .Some(f) && f.shape.half_spaces[5].d() == 1000.0
+    scene.world.clear_trackers()
+    scene.world.update_shadow_frusta(map)?
+    assert scene.world.cascades(sun) is .Some(c) && c.views.len() == 1 &&
+        c.views.get_view(first) is .Some(levels) && levels.len() == 4
+    assert !scene.world.is_changed(spot, bevy.ecs.FRUSTUM) && !scene.world.is_changed(point, bevy.ecs.CUBEMAP_FRUSTA)
+    assert scene.world.cascade_frusta(sun) is .Some(f) && f.views.is_empty()
+    for id in [sun, point, spot] { assert scene.world.set_view_visible(id) }
+    scene.world.update_shadow_frusta(map)?
+    assert scene.world.cascade_frusta(sun) is .Some(f) && f.views.get_view(first) is .Some(planes) && planes.len() == 4
+    assert scene.world.is_changed(point, bevy.ecs.CUBEMAP_FRUSTA) && scene.world.is_changed(spot, bevy.ecs.FRUSTUM)
+    assert scene.world.cubemap_frusta(point) is .Some(c) && c.frusta[0].shape.half_spaces[5].d() == 20.0
+    scene.world.clear_trackers()
+    let _ = scene.world.insert_typed(first, .Camera(bevy.camera.Camera { is_active: false }))?
+    let _ = scene.world.insert_typed(second, .Camera(bevy.camera.Camera {}))?
+    let settings = bevy.light.CascadeShadowConfigBuilder { num_cascades: 2 }
+    scene.world.set_cascade_config(sun, settings.build()?)?
+    scene.world.update_shadow_frusta(map)?
+    assert !scene.world.is_changed(point, bevy.ecs.CUBEMAP_FRUSTA) && !scene.world.is_changed(spot, bevy.ecs.FRUSTUM)
+    assert scene.world.cascade_frusta(sun) is .Some(f) && !f.views.contains(first) &&
+        f.views.get_view(second) is .Some(levels) && levels.len() == 2
+    assert scene.world.despawn(second)
+    scene.world.update_shadow_frusta(map)?
+    assert scene.world.cascades(sun) is .Some(c) && c.views.is_empty()
+    assert scene.world.cubemap_frusta(point).is_none()
+}
+
+priv fn light_frame(mut w: bevy.ecs.World<SceneComponent>, camera: bevy.ecs.Entity) -> bevy.camera.CameraView fails {
+    bevy.ecs.ComponentError, bevy.light.CascadeError
+} {
+    w.propagate_transforms()
+    w.update_camera_frusta()
+    w.update_light_bounds()?
+    w.begin_visibility_frame()
+    let .Some(f) = w.frustum(camera) else { fail .MissingComponent }
+    let camera_view = bevy.camera.CameraView.new(bevy.camera.Frustum { shape: f.shape.clone() })
+    camera_view.check_visibility(mut w)
+    w.finish_visibility_frame()
+    w.update_shadow_frusta(bevy.light.DirectionalLightShadowMap {})?
+    move camera_view
+}
+
+test "point lights leaving the camera retain their last shadow projection until visible again" {
+    let w = bevy.ecs.World.new<SceneComponent>()?
+    let camera = w.spawn_empty()?
+    w.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+    w.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+    let id = w.spawn_empty()?
+    let light = bevy.light.PointLight { shadow_maps_enabled: true, range: 2.0 }
+    w.insert_lighting(id, .Point(light))?
+    let class = bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>()
+    let front = bevy.transform.Transform { translation: bevy.math.Z.scale(-10.0) }
+    w.insert_spatial(id, [.Transform(front)])?
+    let first = light_frame(mut w, camera)?
+    assert first.visible.get(class) == [id]
+    assert w.cubemap_frusta(id) is .Some(f) && f.frusta[0].shape.half_spaces[5].d() == 12.0
+    w.clear_trackers()
+    w.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(10.0) })])?
+    light.range = 3.0
+    w.insert_lighting(id, .Point(light))?
+    assert w.visibility_class(id) is .Some(classes) && classes.len() == 1
+    let hidden = light_frame(mut w, camera)?
+    assert hidden.visible.get(class).is_empty()
+    assert !w.is_changed(id, bevy.ecs.CUBEMAP_FRUSTA)
+    assert w.cubemap_frusta(id) is .Some(f) && f.frusta[0].shape.half_spaces[5].d() == 12.0
+    w.insert_spatial(id, [.Transform(front)])?
+    let back = light_frame(mut w, camera)?
+    assert back.visible.get(class) == [id] && w.is_changed(id, bevy.ecs.CUBEMAP_FRUSTA)
+    assert w.cubemap_frusta(id) is .Some(f) && f.frusta[0].shape.half_spaces[5].d() == 13.0
+}
+
+test "directional lights use independent view ranges and skip inactive or disabled actors" {
+    let w = bevy.ecs.World.new<SceneComponent>()?
+    let sun = w.spawn_empty()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let light = bevy.light.DirectionalLight { shadow_maps_enabled: true }
+    w.insert_lighting(sun, .Directional(light))?
+    assert w.set_view_visible(sun)
+    for id in [a,b] {
+        w.insert_lighting(id, .Camera(bevy.camera.Camera {}))?
+        w.insert_lighting(id, .Projection(.Orthographic(bevy.camera.OrthographicProjection {})))?
+    }
+    w.insert_spatial(b, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-5.0) })])?
+    w.propagate_transforms()
+    let map = bevy.light.DirectionalLightShadowMap {}
+    w.update_shadow_frusta(map)?
+    assert w.cascades(sun) is .Some(c) && c.views.len() == 2 &&
+        c.views.get_view(a) is .Some(first) && c.views.get_view(b) is .Some(second) &&
+        first[0].world_from_cascade.w.z - second[0].world_from_cascade.w.z == 5.0
+    assert w.set_disabled(a, true)
+    w.update_shadow_frusta(map)?
+    assert w.cascade_frusta(sun) is .Some(f) && f.views.len() == 1 && f.views.contains(b)
+    light.shadow_maps_enabled = false
+    w.insert_lighting(sun, .Directional(light))?
+    w.clear_trackers()
+    w.update_shadow_frusta(map)?
+    assert !w.is_changed(sun, bevy.ecs.CASCADES) && !w.is_changed(sun, bevy.ecs.CASCADE_FRUSTA)
+    assert w.despawn(sun)
+    assert w.cascades(sun).is_none() && w.cascade_config(sun).is_none() && w.cascade_frusta(sun).is_none()
+}

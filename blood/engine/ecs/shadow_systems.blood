@@ -1,0 +1,139 @@
+namespace bevy.ecs
+
+// The lighting input adapter only runs for entities selected by the world's
+// registered component ID. Each system keeps an independent change tick.
+priv fn lighting_value<B: ComponentSet + LightingComponent>(
+    w: World<B>, id: Entity, key: ComponentId
+) -> LightInput {
+    let .Some(cell) = w.find_component(id, key) else { return .Other }
+    cell.value.lighting_input()
+}
+
+priv fn changed_lights<B>(w: World<B>, key: ComponentId, since: Tick, shadow: bool) -> Vec<Entity> {
+    let changed: Vec<Filter> = [.Changed(key), .Changed(GLOBAL_TRANSFORM)]
+    if shadow { changed.push(.Changed(VIEW_VISIBILITY)) }
+    w.query(Query { since: .Some(since), filter: .All([.With(key), .With(GLOBAL_TRANSFORM), .Or(move changed)]) })
+}
+
+pub fn World.update_light_bounds<B: ComponentSet + LightingComponent>(mut w: World<B>) fails { ComponentError } {
+    let since = w.storage.builtins.shadows.bounds_run
+    for ty in [bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>()] {
+        let .Some(key) = w.typed_id(ty) else { continue }
+        let ids = changed_lights(w, key, since, false)
+        for id in ids {
+            let .Some(t) = w.global_transform(id) else { continue }
+            let sphere = match lighting_value(w, id, key) {
+                .Spot(s) => s.bounding_sphere(t),
+                .Point(p) => p.bounding_sphere(t),
+                _ => { continue }
+            }
+            w.insert_spatial(id, [.Sphere(sphere)])?
+        }
+    }
+    let now = w.advance_tick()
+    w.storage.builtins.shadows.bounds_run = now
+}
+
+pub fn World.update_camera_frusta<B: ComponentSet + LightingComponent>(mut w: World<B>) {
+    let .Some(projection) = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Projection>()) else { return }
+    let ids = changed_lights(w, projection, w.storage.builtins.shadows.camera_run, false)
+    for id in ids {
+        if !w.has_component(id, FRUSTUM) { continue }
+        let .Some(t) = w.global_transform(id) else { continue }
+        let .Projection(p) = lighting_value(w, id, projection) else { continue }
+        let f = bevy.camera.compute_frustum(p, t)
+        put_builtin_value(mut w.storage.builtins.shadows.single, id, move f, w.tick)
+    }
+    let now = w.advance_tick()
+    w.storage.builtins.shadows.camera_run = now
+}
+
+priv fn update_local_shadows<B: ComponentSet + LightingComponent>(mut w: World<B>) {
+    let since = w.storage.builtins.shadows.shadow_run
+    for ty in [bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>()] {
+        let .Some(key) = w.typed_id(ty) else { continue }
+        let ids = changed_lights(w, key, since, true)
+        for id in ids {
+            let .Some(visible) = w.view_visibility(id) else { continue }
+            let .Some(t) = w.global_transform(id) else { continue }
+            match lighting_value(w, id, key) {
+                .Spot(s) => {
+                    if !w.has_component(id, FRUSTUM) { continue }
+                    let .Some(f) = s.shadow_frustum(t, visible) else { continue }
+                    put_builtin_value(mut w.storage.builtins.shadows.single, id, move f, w.tick)
+                },
+                .Point(p) => {
+                    if !w.has_component(id, CUBEMAP_FRUSTA) { continue }
+                    let .Some(c) = p.shadow_frusta(t, visible) else { continue }
+                    put_builtin_value(mut w.storage.builtins.shadows.cube, id, move c, w.tick)
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+priv struct ShadowView { id: Entity, projection: bevy.camera.Projection, transform: bevy.transform.GlobalTransform }
+
+priv fn active_views<B: ComponentSet + LightingComponent>(w: World<B>) -> Vec<ShadowView> {
+    let .Some(camera) = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return [] }
+    let .Some(projection) = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Projection>()) else { return [] }
+    let views: Vec<ShadowView> = []
+    let ids = w.query(Query { filter: .All([.With(camera), .With(projection), .With(GLOBAL_TRANSFORM)]) })
+    for id in ids {
+        if !(lighting_value(w, id, camera) is .Camera(true)) { continue }
+        let .Projection(p) = lighting_value(w, id, projection) else { continue }
+        let .Some(t) = w.global_transform(id) else { continue }
+        views.push(ShadowView { id, projection: p, transform: t })
+    }
+    move views
+}
+
+priv fn update_sun_shadows<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, size: u64
+) fails { bevy.light.CascadeError } {
+    let .Some(key) = w.typed_id(bevy.reflect.TypeId.of<bevy.light.DirectionalLight>()) else { return }
+    let ids = w.query(Query { filter: .All([
+        .With(key), .With(CASCADES), .With(CASCADE_SHADOW_CONFIG), .With(GLOBAL_TRANSFORM)
+    ]) })
+    let views = active_views(w)
+    let camera = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Camera>())
+    for id in ids {
+        let .Directional(light) = lighting_value(w, id, key) else { continue }
+        if !light.shadow_maps_enabled { continue }
+        let .Some(t) = w.global_transform(id) else { continue }
+        let .Some(parts) = t.to_scale_rotation_translation() else { fail .InvalidTransform }
+        let .Some(config) = w.cascade_config(id) else { continue }
+        let visible = w.view_visibility(id) is .Some(v) && v.get()
+        let store_planes = visible && w.has_component(id, CASCADE_FRUSTA) &&
+            !(camera is .Some(c) && w.has_component(id, c))
+        let cascades = bevy.light.Cascades { views: Map.new() }
+        let planes = bevy.camera.CascadesFrusta { views: Map.new() }
+        for item in views {
+            let levels = config.for_view(item.projection, item.transform, parts.1, size)?
+            if store_planes {
+                let frusta = Vec.with_capacity<bevy.camera.Frustum>(levels.len())
+                for level in levels {
+                    frusta.push(bevy.camera.Frustum.from_clip_from_world(level.clip_from_world))
+                }
+                planes.views.insert(item.id, move frusta)
+            }
+            cascades.views.insert(item.id, move levels)
+        }
+        put_builtin_value(mut w.storage.builtins.shadows.cascades, id, move cascades, w.tick)
+        if store_planes { put_builtin_value(mut w.storage.builtins.shadows.planes, id, move planes, w.tick) }
+    }
+}
+
+/// Run after transform propagation and visibility checks. Invisible lights
+/// retain their last frusta. Enabled suns rebuild cascades for active views.
+pub fn World.update_shadow_frusta<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, map: bevy.light.DirectionalLightShadowMap
+) fails { bevy.light.CascadeError } {
+    let checked = map
+    let _ = checked.validate()?
+    update_sun_shadows(mut w, checked.size)?
+    update_local_shadows(mut w)
+    let now = w.advance_tick()
+    w.storage.builtins.shadows.shadow_run = now
+}

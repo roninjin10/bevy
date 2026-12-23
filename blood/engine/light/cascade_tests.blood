@@ -1,0 +1,71 @@
+namespace bevy.light
+
+test "cascade bounds use a geometric progression, with a distinct single-cascade rule" {
+    let settings = CascadeShadowConfigBuilder { first_cascade_far_bound: 2.0, maximum_distance: 16.0 }
+    let config = settings.build()?
+    assert config.bounds == [2.0, 4.0, 8.0, 16.0]
+    assert config.minimum_distance == 0.1 && config.overlap_proportion == 0.2
+    settings.num_cascades = 1
+    settings.first_cascade_far_bound = 0.0
+    assert settings.build()?.bounds == [16.0]
+    settings.num_cascades = 0
+    assert (try settings.build()) is .Err(.Count)
+    settings.num_cascades = 2
+    assert (try settings.build()) is .Err(.FirstBound)
+    settings.first_cascade_far_bound = 1.0
+    settings.minimum_distance = -1.0
+    assert (try settings.build()) is .Err(.Minimum)
+    settings.minimum_distance = 0.0
+    settings.maximum_distance = 0.0
+    assert (try settings.build()) is .Err(.Maximum)
+    settings.maximum_distance = 1.0
+    settings.overlap_proportion = 1.0
+    assert (try settings.build()) is .Err(.Overlap)
+    settings.overlap_proportion = -0.001
+    assert (try settings.build()) is .Err(.Overlap)
+}
+
+test "directional shadow map sizes round up to a power of two without overflowing" {
+    let map = DirectionalLightShadowMap {}
+    assert map.size == 2048 && !map.validate()?
+    map.size = 2049
+    assert map.validate()? && map.size == 4096
+    map.size = 0
+    assert map.validate()? && map.size == 1
+    map.size = 18446744073709551615
+    assert (try map.validate()) is .Err(.TextureSize)
+    assert map.size == 18446744073709551615
+    let point = PointLightShadowMap {}
+    assert point.size == 1024
+}
+
+test "directional cascades snap their origins to texels and overlap along view depth" {
+    let config = CascadeShadowConfig { minimum_distance: 1.0, overlap_proportion: 0.25, bounds: [5.0, 9.0] }
+    let projection = bevy.camera.Projection.Orthographic(bevy.camera.OrthographicProjection {})
+    let camera = bevy.transform.GlobalTransform { translation: bevy.math.Vec3.new(-0.01, 0.01, 0.0) }
+    let cascades = config.for_view(projection, camera, bevy.math.Quat {}, 16)?
+    assert cascades.len() == 2
+    let first = cascades[0]
+    assert first.texel_size == 0.3125
+    assert first.world_from_cascade.w.xyz() == bevy.math.Vec3.new(-0.3125,0.0,-1.0)
+    assert first.clip_from_cascade.z.z == 0.25
+    assert cascades[1].world_from_cascade.w.z == -3.75
+    assert cascades[1].clip_from_cascade.z.z == 1.0 / 5.25
+    let near = first.clip_from_world.transform_point3(bevy.math.Vec3.new(-0.3125,0.0,-1.0))
+    assert near == bevy.math.Z
+    assert (try config.for_view(projection, camera, bevy.math.Quat {}, 0)) is .Err(.TextureSize)
+}
+
+test "directional light orientation removes signed scale and translation before constructing shadow axes" {
+    let t = bevy.transform.GlobalTransform {
+        x: bevy.math.X.scale(-2.0), y: bevy.math.Z.neg().scale(3.0),
+        z: bevy.math.Y.scale(4.0), translation: bevy.math.ONE
+    }
+    let parts = t.to_scale_rotation_translation().get()?
+    assert parts.0 == bevy.math.Vec3.new(-2.0,3.0,4.0) && parts.2 == t.translation
+    assert parts.1.xyz.x > 0.0 && parts.1.w < 0.0
+    let frame = bevy.math.Mat4.from_quat(parts.1)
+    assert frame.w.xyz() == bevy.math.ZERO && frame.y.xyz().add(bevy.math.Z).length() < 0.000001
+    let singular = bevy.transform.GlobalTransform { z: bevy.math.ZERO }
+    assert singular.to_scale_rotation_translation().is_none()
+}

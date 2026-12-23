@@ -1,0 +1,117 @@
+namespace bevy.light
+
+@derive(Copy, Eq)
+pub struct PointLightShadowMap { pub size: u64 = 1024 }
+
+@derive(Copy, Eq)
+pub struct DirectionalLightShadowMap { pub size: u64 = 2048 }
+
+@derive(Copy, Eq)
+pub enum CascadeError { Count, Minimum, FirstBound, Maximum, Overlap, TextureSize, InvalidTransform }
+
+pub fn DirectionalLightShadowMap.validate(mut map: DirectionalLightShadowMap) -> bool fails { CascadeError } {
+    let size: u64 = 1
+    while size < map.size {
+        if size == 9223372036854775808 { fail .TextureSize }
+        size *= 2
+    }
+    if size == map.size { return false }
+    map.size = size
+    true
+}
+
+@derive(Copy, Eq)
+pub struct CascadeShadowConfigBuilder {
+    pub num_cascades: u64 = 4
+    pub minimum_distance: f32 = 0.1
+    pub maximum_distance: f32 = 150.0
+    pub first_cascade_far_bound: f32 = 10.0
+    pub overlap_proportion: f32 = 0.2
+}
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct CascadeShadowConfig {
+    pub bounds: Vec<f32>
+    pub overlap_proportion: f32
+    pub minimum_distance: f32
+}
+
+pub fn CascadeShadowConfigBuilder.build(b: CascadeShadowConfigBuilder) -> CascadeShadowConfig fails { CascadeError } {
+    let count = b.num_cascades
+    if count == 0 { fail .Count }
+    if !(b.minimum_distance >= 0.0) { fail .Minimum }
+    if count > 1 && !(b.minimum_distance < b.first_cascade_far_bound) { fail .FirstBound }
+    if !(b.maximum_distance > b.minimum_distance) { fail .Maximum }
+    if !(b.overlap_proportion >= 0.0 && b.overlap_proportion < 1.0) { fail .Overlap }
+    let bounds = Vec.with_capacity<f32>(count)
+    if count == 1 {
+        bounds.push(b.maximum_distance)
+    } else {
+        let first = b.first_cascade_far_bound
+        let base = (b.maximum_distance / first).pow(1.0 / (count - 1).to_f32())
+        for i in 0..count { bounds.push(first * base.pow(i.to_f32())) }
+    }
+    CascadeShadowConfig { bounds: move bounds, overlap_proportion: b.overlap_proportion, minimum_distance: b.minimum_distance }
+}
+
+@derive(Eq)
+pub struct Cascade {
+    pub world_from_cascade: bevy.math.Mat4
+    pub clip_from_cascade: bevy.math.Mat4
+    pub clip_from_world: bevy.math.Mat4
+    pub texel_size: f32
+}
+
+priv fn calculate_cascade(
+    corners: [bevy.math.Vec3; 8], size: f32, world_from_light: bevy.math.Mat4, light_from_camera: bevy.math.Mat4
+) -> Cascade {
+    let lo = light_from_camera.transform_point3(corners[0])
+    let hi = lo
+    for i in 1..8 {
+        let p = light_from_camera.transform_point3(corners[i])
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    // Measure the slice in camera space so that rotating the sun or
+    // translating the camera cannot move the diameter across a texel boundary.
+    let body = corners[0].sub(corners[6]).length_squared()
+    let far = corners[4].sub(corners[6]).length_squared()
+    let diameter = -(-body.max(far).sqrt()).floor()
+    let step = diameter / size
+    let center = bevy.math.Vec3.new(
+        (0.5 * (lo.x + hi.x) / step).floor() * step,
+        (0.5 * (lo.y + hi.y) / step).floor() * step,
+        hi.z
+    )
+    let cascade_from_world = world_from_light.transpose()
+    cascade_from_world.w = center.neg().extend(1.0)
+    let world_from_cascade = world_from_light
+    world_from_cascade.w = world_from_light.mul_vec4(center.extend(1.0))
+    let clip = bevy.math.Mat4.from_translation(bevy.math.Z)
+    clip.x.x = 2.0 / diameter
+    clip.y.y = clip.x.x
+    clip.z.z = 1.0 / (hi.z - lo.z)
+    Cascade {
+        world_from_cascade, clip_from_cascade: clip,
+        clip_from_world: clip.mul(cascade_from_world), texel_size: step
+    }
+}
+
+pub fn CascadeShadowConfig.for_view(
+    config: CascadeShadowConfig, projection: bevy.camera.Projection, camera: bevy.transform.GlobalTransform,
+    rotation: bevy.math.Quat, size: u64
+) -> Vec<Cascade> fails { CascadeError } {
+    if size == 0 { fail .TextureSize }
+    let world_from_light = bevy.math.Mat4.from_quat(rotation)
+    let light_from_camera = world_from_light.transpose().mul(camera.to_matrix())
+    let result = Vec.with_capacity<Cascade>(config.bounds.len())
+    let near = config.minimum_distance
+    for far in config.bounds {
+        let corners = projection.get_frustum_corners(-near, -far)
+        result.push(calculate_cascade(corners, size.to_f32(), world_from_light, light_from_camera))
+        near = (1.0 - config.overlap_proportion) * far
+    }
+    move result
+}
+
+pub struct Cascades { pub views: Map<bevy.ecs.Entity, Vec<Cascade>> }

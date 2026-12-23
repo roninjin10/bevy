@@ -1,0 +1,106 @@
+namespace parity
+
+priv fn shadow_column(data: [u8], mut at: u64) -> bevy.math.Vec4 {
+    let v = bevy.math.Vec4.new(
+        std.f32.from_bits(std.bytes.load_u32_le(data, at)),
+        std.f32.from_bits(std.bytes.load_u32_le(data, at + 4)),
+        std.f32.from_bits(std.bytes.load_u32_le(data, at + 8)),
+        std.f32.from_bits(std.bytes.load_u32_le(data, at + 12))
+    )
+    at += 16
+    v
+}
+
+priv fn shadow_planes(mut values: Vec<f32>, f: bevy.camera.Frustum) {
+    for plane in f.shape.half_spaces {
+        let v = plane.normal_d()
+        for x in [v.x, v.y, v.z, v.w] { values.push(x) }
+    }
+}
+
+priv fn shadow_check(
+    data: [u8], mut at: u64, values: [f32], frame: u64, stage: str
+) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    for i in 0..values.len() {
+        let want = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+        let got = values[i]
+        if got != want {
+            let a = want.to_bits()
+            let b = got.to_bits()
+            std.sys.Stdio.write_out("Shadow frame $frame $stage component $i at $at expected $a got $b\n")?
+            fail .ShadowMismatch
+        }
+        at += 4
+    }
+}
+
+priv fn shadows(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 379392 { fail .ShadowMismatch }
+    let at: u64 = 0
+    let visible = bevy.camera.ViewVisibility.visible()
+    let point = bevy.light.PointLight { shadow_maps_enabled: true }
+    let spot = bevy.light.SpotLight { shadow_maps_enabled: true }
+    let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>() catch { _ => { fail .ShadowMismatch } }
+    let point_id = world.spawn_empty() catch { _ => { fail .ShadowMismatch } }
+    let spot_id = world.spawn_empty() catch { _ => { fail .ShadowMismatch } }
+    let sun = world.spawn_empty() catch { _ => { fail .ShadowMismatch } }
+    let camera = world.spawn_empty() catch { _ => { fail .ShadowMismatch } }
+    world.insert_lighting(point_id, .Point(point)) catch { _ => { fail .ShadowMismatch } }
+    world.insert_lighting(spot_id, .Spot(spot)) catch { _ => { fail .ShadowMismatch } }
+    world.insert_lighting(sun, .Directional(bevy.light.DirectionalLight { shadow_maps_enabled: true })) catch { _ => { fail .ShadowMismatch } }
+    world.insert_lighting(camera, .Camera(bevy.camera.Camera {})) catch { _ => { fail .ShadowMismatch } }
+    let values = Vec.with_capacity<f32>(168)
+    for i in 0..256 {
+        let x = shadow_column(data, mut at)
+        let y = shadow_column(data, mut at)
+        let z = shadow_column(data, mut at)
+        let w = shadow_column(data, mut at)
+        let transform = bevy.transform.GlobalTransform { x: x.xyz(), y: y.xyz(), z: z.xyz(), translation: w.xyz() }
+        let .Some(parts) = transform.to_scale_rotation_translation() else { fail .ShadowMismatch }
+        let q = parts.1
+        shadow_check(data, mut at, [q.xyz.x, q.xyz.y, q.xyz.z, q.w], i, "rotation")?
+        for id in [point_id, spot_id, sun] {
+            world.insert_spatial(id, [.GlobalTransform(transform), .ViewVisibility(visible)]) catch { _ => { fail .ShadowMismatch } }
+        }
+        let settings = bevy.light.CascadeShadowConfigBuilder {
+            num_cascades: i % 4 + 1, minimum_distance: 0.25, maximum_distance: 64.0,
+            first_cascade_far_bound: 8.0, overlap_proportion: 0.125
+        }
+        let .Ok(config) = try settings.build() else { fail .ShadowMismatch }
+        let projection: bevy.camera.Projection = if i % 3 == 0 {
+            .Orthographic(bevy.camera.OrthographicProjection.default_3d())
+        } else {
+            .Perspective(bevy.camera.PerspectiveProjection { fov: 1.5707963267948966, aspect_ratio: 1.5 })
+        }
+        world.set_cascade_config(sun, move config) catch { _ => { fail .ShadowMismatch } }
+        world.insert_spatial(camera, [.GlobalTransform(bevy.transform.GlobalTransform { translation: w.xyz() })]) catch { _ => { fail .ShadowMismatch } }
+        let _ = world.insert_typed(camera, .Projection(projection)) catch { _ => { fail .ShadowMismatch } }
+        world.update_shadow_frusta(bevy.light.DirectionalLightShadowMap {}) catch { _ => { fail .ShadowMismatch } }
+        let .Some(frustum) = world.frustum(spot_id) else { fail .ShadowMismatch }
+        values.clear()
+        shadow_planes(mut values, frustum)
+        shadow_check(data, mut at, values, i, "spot")?
+        let .Some(cube) = world.cubemap_frusta(point_id) else { fail .ShadowMismatch }
+        values.clear()
+        for face in cube.frusta { shadow_planes(mut values, face) }
+        shadow_check(data, mut at, values, i, "point")?
+        let .Some(levels) = world.cascades(sun) else { fail .ShadowMismatch }
+        let .Some(planes) = world.cascade_frusta(sun) else { fail .ShadowMismatch }
+        let .Some(cascades) = levels.views.get_view(camera) else { fail .ShadowMismatch }
+        let .Some(frusta) = planes.views.get_view(camera) else { fail .ShadowMismatch }
+        if cascades.len() != settings.num_cascades || frusta.len() != cascades.len() { fail .ShadowMismatch }
+        for j in 0..cascades.len() {
+            let cascade = cascades[j]
+            values.clear()
+            shadow_planes(mut values, frusta[j])
+            values.push(cascade.texel_size)
+            for m in [cascade.world_from_cascade, cascade.clip_from_cascade, cascade.clip_from_world] {
+                for col in [m.x, m.y, m.z, m.w] {
+                    for v in [col.x, col.y, col.z, col.w] { values.push(v) }
+                }
+            }
+            shadow_check(data, mut at, values, i, "cascade")?
+        }
+    }
+    if at != data.len() { fail .ShadowMismatch }
+}

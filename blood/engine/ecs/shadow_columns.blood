@@ -1,0 +1,149 @@
+namespace bevy.ecs
+
+pub const FRUSTUM: ComponentId = ComponentId { index: 49 }
+pub const CUBEMAP_FRUSTA: ComponentId = ComponentId { index: 50 }
+pub const CASCADE_SHADOW_CONFIG: ComponentId = ComponentId { index: 51 }
+pub const CASCADES: ComponentId = ComponentId { index: 52 }
+pub const CASCADE_FRUSTA: ComponentId = ComponentId { index: 53 }
+
+priv struct ShadowColumns {
+    single: Map<Entity, Stored<bevy.camera.Frustum>>
+    cube: Map<Entity, Stored<bevy.camera.CubemapFrusta>>
+    config: Map<Entity, Stored<bevy.light.CascadeShadowConfig>>
+    cascades: Map<Entity, Stored<bevy.light.Cascades>>
+    planes: Map<Entity, Stored<bevy.camera.CascadesFrusta>>
+    bounds_run: Tick = Tick { value: 0 }
+    camera_run: Tick = Tick { value: 0 }
+    shadow_run: Tick = Tick { value: 0 }
+}
+
+priv fn new_shadow_columns() -> ShadowColumns {
+    ShadowColumns { single: Map.new(), cube: Map.new(), config: Map.new(), cascades: Map.new(), planes: Map.new() }
+}
+
+priv fn shadow_tick(s: ShadowColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if key == FRUSTUM { return column_tick(s.single, id, added) }
+    if key == CUBEMAP_FRUSTA { return column_tick(s.cube, id, added) }
+    if key == CASCADE_SHADOW_CONFIG { return column_tick(s.config, id, added) }
+    if key == CASCADES { return column_tick(s.cascades, id, added) }
+    column_tick(s.planes, id, added)
+}
+
+priv fn clear_shadow(mut s: ShadowColumns, id: Entity, key: ComponentId) {
+    if key == FRUSTUM { let _ = s.single.remove(id) }
+    else if key == CUBEMAP_FRUSTA { let _ = s.cube.remove(id) }
+    else if key == CASCADE_SHADOW_CONFIG { let _ = s.config.remove(id) }
+    else if key == CASCADES { let _ = s.cascades.remove(id) }
+    else { let _ = s.planes.remove(id) }
+}
+
+priv fn clamp_shadows(mut s: ShadowColumns, now: Tick) {
+    let _ = s.bounds_run.clamp_age(now)
+    let _ = s.camera_run.clamp_age(now)
+    let _ = s.shadow_run.clamp_age(now)
+    clamp_column(mut s.single, now)
+    clamp_column(mut s.cube, now)
+    clamp_column(mut s.config, now)
+    clamp_column(mut s.cascades, now)
+    clamp_column(mut s.planes, now)
+}
+
+priv enum ShadowColumn { Single, Cube, Config(bevy.light.CascadeShadowConfig), Cascades, Planes }
+
+impl BuiltinComponent for ShadowColumn {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v {
+            .Single => FRUSTUM, .Cube => CUBEMAP_FRUSTA, .Config(_) => CASCADE_SHADOW_CONFIG,
+            .Cascades => CASCADES, .Planes => CASCADE_FRUSTA
+        }
+    }
+
+    fn required_columns(_: Self) -> Vec<Self> { [] }
+
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Single => put_builtin_value(mut columns.shadows.single, id, bevy.camera.Frustum.empty(), now),
+            .Cube => put_builtin_value(mut columns.shadows.cube, id, bevy.camera.CubemapFrusta.empty(), now),
+            .Config(config) => put_builtin_value(mut columns.shadows.config, id, move config, now),
+            .Cascades => put_builtin_value(mut columns.shadows.cascades, id, bevy.light.Cascades { views: Map.new() }, now),
+            .Planes => put_builtin_value(mut columns.shadows.planes, id, bevy.camera.CascadesFrusta { views: Map.new() }, now)
+        }
+    }
+}
+
+pub fn World.frustum<B>(w: World<B>, id: Entity) -> Option<view bevy.camera.Frustum> from { w } {
+    .Some(w.storage.builtins.shadows.single.get_view(id)?.value)
+}
+
+pub fn World.cubemap_frusta<B>(w: World<B>, id: Entity) -> Option<view bevy.camera.CubemapFrusta> from { w } {
+    .Some(w.storage.builtins.shadows.cube.get_view(id)?.value)
+}
+
+pub fn World.cascade_config<B>(w: World<B>, id: Entity) -> Option<view bevy.light.CascadeShadowConfig> from { w } {
+    .Some(w.storage.builtins.shadows.config.get_view(id)?.value)
+}
+
+pub fn World.cascades<B>(w: World<B>, id: Entity) -> Option<view bevy.light.Cascades> from { w } {
+    .Some(w.storage.builtins.shadows.cascades.get_view(id)?.value)
+}
+
+pub fn World.cascade_frusta<B>(w: World<B>, id: Entity) -> Option<view bevy.camera.CascadesFrusta> from { w } {
+    .Some(w.storage.builtins.shadows.planes.get_view(id)?.value)
+}
+
+pub fn World.set_cascade_config<B>(
+    mut w: World<B>, id: Entity, move config: bevy.light.CascadeShadowConfig
+) fails { ComponentError } {
+    insert_builtin(mut w, id, [ShadowColumn.Config(move config)], { _, _, _ => })?
+}
+
+/// Additional inputs required by cameras and shadow-casting lights.
+@derive(Copy)
+pub enum LightInput {
+    Camera(bool)
+    Projection(bevy.camera.Projection)
+    Directional(bevy.light.DirectionalLight)
+    Spot(bevy.light.SpotLight)
+    Point(bevy.light.PointLight)
+    Other
+}
+
+pub trait LightingComponent {
+    fn lighting_input(value: Self) -> LightInput from {}
+}
+
+pub fn World.insert_lighting<B: ComponentSet + LightingComponent>(
+    mut w: World<B>, id: Entity, move value: B
+) fails { ComponentError } {
+    let input = value.lighting_input()
+    let added = w.insert_typed(id, move value)?
+    let required: Vec<ShadowColumn> = []
+    if input is .Camera(_) || input is .Spot(_) {
+        if !w.has_component(id, FRUSTUM) { required.push(.Single) }
+    } else if input is .Point(_) {
+        if !w.has_component(id, CUBEMAP_FRUSTA) { required.push(.Cube) }
+    } else if input is .Directional(_) {
+        if !w.has_component(id, CASCADE_SHADOW_CONFIG) {
+            let settings = bevy.light.CascadeShadowConfigBuilder {}
+            let .Ok(config) = try settings.build() else { assert false; return }
+            required.push(.Config(move config))
+        }
+        if !w.has_component(id, CASCADES) { required.push(.Cascades) }
+        if !w.has_component(id, CASCADE_FRUSTA) { required.push(.Planes) }
+    } else { return }
+    if !required.is_empty() { insert_builtin(mut w, id, required, { _, _, _ => })? }
+    let spatial: Vec<SpatialComponent> = []
+    if !w.has_component(id, TRANSFORM) { spatial.push(.Transform(bevy.transform.Transform {})) }
+    if !(input is .Camera(_)) {
+        if !w.has_component(id, VISIBILITY) { spatial.push(.Visibility(.Inherited)) }
+        if added {
+            let classes: Vec<bevy.reflect.TypeId> = []
+            if w.visibility_class(id) is .Some(existing) {
+                for ty in existing[..] { classes.push(ty.clone()) }
+            }
+            classes.push(bevy.reflect.TypeId.of<bevy.light.ClusterVisibilityClass>())
+            spatial.push(.VisibilityClass(move classes))
+        }
+    }
+    if !spatial.is_empty() { w.insert_spatial(id, spatial)? }
+}
