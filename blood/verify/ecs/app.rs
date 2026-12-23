@@ -1,10 +1,13 @@
 use bevy_app::*;
-use bevy_ecs::prelude::*;
+use bevy_ecs::{prelude::*, schedule::ScheduleLabel};
 use bevy_time::{Fixed, Time, TimePlugin, TimeUpdateStrategy, Virtual};
 use std::{
     io::{self, Write},
     time::Duration,
 };
+
+#[derive(ScheduleLabel, Debug, Hash, PartialEq, Eq, Clone)]
+struct Custom(u8);
 
 #[derive(Resource, Default)]
 struct Trace(Vec<u8>);
@@ -35,7 +38,22 @@ fn main() -> io::Result<()> {
         .add_systems(Update, record::<9>)
         .add_systems(SpawnScene, record::<10>)
         .add_systems(PostUpdate, record::<11>)
-        .add_systems(Last, record::<12>);
+        .add_systems(Last, record::<12>)
+        .add_systems(Custom(13), record::<13>)
+        .add_systems(Custom(14), record::<14>)
+        .add_systems(Custom(15), record::<15>)
+        .add_systems(Custom(16), record::<16>)
+        .add_systems(Custom(17), record::<17>);
+    {
+        let mut order = app.world_mut().resource_mut::<MainScheduleOrder>();
+        order.insert_startup_after(Startup, Custom(13));
+        order.insert_before(First, Custom(14));
+        order.insert_before(RunFixedMainLoop, Custom(15));
+        order.insert_after(RunFixedMainLoop, Custom(16));
+    }
+    app.world_mut()
+        .resource_mut::<FixedMainScheduleOrder>()
+        .insert_after(FixedUpdate, Custom(17));
     for i in 0..128 {
         match i {
             8 => app.world_mut().resource_mut::<Time<Virtual>>().pause(),

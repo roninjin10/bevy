@@ -3,14 +3,14 @@ namespace bevy.app
 @derive(Copy, Eq, Hash)
 pub enum Stage {
     PreStartup, Startup, PostStartup,
-    First, PreUpdate, StateTransition, BeforeFixed,
+    First, PreUpdate, StateTransition, BeforeFixed, RunFixedMainLoop,
     FixedFirst, FixedPreUpdate, FixedUpdate, FixedPostUpdate, FixedLast,
-    AfterFixed, Update, SpawnScene, PostUpdate, Last
+    AfterFixed, Update, SpawnScene, PostUpdate, Last, Custom(u64)
 }
 
 @derive(Copy)
 pub enum AppError { DuplicatePlugin, PluginBuilding, PluginBuildFailed, SystemFailed,
-    Schedule(Stage, bevy.ecs.ScheduleError), NeedsScheduleDispatch(Stage)
+    Schedule(Stage, bevy.ecs.ScheduleError), NeedsScheduleDispatch(Stage), MissingStage(Stage)
 }
 
 @derive(Copy)
@@ -28,7 +28,7 @@ pub struct App<S> {
     priv started: bool = false
     priv building: u32 = 0
     priv failed: bool = false
-    priv states_enabled: bool = false
+    pub order: MainScheduleOrder
     priv time_enabled: bool = false
     pub real: bevy.time.Time<bevy.time.Real>
     pub virtual_time: bevy.time.Time<bevy.time.Virtual>
@@ -39,6 +39,7 @@ pub struct App<S> {
 pub fn App.new<S>() -> App<S> {
     App {
         schedules: Map.new()
+        order: MainScheduleOrder.new()
         plugins: Set.new()
         real: bevy.time.Time.new(bevy.time.Real.new())
         virtual_time: bevy.time.Time.new(bevy.time.Virtual.new())
@@ -75,7 +76,10 @@ pub fn App.add_plugin<S>(mut a: App<S>, name: str, build: (mut App<S>) -> Result
 }
 
 pub fn App.add_states<S>(mut a: App<S>) fails { AppError } {
-    a.add_plugin("bevy.state", { mut app => app.states_enabled = true; .Ok(()) })?
+    a.add_plugin("bevy.state", { mut app =>
+        if (try app.order.startup.insert_before(.PreStartup, .StateTransition)) is .Err(reason) { return .Err(reason) }
+        try app.order.main.insert_after(.PreUpdate, .StateTransition)
+    })?
 }
 
 pub fn App.add_time<S>(mut a: App<S>) fails { AppError } {
@@ -105,7 +109,7 @@ priv fn App.run<S: std.Copy>(
     if result is .Err(reason) { fail .Schedule(stage, reason) }
 }
 
-priv fn App.advance<S>(mut a: App<S>, step: Step) fails { bevy.time.TimeError } {
+priv fn advance_time<S>(mut a: App<S>, step: Step) fails { bevy.time.TimeError } {
     match step {
         .Duration(delta) => a.real.update_by(delta)?,
         .Instant(instant) => a.real.update_at(instant)?,
@@ -125,40 +129,10 @@ priv fn App.advance<S>(mut a: App<S>, step: Step) fails { bevy.time.TimeError } 
     a.current = a.virtual_time.as_generic()
 }
 
-priv fn App.fixed_loop<S: std.Copy>(mut a: App<S>, dispatch: (Stage, bevy.ecs.ScheduleEvent<S>, bevy.time.Time<bevy.time.Generic>) -> Result<bool, AppError> from {}) fails { AppError, bevy.time.TimeError } {
-    a.fixed.context.accumulate(a.virtual_time.delta)?
-    defer { a.current = a.virtual_time.as_generic() }
-    while a.fixed.expend()? {
-        a.current = a.fixed.as_generic()
-        a.run(.FixedFirst, dispatch)?
-        a.run(.FixedPreUpdate, dispatch)?
-        a.run(.FixedUpdate, dispatch)?
-        a.run(.FixedPostUpdate, dispatch)?
-        a.run(.FixedLast, dispatch)?
-    }
-}
-
 pub fn App.update_scheduled<S: std.Copy>(mut a: App<S>, step: Step, dispatch: (Stage, bevy.ecs.ScheduleEvent<S>, bevy.time.Time<bevy.time.Generic>) -> Result<bool, AppError> from {}) fails { AppError, bevy.time.TimeError } {
-    if a.failed { fail .PluginBuildFailed }
-    if a.building != 0 { fail .PluginBuilding }
-    if !a.started {
-        if a.states_enabled { a.run(.StateTransition, dispatch)? }
-        a.run(.PreStartup, dispatch)?
-        a.run(.Startup, dispatch)?
-        a.run(.PostStartup, dispatch)?
-        a.started = true
-    }
-    if a.time_enabled { a.advance(step)? }
-    a.run(.First, dispatch)?
-    a.run(.PreUpdate, dispatch)?
-    if a.states_enabled { a.run(.StateTransition, dispatch)? }
-    a.run(.BeforeFixed, dispatch)?
-    if a.time_enabled { a.fixed_loop(dispatch)? }
-    a.run(.AfterFixed, dispatch)?
-    a.run(.Update, dispatch)?
-    a.run(.SpawnScene, dispatch)?
-    a.run(.PostUpdate, dispatch)?
-    a.run(.Last, dispatch)?
+    let frame = start_frame(a)?
+    defer { if a.time_enabled { a.current = a.virtual_time.as_generic() } }
+    while next_stage(mut a, mut frame, step)? is .Some(stage) { a.run(stage, dispatch)? }
 }
 
 pub fn App.update<S: std.Copy>(mut a: App<S>, step: Step, dispatch: (S, bevy.time.Time<bevy.time.Generic>) -> Result<(), AppError> from {}) fails { AppError, bevy.time.TimeError } {

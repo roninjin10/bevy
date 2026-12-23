@@ -1,0 +1,102 @@
+namespace bevy.app
+
+pub struct ScheduleOrder { pub labels: Vec<Stage> }
+
+pub struct MainScheduleOrder {
+    pub startup: ScheduleOrder
+    pub main: ScheduleOrder
+    pub fixed: ScheduleOrder
+}
+
+pub fn MainScheduleOrder.new() -> MainScheduleOrder {
+    MainScheduleOrder {
+        startup: ScheduleOrder { labels: [.PreStartup, .Startup, .PostStartup] }
+        main: ScheduleOrder { labels: [.First, .PreUpdate, .RunFixedMainLoop, .Update, .SpawnScene, .PostUpdate, .Last] }
+        fixed: ScheduleOrder { labels: [.FixedFirst, .FixedPreUpdate, .FixedUpdate, .FixedPostUpdate, .FixedLast] }
+    }
+}
+
+priv fn place(mut order: ScheduleOrder, anchor: Stage, stage: Stage, offset: u64) fails { AppError } {
+    let .Some(i) = order.labels.find_index({ item => item == anchor }) else { fail .MissingStage(anchor) }
+    order.labels.insert(i + offset, stage) catch { NotFound { .. } => { fail .MissingStage(anchor) } }
+}
+
+pub fn ScheduleOrder.insert_before(mut order: ScheduleOrder, anchor: Stage, stage: Stage) fails { AppError } {
+    place(mut order, anchor, stage, 0)?
+}
+
+pub fn ScheduleOrder.insert_after(mut order: ScheduleOrder, anchor: Stage, stage: Stage) fails { AppError } {
+    place(mut order, anchor, stage, 1)?
+}
+
+@derive(Copy)
+priv enum Phase { Startup, Main, RunLoop, Accumulate, Expend, Fixed }
+
+@derive(Copy)
+priv struct Frame {
+    phase: Phase = .Startup
+    startup: u64 = 0
+    main: u64 = 0
+    fixed: u64 = 0
+}
+
+priv fn start_frame<S>(a: App<S>) -> Frame fails { AppError } {
+    if a.failed { fail .PluginBuildFailed }
+    if a.building != 0 { fail .PluginBuilding }
+    Frame {}
+}
+
+// Advance lazily so a failed fixed system leaves unspent substeps available.
+priv fn next_stage<S>(mut a: App<S>, mut frame: Frame, step: Step) -> Option<Stage> fails { bevy.time.TimeError } {
+    loop {
+        match frame.phase {
+            .Startup => {
+                if !a.started && frame.startup < a.order.startup.labels.len() {
+                    let label = a.order.startup.labels[frame.startup]
+                    frame.startup += 1
+                    return .Some(label)
+                }
+                a.started = true
+                frame.phase = .Main
+            },
+            .Main => {
+                if frame.main >= a.order.main.labels.len() { return .None }
+                let label = a.order.main.labels[frame.main]
+                frame.main += 1
+                if label == .First && a.time_enabled { advance_time(mut a, step)? }
+                if label == .RunFixedMainLoop {
+                    frame.phase = .RunLoop
+                    return .Some(.BeforeFixed)
+                }
+                return .Some(label)
+            },
+            .RunLoop => {
+                frame.phase = .Accumulate
+                return .Some(.RunFixedMainLoop)
+            },
+            .Accumulate => {
+                if a.time_enabled { a.fixed.context.accumulate(a.virtual_time.delta)? }
+                frame.phase = .Expend
+            },
+            .Expend => {
+                if !a.time_enabled || !a.fixed.expend()? {
+                    a.current = a.virtual_time.as_generic()
+                    frame.phase = .Main
+                    return .Some(.AfterFixed)
+                }
+                a.current = a.fixed.as_generic()
+                frame.fixed = 0
+                frame.phase = .Fixed
+            },
+            .Fixed => {
+                if frame.fixed == a.order.fixed.labels.len() {
+                    frame.phase = .Expend
+                    continue
+                }
+                let label = a.order.fixed.labels[frame.fixed]
+                frame.fixed += 1
+                return .Some(label)
+            },
+        }
+    }
+}
