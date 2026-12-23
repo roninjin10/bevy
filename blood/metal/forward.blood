@@ -37,7 +37,7 @@ priv fn render_forward(
     let report = ForwardReport {}
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
-    match (try s.pipeline.refresh_point_shadows(lighting)) {
+    match (try s.pipeline.refresh_shadows(lighting)) {
         .Ok(_) => {},
         .Err(.StaleShadow) => {
             let next = d.standard_pipeline_for_view(target_format(s.target), lighting)?
@@ -46,7 +46,7 @@ priv fn render_forward(
         },
         .Err(e) => { fail e }
     }
-    report.shadow_draws = render_casters(d, mut s.pipeline, w, s.gpu, s.assignments, s.materials, s.textures, indices)?
+    report.shadow_draws = render_casters(d, mut s.pipeline, w, s.gpu, s.assignments, s.materials, s.textures, indices, lighting.local_lights.counts().points)?
     let scene: view View3d = lighting.scene
     let ViewPass { commands, encoder, clip_from_world } = begin_view(
         d, s.target, s.depth, scene.camera_3d.depth_load_op, scene.camera, scene.global, scene.world_from_view
@@ -77,35 +77,37 @@ priv fn render_forward(
 priv fn render_casters(
     d: Device, mut pipeline: MeshPipeline, w: bevy.ecs.World<bevy.gltf.SceneComponent>,
     meshes: GpuMeshes, assignments: bevy.pbr.MeshMaterials,
-    materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, indices: bevy.pbr.ClusterIndices
+    materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, indices: bevy.pbr.ClusterIndices, points: u64
 ) -> u64 needs { Metal } fails { MetalError } {
     let .Some(maps) = pipeline.shadows else { return 0 }
     let .Some(commands) = Metal.commands(d.queue) else { fail .CommandBuffer }
     let draws = 0u64
     let cubes = 0u64
+    let planes = 0u64
     for light in indices.objects.keys_view() {
         let .Some(index) = indices.objects.lookup(light) else { continue }
         let i = index.to_u64()
+        if i >= points {
+            let layer = i - points
+            if layer >= maps.spots.len() { continue }
+            let .Some(list) = w.visible_mesh_entities(light) else { fail .StaleShadow }
+            let encoder = begin_shadow(commands, maps, maps.planes, layer, .Clear(0.0))?
+            defer { Metal.end(encoder) }
+            let clip = maps.spots[layer].clip_from_world
+            draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder, clip, list.entities)?
+            planes += 1
+            continue
+        }
         if i >= maps.views.len() { continue }
         let .Some(faces) = w.cubemap_visible_entities(light) else { fail .StaleShadow }
         cubes += 1
         for j in 0..6 {
             let (encoder, clip) = shadow_face(commands, maps, i, j, .Clear(0.0))?
             defer { Metal.end(encoder) }
-            for entity in faces.faces[j].entities {
-                let .Some(key) = assignments.get(w, entity) else { continue }
-                let .Some(material) = materials.get(key.id) else { continue }
-                if !material_ready(material, images) { continue }
-                let .Some(id) = w.mesh_id(entity, .Mesh3d) else { continue }
-                let .Some(gpu) = meshes.get(id) else { continue }
-                let .Some(t) = w.global_transform(entity) else { continue }
-                let uv = bind_shadow_material(d, encoder, maps, gpu, material, images)?
-                encode_shadow(encoder, clip, t.to_matrix(), gpu, uv)?
-                draws += 1
-            }
+            draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder, clip, faces.faces[j].entities)?
         }
     }
-    if cubes != maps.views.len() { fail .StaleShadow }
+    if cubes != maps.views.len() || planes != maps.spots.len() { fail .StaleShadow }
     pipeline.shadows_ready = false
     wait_for_commands(commands)?
     pipeline.shadows_ready = true
@@ -119,4 +121,25 @@ priv fn material_ready(material: bevy.pbr.StandardMaterial, images: GpuImages) -
         if material.texture(slot) is .Some(id) && images.get(id).is_none() { return false }
     }
     true
+}
+
+priv fn encode_casters(
+    d: Device, maps: ShadowMaps, w: bevy.ecs.World<bevy.gltf.SceneComponent>,
+    meshes: GpuMeshes, assignments: bevy.pbr.MeshMaterials,
+    materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, encoder: Object,
+    clip: bevy.math.Mat4, entities: [bevy.ecs.Entity]
+) -> u64 needs { Metal } fails { MetalError } {
+    let draws = 0u64
+    for entity in entities {
+        let .Some(key) = assignments.get(w, entity) else { continue }
+        let .Some(material) = materials.get(key.id) else { continue }
+        if !material_ready(material, images) { continue }
+        let .Some(id) = w.mesh_id(entity, .Mesh3d) else { continue }
+        let .Some(gpu) = meshes.get(id) else { continue }
+        let .Some(t) = w.global_transform(entity) else { continue }
+        let uv = bind_shadow_material(d, encoder, maps, gpu, material, images)?
+        encode_shadow(encoder, clip, t.to_matrix(), gpu, uv)?
+        draws += 1
+    }
+    draws
 }

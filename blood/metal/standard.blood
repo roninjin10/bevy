@@ -39,6 +39,7 @@ priv struct DirectLights {
     local_count: u32
     filter: u32
     frame_count: u32
+    point_count: u32
 }
 
 pub fn Device.standard_pipeline(
@@ -57,7 +58,7 @@ priv fn direct_lights(scene: PbrView) -> DirectLights fails { MetalError } {
     let result = DirectLights {
         local_count: local_count.to_u32(),
         filter: match scene.filter { .Hardware2x2 => 0, .Gaussian => 1, .Temporal => 2 },
-        frame_count: scene.frame_count,
+        frame_count: scene.frame_count, point_count: counts.points.to_u32(),
         colors: [zero; 10], directions: [zero; 10],
         ambient: scene.ambient.extend(0.0), exposure: scene.exposure, count: scene.lights.len().to_u32()
     }
@@ -134,11 +135,13 @@ priv fn encode_standard(
     let camera: view bevy.camera.Camera = scene.scene.camera
     let view_transform = scene.scene.world_from_view
     let casters = scene.local_lights.point_shadows()
+    let spots = scene.local_lights.spot_shadows()
+    let shadowed = !casters.is_empty() || !spots.is_empty()
     if pipeline.shadows is .Some(maps) {
-        if maps.views[..] != casters { fail .StaleShadow }
+        if maps.views[..] != casters || maps.spots[..] != spots { fail .StaleShadow }
         if !pipeline.shadows_ready { fail .UninitializedShadow }
-    } else if !casters.is_empty() { fail .UninitializedShadow }
-    validate_draw(d, target, pipeline, gpu, if casters.is_empty() { .Standard } else { .Shadowed })?
+    } else if shadowed { fail .UninitializedShadow }
+    validate_draw(d, target, pipeline, gpu, if shadowed { .Shadowed } else { .Standard })?
     if (scene.scene.camera_3d.depth_texture_usages & 16) == 0 { fail .InvalidTarget }
     let p: view bevy.pbr.MaterialProperties = material.properties
     if p.alpha_mode != .Opaque && !(p.alpha_mode is .Mask(_)) { fail .UnsupportedMaterial }
@@ -175,7 +178,10 @@ priv fn encode_standard(
         Metal.bind_texture(encoder, bindings[i].texture, i)
         Metal.bind_sampler(encoder, bindings[i].sampler, i)
     }
-    if pipeline.shadows is .Some(maps) { Metal.bind_texture(encoder, maps.cubes, 10) }
+    if pipeline.shadows is .Some(maps) {
+        Metal.bind_texture(encoder, maps.cubes, 10)
+        Metal.bind_texture(encoder, maps.planes, 11)
+    }
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
     issue_mesh(encoder, gpu)
 }

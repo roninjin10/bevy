@@ -1,0 +1,46 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "spot shadow layers follow the light orientation, sorted index and caster visibility" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, point, blocker) = shadow_fixture(mut scene, mut world)?
+        scene.settings.directional_map.size = 128
+        world.insert_lighting(point, .Point(bevy.light.PointLight { intensity: 0.0 }))?
+        let spot = world.spawn_empty()?
+        world.insert_lighting(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+        let transform = bevy.transform.Transform { translation: bevy.math.Vec3.new(1.5, 0.0, -1.0) }
+        transform.look_at(bevy.math.Z.scale(-3.0), bevy.math.Y)
+        world.insert_spatial(spot, [.Transform(transform)])?
+        for filter in [bevy.light.ShadowFilteringMethod.Hardware2x2, .Gaussian, .Temporal] {
+            scene.filter = filter
+            world.set_not_shadow_caster(blocker, false)?
+            let dark = scene.frame(d, mut world, camera)?
+            assert dark.shadow_draws == 1 && dark.draws == 2
+            assert scene.read()?[2176] < 8
+            world.set_not_shadow_caster(blocker, true)?
+            assert scene.frame(d, mut world, camera)?.shadow_draws == 0
+            assert scene.read()?[2176] > 60
+        }
+        world.set_not_shadow_caster(blocker, false)?
+        transform.translation = bevy.math.Vec3.new(-1.5, 1.0, -1.0)
+        transform.look_at(bevy.math.Z.scale(-3.0), bevy.math.Y)
+        world.insert_spatial(spot, [.Transform(transform)])?
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+        world.insert_spatial(blocker, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(-0.75, 0.5, -2.0) })])?
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 1
+        assert scene.read()?[2176] < 8
+        world.insert_lighting(point, .Point(bevy.light.PointLight { intensity: 0.0, shadow_maps_enabled: true }))?
+        assert scene.frame(d, mut world, camera)?.shadow_draws >= 2
+        assert scene.read()?[2176] < 8
+        world.insert_lighting(spot, .Spot(bevy.light.SpotLight {}))?
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+    }
+}

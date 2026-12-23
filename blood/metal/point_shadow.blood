@@ -1,15 +1,18 @@
 namespace bevy_metal
 
-priv struct PointShadowMaps {
+priv struct ShadowMaps {
     cubes: Object
+    planes: Object
+    spots: Vec<bevy.pbr.SpotShadowView>
     pipeline: Object
     masked: Object
     depth: Object
     views: Vec<bevy.pbr.PointShadowView>
 }
 
-priv fn release_maps(maps: PointShadowMaps) needs { Metal } {
+priv fn release_maps(maps: ShadowMaps) needs { Metal } {
     Metal.release(maps.cubes)
+    Metal.release(maps.planes)
     Metal.release(maps.pipeline)
     Metal.release(maps.masked)
     Metal.release(maps.depth)
@@ -76,40 +79,55 @@ priv fn copy_shadow_views(
 
 /// Reuse the depth allocation when a light moves. A change in resolution or
 /// layer count requires rebuilding the pipeline for the new view.
-pub fn MeshPipeline.refresh_point_shadows(
+pub fn MeshPipeline.refresh_shadows(
     mut p: MeshPipeline, view: PbrView
 ) -> bool fails { MetalError } {
     let views = view.local_lights.point_shadows()
+    let spots = view.local_lights.spot_shadows()
     let .Some(old) = p.shadows else {
-        if p.kind == .Standard && views.is_empty() { return false }
+        if p.kind == .Standard && views.is_empty() && spots.is_empty() { return false }
         fail .StaleShadow
     }
-    if old.views[..] == views { return false }
-    if old.views.len() != views.len() || old.views[0].size != views[0].size { fail .StaleShadow }
-    p.shadows = .Some(PointShadowMaps {
+    if old.views[..] == views && old.spots[..] == spots { return false }
+    if old.views.len() != views.len() || old.spots.len() != spots.len() { fail .StaleShadow }
+    if !views.is_empty() && old.views[0].size != views[0].size { fail .StaleShadow }
+    if !spots.is_empty() && old.spots[0].size != spots[0].size { fail .StaleShadow }
+    p.shadows = .Some(ShadowMaps {
+        planes: old.planes, spots: spots.to_vec(),
         cubes: old.cubes, pipeline: old.pipeline, masked: old.masked, depth: old.depth, views: copy_shadow_views(views)?
     })
     p.shadows_ready = false
     true
 }
 
+/// Metal requires both shadow texture arguments even when only one
+/// light kind casts shadows. Use one minimal layer for the inactive kind.
+priv fn shadow_texture(
+    d: Device, size: u64, count: u64, cube: bool
+) -> Object needs { Metal } fails { MetalError } {
+    if size == 0 || size > 16384 || count > (if cube { 2048u64 / 6 } else { 2048u64 }) { fail .InvalidExtent }
+    let spec = Metal.describe(Metal.texture_class(), DEPTH32_FLOAT, size, size, false)
+    Metal.kind(spec, if cube { 6 } else { 3 })
+    Metal.array_length(spec, std.num.max(count, 1))
+    Metal.storage(spec, 2)
+    Metal.usage(spec, 5)
+    let .Some(handle) = Metal.texture(d.device, spec) else { fail .Texture }
+    handle
+}
+
 pub fn Device.standard_pipeline_for_view(
     d: Device, format: bevy.image.TextureFormat, scene: PbrView
 ) -> MeshPipeline needs { Metal } fails { MetalError } {
     let views = scene.local_lights.point_shadows()
-    if views.is_empty() { return d.standard_pipeline(format)? }
-    let size = views[0].size
-    if size == 0 || size > 16384 || views.len() > 2048 / 6 { fail .InvalidExtent }
+    let spots = scene.local_lights.spot_shadows()
+    if views.is_empty() && spots.is_empty() { return d.standard_pipeline(format)? }
     let copied = copy_shadow_views(views)?
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
-    let spec = Metal.describe(Metal.texture_class(), DEPTH32_FLOAT, size, size, false)
-    Metal.kind(spec, 6)
-    Metal.array_length(spec, views.len())
-    Metal.storage(spec, 2)
-    Metal.usage(spec, 5)
-    let .Some(cubes) = Metal.texture(d.device, spec) else { fail .Texture }
+    let cubes = shadow_texture(d, if views.is_empty() { 1 } else { views[0].size }, views.len(), true)?
     errdefer { Metal.release(cubes) }
+    let planes = shadow_texture(d, if spots.is_empty() { 1 } else { spots[0].size }, spots.len(), false)?
+    errdefer { Metal.release(planes) }
     let library = shadow_library(d)?
     defer { Metal.release(library) }
     let masked = shadow_pipeline(d, library, true)?
@@ -119,25 +137,32 @@ pub fn Device.standard_pipeline_for_view(
     let depth = depth_state(d, true)?
     errdefer { Metal.release(depth) }
     let main = build_pipeline(d, format, .Shadowed, true)?
-    main.shadows = .Some(PointShadowMaps { cubes, pipeline, masked, depth, views: move copied })
+    main.shadows = .Some(ShadowMaps { cubes, planes, spots: spots.to_vec(), pipeline, masked, depth, views: move copied })
     move main
 }
 
 priv fn shadow_face(
-    commands: Object, maps: PointShadowMaps, i: u64, j: u64, load: bevy.camera.Camera3dDepthLoadOp
+    commands: Object, maps: ShadowMaps, i: u64, j: u64, load: bevy.camera.Camera3dDepthLoadOp
 ) -> (Object, bevy.math.Mat4) from {} needs { Metal } fails { MetalError } {
     let v = maps.views[i]
     let projection = bevy.light.spot_light_clip_from_view(std.f32.PI / 4.0, v.near_z)
     let face = bevy.camera.CUBE_MAP_FACES[j]
     let eye = bevy.transform.Transform { translation: v.position }
     eye.look_to(face.target, face.up)
+    let encoder = begin_shadow(commands, maps, maps.cubes, i * 6 + j, load)?
+    (encoder, projection.mul(eye.compute_affine().inverse().to_matrix()))
+}
+
+priv fn begin_shadow(
+    commands: Object, maps: ShadowMaps, texture: Object, slice: u64, load: bevy.camera.Camera3dDepthLoadOp
+) -> Object from {} needs { Metal } fails { MetalError } {
     let pass = Metal.pass(Metal.pass_class())
-    attach_depth(pass, DepthBinding { handle: maps.cubes, load })
-    Metal.set_slice(Metal.depth_attachment(pass), i * 6 + j)
+    attach_depth(pass, DepthBinding { handle: texture, load })
+    Metal.set_slice(Metal.depth_attachment(pass), slice)
     let .Some(encoder) = Metal.render(commands, pass) else { fail .RenderEncoder }
     Metal.bind_pipeline(encoder, maps.pipeline)
     Metal.bind_depth(encoder, maps.depth)
-    (encoder, projection.mul(eye.compute_affine().inverse().to_matrix()))
+    encoder
 }
 
 priv fn encode_shadow(
@@ -150,9 +175,9 @@ priv fn encode_shadow(
     issue_mesh(encoder, gpu)
 }
 
-/// Render an opaque mesh into all six faces of each prepared point light.
+/// Render an opaque mesh into each point face and spot layer.
 /// Clear on the first caster and load for subsequent casters.
-pub fn Device.draw_point_shadows(
+pub fn Device.draw_shadows(
     d: Device, mut pipeline: MeshPipeline, gpu: GpuMesh,
     transform: bevy.transform.GlobalTransform, load: bevy.camera.Camera3dDepthLoadOp
 ) needs { Metal } fails { MetalError } {
@@ -169,6 +194,11 @@ pub fn Device.draw_point_shadows(
             defer { Metal.end(encoder) }
             encode_shadow(encoder, clip, model, gpu, std.u32.MAX)?
         }
+    }
+    for i in 0..maps.spots.len() {
+        let encoder = begin_shadow(commands, maps, maps.planes, i, load)?
+        defer { Metal.end(encoder) }
+        encode_shadow(encoder, maps.spots[i].clip_from_world, model, gpu, std.u32.MAX)?
     }
     pipeline.shadows_ready = false
     wait_for_commands(commands)?
@@ -187,7 +217,7 @@ priv struct ShadowMask {
 /// Match prepass_sample_color_and_alpha_discard. The prepass reads base
 /// opacity and the selected base map without multiplying in vertex color.
 priv fn bind_shadow_material(
-    d: Device, encoder: Object, maps: PointShadowMaps, gpu: GpuMesh,
+    d: Device, encoder: Object, maps: ShadowMaps, gpu: GpuMesh,
     material: bevy.pbr.StandardMaterial, images: GpuImages
 ) -> u32 needs { Metal } fails { MetalError } {
     bind_raster_state(encoder, material)
