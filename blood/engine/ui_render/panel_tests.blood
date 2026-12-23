@@ -1,0 +1,162 @@
+namespace bevy.ui_render
+
+priv fn panel_node() -> bevy.ui.UiNode {
+    bevy.ui.UiNode {
+        global: bevy.ui.UiGlobalTransform.from_xy(100.0, 60.0),
+        computed: bevy.ui.ComputedNode {
+            size: bevy.math.Vec2.new(80.0, 40.0),
+            border: bevy.ui.BorderRect.new(6.0, 3.0, 9.0, 3.0),
+            border_radius: bevy.ui.ResolvedBorderRadius { top_left: bevy.math.Vec2.new(14.0, 12.0) }
+        }
+    }
+}
+
+test "UI panel combines equal edge colors and keeps background, outer and outline in order" {
+    let node = panel_node()
+    let white = bevy.color.LinearRgba {}
+    let black = bevy.color.LinearRgba.gray(0.0)
+    let none = bevy.color.LinearRgba { alpha: 0.0 }
+    node.paint = bevy.ui.UiPaint {
+        background_color: black, outer_color: white, border_color: [white, black, white, none], outline_color: black
+    }
+    node.computed.outline_width = 3.0
+    node.computed.outline_offset = 2.0
+    let meta = UiMeta {}
+    meta.push_node(node)
+    assert meta.vertices.len() == 20 && meta.indices.len() == 30
+    assert meta.vertices[0].position == bevy.math.Vec2.new(60.0, 40.0)
+    assert meta.vertices[0].border == node.computed.border
+    assert meta.vertices[4].flags == INVERT && meta.vertices[4].border == bevy.ui.BorderRect {}
+    assert meta.vertices[8].flags == (BORDER_LEFT | BORDER_RIGHT)
+    assert meta.vertices[12].flags == BORDER_TOP && meta.vertices[12].color == black
+    assert meta.vertices[16].flags == BORDER_ALL
+    assert meta.vertices[16].size == bevy.math.Vec2.new(90.0, 50.0)
+    assert meta.vertices[16].radius.top_left == bevy.math.Vec2.new(19.0, 17.0)
+    assert meta.indices[27] == 16 && meta.indices[28] == 18 && meta.indices[29] == 19
+}
+
+test "UI panel double border centers its inner stripe under an asymmetric inset" {
+    let node = panel_node()
+    let color = bevy.color.LinearRgba.gray(0.35)
+    node.paint = bevy.ui.UiPaint { background_color: color, border_color: [color, color, color, color], border_style: .Double }
+    let meta = UiMeta {}
+    meta.push_node(node)
+    assert meta.vertices.len() == 12
+    assert meta.vertices[0].border == bevy.ui.BorderRect {}
+    assert meta.vertices[4].border == bevy.ui.BorderRect.new(2.0, 1.0, 3.0, 1.0)
+    let inner = meta.vertices[8]
+    assert inner.size == bevy.math.Vec2.new(74.0, 32.0)
+    assert inner.position == bevy.math.Vec2.new(64.0, 46.0)
+    assert inner.radius.top_left == bevy.math.Vec2.new(10.0, 6.0)
+    assert inner.radius.bottom_left == bevy.math.Vec2.splat(0.0)
+}
+
+test "UI panel uses opposing relief bands for groove and ridge" {
+    let node = panel_node()
+    let c = bevy.color.LinearRgba.gray(0.4)
+    node.paint.border_color = [c, c, c, c]
+    let modes: Vec<bevy.ui.BorderStyle> = [.Inset, .Outset, .Groove, .Ridge]
+    for mode in modes {
+        node.paint.border_style = mode
+        let inset = mode == .Inset || mode == .Groove
+        let meta = UiMeta {}
+        meta.push_node(node)
+        let count = if mode == .Groove || mode == .Ridge { 16u64 } else { 8u64 }
+        assert meta.vertices.len() == count
+        assert meta.vertices[0].flags == (BORDER_LEFT | BORDER_TOP)
+        assert meta.vertices[4].flags == (BORDER_RIGHT | BORDER_BOTTOM)
+        let first = if inset { c.darker(0.2) } else { c.lighter(0.2) }
+        let second = if inset { c.lighter(0.2) } else { c.darker(0.2) }
+        assert meta.vertices[0].color == first && meta.vertices[4].color == second
+        if count == 16 {
+            assert meta.vertices[8].color == second && meta.vertices[12].color == first
+        }
+    }
+}
+
+test "UI panel suppresses hidden and fully clipped geometry and clips UVs with local coordinates" {
+    let node = panel_node()
+    let meta = UiMeta {}
+    meta.push_node(node)
+    node.paint.background_color = bevy.color.LinearRgba {}
+    node.ghost = true
+    meta.push_node(node)
+    node.ghost = false
+    node.style.display_none = true
+    meta.push_node(node)
+    node.style.display_none = false
+    node.clip.push_rect(bevy.math.Rect.new(200.0, 100.0, 210.0, 160.0), bevy.math.Affine2 {})
+    meta.push_node(node)
+    assert meta.vertices.is_empty() && meta.indices.is_empty()
+    node.clip = bevy.ui.CalculatedClip.new()
+    node.clip.push_rect(bevy.math.Rect.new(100.0, 20.0, 180.0, 110.0), bevy.math.Affine2 {})
+    meta.push_node(node)
+    assert meta.vertices.len() == 4
+    assert meta.vertices[0].uv == bevy.math.Vec2.new(0.5, 0.0)
+    assert meta.vertices[0].point == bevy.math.Vec2.new(0.0, -20.0)
+    assert meta.vertices[0].position == bevy.math.Vec2.new(100.0, 40.0)
+}
+
+test "UI panel fits atlas images to padded content and transforms both flipped axes" {
+    let node = panel_node()
+    node.computed.padding = bevy.ui.BorderRect.new(4.0, 3.0, 1.0, 3.0)
+    node.paint.image = .Some(bevy.ui.UiImage {
+        id: .Index(bevy.asset.AssetIndex.from_bits(67)), texture_size: bevy.math.Vec2.new(128.0, 64.0),
+        atlas_rect: .Some(bevy.math.Rect.new(16.0, 8.0, 80.0, 40.0)),
+        rect: .Some(bevy.math.Rect.new(8.0, 4.0, 40.0, 20.0)), flip_x: true, flip_y: true
+    })
+    let meta = UiMeta {}
+    meta.push_node(node)
+    assert meta.vertices.len() == 4
+    let a = meta.vertices[0]
+    assert a.flags == TEXTURED
+    assert a.size == bevy.math.Vec2.new(48.0, 24.0)
+    assert a.position == bevy.math.Vec2.new(78.0, 50.0)
+    assert a.uv == bevy.math.Vec2.new(0.4375, 0.4375)
+    assert meta.vertices[2].uv == bevy.math.Vec2.new(0.1875, 0.1875)
+    assert a.radius.top_left == bevy.math.Vec2.new(0.0, 2.0)
+    assert meta.batches.len() == 1 && meta.batches[0].end == 6
+}
+
+test "UI panel batches only compatible textures across intervening fills and ignores empty images" {
+    let node = panel_node()
+    node.paint.image = .Some(bevy.ui.UiImage {})
+    let meta = UiMeta {}
+    meta.push_node(node)
+    assert meta.batches.is_empty()
+    node.paint.background_color = bevy.color.LinearRgba {}
+    for i in [7u64, 7u64, 8u64, 7u64] {
+        node.paint.image = .Some(bevy.ui.UiImage {
+            id: .Index(bevy.asset.AssetIndex.from_bits(i)), visual_box: .BorderBox, auto_sized: false
+        })
+        meta.push_node(node)
+    }
+    assert meta.batches.len() == 3
+    assert meta.batches[0].start == 0 && meta.batches[0].end == 30
+    assert meta.batches[1].start == 30 && meta.batches[1].end == 42
+    assert meta.batches[2].start == 42 && meta.batches[2].end == 48
+    assert meta.vertices[4].position == bevy.math.Vec2.new(60.0, 40.0)
+    assert meta.vertices[4].size == node.computed.size
+}
+
+test "UI panel preserves stack order and filters the target camera on rebuild" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let camera = world.spawn(bevy.ui.UiNode {})?
+    let other = world.spawn(bevy.ui.UiNode {})?
+    let node = panel_node()
+    node.computed_target = .Some(bevy.ui.ComputedUiTarget { camera: .Some(camera) })
+    node.paint.background_color = bevy.color.LinearRgba.gray(0.1)
+    node.global_z_index = .Some(8)
+    let _ = world.spawn(node.clone())?
+    node.global_z_index = .Some(-2)
+    node.paint.background_color = bevy.color.LinearRgba.gray(0.4)
+    let _ = world.spawn(move node)?
+    let stack = bevy.ui.UiStack.new()
+    stack.update(mut world)
+    let meta = UiMeta {}
+    meta.prepare(world, stack, .Some(camera))
+    assert meta.vertices.len() == 8 && meta.indices.len() == 12 && meta.batches.len() == 1
+    assert meta.vertices[0].color.red == 0.4 && meta.vertices[4].color.red == 0.1
+    meta.prepare(world, stack, .Some(other))
+    assert meta.vertices.is_empty() && meta.indices.is_empty() && meta.batches.is_empty()
+}

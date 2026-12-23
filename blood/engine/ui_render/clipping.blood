@@ -1,0 +1,51 @@
+namespace bevy.ui_render
+
+priv fn clip_edge<T: std.Clone>(
+    input: [(bevy.math.Vec2, T)], mut output: Vec<(bevy.math.Vec2, T)>,
+    local: bevy.math.Affine2, edge: f32, normal: bevy.math.Vec2, mix: (T, T, f32) -> T from {}
+) {
+    output.clear()
+    if input.is_empty() { return }
+    let prior = input.len() - 1
+    let before = local.transform_point(input[prior].0).dot(normal) + edge
+    for i in 0..input.len() {
+        let vertex = input[i]
+        let distance = local.transform_point(vertex.0).dot(normal) + edge
+        if (before >= 0.0) != (distance >= 0.0) {
+            let t = before / (before - distance)
+            let previous = input[prior]
+            let point = previous.0.scale(1.0 - t).add(vertex.0.scale(t))
+            output.push((point, mix(previous.1, vertex.1, t)))
+        }
+        if distance >= 0.0 { output.push((vertex.0, vertex.1.clone())) }
+        prior = i
+        before = distance
+    }
+}
+
+/// Clip a convex polygon in boundary order. Positions and attributes stay
+/// in world space while signed distances use each ancestor's local axes.
+/// An empty clip chain passes the polygon through unchanged.
+pub fn clip_polygon<T: std.Clone + std.Storable>(
+    clip: bevy.ui.CalculatedClip, vertices: [(bevy.math.Vec2, T)], mix: (T, T, f32) -> T from {}
+) -> Vec<(bevy.math.Vec2, T)> from { vertices } {
+    if vertices.len() < 3 || clip.is_fully_clipped() { return [] }
+    let polygon: Vec<(bevy.math.Vec2, T)> = []
+    let scratch: Vec<(bevy.math.Vec2, T)> = []
+    for vertex in vertices { polygon.push((vertex.0, vertex.1.clone())) }
+    for ancestor in clip.rects() {
+        if polygon.len() < 3 { return [] }
+        let r = ancestor.rect
+        let planes = [
+            (-r.min.x, bevy.math.Vec2.new(1.0, 0.0)), (r.max.x, bevy.math.Vec2.new(-1.0, 0.0)),
+            (r.max.y, bevy.math.Vec2.new(0.0, -1.0)), (-r.min.y, bevy.math.Vec2.new(0.0, 1.0))
+        ]
+        for plane in planes {
+            if !plane.0.is_finite() { continue }
+            clip_edge(polygon, mut scratch, ancestor.world_to_clip_local, plane.0, plane.1, mix)
+            std.mem.swap(mut polygon, mut scratch)
+        }
+    }
+    if polygon.len() < 3 { return [] }
+    move polygon
+}

@@ -1,0 +1,79 @@
+namespace bevy_metal
+
+pub fn Device.ui_pipeline(d: Device, format: bevy.image.TextureFormat) -> MeshPipeline needs { Metal } fails { MetalError } {
+    make_pipeline(d, format, .Ui)?
+}
+
+// The shader reads a tightly packed stream of 25 words per vertex.
+// Keep the flag word integral even when its bits encode a subnormal.
+priv fn ui_words(vertices: [bevy.ui_render.UiVertex]) -> Vec<u32> from {} {
+    let words: Vec<u32> = []
+    for v in vertices {
+        let c = v.color
+        let r = v.radius
+        let b = v.border
+        for x in [v.position.x, v.position.y, v.uv.x, v.uv.y, c.red, c.green, c.blue, c.alpha] {
+            words.push(x.to_bits())
+        }
+        words.push(v.flags)
+        for x in [
+            r.top_left.x, r.top_right.x, r.bottom_right.x, r.bottom_left.x,
+            r.top_left.y, r.top_right.y, r.bottom_right.y, r.bottom_left.y,
+            b.min_inset.x, b.min_inset.y, b.max_inset.x, b.max_inset.y,
+            v.size.x, v.size.y, v.point.x, v.point.y
+        ] { words.push(x.to_bits()) }
+    }
+    move words
+}
+
+priv fn validate_ui(d: Device, meta: bevy.ui_render.UiMeta, textures: GpuImages) fails { MetalError } {
+    let start = 0u64
+    for batch in meta.batches {
+        if batch.start != start || batch.end <= start || batch.end > meta.indices.len() || batch.end % 3 != 0 {
+            fail .InvalidLayout
+        }
+        let id = batch.image ?? bevy.asset.AssetId.default_id<bevy.image.Image>()
+        let .Some(source) = textures.get(id) else { fail .MissingImage }
+        validate_source(d, source)?
+        start = batch.end
+    }
+    if start != meta.indices.len() { fail .InvalidLayout }
+    for index in meta.indices {
+        if index.to_u64() >= meta.vertices.len() { fail .BadIndex }
+    }
+}
+
+/// Composite the ordered UI pass over the existing target. Untextured
+/// batches bind the white fallback installed by ImagePlugin.
+pub fn Device.draw_ui(
+    d: Device, mut target: GpuImage, pipeline: MeshPipeline, meta: bevy.ui_render.UiMeta,
+    textures: GpuImages, antialias: bool
+) needs { Metal } fails { MetalError } {
+    if pipeline.owner.ptr != d.device.ptr || target.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if pipeline.kind != .Ui || pipeline.format != target_format(target) { fail .InvalidTarget }
+    validate_ui(d, meta, textures)?
+    if meta.indices.is_empty() { return }
+    let vertex = d.upload(ui_words(meta.vertices))?
+    defer { vertex.release() }
+    let index = d.upload(meta.indices)?
+    defer { index.release() }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let size = target.info.texture_descriptor.size
+    let args: [u32; 3] = [size.width, size.height, if antialias { 1 } else { 0 }]
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
+    {
+        errdefer { Metal.end(encoder) }
+        Metal.bind_pipeline(encoder, pipeline.state)
+        Metal.bind_vertex(encoder, vertex.handle, 0, 0)
+        Metal.bind_params(encoder, args, 12, 1)
+        for batch in meta.batches {
+            let id = batch.image ?? bevy.asset.AssetId.default_id<bevy.image.Image>()
+            let .Some(source) = textures.get(id) else { fail .MissingImage }
+            Metal.bind_texture(encoder, source.color_view ?? source.handle, 0)
+            Metal.bind_sampler(encoder, source.sampler, 0)
+            Metal.draw_indices(encoder, 3, batch.end - batch.start, 1, index.handle, batch.start * 4)
+        }
+    }
+    submit(encoder, commands)?
+}

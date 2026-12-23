@@ -1,0 +1,52 @@
+namespace bevy.ui_render
+
+priv fn sample_quad() -> Vec<(bevy.math.Vec2, f32)> {
+    [(bevy.math.Vec2.new(-1.0, -1.0), 0.0),
+     (bevy.math.Vec2.new(1.0, -1.0), 2.0),
+     (bevy.math.Vec2.new(1.0, 1.0), 6.0),
+     (bevy.math.Vec2.new(-1.0, 1.0), 4.0)]
+}
+
+priv fn scalar(a: f32, b: f32, t: f32) -> f32 { a * (1.0 - t) + b * t }
+
+test "UI polygon leaves an unbounded region untouched and rejects fewer than three vertices" {
+    let quad = sample_quad()
+    let clip = bevy.ui.CalculatedClip.new()
+    assert clip_polygon(clip, quad, scalar) == quad
+    assert clip_polygon(clip, quad[..2], scalar).is_empty()
+    let empty = clip.with_rect(bevy.math.Rect.new(-1.0, -1.0, 1.0, 1.0),
+        bevy.ui.UiGlobalTransform.from_scale(bevy.math.Vec2.splat(0.0)))
+    assert clip_polygon(empty, quad, scalar).is_empty()
+}
+
+test "UI polygon interpolates scalar attributes and preserves winding at nested intersections" {
+    let clip = bevy.ui.CalculatedClip.new()
+    clip.push_rect(bevy.math.Rect.new(0.0, -0.5, 0.5, 0.5), bevy.math.Affine2 {})
+    let polygon = clip_polygon(clip, sample_quad(), scalar)
+    assert polygon.len() == 4
+    let area = 0.0f32
+    for i in 0..polygon.len() {
+        let p = polygon[i].0
+        assert clip.contains_point(p)
+        assert polygon[i].1 == p.x + 2.0 * p.y + 3.0
+        area += p.perp().dot(polygon[(i + 1) % polygon.len()].0)
+    }
+    assert area == 1.0
+    clip.push_rect(bevy.math.Rect.new(2.0, 2.0, 3.0, 3.0), bevy.math.Affine2 {})
+    assert clip_polygon(clip, sample_quad(), scalar).is_empty()
+}
+
+test "UI polygon clips only finite edges in the transformed ancestor space" {
+    let clip = bevy.ui.CalculatedClip.new()
+    let inf = std.f32.INFINITY
+    clip.push_rect(bevy.math.Rect.new(-0.75, -inf, 0.75, inf), bevy.math.Affine2 {
+        x: bevy.math.Vec2.new(0.0, 1.0), y: bevy.math.Vec2.new(-1.0, 0.0)
+    })
+    let polygon = clip_polygon(clip, sample_quad(), scalar)
+    assert polygon.len() == 4
+    for vertex in polygon {
+        assert vertex.0.x.abs() == 1.0 && vertex.0.y.abs() == 0.75
+        // Two interpolations round independently of the analytic plane.
+        assert (vertex.1 - (vertex.0.x + 2.0 * vertex.0.y + 3.0)).abs() < 0.000001
+    }
+}

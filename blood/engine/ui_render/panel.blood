@@ -1,0 +1,252 @@
+namespace bevy.ui_render
+
+pub const TEXTURED: u32 = 1
+pub const BORDER_LEFT: u32 = 256
+pub const BORDER_TOP: u32 = 512
+pub const BORDER_RIGHT: u32 = 1024
+pub const BORDER_BOTTOM: u32 = 2048
+pub const BORDER_ALL: u32 = 3840
+pub const INVERT: u32 = 4096
+
+@derive(Eq)
+pub struct UiVertex {
+    pub position: bevy.math.Vec2
+    pub uv: bevy.math.Vec2
+    pub color: bevy.color.LinearRgba
+    pub flags: u32
+    pub radius: bevy.ui.ResolvedBorderRadius
+    pub border: bevy.ui.BorderRect
+    pub size: bevy.math.Vec2
+    pub point: bevy.math.Vec2
+}
+
+@derive(Eq)
+pub struct UiBatch {
+    pub image: Option<bevy.asset.AssetId<bevy.image.Image>>
+    pub start: u64
+    pub end: u64
+}
+
+pub struct UiMeta {
+    pub batches: Vec<UiBatch> = []
+    pub vertices: Vec<UiVertex> = []
+    pub indices: Vec<u32> = []
+}
+
+priv struct Quad {
+    transform: bevy.math.Affine2
+    size: bevy.math.Vec2
+    radius: bevy.ui.ResolvedBorderRadius
+    border: bevy.ui.BorderRect = bevy.ui.BorderRect {}
+    uv_min: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+    uv_max: bevy.math.Vec2 = bevy.math.Vec2 { x: 1.0, y: 1.0 }
+}
+
+@derive(Copy)
+priv struct Varying { uv: bevy.math.Vec2, point: bevy.math.Vec2 }
+
+priv fn interpolate(a: Varying, b: Varying, t: f32) -> Varying {
+    Varying {
+        uv: a.uv.scale(1.0 - t).add(b.uv.scale(t)),
+        point: a.point.scale(1.0 - t).add(b.point.scale(t))
+    }
+}
+
+priv fn push_quad(
+    mut meta: UiMeta, clip: bevy.ui.CalculatedClip, quad: Quad, color: bevy.color.LinearRgba, flags: u32
+) {
+    emit_quad(mut meta, clip, quad, color, flags, .None)
+}
+
+priv fn emit_quad(
+    mut meta: UiMeta, clip: bevy.ui.CalculatedClip, quad: Quad, color: bevy.color.LinearRgba,
+    flags: u32, image: Option<bevy.asset.AssetId<bevy.image.Image>>
+) {
+    if color.alpha <= 0.0 { return }
+    let input: Vec<(bevy.math.Vec2, Varying)> = []
+    for i in 0..4 {
+        let right = i == 1 || i == 2
+        let bottom = i >= 2
+        let point = bevy.math.Vec2.new(if right { 0.5 } else { -0.5 }, if bottom { 0.5 } else { -0.5 }).mul(quad.size)
+        let uv = bevy.math.Vec2.new(
+            if right { quad.uv_max.x } else { quad.uv_min.x },
+            if bottom { quad.uv_max.y } else { quad.uv_min.y }
+        )
+        input.push((quad.transform.transform_point(point), Varying { uv, point }))
+    }
+    let polygon = clip_polygon(clip, input, interpolate)
+    if polygon.is_empty() { return }
+    extend_batch(mut meta, image, 3 * (polygon.len() - 2))
+    let base = meta.vertices.len().to_u32()
+    for v in polygon {
+        meta.vertices.push(UiVertex {
+            position: v.0, uv: v.1.uv, point: v.1.point, color, flags,
+            radius: quad.radius, border: quad.border, size: quad.size
+        })
+    }
+    for i in 1..(polygon.len() - 1) {
+        meta.indices.push(base)
+        meta.indices.push(base + i.to_u32())
+        meta.indices.push(base + i.to_u32() + 1)
+    }
+}
+
+pub fn shrink_border_radius(
+    radius: bevy.ui.ResolvedBorderRadius, inset: bevy.ui.BorderRect, size: bevy.math.Vec2
+) -> bevy.ui.ResolvedBorderRadius {
+    let hi = size.scale(0.5)
+    let lo = bevy.math.Vec2.splat(0.0)
+    let a = inset.min_inset
+    let b = inset.max_inset
+    bevy.ui.ResolvedBorderRadius {
+        top_left: radius.top_left.sub(a).max(lo).min(hi),
+        top_right: radius.top_right.sub(bevy.math.Vec2.new(b.x, a.y)).max(lo).min(hi),
+        bottom_right: radius.bottom_right.sub(b).max(lo).min(hi),
+        bottom_left: radius.bottom_left.sub(bevy.math.Vec2.new(a.x, b.y)).max(lo).min(hi)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Bevel { Inset, Outset }
+
+pub fn bevel_colors(colors: [bevy.color.LinearRgba; 4], bevel: Bevel) -> [bevy.color.LinearRgba; 4] {
+    let d = if bevel == .Inset { -0.2f32 } else { 0.2f32 }
+    [colors[0].lighter(d), colors[1].lighter(d), colors[2].darker(d), colors[3].darker(d)]
+}
+
+priv fn push_ring(
+    mut meta: UiMeta, clip: bevy.ui.CalculatedClip, quad: Quad, colors: [bevy.color.LinearRgba; 4]
+) {
+    let edges: [u32; 4] = [BORDER_LEFT, BORDER_TOP, BORDER_RIGHT, BORDER_BOTTOM]
+    let completed = 0u32
+    for i in 0..4 {
+        if colors[i].alpha <= 0.0 || (completed & edges[i]) != 0 { continue }
+        let flags = edges[i]
+        for j in (i + 1)..4 {
+            if colors[i] == colors[j] { flags = flags | edges[j] }
+        }
+        completed = completed | flags
+        push_quad(mut meta, clip, quad, colors[i], flags)
+    }
+}
+
+// Untextured fragments ignore the bound texture. They can remain in the
+// previous draw, or take the first image that follows a run of fills.
+priv fn extend_batch(mut meta: UiMeta, image: Option<bevy.asset.AssetId<bevy.image.Image>>, count: u64) {
+    let start = meta.indices.len()
+    let end = start + count
+    if !meta.batches.is_empty() {
+        let i = meta.batches.len() - 1
+        if meta.batches[i].image.is_none() { meta.batches[i].image = image }
+        if image.is_none() || meta.batches[i].image == image {
+            meta.batches[i].end = end
+            return
+        }
+    }
+    meta.batches.push(UiBatch { image, start, end })
+}
+
+priv fn draw_border(mut meta: UiMeta, node: bevy.ui.UiNode, quad: Quad) {
+    let border = node.computed.border
+    if (border == bevy.ui.BorderRect {}) { return }
+    let style = node.paint.border_style
+    let colors = node.paint.border_color
+    let ring = quad.clone()
+    ring.border = border
+    match style {
+        .Solid => { push_ring(mut meta, node.clip, ring, colors); return },
+        .Inset => { push_ring(mut meta, node.clip, ring, bevel_colors(colors, .Inset)); return },
+        .Outset => { push_ring(mut meta, node.clip, ring, bevel_colors(colors, .Outset)); return },
+        _ => {}
+    }
+    let double = style == .Double
+    let divisor = bevy.math.Vec2.splat(if double { 3.0 } else { 2.0 })
+    ring.border.min_inset = border.min_inset.div(divisor)
+    ring.border.max_inset = border.max_inset.div(divisor)
+    let outer = if style == .Groove { Bevel.Inset } else { Bevel.Outset }
+    let inner = if style == .Groove { Bevel.Outset } else { Bevel.Inset }
+    let outer_colors = if double { colors } else { bevel_colors(colors, outer) }
+    push_ring(mut meta, node.clip, ring, outer_colors)
+    let inset = if double { ring.border.add(ring.border) } else { ring.border }
+    ring.size = quad.size.sub(inset.min_inset).sub(inset.max_inset)
+    if ring.size.x <= 0.0 || ring.size.y <= 0.0 { return }
+    ring.radius = shrink_border_radius(quad.radius, inset, ring.size)
+    let offset = inset.min_inset.sub(inset.max_inset).scale(0.5)
+    ring.transform.translation = quad.transform.transform_point(offset)
+    let inner_colors = if double { colors } else { bevel_colors(colors, inner) }
+    push_ring(mut meta, node.clip, ring, inner_colors)
+}
+
+pub fn UiMeta.push_node(mut meta: UiMeta, node: bevy.ui.UiNode) {
+    if node.ghost || node.display_none() || node.clip.is_fully_clipped() || node.computed.is_empty() { return }
+    let quad = Quad {
+        transform: node.global.affine, size: node.computed.size, radius: node.computed.border_radius
+    }
+    let background = quad.clone()
+    if node.paint.border_style != .Double { background.border = node.computed.border }
+    push_quad(mut meta, node.clip, background, node.paint.background_color, 0)
+    push_quad(mut meta, node.clip, quad, node.paint.outer_color, INVERT)
+    draw_border(mut meta, node, quad)
+    let w = node.computed.outline_width
+    if w > 0.0 {
+        let outline = Quad {
+            transform: quad.transform, size: node.computed.outlined_node_size(),
+            radius: node.computed.outline_radius(), border: bevy.ui.BorderRect.new(w, w, w, w)
+        }
+        push_quad(mut meta, node.clip, outline, node.paint.outline_color, BORDER_ALL)
+    }
+    if node.paint.image is .Some(image) { push_image(mut meta, node, image, quad) }
+}
+
+priv fn push_image(mut meta: UiMeta, node: bevy.ui.UiNode, image: bevy.ui.UiImage, quad: Quad) {
+    if image.id == .Uuid(bevy.image.TRANSPARENT_IMAGE_UUID) || image.color.alpha <= 0.0 { return }
+    let inset = match image.visual_box {
+        .ContentBox => node.computed.content_inset(), .PaddingBox => node.computed.border, .BorderBox => bevy.ui.BorderRect {}
+    }
+    let visual = inset.inset(node.computed.border_box())
+    let available = visual.size()
+    if available.x <= 0.0 || available.y <= 0.0 { return }
+    let source = image.source_rect()
+    let natural = if source is .Some(r) { r.size() } else { image.texture_size }
+    let q = quad.clone()
+    q.size = available
+    if image.auto_sized && natural.x > 0.0 && natural.y > 0.0 {
+        let fit = available.div(natural)
+        q.size = natural.scale(fit.x.min(fit.y))
+    }
+    let gap = available.sub(q.size).scale(0.5)
+    inset.min_inset = inset.min_inset.add(gap)
+    inset.max_inset = inset.max_inset.add(gap)
+    q.radius = shrink_border_radius(q.radius, inset, q.size)
+    q.transform.translation = quad.transform.transform_point(visual.center())
+    if source is .Some(rect) {
+        if natural.x <= 0.0 || natural.y <= 0.0 || image.texture_size.x <= 0.0 || image.texture_size.y <= 0.0 { return }
+        let scale = q.size.div(natural)
+        let extent = image.texture_size.mul(scale)
+        let min = rect.min.mul(scale)
+        let max = rect.max.mul(scale)
+        q.size = max.sub(min)
+        q.uv_min = min.div(extent)
+        q.uv_max = max.div(extent)
+    }
+    if image.flip_x { std.mem.swap(mut q.uv_min.x, mut q.uv_max.x) }
+    if image.flip_y { std.mem.swap(mut q.uv_min.y, mut q.uv_max.y) }
+    emit_quad(mut meta, node.clip, q, image.color, TEXTURED, .Some(image.id))
+}
+
+pub fn UiMeta.prepare(
+    mut meta: UiMeta, world: bevy.ecs.World<bevy.ui.UiNode>, stack: bevy.ui.UiStack, camera: Option<bevy.ecs.Entity>
+) {
+    meta.vertices.clear()
+    meta.indices.clear()
+    meta.batches.clear()
+    for id in stack.entities() {
+        if !world.matches_default_filters(id) { continue }
+        let .Ok(node) = try world.get(id) else { continue }
+        if camera.is_some() {
+            let .Some(target) = node.computed_target else { continue }
+            if target.camera != camera { continue }
+        }
+        meta.push_node(node)
+    }
+}

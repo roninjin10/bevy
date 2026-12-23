@@ -1,0 +1,113 @@
+namespace bevy_metal
+
+priv fn ui_pixel(bytes: [u8], x: u64, y: u64) -> [u8] from { bytes } {
+    let i = (y * 16 + x) * 4
+    bytes[i..i + 4]
+}
+
+priv fn ui_square() -> bevy.ui.UiNode {
+    bevy.ui.UiNode {
+        global: bevy.ui.UiGlobalTransform.from_xy(8.0, 8.0),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(16.0) },
+        paint: bevy.ui.UiPaint { background_color: bevy.color.LinearRgba { red: 0.0, green: 0.0 } }
+    }
+}
+
+@target(os: "macos")
+test "Metal UI draws unequal edge colors around an inset fill with an elliptical corner" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let target = d.create_image(bevy.image.Image.new_target_texture(16, 16, .Rgba8Unorm, .None)?, plugin)?
+        defer { target.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        let pipeline = d.ui_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let node = ui_square()
+        let red = bevy.color.LinearRgba { green: 0.0, blue: 0.0 }
+        let green = bevy.color.LinearRgba { red: 0.0, blue: 0.0 }
+        node.paint.border_color = [red, green, red, green]
+        node.computed.border = bevy.ui.BorderRect.new(2.0, 3.0, 2.0, 1.0)
+        node.computed.border_radius.top_left = bevy.math.Vec2.new(8.0, 5.0)
+        let meta = bevy.ui_render.UiMeta {}
+        meta.push_node(node)
+        d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+        d.draw_ui(mut target, pipeline, meta, textures, true)?
+        let pixels = target.read(0, 0)?
+        assert ui_pixel(pixels, 0, 0) == [0u8, 0, 0, 0]
+        assert ui_pixel(pixels, 0, 8) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 13, 8) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 10, 0) == [0u8, 255, 0, 255]
+        assert ui_pixel(pixels, 10, 15) == [0u8, 255, 0, 255]
+        assert ui_pixel(pixels, 12, 8) == [0u8, 0, 255, 255]
+        let partial = 0u64
+        for i in 0..256 {
+            let alpha = pixels[i * 4 + 3]
+            if alpha > 0 && alpha < 255 { partial += 1 }
+        }
+        assert partial > 0
+        d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+        d.draw_ui(mut target, pipeline, meta, textures, false)?
+        let hard = target.read(0, 0)?
+        for i in 0..256 { assert hard[i * 4 + 3] == 0 || hard[i * 4 + 3] == 255 }
+    }
+}
+
+@target(os: "macos")
+test "Metal UI switches textures in stack order and blends a clipped flipped image over a fill" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let target = d.create_image(bevy.image.Image.new_target_texture(16, 16, .Rgba8Unorm, .None)?, plugin)?
+        defer { target.release() }
+        let pipeline = d.ui_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let swatch = images.add(bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [255, 0, 0, 255, 0, 255, 0, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?)
+        defer { swatch.release() }
+        let white = images.add(bevy.image.Image.default())
+        defer { white.release() }
+        let events = images.drain_events()
+        let node = ui_square()
+        let meta = bevy.ui_render.UiMeta {}
+        meta.push_node(node)
+        node.paint.background_color.alpha = 0.0
+        node.paint.image = .Some(bevy.ui.UiImage {
+            id: swatch.id(), flip_x: true, auto_sized: false, color: bevy.color.LinearRgba { alpha: 0.5 }
+        })
+        node.clip.push_rect(bevy.math.Rect.new(4.0, 2.0, 13.0, 14.0), bevy.math.Affine2 {})
+        meta.push_node(node)
+        node.paint.image = .Some(bevy.ui.UiImage { id: white.id() })
+        node.clip.push_rect(bevy.math.Rect.new(7.0, 4.0, 9.0, 12.0), bevy.math.Affine2 {})
+        meta.push_node(node)
+        assert meta.batches.len() == 2
+        d.clear_texture(mut target, 0, 0, ClearColor { red: 1.0 })?
+        assert (try d.draw_ui(mut target, pipeline, meta, textures, true)) is .Err(.MissingImage)
+        assert ui_pixel(target.read(0, 0)?, 8, 8) == [255u8, 0, 0, 255]
+        textures.sync(d, plugin, mut images, events)?
+        d.draw_ui(mut target, pipeline, meta, textures, true)?
+        let pixels = target.read(0, 0)?
+        assert ui_pixel(pixels, 3, 8) == [0u8, 0, 255, 255]
+        assert ui_pixel(pixels, 4, 8) == [0u8, 128, 128, 255]
+        assert ui_pixel(pixels, 8, 8) == [255u8, 255, 255, 255]
+        assert ui_pixel(pixels, 9, 8) == [128u8, 0, 128, 255]
+        assert ui_pixel(pixels, 13, 8) == [0u8, 0, 255, 255]
+        meta.indices[0] = 12345
+        assert (try d.draw_ui(mut target, pipeline, meta, textures, true)) is .Err(.BadIndex)
+        meta.batches[0].end = 1
+        assert (try d.draw_ui(mut target, pipeline, meta, textures, true)) is .Err(.InvalidLayout)
+        assert target.read(0, 0)? == pixels
+    }
+}
