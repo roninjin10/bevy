@@ -1,0 +1,92 @@
+namespace bevy.world_serialization
+
+pub struct DynamicEntity {
+    pub entity: bevy.ecs.Entity
+    pub components: Vec<bevy.reflect.DynamicValue> = []
+}
+
+pub struct DynamicWorld {
+    pub resources: Vec<bevy.reflect.DynamicValue> = []
+    pub entities: Vec<DynamicEntity> = []
+}
+
+pub enum WorldInstanceSpawnError {
+    NoRepresentedType(bevy.reflect.ReflectKind)
+    UnregisteredButReflectedType(str)
+    UnregisteredComponent(str)
+    UnregisteredResource(str)
+    Write(bevy.ecs.ReflectComponentError)
+    Entity(bevy.ecs.EntityError)
+}
+
+priv fn descriptor<B>(
+    value: bevy.reflect.DynamicValue, registry: bevy.ecs.ComponentRegistry<B>, resource: bool
+) -> view bevy.ecs.ReflectComponent<B> from { registry } fails { WorldInstanceSpawnError } {
+    let .Some(ty) = value.represented_type() else { fail .NoRepresentedType(value.kind()) }
+    if !registry.types.contains(ty.id) { fail .UnregisteredButReflectedType(ty.paths.path.clone()) }
+    let .Some(c) = registry.get(ty.id) else {
+        if resource { fail .UnregisteredResource(ty.paths.path.clone()) }
+        fail .UnregisteredComponent(ty.paths.path.clone())
+    }
+    if resource && !c.resource { fail .UnregisteredResource(ty.paths.path.clone()) }
+    c
+}
+
+priv fn spawn<B>(mut w: bevy.ecs.World<B>) -> bevy.ecs.Entity fails { WorldInstanceSpawnError } {
+    match (try w.spawn_empty()) {
+        .Ok(id) => id,
+        .Err(e) => fail .Entity(e),
+    }
+}
+
+priv fn register<B: bevy.ecs.ComponentSet>(
+    c: bevy.ecs.ReflectComponent<B>, mut w: bevy.ecs.World<B>
+) -> bevy.ecs.ComponentId fails { WorldInstanceSpawnError } {
+    match (try c.register_component(mut w)) {
+        .Ok(key) => key,
+        .Err(e) => fail .Write(.Storage(e)),
+    }
+}
+
+// Each value gets a fresh reserved slot, while all values share the same
+// persistent ID map. Return a failed patch through the scope for cleanup.
+priv fn write_mapped<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut w: bevy.ecs.World<B>, mut table: Map<bevy.ecs.Entity, bevy.ecs.Entity>,
+    id: bevy.ecs.Entity, c: bevy.ecs.ReflectComponent<B>, value: bevy.reflect.DynamicValue
+) fails { WorldInstanceSpawnError } {
+    let result: Result<Result<bool, bevy.ecs.ReflectComponentError>, bevy.ecs.EntityError> = try w.map_scene(mut table, { mut world, mut mapper =>
+        try c.apply_or_insert_mapped(mut world, id, value, mut mapper)
+    })
+    match move result {
+        .Ok(.Ok(_)) => {},
+        .Ok(.Err(e)) => fail .Write(move e),
+        .Err(e) => fail .Entity(e),
+    }
+}
+
+pub fn DynamicWorld.write_to_world_with<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    scene: DynamicWorld, mut w: bevy.ecs.World<B>, mut table: Map<bevy.ecs.Entity, bevy.ecs.Entity>,
+    registry: bevy.ecs.ComponentRegistry<B>
+) fails { WorldInstanceSpawnError } {
+    for row in scene.entities {
+        if !table.contains(row.entity) { table.insert(row.entity, spawn(mut w)?) }
+    }
+    for row in scene.entities {
+        let .Some(id) = table.lookup(row.entity) else { assert false; return }
+        for value in row.components {
+            let c = descriptor(value, registry, false)?
+            let _ = register(c, mut w)?
+            if c.ignore_clone { continue }
+            write_mapped(mut w, mut table, id, c, value)?
+        }
+    }
+    for value in scene.resources {
+        let c = descriptor(value, registry, true)?
+        let key = register(c, mut w)?
+        let id = match w.resource_entity_by_id(key) {
+            .Some(owner) => owner,
+            .None => spawn(mut w)?,
+        }
+        write_mapped(mut w, mut table, id, c, value)?
+    }
+}

@@ -1,0 +1,96 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, bevy.ecs.MapEntities)
+priv struct WorldLink {
+    @bevy.ecs.MapEntities(entities) target: bevy.ecs.Entity
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, bevy.ecs.MapEntities)
+priv struct Focus {
+    @bevy.ecs.MapEntities(entities) target: bevy.ecs.Entity
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct LocalOnly { index: u32 }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum WorldObject {
+    @bevy.ecs.ReflectComponents(map_entities)
+    Link(WorldLink)
+    @bevy.ecs.ComponentSet(resource)
+    @bevy.ecs.ReflectComponents(map_entities)
+    FocusValue(Focus)
+    @bevy.ecs.ReflectComponents(ignore_clone)
+    Local(LocalOnly)
+}
+
+priv fn entity_bits(id: Option<bevy.ecs.Entity>) -> u64 {
+    if id is .Some(e) { return e.to_bits() }
+    0
+}
+
+priv fn link_target(w: bevy.ecs.World<WorldObject>, id: bevy.ecs.Entity) -> u64 {
+    if w.get_typed(id, bevy.reflect.TypeId.of<WorldLink>()) is .Some(.Link(l)) { return l.target.to_bits() }
+    0
+}
+
+priv fn dynamic_world_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.reflect.ReflectCloneError
+} {
+    let r = bevy.ecs.ComponentRegistry.new<WorldObject>()?
+    bevy.reflect.TypeRegistry.register<u64>(mut r.types)
+    let a = bevy.ecs.Entity.new(400, 0)?
+    let b = bevy.ecs.Entity.new(401, 0)?
+    let c = bevy.ecs.Entity.new(402, 0)?
+    for i in 0..256 {
+        let w = bevy.ecs.World.new<WorldObject>()?
+        let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        if i & 1 != 0 { table.insert(a, w.spawn_empty()?) }
+        if i & 2 != 0 { let _ = w.insert_typed_resource(.FocusValue(Focus { target: a }))? }
+        let first: Vec<bevy.reflect.DynamicValue> = [bevy.reflect.to_dynamic(LocalOnly { index: 12 })?,
+            bevy.reflect.to_dynamic(WorldLink { target: if i & 4 != 0 { c } else { b } })?]
+        let resources: Vec<bevy.reflect.DynamicValue> = [bevy.reflect.to_dynamic(Focus { target: if i & 8 != 0 { c } else { a } })?]
+        match (i >> 4) & 7 {
+            1 => first.push(bevy.reflect.DynamicValue.structure()),
+            2 => first.push(bevy.reflect.to_dynamic(88u64)?),
+            3 => first.push(bevy.reflect.to_dynamic(111i16)?),
+            4 => resources.push(bevy.reflect.to_dynamic(WorldLink { target: c })?),
+            5 => resources.push(bevy.reflect.DynamicValue.structure()),
+            6 => resources.push(bevy.reflect.to_dynamic(111i16)?),
+            _ => {},
+        }
+        let rows: Vec<bevy.world_serialization.DynamicEntity> = [
+            bevy.world_serialization.DynamicEntity { entity: a, components: move first },
+            bevy.world_serialization.DynamicEntity { entity: b, components: [bevy.reflect.to_dynamic(WorldLink { target: a })?] }
+        ]
+        if i & 128 != 0 { rows.reverse() }
+        let scene = bevy.world_serialization.DynamicWorld { entities: move rows, resources: move resources }
+        for _ in 0..2 {
+            w.clear_trackers()
+            let status = match (try scene.write_to_world_with(mut w, mut table, r)) {
+                .Ok(()) => "ok",
+                .Err(.NoRepresentedType(_)) => "untyped",
+                .Err(.UnregisteredButReflectedType(_)) => "unknown",
+                .Err(.UnregisteredComponent(_)) => "component",
+                .Err(.UnregisteredResource(_)) => "resource",
+                _ => fail .DynamicWorldMismatch,
+            }
+            let .Some(x) = table.lookup(a) else { fail .DynamicWorldMismatch }
+            let .Some(y) = table.lookup(b) else { fail .DynamicWorldMismatch }
+            let z = entity_bits(table.lookup(c))
+            if w.get_typed(x, bevy.reflect.TypeId.of<LocalOnly>()).is_some() { fail .DynamicWorldMismatch }
+            let key = bevy.reflect.TypeId.of<Focus>()
+            let owner: u64 = if w.typed_id(key) is .Some(k) { entity_bits(w.resource_entity_by_id(k)) } else { 0 }
+            let focus: u64 = if w.get_typed_resource(key) is .Some(.FocusValue(f)) { f.target.to_bits() } else { 0 }
+            let probe = w.spawn_empty()?
+            out.push("$status ${x.to_bits()} ${y.to_bits()} $z ${link_target(w, x)} ${link_target(w, y)} $owner $focus ${probe.to_bits()}")
+        }
+    }
+}
+
+priv fn dynamic_world(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "dynamic world", 512, .DynamicWorldMismatch, { mut out =>
+        let result: Option<()> = try dynamic_world_samples(mut out)
+        result
+    })?
+}

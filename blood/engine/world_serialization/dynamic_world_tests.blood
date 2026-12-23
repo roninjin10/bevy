@@ -1,0 +1,110 @@
+namespace bevy.world_serialization
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, bevy.ecs.MapEntities)
+priv struct Link {
+    @bevy.ecs.MapEntities(entities) target: bevy.ecs.Entity
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, bevy.ecs.MapEntities)
+priv struct Focus {
+    @bevy.ecs.MapEntities(entities) target: bevy.ecs.Entity
+}
+
+@derive(bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum Objects {
+    @bevy.ecs.ReflectComponents(map_entities)
+    LinkValue(Link)
+    @bevy.ecs.ComponentSet(resource)
+    @bevy.ecs.ReflectComponents(map_entities)
+    FocusValue(Focus)
+    @bevy.ecs.ReflectComponents(ignore_clone)
+    Local(str)
+}
+
+test "dynamic world resolves cycles and maps resources after components on repeated imports" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let a = bevy.ecs.Entity.new(54, 1)?
+    let b = bevy.ecs.Entity.new(54, 2)?
+    let live = w.spawn_empty()?
+    table.insert(a, live)
+    let scene = DynamicWorld {
+        entities: [
+            DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(Link { target: b })?] },
+            DynamicEntity { entity: b, components: [bevy.reflect.to_dynamic(Link { target: a })?] }
+        ]
+        resources: [bevy.reflect.to_dynamic(Focus { target: b })?]
+    }
+    let link = bevy.reflect.TypeId.of<Link>()
+    let focus = bevy.reflect.TypeId.of<Focus>()
+    scene.write_to_world_with(mut w, mut table, r)?
+    let .Some(other) = table.lookup(b) else { assert false; return }
+    assert other != live && table.len() == 2
+    assert w.get_typed(live, link) is .Some(.LinkValue(x)) && x.target == other
+    assert w.get_typed(other, link) is .Some(.LinkValue(y)) && y.target == live
+    assert w.get_typed_resource(focus) is .Some(.FocusValue(f)) && f.target == other
+    let .Some(key) = w.typed_id(focus) else { assert false; return }
+    let .Some(owner) = w.resource_entity_by_id(key) else { assert false; return }
+    w.clear_trackers()
+    scene.write_to_world_with(mut w, mut table, r)?
+    assert w.resource_entity_by_id(key) == .Some(owner)
+    assert !w.is_added(owner, key) && w.is_changed(owner, key)
+    assert table.lookup(b) == .Some(other)
+}
+
+test "dynamic world skips ignored components and shares external IDs with resources" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let a = bevy.ecs.Entity.new(54, 1)?
+    let b = bevy.ecs.Entity.new(54, 2)?
+    let scene = DynamicWorld {
+        entities: [DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic("local")?, bevy.reflect.to_dynamic(Link { target: b })?] }]
+        resources: [bevy.reflect.to_dynamic(Focus { target: b })?]
+    }
+    scene.write_to_world_with(mut w, mut table, r)?
+    let .Some(other) = table.lookup(b) else { assert false; return }
+    let .Some(live) = table.lookup(a) else { assert false; return }
+    assert !w.contains(other) && w.contains(live)
+    assert w.typed_id(bevy.reflect.TypeId.of<str>()).is_some()
+    assert w.get_typed(live, bevy.reflect.TypeId.of<str>()).is_none()
+    assert w.get_typed(live, bevy.reflect.TypeId.of<Link>()) is .Some(.LinkValue(x)) && x.target == other
+    assert w.get_typed_resource(bevy.reflect.TypeId.of<Focus>()) is .Some(.FocusValue(f)) && f.target == other
+}
+
+test "dynamic world allocates all entities before validation and preserves prior writes on failure" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let a = bevy.ecs.Entity.new(6, 0)?
+    let b = bevy.ecs.Entity.new(7, 0)?
+    let scene = DynamicWorld {
+        entities: [
+            DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(Link { target: b })?, bevy.reflect.DynamicValue.structure()] },
+            DynamicEntity { entity: b }
+        ]
+        resources: [bevy.reflect.to_dynamic(Focus { target: a })?]
+    }
+    assert (try scene.write_to_world_with(mut w, mut table, r)) is .Err(.NoRepresentedType(.Struct))
+    let .Some(live) = table.lookup(a) else { assert false; return }
+    let .Some(other) = table.lookup(b) else { assert false; return }
+    assert w.contains(other)
+    assert w.get_typed(live, bevy.reflect.TypeId.of<Link>()) is .Some(.LinkValue(x)) && x.target == other
+    assert w.get_typed_resource(bevy.reflect.TypeId.of<Focus>()).is_none()
+}
+
+test "dynamic world distinguishes unknown types and missing component or resource metadata" {
+    let w = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let a = bevy.ecs.Entity.new(14, 0)?
+    let scene = DynamicWorld { entities: [DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(8u64)?] }] }
+    assert (try scene.write_to_world_with(mut w, mut table, r)) is .Err(.UnregisteredButReflectedType("u64"))
+    bevy.reflect.TypeRegistry.register<u64>(mut r.types)
+    assert (try scene.write_to_world_with(mut w, mut table, r)) is .Err(.UnregisteredComponent("u64"))
+    let invalid = DynamicWorld { resources: [bevy.reflect.to_dynamic(Link { target: a })?] }
+    assert (try invalid.write_to_world_with(mut w, mut table, r)) is .Err(.UnregisteredResource("bevy.world_serialization.Link"))
+    assert table.len() == 1
+}
+
