@@ -1,0 +1,49 @@
+namespace bevy_metal
+
+priv fn slices_shader() -> str {
+    std.text.join([
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct Slice { float2 offset; float2 size; float2 uv_min; float2 uv_max; };",
+        "struct Vertex { float4 position [[position]]; float2 uv; };",
+        "vertex Vertex vs(uint id [[vertex_id]], uint index [[instance_id]],",
+        "    constant float4x4 &clip [[buffer(0)]], device const Slice *slices [[buffer(1)]]) {",
+        "  Slice s = slices[index];",
+        "  float2 corner = float2(id & 1u, id >> 1);",
+        "  Vertex out;",
+        "  out.position = clip * float4((corner - 0.5f) * s.size + s.offset, 0, 1);",
+        "  out.uv = mix(s.uv_min, s.uv_max, float2(corner.x, 1.0f - corner.y));",
+        "  return out;",
+        "}",
+        "fragment float4 fs(Vertex in [[stage_in]], constant float4 &color [[buffer(0)]],",
+        "    texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {",
+        "  return tex.sample(s, in.uv) * color;",
+        "}"
+    ], "\n")
+}
+
+priv fn encode_slices(
+    d: Device, encoder: Object, pipeline: MeshPipeline, clip_from_local: bevy.math.Mat4,
+    material: bevy.sprite_render.SpriteMeshMaterial, source: GpuImage
+) needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    validate_source(d, source)?
+    let extent = source.info.texture_descriptor.size
+    let size = bevy.math.Vec2.new(extent.width.to_f32(), extent.height.to_f32())
+    let words = Vec.with_capacity<u32>(material.slices.len() * 8)
+    for slice in material.slices {
+        for v in [slice.offset, slice.size, slice.rect.min.div(size), slice.rect.max.div(size)] {
+            words.push(v.x.to_bits())
+            words.push(v.y.to_bits())
+        }
+    }
+    let buffer = d.upload(words)?
+    defer { buffer.release() }
+    let .Ok(clip) = try bevy.render.shader_words(clip_from_local, .Uniform) else { fail .InvalidLayout }
+    let c = material.color.to_linear()
+    let color = [c.red.to_bits(), c.green.to_bits(), c.blue.to_bits(), c.alpha.to_bits()]
+    Metal.bind_pipeline(encoder, pipeline.state)
+    Metal.bind_params(encoder, clip, clip.len() * 4, 0)
+    Metal.bind_vertex(encoder, buffer.handle, 0, 1)
+    bind_material(encoder, color, source)
+    Metal.draw_instances(encoder, 4, 0, 4, material.slices.len())
+}

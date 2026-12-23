@@ -1,0 +1,52 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "text2d batches a line into one draw and preserves glyph pixels across hierarchy changes" {
+    provide { std.sys.Host, Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 96, 48, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = bevy.text.FontFace.parse(bytes)?
+        let set = bevy.text.FontAtlasSet.new()
+        defer { set.deinit() }
+        let font = bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 20.0, smoothing: .None })
+        let block = face.layout_simple("A BA", bevy.text.SimpleText { font })?
+        let layout = bevy.text.TextLayoutInfo {}
+        layout.update(mut set, mut scene.images, face, block)?
+        let texture = layout.glyphs[0].atlas_info.texture
+        let root = bevy.sprite_render.spawn_text2d(mut world, mut scene.sprites, mut scene.images,
+            layout, bevy.sprite_render.Text2dStyle {}, [])?
+        assert world.children(root).len() == 1
+        set.clear()
+        assert scene.frame(d, mut world)?.draws == 1
+        let first = scene.read()?
+        let a = face.rasterize(bevy.text.GlyphCacheKey { glyph_id: 36, subpixel_bin: 0 }, font.settings())?
+        let .Some(data) = a.image.data else { assert false; return }
+        let ink = 0u64
+        for y in 0..14 {
+            for x in 0..12 {
+                let at = ((17 + y) * 96 + 24 + x) * 4
+                let white = data[(y * 12 + x) * 4 + 3] == 255
+                if white { ink += 1 }
+                assert first[at] == if white { 255u8 } else { 43u8 }
+                assert first[at + 48] == 43
+                assert first[at + 144] == first[at]
+            }
+        }
+        assert ink > 40
+        world.insert_spatial(root, [.Transform(bevy.transform.Transform { translation: bevy.math.X.scale(8.0) })])?
+        assert scene.frame(d, mut world)?.draws == 1
+        let shifted = scene.read()?
+        for y in 0..48 {
+            let i = y * 96 * 4
+            assert shifted[i + 32..i + 384] == first[i..i + 352]
+        }
+        assert world.despawn(root)
+        assert scene.frame(d, mut world)?.draws == 0
+        assert !scene.images.contains(texture) && scene.textures.get(texture).is_none()
+    }
+}

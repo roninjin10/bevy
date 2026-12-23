@@ -1,0 +1,135 @@
+namespace bevy.sprite_render
+
+@derive(Copy)
+pub struct Text2dShadow {
+    pub offset: bevy.math.Vec2 = bevy.math.Vec2 { x: 4.0, y: -4.0 }
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba { red: 0.0, green: 0.0, blue: 0.0 })
+}
+
+@derive(Copy)
+pub struct Text2dStyle {
+    pub anchor: bevy.sprite.Anchor = bevy.sprite.CENTER
+    pub bounds: bevy.text.TextBounds = bevy.text.TextBounds {}
+    pub shadow: Option<Text2dShadow> = .None
+}
+
+pub struct TextSection {
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub background: Option<bevy.color.Color> = .None
+    pub underline: bool = false
+    pub strikethrough: bool = false
+    pub underline_color: Option<bevy.color.Color> = .None
+    pub strikethrough_color: Option<bevy.color.Color> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Text2dError { InvalidScale, MissingTexture }
+
+@derive(Copy)
+priv struct TextSpace { origin: bevy.math.Vec2, scale: f32 }
+
+priv fn TextSpace.point(space: TextSpace, p: bevy.math.Vec2) -> bevy.math.Vec2 {
+    space.origin.add(bevy.math.Vec2.new(p.x, -p.y).scale(space.scale))
+}
+
+priv fn text_section(sections: [TextSection], index: u32) -> TextSection {
+    if index.to_u64() < sections.len() { sections[index.to_u64()].clone() } else { TextSection {} }
+}
+
+priv fn add_text_child<B>(
+    mut world: bevy.ecs.World<B>, mut sprites: bevy.ecs.Sprites, root: bevy.ecs.Entity,
+    center: bevy.math.Vec2, move sprite: bevy.sprite.Sprite
+) fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let id = match (try world.spawn_empty()) {
+        .Ok(child) => child,
+        .Err(e) => { sprite.release(); fail e }
+    }
+    errdefer { let _ = world.despawn(id) }
+    sprites.insert(mut world, id, move sprite)?
+    world.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: center.extend(0.0) })])?
+    world.add_child(root, id)?
+}
+
+priv fn text_glyphs<B>(
+    mut world: bevy.ecs.World<B>, mut sprites: bevy.ecs.Sprites, mut images: bevy.asset.Assets<bevy.image.Image>,
+    root: bevy.ecs.Entity, layout: bevy.text.TextLayoutInfo, space: TextSpace,
+    sections: [TextSection], shadow: Option<bevy.color.Color>
+) fails { Text2dError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let start = 0u64
+    while start < layout.glyphs.len() {
+        let section = layout.glyphs[start].section_index
+        let texture = layout.glyphs[start].atlas_info.texture
+        let slices: Vec<bevy.sprite.SpriteSlice> = []
+        let extent = bevy.math.Rect.new(0.0, 0.0, 0.0, 0.0)
+        while start < layout.glyphs.len() {
+            let g: view bevy.text.PositionedGlyph = layout.glyphs[start]
+            if g.section_index != section || g.atlas_info.texture != texture { break }
+            start += 1
+            let rect = g.atlas_info.rect
+            if rect.is_empty() { continue }
+            let size = rect.size().scale(space.scale)
+            let offset = space.point(g.position)
+            let bounds = bevy.math.Rect.from_center_size(offset, size)
+            extent = if slices.is_empty() { bounds } else { extent.union(bounds) }
+            slices.push(bevy.sprite.SpriteSlice { offset, size, rect })
+        }
+        if slices.is_empty() { continue }
+        let center = extent.center()
+        for slice in mut slices { slice.offset = slice.offset.sub(center) }
+        let .Some(handle) = images.strong_handle(texture) else { fail .MissingTexture }
+        let sprite = bevy.sprite.Sprite.from_image(move handle)
+        sprite.color = shadow ?? text_section(sections, section).color
+        sprite.custom_size = .Some(extent.size())
+        sprite.slices = move slices
+        add_text_child(mut world, mut sprites, root, center, move sprite)?
+    }
+}
+
+priv fn decorations<B>(
+    mut world: bevy.ecs.World<B>, mut sprites: bevy.ecs.Sprites,
+    root: bevy.ecs.Entity, layout: bevy.text.TextLayoutInfo, space: TextSpace,
+    sections: [TextSection], shadow: Option<bevy.color.Color>
+) fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    for run in layout.run_geometry {
+        let section = text_section(sections, run.section_index)
+        if section.strikethrough {
+            let color = shadow ?? (section.strikethrough_color ?? section.color)
+            let sprite = bevy.sprite.Sprite.from_color(color, run.strikethrough_size().scale(space.scale))
+            add_text_child(mut world, mut sprites, root, space.point(run.strikethrough_position()), move sprite)?
+        }
+        if section.underline {
+            let color = shadow ?? (section.underline_color ?? section.color)
+            let sprite = bevy.sprite.Sprite.from_color(color, run.underline_size().scale(space.scale))
+            add_text_child(mut world, mut sprites, root, space.point(run.underline_position()), move sprite)?
+        }
+    }
+}
+
+/// Create an ECS hierarchy with one child per consecutive section and texture.
+/// Move, rotate, hide or despawn the returned root as a single text block.
+pub fn spawn_text2d<B>(
+    mut world: bevy.ecs.World<B>, mut sprites: bevy.ecs.Sprites, mut images: bevy.asset.Assets<bevy.image.Image>,
+    layout: bevy.text.TextLayoutInfo, style: Text2dStyle, sections: [TextSection]
+) -> bevy.ecs.Entity fails { Text2dError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let scale = 1.0 / layout.scale_factor
+    if !scale.is_finite() || scale <= 0.0 { fail .InvalidScale }
+    let size = bevy.math.Vec2.new(style.bounds.width ?? layout.size.x * scale, style.bounds.height ?? layout.size.y * scale)
+    let space = TextSpace { origin: bevy.sprite.TOP_LEFT.offset.sub(style.anchor.offset).mul(size), scale }
+    let root = world.spawn_empty()?
+    errdefer { let _ = world.despawn(root); sprites.track(world) }
+    world.insert_spatial(root, [.Transform(bevy.transform.Transform {}), .Visibility(.Inherited)])?
+    for run in layout.run_geometry {
+        if text_section(sections, run.section_index).background is .Some(color) {
+            let sprite = bevy.sprite.Sprite.from_color(color, run.bounds.size().scale(scale))
+            add_text_child(mut world, mut sprites, root, space.point(run.bounds.center()), move sprite)?
+        }
+    }
+    if style.shadow is .Some(shadow) {
+        let shifted = TextSpace { origin: space.origin.add(shadow.offset), scale }
+        text_glyphs(mut world, mut sprites, mut images, root, layout, shifted, sections, .Some(shadow.color))?
+        decorations(mut world, mut sprites, root, layout, shifted, sections, .Some(shadow.color))?
+    }
+    text_glyphs(mut world, mut sprites, mut images, root, layout, space, sections, .None)?
+    decorations(mut world, mut sprites, root, layout, space, sections, .None)?
+    root
+}
