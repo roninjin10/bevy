@@ -24,6 +24,41 @@ sed -n -e '/^const CLUSTER_.*: u32 =/p' -e '/^fn pack_offset_and_counts(/,/^}/p'
 rustc --edition=2024 verify/cluster_headers.rs -o .blood/reference/cluster_headers
 .blood/reference/cluster_headers > .blood/reference/cluster_headers.bin
 
+# Compile the CPU parts of extract_lights and prepare_lights without a device.
+light=../crates/bevy_pbr/src/render/light.rs
+{
+    sed -n -e '/^pub struct ExtractedPointLight {/,/^}/p' \
+        -e '/^pub struct ExtractedRectLight {/,/^}/p' \
+        -e '/^    struct PointLightFlags:/,/^}/p' "$light" |
+        sed '/^    struct PointLightFlags:/i\
+bitflags::bitflags! {
+'
+    echo '#[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]'
+    sed -n '/^#\[repr(C)\]$/,/^}/p' ../crates/bevy_pbr/src/cluster/mod.rs | sed -n '1,/^}/p'
+    echo 'fn extract_point(point_light: &PointLight, transform: &GlobalTransform, volumetric_light: Option<()>, point_light_shadow_map: PointLightShadowMap) -> ExtractedPointLight {'
+    sed -n -e '/^    let point_light_texel_size =/p' -e '/^        let extracted_point_light =/,/^        };/p' "$light"
+    echo 'extracted_point_light }'
+    echo 'fn extract_spot(spot_light: &SpotLight, transform: &GlobalTransform, volumetric_light: Option<()>, directional_light_shadow_map: DirectionalLightShadowMap) -> ExtractedPointLight {'
+    sed -n '/^        let (inner_angle, outer_angle) = {/,/^        let extracted_spot_light =/p' "$light" |
+        sed '/let mut entity_commands/d'
+    sed -n '/^        let extracted_spot_light =/,/^        };/p' "$light" | sed '1d'
+    echo 'extracted_spot_light }'
+    echo 'fn extract_rect(rect_light: &RectLight, transform: &GlobalTransform) -> ExtractedRectLight {'
+    sed -n -e '/^        let affine = transform.affine();/,/^        let effective_height =/p' \
+        -e '/^            ExtractedRectLight {/,/^            },/p' "$light" | sed 's/^            },$/            }/'
+    echo '}'
+} > .blood/reference/light_types.rs
+{
+    echo '{'
+    sed -n -e '/^        let mut flags = PointLightFlags::NONE;/,/^        global_clusterable_object_meta$/p' "$light" | sed '$d'
+    sed -n '/^            \.add(GpuClusteredLight {/,/^            });/p' "$light" |
+        sed -e 's/\.add(GpuClusteredLight {/GpuClusteredLight {/' -e 's/^            });$/            }/'
+    echo '}'
+} > .blood/reference/light_record.rs
+sed -n '/^                \.add(GpuClusteredLight {/,/^                });/p' "$light" |
+    sed -e 's/\.add(GpuClusteredLight {/GpuClusteredLight {/' -e 's/^                });$/                }/' \
+    > .blood/reference/rect_record.rs
+
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
     cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \
@@ -56,7 +91,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

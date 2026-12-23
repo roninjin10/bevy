@@ -1,0 +1,147 @@
+namespace bevy.pbr
+
+pub const SHADOW_MAPS_ENABLED: u32 = 1
+pub const SPOT_LIGHT_Y_NEGATIVE: u32 = 2
+pub const VOLUMETRIC: u32 = 4
+pub const AFFECTS_LIGHTMAPPED_MESH_DIFFUSE: u32 = 8
+pub const CONTACT_SHADOWS_ENABLED: u32 = 16
+pub const SPOT_LIGHT: u32 = 32
+pub const RECT_LIGHT: u32 = 64
+
+@derive(Copy, Eq)
+pub enum LightSource {
+    Point(bevy.light.PointLight)
+    Spot(bevy.light.SpotLight)
+    Rect(bevy.light.RectLight)
+}
+
+@derive(Copy, Eq)
+pub struct LightSlots { pub shadow: bool = false, pub volume: bool = false }
+
+@derive(Eq)
+pub struct ClusterLight {
+    pub entity: bevy.ecs.Entity
+    pub transform: bevy.transform.GlobalTransform = bevy.transform.GlobalTransform {}
+    pub source: LightSource
+    pub volumetric: bool = false
+    pub decal_index: u32 = std.u32.MAX
+}
+
+@derive(Copy)
+pub struct LightBufferSettings {
+    pub point_map: bevy.light.PointLightShadowMap = bevy.light.PointLightShadowMap {}
+    pub directional_map: bevy.light.DirectionalLightShadowMap = bevy.light.DirectionalLightShadowMap {}
+    pub soft_shadows: bool = false
+    pub texture_array_layers: u32 = 256
+    /// Layers already assigned to directional cascades.
+    pub directional_layers: u32 = 0
+    pub webgl: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum LightBufferError { InvalidTransform, DuplicateEntity }
+
+@derive(Eq)
+pub struct GpuClusteredLight {
+    pub light_custom_data: bevy.math.Vec4
+    pub color_inverse_square_range: bevy.math.Vec4
+    pub position_radius: bevy.math.Vec4
+    pub flags: u32
+    pub shadow_depth_bias: f32 = 0.0
+    pub shadow_normal_bias: f32 = 0.0
+    pub spot_light_tan_angle: f32 = 0.0
+    pub soft_shadow_size: f32 = 0.0
+    pub shadow_map_near_z: f32 = 0.0
+    pub decal_index: u32 = std.u32.MAX
+    pub range: f32
+}
+
+/// Explicit word order preserves the shader layout independently of Blood's
+/// struct representation, including integer flags and negative zero.
+pub fn GpuClusteredLight.words(light: GpuClusteredLight) -> [u32; 20] {
+    let a = light.light_custom_data
+    let b = light.color_inverse_square_range
+    let c = light.position_radius
+    [
+        a.x.to_bits(), a.y.to_bits(), a.z.to_bits(), a.w.to_bits(),
+        b.x.to_bits(), b.y.to_bits(), b.z.to_bits(), b.w.to_bits(),
+        c.x.to_bits(), c.y.to_bits(), c.z.to_bits(), c.w.to_bits(),
+        light.flags, light.shadow_depth_bias.to_bits(), light.shadow_normal_bias.to_bits(),
+        light.spot_light_tan_angle.to_bits(), light.soft_shadow_size.to_bits(),
+        light.shadow_map_near_z.to_bits(), light.decal_index, light.range.to_bits()
+    ]
+}
+
+priv fn emission(color: bevy.color.Color, intensity: f32) -> bevy.math.Vec4 needs { bevy.color.ColorMath } {
+    let c = color.to_linear()
+    bevy.math.Vec4.new(c.red, c.green, c.blue, c.alpha).scale(intensity)
+}
+
+priv fn rectangle(t: bevy.transform.GlobalTransform, rect: bevy.light.RectLight) -> (bevy.math.Vec4, f32, f32)
+    needs { bevy.color.ColorMath } {
+    let width = rect.width * t.x.length()
+    let height = rect.height * t.y.length()
+    (emission(rect.color, rect.intensity / (width * height * std.f32.PI)), width, height)
+}
+
+priv fn as_point(s: bevy.light.SpotLight) -> bevy.light.PointLight {
+    bevy.light.PointLight {
+        color: s.color, intensity: s.intensity, range: s.range, radius: s.radius,
+        shadow_maps_enabled: s.shadow_maps_enabled, contact_shadows_enabled: s.contact_shadows_enabled,
+        soft_shadows_enabled: s.soft_shadows_enabled, affects_lightmapped_mesh_diffuse: s.affects_lightmapped_mesh_diffuse,
+        shadow_depth_bias: s.shadow_depth_bias, shadow_normal_bias: s.shadow_normal_bias,
+        shadow_map_near_z: s.shadow_map_near_z
+    }
+}
+
+pub fn ClusterLight.encode(
+    light: ClusterLight, settings: LightBufferSettings, slots: LightSlots
+) -> GpuClusteredLight needs { bevy.color.ColorMath, bevy.math.Trigonometry } fails { LightBufferError } {
+    let t = light.transform
+    let flags: u32 = 0
+    let tangent: f32 = 0.0
+    let texel: f32 = 2.0 / settings.point_map.size.to_f32()
+    let (p, custom) = match light.source {
+        .Rect(rect) => {
+            let .Some(parts) = t.to_scale_rotation_translation() else { fail .InvalidTransform }
+            let (rgb, width, height) = rectangle(t, rect)
+            return GpuClusteredLight {
+                light_custom_data: parts.1.xyz.extend(parts.1.w),
+                color_inverse_square_range: rgb.xyz().extend(height),
+                position_radius: t.translation.extend(width), flags: RECT_LIGHT, range: rect.range
+            }
+        },
+        .Point(point) => (point, bevy.math.Vec4.new(0.0, -1.0, point.shadow_map_near_z, 0.0)),
+        .Spot(spot) => {
+            let .Some(back) = t.z.try_normalize() else { fail .InvalidTransform }
+            let direction = back.neg()
+            flags |= SPOT_LIGHT
+            if (direction.y.to_bits() >> 31) != 0 { flags |= SPOT_LIGHT_Y_NEGATIVE }
+            let half_pi = std.f32.PI / 2.0
+            let outer = if spot.outer_angle >= half_pi { half_pi - 0.0001 } else { spot.outer_angle }
+            let inner = spot.inner_angle.min(outer)
+            tangent = bevy.math.Trigonometry.tan(outer)
+            texel = 2.0 * tangent / settings.directional_map.size.to_f32()
+            let cos_outer = bevy.math.Trigonometry.sin_cos(outer).1
+            let scale = 1.0 / (bevy.math.Trigonometry.sin_cos(inner).1 - cos_outer).max(0.0001)
+            (as_point(spot), bevy.math.Vec4.new(direction.x, direction.z, scale, -cos_outer * scale))
+        }
+    }
+    if p.shadow_maps_enabled {
+        if slots.shadow { flags |= SHADOW_MAPS_ENABLED }
+        if slots.volume && light.volumetric { flags |= VOLUMETRIC }
+    }
+    if p.contact_shadows_enabled { flags |= CONTACT_SHADOWS_ENABLED }
+    if p.affects_lightmapped_mesh_diffuse { flags |= AFFECTS_LIGHTMAPPED_MESH_DIFFUSE }
+    let rgb = emission(p.color, p.intensity / (4.0 * std.f32.PI))
+    GpuClusteredLight {
+        light_custom_data: custom,
+        color_inverse_square_range: rgb.xyz().extend(1.0 / (p.range * p.range)),
+        position_radius: t.translation.extend(p.radius), flags,
+        shadow_depth_bias: p.shadow_depth_bias,
+        shadow_normal_bias: p.shadow_normal_bias * texel * 1.4142135623730951,
+        spot_light_tan_angle: tangent,
+        soft_shadow_size: if settings.soft_shadows && p.soft_shadows_enabled { p.radius } else { 0.0 },
+        shadow_map_near_z: p.shadow_map_near_z, decal_index: light.decal_index, range: p.range
+    }
+}

@@ -1,0 +1,49 @@
+namespace parity
+
+priv fn light_records(data: [u8]) needs { bevy.color.ColorMath, bevy.math.Trigonometry, std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 155648 { fail .LightRecordMismatch }
+    let at: u64 = 0
+    let .Ok(entity) = try bevy.ecs.Entity.new(0, 0) else { fail .LightRecordMismatch }
+    for i in 0..512 {
+        let x = shadow_column(data, mut at)
+        let y = shadow_column(data, mut at)
+        let z = shadow_column(data, mut at)
+        let t = shadow_column(data, mut at)
+        let transform = bevy.transform.GlobalTransform { x: x.xyz(), y: y.xyz(), z: z.xyz(), translation: t.xyz() }
+        let n = i.to_f32()
+        let color = bevy.color.Color.from_components(.LinearRgba, [1.0, n / 512.0, 0.25, 0.5])
+        let point = bevy.light.PointLight {
+            color, intensity: n * 32.0, radius: n / 256.0, range: n + 1.0,
+            shadow_maps_enabled: (i & 1) != 0, contact_shadows_enabled: (i & 4) != 0,
+            affects_lightmapped_mesh_diffuse: (i & 32) == 0
+        }
+        let spot = bevy.light.SpotLight {
+            color, intensity: point.intensity, radius: point.radius, range: point.range,
+            shadow_maps_enabled: point.shadow_maps_enabled, contact_shadows_enabled: point.contact_shadows_enabled,
+            affects_lightmapped_mesh_diffuse: point.affects_lightmapped_mesh_diffuse,
+            inner_angle: (i % 81).to_f32() / 128.0, outer_angle: n / 256.0
+        }
+        let rect = bevy.light.RectLight { color, width: 2.0, height: 3.0, intensity: point.intensity }
+        let kinds: [bevy.pbr.LightSource; 3] = [.Point(point), .Spot(spot), .Rect(rect)]
+        for k in 0..3 {
+            let item = bevy.pbr.ClusterLight {
+                entity, transform, source: kinds[k], volumetric: (i & 2) != 0,
+                decal_index: if i % 3 == 1 { i.to_u32() } else { std.u32.MAX }
+            }
+            let .Ok(record) = try item.encode(bevy.pbr.LightBufferSettings {}, bevy.pbr.LightSlots {
+                shadow: (i & 8) == 0, volume: (i & 16) == 0
+            })
+                else { fail .LightRecordMismatch }
+            let words = record.words()
+            for j in 0..20 {
+                let want = std.bytes.load_u32_le(data, at)
+                let got = words[j]
+                if want != got {
+                    std.sys.Stdio.write_out("Light frame $i type $k word $j at $at expected $want got $got\n")?
+                    fail .LightRecordMismatch
+                }
+                at += 4
+            }
+        }
+    }
+}

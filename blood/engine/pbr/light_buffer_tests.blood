@@ -1,0 +1,125 @@
+namespace bevy.pbr
+
+test "light indices follow shadow priority, volume priority and entity bits per kind" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let a = bevy.ecs.Entity.new(12, 0)?
+        let b = bevy.ecs.Entity.new(25, 0)?
+        let c = bevy.ecs.Entity.new(2, 0)?
+        let d = bevy.ecs.Entity.new(100, 0)?
+        let e = bevy.ecs.Entity.new(19, 1)?
+        let f = bevy.ecs.Entity.new(3, 0)?
+        let point = LightSource.Point(bevy.light.PointLight { shadow_maps_enabled: true })
+        let lights: Vec<ClusterLight> = [
+            ClusterLight { entity: d, source: .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }), volumetric: true },
+            ClusterLight { entity: f, source: .Rect(bevy.light.RectLight {}) },
+            ClusterLight { entity: e, source: .Point(bevy.light.PointLight {}) },
+            ClusterLight { entity: a, source: point }, ClusterLight { entity: b, source: point },
+            ClusterLight { entity: c, source: point, volumetric: true }
+        ]
+        let settings = LightBufferSettings { texture_array_layers: 6, directional_layers: 6 }
+        let buffer = GpuClusteredLights.new(.Storage)
+        let indices = ClusterIndices.new()
+        let report = buffer.prepare(lights, settings, mut indices)?
+        assert report == LightReport { points: 4, spots: 1, rectangles: 1 }
+        let expected = [c, b, a, e, d, f]
+        for i in 0..expected.len() { assert indices.objects.lookup(expected[i]) == .Some(i.to_u32()) }
+        let words = buffer.words()
+        assert words.len() == 120 && words[12] == 13 && words[32] == 8
+        assert words[92] == 42 && words[112] == 64
+        assert buffer.rectangles().is_empty()
+        assert buffer.prepare([], settings, mut indices)? == LightReport {}
+        assert buffer.words().len() == 20 && indices.objects.is_empty()
+        for v in buffer.words() { assert v == 0 }
+    }
+}
+
+test "uniform path caps point records, separates eight rectangles and clears unused words" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let lights: Vec<ClusterLight> = []
+        for i in 0..215 {
+            let source: LightSource = if i < 206 { .Point(bevy.light.PointLight {}) }
+                else { .Rect(bevy.light.RectLight { width: i.to_f32(), height: 4.0 }) }
+            lights.push(ClusterLight { entity: bevy.ecs.Entity.new(i.to_u32(), 0)?, source })
+        }
+        let buffer = GpuClusteredLights.new(.Uniform)
+        let indices = ClusterIndices.new()
+        let settings = LightBufferSettings {}
+        let report = buffer.prepare(lights, settings, mut indices)?
+        assert report == LightReport { points: 204, rectangles: 8, dropped: 3 }
+        assert indices.objects.len() == 204 && buffer.words().len() == 4080
+        assert indices.objects.lookup(lights[205].entity) == .Some(0)
+        assert indices.objects.lookup(lights[1].entity).is_none()
+        assert buffer.rectangles().len() == 8
+        assert buffer.rectangles()[0].width == 206.0 && buffer.rectangles()[7].height == 4.0
+        assert buffer.rectangles()[0].right == bevy.math.X && buffer.rectangles()[7].up == bevy.math.Y
+        let _ = buffer.prepare(lights[..1], settings, mut indices)?
+        assert buffer.words().len() == 4080 && buffer.rectangles().is_empty()
+        for v in buffer.words()[20..] { assert v == 0 }
+    }
+}
+
+test "extract visible lights into cluster indices and trace a fragment to its shader record" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let point = world.spawn_empty()?
+        let hidden = world.spawn_empty()?
+        let camera = world.spawn_empty()?
+        let render = bevy.ecs.Entity.new(87, 0)?
+        world.insert_lighting(point, .Point(bevy.light.PointLight { shadow_maps_enabled: true, range: 37.0 }))?
+        world.insert_lighting(point, .Volumetric(bevy.light.VolumetricLight {}))?
+        world.insert_lighting(hidden, .Spot(bevy.light.SpotLight {}))?
+        assert world.set_view_visible(point)
+        let view = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(32, 32) }) }
+        let perspective = bevy.camera.PerspectiveProjection {}
+        view.computed.clip_from_view = perspective.get_clip_from_view()
+        world.insert_lighting(camera, .Camera(move view))?
+        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(perspective)))?
+        world.set_cluster_settings(.Some(ClusterCapabilities {}.settings()))
+        world.set_cluster_config(camera, .Single)?
+        world.update_camera_frusta()
+        world.assign_lights_to_clusters()?
+        let render_ids = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        render_ids.insert(point, render)
+        render_ids.insert(hidden, hidden)
+        let decals = Map.new<bevy.ecs.Entity, u32>()
+        decals.insert(render, 7)
+        let lights = extract_lights(world, render_ids, decals)
+        assert lights.len() == 1 && lights[0].entity == render && lights[0].volumetric
+        let indices = ClusterIndices.new()
+        let buffer = GpuClusteredLights.new(.Uniform)
+        assert buffer.prepare(lights, LightBufferSettings {}, mut indices)? == LightReport { points: 1 }
+        let clusters = extract_view_clusters(world, camera, render_ids)?.get()?
+        let bindings = ViewClusterBindings.new(.Uniform)
+        assert bindings.prepare(clusters, indices) == ClusterReport {}
+        let slot = bindings.index(bindings.ranges(0).get()?.offsets[0].to_u64()).get()?.to_u64()
+        assert buffer.words()[slot * 20 + 12] == 13 && buffer.words()[slot * 20 + 18] == 7
+        assert std.f32.from_bits(buffer.words()[slot * 20 + 19]) == 37.0
+        assert world.set_disabled(point, true)
+        assert extract_lights(world, render_ids, decals).is_empty()
+    }
+}
+
+test "invalid and duplicate render lights roll back indices and allow the next frame" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let id = bevy.ecs.Entity.new(7, 0)?
+        let point = LightSource.Point(bevy.light.PointLight { shadow_maps_enabled: true })
+        let lights: Vec<ClusterLight> = [ClusterLight { entity: id, source: point }, ClusterLight { entity: id, source: point }]
+        let buffer = GpuClusteredLights.new(.Storage)
+        let indices = ClusterIndices.new()
+        indices.reflection_probes.insert(id, 3)
+        let settings = LightBufferSettings { webgl: true }
+        assert (try buffer.prepare(lights, settings, mut indices)) is .Err(.DuplicateEntity)
+        assert indices.objects.is_empty() && buffer.words().is_empty()
+        lights[1].entity = bevy.ecs.Entity.new(9, 0)?
+        lights[1].source = .Spot(bevy.light.SpotLight { shadow_maps_enabled: true })
+        lights[1].transform.z = bevy.math.ZERO
+        assert (try buffer.prepare(lights, settings, mut indices)) is .Err(.InvalidTransform)
+        assert indices.objects.is_empty() && buffer.words().is_empty()
+        lights[1].transform.z = bevy.math.Z
+        let _ = buffer.prepare(lights, settings, mut indices)?
+        assert indices.objects.len() == 2 && buffer.words().len() == 40
+        assert buffer.words()[12] == 9 && buffer.words()[32] == 43
+        assert indices.reflection_probes.lookup(id) == .Some(3)
+    }
+}

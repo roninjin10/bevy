@@ -1,0 +1,141 @@
+namespace bevy.pbr
+
+pub const MAX_RECT_LIGHTS: u64 = 8
+
+/// Rectangles in the uniform path are a separate, per-view array.
+@derive(Copy, Eq)
+pub struct GpuRectLight {
+    pub color: bevy.math.Vec4
+    pub position: bevy.math.Vec3
+    pub width: f32
+    pub right: bevy.math.Vec3
+    pub height: f32
+    pub up: bevy.math.Vec3
+    pub range: f32
+}
+
+@derive(Copy, Eq)
+pub struct LightReport {
+    pub points: u64 = 0
+    pub spots: u64 = 0
+    pub rectangles: u64 = 0
+    pub dropped: u64 = 0
+}
+
+pub struct GpuClusteredLights {
+    priv binding: ClusterBinding
+    priv data: Vec<u32> = []
+    priv rects: Vec<GpuRectLight> = []
+}
+
+pub fn GpuClusteredLights.new(binding: ClusterBinding) -> GpuClusteredLights {
+    GpuClusteredLights { binding }
+}
+
+pub fn GpuClusteredLights.words(b: GpuClusteredLights) -> [u32] from { b } { b.data[..] }
+pub fn GpuClusteredLights.rectangles(b: GpuClusteredLights) -> [GpuRectLight] from { b } { b.rects[..] }
+
+priv fn ClusterLight.kind(light: ClusterLight) -> bevy.light.ClusterableObjectType {
+    match light.source {
+        .Point(p) => .PointLight { shadows: p.shadow_maps_enabled, volumetric: light.volumetric },
+        .Spot(s) => .SpotLight { shadows: s.shadow_maps_enabled, volumetric: light.volumetric, outer_angle: s.outer_angle },
+        .Rect(_) => .RectLight
+    }
+}
+
+priv fn GpuClusteredLights.reset(mut b: GpuClusteredLights, mut indices: ClusterIndices) {
+    b.data.clear()
+    b.rects.clear()
+    indices.objects.clear()
+}
+
+priv fn GpuClusteredLights.append(
+    mut b: GpuClusteredLights, mut indices: ClusterIndices, entity: bevy.ecs.Entity, record: GpuClusteredLight
+) fails { LightBufferError } {
+    if indices.objects.contains(entity) { fail .DuplicateEntity }
+    indices.objects.insert(entity, (b.data.len() / 20).to_u32())
+    for word in record.words() { b.data.push(word) }
+}
+
+/// Clustered lights occupy contiguous point, spot and rectangle ranges.
+/// Only the first two ranges are sorted. Rectangles retain extraction order.
+pub fn GpuClusteredLights.prepare(
+    mut b: GpuClusteredLights, lights: [ClusterLight], settings: LightBufferSettings, mut indices: ClusterIndices
+) -> LightReport needs { bevy.color.ColorMath, bevy.math.Trigonometry } fails { LightBufferError } {
+    b.reset(mut indices)
+    errdefer { b.reset(mut indices) }
+    let report = LightReport {}
+    let ordered: Vec<u64> = []
+    for i in 0..lights.len() {
+        if !(lights[i].source is .Rect(_)) { ordered.push(i) }
+    }
+    ordered.sort_unstable_by { a, c =>
+        bevy.light.compare_cluster_objects(lights[a].kind(), lights[a].entity, lights[c].kind(), lights[c].entity)
+    }
+    let layers = if settings.webgl { 1u32 } else { settings.texture_array_layers }
+    let cubes = if settings.webgl { 1u32 } else { layers / 6 }
+    let remaining = layers - std.num.min(layers, settings.directional_layers)
+    for i in ordered {
+        let light: view ClusterLight = lights[i]
+        if b.binding == .Uniform && report.points + report.spots == MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS {
+            report.dropped += 1
+            continue
+        }
+        // Within each kind the shadowed volumetric lights come first, then
+        // the remaining shadowed lights. Both flags use the same layer cap.
+        let slot = if light.source is .Point(_) {
+            report.points += 1
+            report.points <= cubes.to_u64()
+        } else {
+            report.spots += 1
+            report.spots <= remaining.to_u64()
+        }
+        b.append(mut indices, light.entity, light.encode(settings, LightSlots { shadow: slot, volume: slot })?)?
+    }
+    for light in lights {
+        let .Rect(r) = light.source else { continue }
+        if b.binding == .Storage {
+            b.append(mut indices, light.entity, light.encode(settings, LightSlots {})?)?
+        } else {
+            if b.rects.len() >= MAX_RECT_LIGHTS { report.dropped += 1; continue }
+            let t = light.transform
+            let .Some(right) = t.x.try_normalize() else { fail .InvalidTransform }
+            let .Some(up) = t.y.try_normalize() else { fail .InvalidTransform }
+            let (color, width, height) = rectangle(t, r)
+            b.rects.push(GpuRectLight { color, position: t.translation, width, height, right, up, range: r.range })
+        }
+        report.rectangles += 1
+    }
+    let min_words = if b.binding == .Storage { 20u64 } else { 20 * MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS }
+    if b.data.len() < min_words { append_zeros(mut b.data, min_words - b.data.len()) }
+    report
+}
+
+pub fn extract_lights<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    world: bevy.ecs.World<B>, render_ids: Map<bevy.ecs.Entity, bevy.ecs.Entity>, decals: Map<bevy.ecs.Entity, u32>
+) -> Vec<ClusterLight> from {} {
+    let lights: Vec<ClusterLight> = []
+    let marker = world.typed_id(bevy.reflect.TypeId.of<bevy.light.VolumetricLight>())
+    for ty in [bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>(),
+        bevy.reflect.TypeId.of<bevy.light.RectLight>()] {
+        let .Some(key) = world.typed_id(ty) else { continue }
+        let ids = world.query(bevy.ecs.Query { filter: .With(key) })
+        for id in ids {
+            let .Some(entity) = render_ids.lookup(id) else { continue }
+            if !(world.view_visibility(id) is .Some(v) && v.get()) { continue }
+            let .Some(transform) = world.global_transform(id) else { continue }
+            let .Some(value) = world.get_typed(id, ty) else { continue }
+            let source: LightSource = match bevy.ecs.LightingComponent.lighting_input<B>(value) {
+                .Point(p) => .Point(p),
+                .Spot(s) => .Spot(s),
+                .Rect(r) => .Rect(r),
+                _ => continue
+            }
+            lights.push(ClusterLight {
+                entity, transform, source, volumetric: marker is .Some(m) && world.has_component(id, m),
+                decal_index: decals.lookup(entity) ?? std.u32.MAX
+            })
+        }
+    }
+    move lights
+}

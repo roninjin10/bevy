@@ -1,0 +1,60 @@
+namespace bevy.pbr
+
+test "point light encoding writes five aligned vectors and converts lumens to candela" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let source = ClusterLight {
+            entity: bevy.ecs.Entity.new(3, 0)?,
+            transform: bevy.transform.GlobalTransform { translation: bevy.math.Vec3.new(2.0, 3.0, -5.0) },
+            source: .Point(bevy.light.PointLight {
+                color: .LinearRgba(bevy.color.LinearRgba { green: 0.5, blue: 0.0 }),
+                intensity: 8.0 * std.f32.PI, range: 4.0, radius: 0.5, shadow_map_near_z: 0.25,
+                shadow_maps_enabled: true, contact_shadows_enabled: true, soft_shadows_enabled: true
+            }),
+            volumetric: true, decal_index: 71
+        }
+        let light = source.encode(LightBufferSettings { soft_shadows: true }, LightSlots { shadow: true, volume: true })?
+        assert light.light_custom_data == bevy.math.Vec4.new(0.0, -1.0, 0.25, 0.0)
+        assert light.color_inverse_square_range == bevy.math.Vec4.new(2.0, 1.0, 0.0, 0.0625)
+        assert light.position_radius == bevy.math.Vec4.new(2.0, 3.0, -5.0, 0.5)
+        assert light.flags == 29 && light.soft_shadow_size == 0.5
+        let words = light.words()
+        assert words.len() == 20 && words[12] == 29 && words[18] == 71
+        assert words[17] == 0x3e800000 && words[19] == 0x40800000
+        let limited = source.encode(LightBufferSettings {}, LightSlots {})?
+        assert limited.flags == 24 && limited.soft_shadow_size == 0.0
+    }
+}
+
+test "spot light clamps wide cones and preserves the sign of negative zero" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let source = ClusterLight {
+            entity: bevy.ecs.Entity.new(1, 0)?,
+            source: .Spot(bevy.light.SpotLight { inner_angle: 2.1, outer_angle: 2.0 })
+        }
+        let light = source.encode(LightBufferSettings {}, LightSlots { shadow: true, volume: true })?
+        assert light.flags == 42 && light.decal_index == std.u32.MAX
+        assert light.light_custom_data.y == -1.0 && light.light_custom_data.z == 10000.0
+        assert light.spot_light_tan_angle == (std.f32.PI / 2.0 - 0.0001).to_f64().tan().to_f32()
+        assert light.shadow_normal_bias == 1.8 * (2.0 * light.spot_light_tan_angle / 2048.0) * 1.4142135623730951
+        source.transform.z = bevy.math.Y.neg()
+        let up = source.encode(LightBufferSettings {}, LightSlots { shadow: true, volume: true })?
+        assert up.flags == 40 && up.light_custom_data.y == 0.0
+        source.transform.z = bevy.math.ZERO
+        assert (try source.encode(LightBufferSettings {}, LightSlots { shadow: true, volume: true })) is .Err(.InvalidTransform)
+    }
+}
+
+test "rectangular light emission uses scaled area and the orientation quaternion" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let source = ClusterLight {
+            entity: bevy.ecs.Entity.new(7, 0)?,
+            source: .Rect(bevy.light.RectLight { width: 2.0, height: 3.0, intensity: 48.0 * std.f32.PI }),
+            transform: bevy.transform.GlobalTransform { x: bevy.math.X.scale(4.0), y: bevy.math.Y.scale(2.0) }
+        }
+        let light = source.encode(LightBufferSettings {}, LightSlots { shadow: true, volume: true })?
+        assert light.flags == 64 && light.range == 20.0
+        assert light.light_custom_data == bevy.math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+        assert light.color_inverse_square_range == bevy.math.Vec4.new(1.0, 1.0, 1.0, 6.0)
+        assert light.position_radius.w == 8.0 && light.shadow_map_near_z == 0.0
+    }
+}
