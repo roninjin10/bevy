@@ -1,0 +1,94 @@
+namespace bevy.render
+
+test "screenshot requests wait for a primary window, normalize aliases and remove duplicates" {
+    let w = bevy.ecs.World.new<u8>()?
+    let shots = Screenshots.new()
+    defer { shots.deinit() }
+    let first = shots.spawn(mut w, Screenshot.primary_window())?
+    assert shots.extract(mut w).is_empty()
+    assert w.contains(first) && shots.status(first) == .Some(.Waiting)
+    let window = w.spawn_empty()?
+    w.insert_window(window, [.PrimaryWindow])?
+    let duplicate = shots.spawn(mut w, Screenshot.window(window))?
+    let manual = shots.spawn(mut w, Screenshot.texture_view(bevy.camera.ManualTextureViewHandle { id: 42 }))?
+    let _ = w.set_disabled(manual, true)
+    let requests = shots.extract(mut w)
+    assert requests.len() == 1 && requests[0].entity == first && requests[0].target == .Window(window)
+    assert shots.status(first) == .Some(.Capturing) && !w.contains(duplicate)
+    let _ = w.set_disabled(manual, false)
+    let next = shots.extract(mut w)
+    assert next.len() == 1 && next[0].entity == manual
+    assert next[0].target == .TextureView(bevy.camera.ManualTextureViewHandle { id: 42 })
+    assert shots.extract(mut w).is_empty()
+}
+
+test "screenshot observers run once before cleanup and keep their image target alive" {
+    let w = bevy.ecs.World.new<u8>()?
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let shots = Screenshots.new()
+    defer { shots.deinit() }
+    let handle = images.add(bevy.image.Image.default())
+    let key = handle.id()
+    let id = shots.spawn(mut w, Screenshot.image(move handle))?
+    assert !shots.complete(id, bevy.image.Image.default())
+    let requests = shots.extract(mut w)
+    assert requests.len() == 1 && requests[0].target is .Image { id: target, .. } && target == key
+    assert shots.complete(id, bevy.image.Image.default())
+    assert !shots.complete(id, bevy.image.Image.default())
+    shots.clear(mut w)
+    assert w.contains(id) && images.has_live_handle(key)
+    let count = 0u64
+    shots.trigger(mut w, { mut world, move event =>
+        assert event.entity == id && world.contains(id)
+        assert event.image.data == .Some([255u8, 255, 255, 255])
+        count += 1
+    })
+    shots.trigger(mut w, { mut _, move _ => count += 1 })
+    assert count == 1 && shots.status(id) == .Some(.Captured)
+    shots.clear(mut w)
+    images.track()
+    assert !w.contains(id) && !images.contains(key) && shots.status(id).is_none()
+}
+
+test "screenshot delivery ignores despawned entities after index reuse" {
+    let w = bevy.ecs.World.new<u8>()?
+    let shots = Screenshots.new()
+    defer { shots.deinit() }
+    let id = shots.spawn(mut w, Screenshot.texture_view(bevy.camera.ManualTextureViewHandle { id: 2 }))?
+    let _ = shots.extract(mut w)
+    assert shots.complete(id, bevy.image.Image.default())
+    assert w.despawn(id)
+    let replacement = w.spawn_empty()?
+    shots.trigger(mut w, { mut _, move _ => assert false })
+    shots.clear(mut w)
+    assert w.contains(replacement) && shots.status(id).is_none()
+}
+
+test "screenshot plugin delivers in completion order in Update and despawns on the following First" {
+    let app = bevy.app.App.new<ScreenshotStep>()
+    ScreenshotPlugin.build(mut app, { step => step })?
+    assert (try ScreenshotPlugin.build(mut app, { step => step })) is .Err(.DuplicatePlugin)
+    let w = bevy.ecs.World.new<u8>()?
+    let shots = Screenshots.new()
+    defer { shots.deinit() }
+    let a = shots.spawn(mut w, Screenshot.texture_view(bevy.camera.ManualTextureViewHandle { id: 1 }))?
+    let b = shots.spawn(mut w, Screenshot.texture_view(bevy.camera.ManualTextureViewHandle { id: 2 }))?
+    assert shots.extract(mut w).len() == 2
+    assert shots.complete(b, bevy.image.Image.default()) && shots.complete(a, bevy.image.Image.default())
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let delivered: Vec<bevy.ecs.Entity> = []
+    for frame in 0..2 {
+        game.update(.Duration(bevy.time.Duration.from_nanos(16000000)), { _, _ => .Ok(true) },
+            { call, mut world, mut _ =>
+                if call.system == .Clear { assert call.stage == .First } else { assert call.stage == .Update }
+                call.system.run(mut shots, mut world, { mut current, move event =>
+                    assert current.contains(event.entity)
+                    delivered.push(event.entity)
+                })
+                .Ok(())
+            })?
+        assert delivered == [b, a]
+        assert game.world.contains(a) == (frame == 0) && game.world.contains(b) == (frame == 0)
+    }
+}

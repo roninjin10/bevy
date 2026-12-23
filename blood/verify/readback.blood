@@ -1,0 +1,53 @@
+namespace parity
+
+priv fn readback(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 39048 { fail .ReadbackMismatch }
+    let at = 0u64
+    for format in texture_formats() {
+        for width in [1u32, 63, 64, 65, 256, 257] {
+            for height in [1u32, 23] {
+                for layers in [1u32, 3] {
+                    let extent = bevy.image.Extent3d.new(width, height, layers)
+                    let layout = bevy.render.layout_data(extent, format)
+                    let block = format.block_dimensions()
+                    if (height > 1 || layers > 1) && block.x == 1 && block.y == 1 && format.block_copy_size(.None).is_none() {
+                        if layout.bytes_per_row.is_some() { fail .ReadbackMismatch }
+                        continue
+                    }
+                    for value in [layout.offset.to_u32(), layout.bytes_per_row ?? 0xffffffff, layout.rows_per_image ?? 0xffffffff] {
+                        let expected = std.bytes.load_u32_le(data, at)
+                        if value != expected {
+                            std.sys.Stdio.write_out("Readback byte $at expected $expected got $value\n")?
+                            fail .ReadbackMismatch
+                        }
+                        at += 4
+                    }
+                }
+            }
+        }
+    }
+    provide { bevy.color.PortableMath } {
+        for i in 0..512 {
+            let p: Vec<u8> = [(i % 256).to_u8(), (i * 17 % 256).to_u8(), (i * 31 % 256).to_u8(), (i * 67 % 256).to_u8()]
+            for format in [bevy.image.TextureFormat.Bgra8UnormSrgb, .Rgba8UnormSrgb, .Rg8Unorm, .Rgba32Float] {
+                let bytes = p.clone()
+                if format == .Rg8Unorm { bytes.resize_u8(2, 0) }
+                if format == .Rgba32Float {
+                    bytes.resize_u8(16, 0)
+                    std.bytes.store_u32_le_slice(mut bytes, 0, (i.to_f32() / 256.0 - 0.5).to_bits())
+                    std.bytes.store_u32_le_slice(mut bytes, 4, (p[0].to_f32() / 256.0).to_bits())
+                    std.bytes.store_u32_le_slice(mut bytes, 8, (p[1].to_f32() / 128.0).to_bits())
+                }
+                let size = bevy.math.UVec2.new(1, 1)
+                let .Ok(image) = try bevy.render.screenshot_image(size, format, move bytes) else { fail .ReadbackMismatch }
+                let .Ok(rgb) = try bevy.render.screenshot_rgb(move image) else { fail .ReadbackMismatch }
+                if rgb.data != data[at..at + 3] {
+                    std.sys.Stdio.write_out("Screenshot case $i differs at byte $at\n")?
+                    fail .ReadbackMismatch
+                }
+                at += 3
+            }
+        }
+    }
+    if at != data.len() { fail .ReadbackMismatch }
+}

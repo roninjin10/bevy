@@ -1,0 +1,87 @@
+namespace bevy.render
+
+@derive(Copy, Eq)
+pub struct TexelCopyBufferLayout {
+    pub offset: u64 = 0
+    pub bytes_per_row: Option<u32> = .None
+    pub rows_per_image: Option<u32> = .None
+}
+
+pub fn align_byte_size(value: u32) -> u32 {
+    value.wrapping_add(255) & 0xffffff00
+}
+
+pub fn get_aligned_size(extent: bevy.image.Extent3d, pixel_size: u32) -> u32 {
+    let pitch = align_byte_size(extent.width.wrapping_mul(pixel_size))
+    pitch.wrapping_mul(extent.height).wrapping_mul(extent.depth_or_array_layers)
+}
+
+pub fn layout_data(extent: bevy.image.Extent3d, format: bevy.image.TextureFormat) -> TexelCopyBufferLayout {
+    let layout = TexelCopyBufferLayout {}
+    if extent.height > 1 || extent.depth_or_array_layers > 1 {
+        if (try format.pixel_size()) is .Ok(bytes) {
+            layout.bytes_per_row = .Some(get_aligned_size(bevy.image.Extent3d.new(extent.width, 1, 1), bytes.to_u32()))
+        }
+    }
+    if extent.depth_or_array_layers > 1 {
+        layout.rows_per_image = .Some(extent.height / format.block_dimensions().y)
+    }
+    layout
+}
+
+/// Shared Metal textures provide tightly packed rows. WGPU copies include
+/// 256-byte row padding. Accept either complete plane without guessing a stride.
+pub fn screenshot_image(
+    size: bevy.math.UVec2, format: bevy.image.TextureFormat, move data: Vec<u8>
+) -> bevy.image.Image fails { bevy.image.TextureAccessError } {
+    let stride = size.x.to_u64() * format.pixel_size()?
+    if stride > 0xffffff00 { fail .SizeOverflow }
+    let rows = size.y.to_u64()
+    if data.len() != stride * rows {
+        let pitch = align_byte_size(stride.to_u32()).to_u64()
+        if data.len() != pitch * rows { fail .InvalidDataLength }
+        for y in 1..rows {
+            for x in 0..stride { data[y * stride + x] = data[y * pitch + x] }
+        }
+        data.resize_u8(stride * rows, 0)
+    }
+    bevy.image.Image.new(bevy.image.Extent3d.new(size.x, size.y, 1), .D2, move data, format,
+        bevy.asset.RenderAssetUsages { render_world: false })?
+}
+
+/// Screenshot alpha can encode brightness. Export RGB even on RGBA targets.
+pub fn screenshot_rgb(
+    move image: bevy.image.Image
+) -> bevy.image.DynamicImage needs { bevy.color.ColorMath } fails { bevy.image.IntoDynamicImageError } {
+    let format = image.texture_descriptor.format
+    let source = image.try_into_dynamic()?
+    let size = source.size
+    let count = size.x.to_u64() * size.y.to_u64()
+    let stride = source.format.channels() * source.format.sample_bytes()
+    let data = Vec.zeroed_u8(count * 3)
+    for i in 0..count {
+        let at = i * stride
+        let rgb: [u8; 3] = match source.format {
+            .Luma8 | .LumaA8 => [source.data[at]; 3],
+            .Rgba8 => [source.data[at], source.data[at + 1], source.data[at + 2]],
+            .Rgba32F => {
+                let linear = bevy.color.LinearRgba {
+                    red: std.f32.from_bits(std.bytes.load_u32_le(source.data, at)),
+                    green: std.f32.from_bits(std.bytes.load_u32_le(source.data, at + 4)),
+                    blue: std.f32.from_bits(std.bytes.load_u32_le(source.data, at + 8))
+                }
+                let pixel = linear.to_srgba().to_u8_array()
+                [pixel[0], pixel[1], pixel[2]]
+            },
+            _ => fail .UnknownConversionError(format)
+        }
+        for j in 0..3 { data[i * 3 + j] = rgb[j] }
+    }
+    bevy.image.DynamicImage { size, format: .Rgb8, data: move data }
+}
+
+pub fn screenshot_png(
+    move image: bevy.image.Image
+) -> Vec<u8> needs { bevy.color.ColorMath } fails { bevy.image.IntoDynamicImageError, bevy.image.PngEncodeError } {
+    screenshot_rgb(move image)?.encode_png()?
+}

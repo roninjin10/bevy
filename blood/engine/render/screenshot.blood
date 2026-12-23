@@ -1,0 +1,159 @@
+namespace bevy.render
+
+pub linear struct Screenshot { pub target: bevy.camera.RenderTarget }
+
+pub fn Screenshot.primary_window() -> Screenshot { Screenshot { target: bevy.camera.RenderTarget.default() } }
+
+pub fn Screenshot.window(id: bevy.ecs.Entity) -> Screenshot {
+    Screenshot { target: bevy.camera.RenderTarget.window(.Entity(id)) }
+}
+
+pub fn Screenshot.image(move image: bevy.asset.Handle<bevy.image.Image>) -> Screenshot {
+    Screenshot { target: bevy.camera.RenderTarget.image(move image, 1.0) }
+}
+
+pub fn Screenshot.texture_view(handle: bevy.camera.ManualTextureViewHandle) -> Screenshot {
+    Screenshot { target: bevy.camera.RenderTarget.texture_view(handle) }
+}
+
+pub fn Screenshot.release(move s: Screenshot) {
+    let Screenshot { target } = move s
+    target.release()
+}
+
+@derive(Copy, Eq)
+pub enum ScreenshotStatus { Waiting, Capturing, Ready, Captured }
+
+pub struct ScreenshotTarget {
+    pub entity: bevy.ecs.Entity
+    pub target: bevy.camera.RenderTargetKey
+}
+
+pub struct ScreenshotCaptured {
+    pub entity: bevy.ecs.Entity
+    pub image: bevy.image.Image
+}
+
+priv linear struct Request {
+    id: bevy.ecs.Entity
+    shot: Screenshot
+    status: ScreenshotStatus = .Waiting
+}
+
+/// The render backend completes requests independently of Update. Ready
+/// events are delivered in completion order and cleared on the next First.
+pub linear struct Screenshots {
+    priv rows: Vec<Request>
+    priv ready: Vec<ScreenshotCaptured> = []
+}
+
+pub fn Screenshots.new() -> Screenshots { Screenshots { rows: Vec.new_linear() } }
+
+priv fn release_request(move request: Request) {
+    let Request { shot, .. } = move request
+    shot.release()
+}
+
+pub fn Screenshots.deinit(move s: Screenshots) {
+    let Screenshots { rows, .. } = move s
+    for row in move rows { release_request(move row) }
+}
+
+pub fn Screenshots.spawn<B>(
+    mut s: Screenshots, mut w: bevy.ecs.World<B>, move shot: Screenshot
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError } {
+    errdefer { shot.release() }
+    let id = w.spawn_empty()?
+    s.rows.push_linear(Request { id, shot: move shot })
+    id
+}
+
+priv fn find_request(s: Screenshots, id: bevy.ecs.Entity) -> Option<u64> {
+    let rows = s.rows.view_linear()
+    for i in 0..rows.len() { if rows[i].id == id { return .Some(i) } }
+    .None
+}
+
+pub fn Screenshots.status(s: Screenshots, id: bevy.ecs.Entity) -> Option<ScreenshotStatus> {
+    .Some(s.rows.view_linear()[find_request(s, id)?].status)
+}
+
+pub fn Screenshots.clear<B>(mut s: Screenshots, mut w: bevy.ecs.World<B>) {
+    if s.rows.len_linear() == 0 { return }
+    let rows = std.mem.replace(mut s.rows, Vec.new_linear<Request>())
+    for row in move rows {
+        if row.status == .Captured && w.matches_default_filters(row.id) { let _ = w.despawn(row.id) }
+        if w.contains(row.id) { s.rows.push_linear(move row) }
+        else { release_request(move row) }
+    }
+}
+
+pub fn Screenshots.extract<B>(mut s: Screenshots, mut w: bevy.ecs.World<B>) -> Vec<ScreenshotTarget> from {} {
+    let targets: Vec<ScreenshotTarget> = []
+    if s.rows.len_linear() == 0 { return targets }
+    let primary = w.primary_window()
+    let seen = Set.new<bevy.camera.RenderTargetKey>()
+    let rows = std.mem.replace(mut s.rows, Vec.new_linear<Request>())
+    for row in move rows {
+        if !w.contains(row.id) { release_request(move row); continue }
+        if row.status == .Waiting && w.matches_default_filters(row.id) {
+            if row.shot.target.key(primary) is .Some(target) {
+                if !seen.insert(target.clone()) {
+                    let _ = w.despawn(row.id)
+                    release_request(move row)
+                    continue
+                }
+                targets.push(ScreenshotTarget { entity: row.id, target: move target })
+                row.status = .Capturing
+            }
+        }
+        s.rows.push_linear(move row)
+    }
+    targets
+}
+
+pub fn Screenshots.complete(mut s: Screenshots, id: bevy.ecs.Entity, move image: bevy.image.Image) -> bool {
+    let .Some(i) = find_request(s, id) else { return false }
+    if s.rows.view_linear()[i].status != .Capturing { return false }
+    s.rows[i].status = .Ready
+    s.ready.push(ScreenshotCaptured { entity: id, image: move image })
+    true
+}
+
+pub fn Screenshots.trigger<B>(
+    mut s: Screenshots, mut w: bevy.ecs.World<B>, observer: (mut bevy.ecs.World<B>, move ScreenshotCaptured) -> () from {}
+) {
+    let batch = std.mem.take(mut s.ready)
+    for event in move batch {
+        if !w.contains(event.entity) { continue }
+        let .Some(i) = find_request(s, event.entity) else { continue }
+        s.rows[i].status = .Captured
+        observer(mut w, move event)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ScreenshotStep { Clear, Trigger }
+
+@derive(Copy)
+pub struct ScreenshotPlugin {}
+
+pub fn ScreenshotPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (ScreenshotStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.render.screenshot", { mut a =>
+        a.add_system(.First, system(.Clear))
+        a.add_system(.Update, system(.Trigger))
+        .Ok(())
+    })?
+}
+
+pub fn ScreenshotStep.run<B>(
+    step: ScreenshotStep, mut shots: Screenshots, mut w: bevy.ecs.World<B>,
+    observe: (mut bevy.ecs.World<B>, move ScreenshotCaptured) -> () from {}
+) {
+    match step {
+        .Clear => shots.clear(mut w),
+        .Trigger => shots.trigger(mut w, observe)
+    }
+}

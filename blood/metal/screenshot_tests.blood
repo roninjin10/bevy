@@ -1,0 +1,39 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "Metal screenshot delivers the submitted frame to a matching target even when the next frame changes" {
+    provide { Metal, bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = device.offscreen_2d(mut app, 5, 3, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let id = world.spawn_empty()?
+        let color = bevy.color.Color.from_components(.LinearRgba, [0.0, 1.0, 0.0, 1.0])
+        scene.sprites.insert(mut world, id, bevy.sprite.Sprite.from_color(color, bevy.math.Vec2.splat(8.0)))?
+        let shots = bevy.render.Screenshots.new()
+        defer { shots.deinit() }
+        let handle = bevy.camera.ManualTextureViewHandle { id: 17 }
+        let entity = shots.spawn(mut world, bevy.render.Screenshot.texture_view(handle))?
+        let requests = shots.extract(mut world)
+        let _ = scene.frame(device, mut world)?
+        assert !scene.capture(mut shots, requests[0], bevy.camera.ManualTextureViewHandle { id: 18 })?
+        assert scene.capture(mut shots, requests[0], handle)?
+        assert !scene.capture(mut shots, requests[0], handle)?
+        assert world.despawn(id)
+        let _ = scene.frame(device, mut world)?
+        let delivered = false
+        shots.trigger(mut world, { mut _, move event =>
+            assert event.entity == entity && event.image.size() == bevy.math.UVec2.new(5, 3)
+            assert event.image.asset_usage.main_world && !event.image.asset_usage.render_world
+            let .Some(pixels) = event.image.data else { assert false; return }
+            assert pixels.len() == 60
+            for i in 0..15 { assert pixels[i * 4..i * 4 + 4] == [0u8, 255, 0, 255] }
+            delivered = true
+        })
+        assert delivered
+        shots.clear(mut world)
+        assert !world.contains(entity)
+    }
+}

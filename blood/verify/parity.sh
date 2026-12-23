@@ -18,6 +18,22 @@ mkdir -p .blood/reference
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
+# Reuse Bevy's device-independent readback layout and screenshot conversion.
+{
+    echo 'struct RenderDevice; impl RenderDevice {'
+    sed -n '/^    pub const fn align_copy_bytes_per_row(/,/^    }/p' ../crates/bevy_render/src/renderer/render_device.rs
+    echo '}'
+    sed -n -e '/^pub(crate) const fn align_byte_size(/,/^}/p' \
+        -e '/^pub(crate) const fn get_aligned_size(/,/^}/p' \
+        -e '/^pub(crate) fn layout_data(/,/^}/p' ../crates/bevy_render/src/gpu_readback.rs
+    echo 'fn encode(dyn_img: DynamicImage) -> DynamicImage {'
+    echo 'if matches!(dyn_img, DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_)) {'
+    sed -n -e '/^                                let rgb = dyn_img.into_rgb32f();/,/^                                DynamicImage::ImageRgb8(encoded)$/p' \
+        -e '/^                    } else {$/,/^                        DynamicImage::ImageRgb8(dyn_img.to_rgb8())$/p' \
+        ../crates/bevy_render/src/view/window/screenshot.rs
+    echo '} }'
+} > .blood/reference/readback.rs
+
 # Compile the frame limiter directly without a graphics device.
 sed -n -e '/^pub struct RenderAssetBytesPerFrameLimiter {/,/^}/p' \
     -e '/^impl RenderAssetBytesPerFrameLimiter {/,/^}/p' \
@@ -175,7 +191,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"
