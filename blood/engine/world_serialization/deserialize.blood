@@ -1,0 +1,58 @@
+namespace bevy.world_serialization
+
+priv fn read_world_map(
+    value: bevy.ron.Value, registry: bevy.reflect.TypeRegistry
+) -> Vec<bevy.reflect.DynamicValue> from {} fails { bevy.reflect.DeserializeError } {
+    let .Entries(entries) = value else { fail .TypeMismatch("type map") }
+    let seen = Set.new<bevy.reflect.TypeId>()
+    let values: Vec<bevy.reflect.DynamicValue> = []
+    values.reserve(entries.len())
+    for pair in entries {
+        let .Text(path) = pair.0 else { fail .TypeMismatch("type path") }
+        let .Some(entry) = registry.get_with_type_path(path.replace("::", ".")) else { fail .Unregistered(path.clone()) }
+        if !seen.insert(entry.id.clone()) { fail .DuplicateType(path.clone()) }
+        values.push(registry.from_ron(entry.id, pair.1)?)
+    }
+    move values
+}
+
+priv fn read_entity(
+    id: bevy.ecs.Entity, value: bevy.ron.Value, registry: bevy.reflect.TypeRegistry
+) -> DynamicEntity from {} fails { bevy.reflect.DeserializeError } {
+    if value is .RepeatedRecord(_, _, at) { fail .Syntax(.DuplicateField(at)) }
+    if value.is_unit() { fail .MissingField("components") }
+    let .Record(name, fields) = value else { fail .TypeMismatch("Entity") }
+    if !name.is_empty() && name != "Entity" { fail .TypeMismatch("Entity") }
+    for key in fields.keys_view() {
+        if key != "components" { fail .UnknownField(key.clone()) }
+    }
+    let .Some(components) = fields.get_view("components") else { fail .MissingField("components") }
+    DynamicEntity { entity: id, components: read_world_map(components, registry)? }
+}
+
+pub fn DynamicWorld.deserialize(
+    move text: str, registry: bevy.reflect.TypeRegistry
+) -> DynamicWorld from {} fails { bevy.reflect.DeserializeError } {
+    let root = match (try bevy.ron.Value.parse_preserving_duplicates(move text)) {
+        .Ok(v) => move v,
+        .Err(e) => fail .Syntax(e),
+    }
+    if root is .RepeatedRecord(_, _, at) { fail .Syntax(.DuplicateField(at)) }
+    if root.is_unit() { fail .MissingField("resources") }
+    let .Record(name, fields) = root else { fail .TypeMismatch("World") }
+    if !name.is_empty() && name != "World" { fail .TypeMismatch("World") }
+    for key in fields.keys_view() {
+        if key != "resources" && key != "entities" { fail .UnknownField(key.clone()) }
+    }
+    let .Some(resources) = fields.get_view("resources") else { fail .MissingField("resources") }
+    let .Some(entities) = fields.get_view("entities") else { fail .MissingField("entities") }
+    let .Entries(rows) = entities else { fail .TypeMismatch("entities") }
+    let world = DynamicWorld { resources: read_world_map(resources, registry)? }
+    world.entities.reserve(rows.len())
+    for pair in rows {
+        let .Text(s) = pair.0 else { fail .TypeMismatch("Entity") }
+        let .Ok(id) = try bevy.ecs.Entity.parse(s) else { fail .InvalidEntity(s.clone()) }
+        world.entities.push(read_entity(id, pair.1, registry)?)
+    }
+    move world
+}

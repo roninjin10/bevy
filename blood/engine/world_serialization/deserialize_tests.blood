@@ -1,0 +1,58 @@
+namespace bevy.world_serialization
+
+test "world reader round trips through disk text and remaps references on import" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_typed([.LinkValue(Link { target: a })])?
+    let _ = w.insert_typed_resource(.FocusValue(Focus { target: b }))?
+    let text = DynamicWorld.from_world_with(w, r)?.serialize(r.types)?
+    let scene = DynamicWorld.deserialize(text.clone(), r.types)?
+    assert scene.serialize(r.types)? == text
+    let target = bevy.ecs.World.new<Objects>()?
+    let _ = target.spawn_empty()?
+    let _ = target.spawn_empty()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    scene.write_to_world_with(mut target, mut table, r)?
+    let .Some(x) = table.lookup(a) else { assert false; return }
+    let .Some(y) = table.lookup(b) else { assert false; return }
+    assert x != a && y != b
+    assert target.get_typed(y, bevy.reflect.TypeId.of<Link>()) is .Some(.LinkValue(l)) && l.target == x
+    assert target.get_typed_resource(bevy.reflect.TypeId.of<Focus>()) is .Some(.FocusValue(f)) && f.target == y
+}
+
+test "world reader diagnoses malformed documents and duplicate type keys" {
+    let r = bevy.reflect.TypeRegistry.new()
+    bevy.reflect.TypeRegistry.register<SavedActor>(mut r)
+    assert (try DynamicWorld.deserialize("(resources: {})", r)) is .Err(.MissingField("entities"))
+    assert (try DynamicWorld.deserialize("(entities: {})", r)) is .Err(.MissingField("resources"))
+    assert (try DynamicWorld.deserialize("(entities: {}, resources: {}, junk: 1)", r)) is .Err(.UnknownField("junk"))
+    assert (try DynamicWorld.deserialize("(entities: {}, resources: {}, entities: {})", r)) is .Err(.Syntax(.DuplicateField(_)))
+    assert (try DynamicWorld.deserialize("(entities: {\"1\":(components:{})}, resources:{})", r)) is .Err(.InvalidEntity("1"))
+    assert (try DynamicWorld.deserialize("(entities: {\"1v0\":()}, resources:{})", r)) is .Err(.MissingField("components"))
+    assert (try DynamicWorld.deserialize("(entities: {}, resources:{\"game::Bad\":()})", r)) is .Err(.Unregistered("game::Bad"))
+    assert (try DynamicWorld.deserialize("(entities: {}, resources:{\"game::Actor\":(bogus:1)})", r)) is .Err(.UnknownField("bogus"))
+    assert (try DynamicWorld.deserialize("(entities: {}, resources:{\"u32\":5,\"u32\":6})", r)) is .Err(.DuplicateType("u32"))
+    assert (try DynamicWorld.deserialize("(entities: {}, resources:{\"u32\":4294967296})", r)) is .Err(.OutOfRange("u32"))
+}
+
+test "world reader accepts repeated entities partial reflected structs and reversed field order" {
+    let r = bevy.reflect.TypeRegistry.new()
+    bevy.reflect.TypeRegistry.register<SavedActor>(mut r)
+    let scene = DynamicWorld.deserialize("(entities:{\"4v1\":(components:{\"game::Actor\":(name:\"a\")}),\"4v1\":(components:{})},resources:{})", r)?
+    assert scene.entities.len() == 2 && scene.entities[0].entity == scene.entities[1].entity
+    let actor = scene.entities[0].components[0]
+    assert actor.represents<SavedActor>() && actor.len() == 1
+    assert actor.field("name") is .Some(n) && bevy.reflect.from_reflect<str>(n) == .Some("a")
+}
+
+test "world reader validates every repeated field before applying the last value" {
+    let r = bevy.reflect.TypeRegistry.new()
+    bevy.reflect.TypeRegistry.register<SavedActor>(mut r)
+    let scene = DynamicWorld.deserialize("(resources:{\"game::Actor\":Actor(name:\"a\",name:\"b\")},entities:{})", r)?
+    let .Some(name) = scene.resources[0].field("name") else { assert false; return }
+    assert bevy.reflect.from_reflect<str>(name) == .Some("b")
+    assert (try DynamicWorld.deserialize("(resources:{\"game::Actor\":(name:1,name:\"b\")},entities:{})", r)) is .Err(.TypeMismatch(_))
+    assert (try DynamicWorld.deserialize("(resources:{\"game::Actor\":Bad(name:\"b\")},entities:{})", r)) is .Err(.TypeMismatch(_))
+    assert (try DynamicWorld.deserialize("(entities:{\"1v0\":(components:{},components:{})},resources:{})", r)) is .Err(.Syntax(.DuplicateField(_)))
+}

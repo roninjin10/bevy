@@ -1,0 +1,40 @@
+namespace bevy.reflect
+
+priv fn read_ron<T: TypePath>(text: str, r: TypeRegistry) -> DynamicValue from {} fails { DeserializeError } {
+    let value = match (try bevy.ron.Value.parse(text.clone())) {
+        .Ok(v) => move v,
+        .Err(e) => fail .Syntax(e),
+    }
+    r.from_ron(TypeId.of<T>(), value)?
+}
+
+test "typed RON checks numeric bounds before narrowing and keeps scalar identity" {
+    let r = TypeRegistry.new()
+    assert from_reflect<u8>(read_ron<u8>("255", r)?) == .Some(255)
+    assert from_reflect<i8>(read_ron<i8>("-128", r)?) == .Some(-128)
+    assert from_reflect<i16>(read_ron<i16>("32767", r)?) == .Some(32767)
+    assert from_reflect<u16>(read_ron<u16>("65535", r)?) == .Some(65535)
+    assert from_reflect<i32>(read_ron<i32>("-2147483648", r)?) == .Some(std.i32.MIN)
+    assert from_reflect<u32>(read_ron<u32>("4294967295", r)?) == .Some(std.u32.MAX)
+    assert from_reflect<i64>(read_ron<i64>("-9223372036854775808", r)?) == .Some(std.i64.MIN)
+    assert from_reflect<u64>(read_ron<u64>("18446744073709551615", r)?) == .Some(std.u64.MAX)
+    assert (try read_ron<u8>("256", r)) is .Err(.OutOfRange("u8"))
+    assert (try read_ron<i8>("-129", r)) is .Err(.OutOfRange("i8"))
+    assert (try read_ron<i64>("9223372036854775808", r)) is .Err(.OutOfRange("i64"))
+    assert (try read_ron<u64>("-1", r)) is .Err(_)
+    assert (try read_ron<bool>("1", r)) is .Err(_)
+    assert (try read_ron<str>("false", r)) is .Err(_)
+}
+
+test "typed RON decodes nested hash keys sets tuples options and duplicate entries" {
+    let r = TypeRegistry.empty()
+    TypeRegistry.register<Map<bevy.ecs.Entity, (Option<i32>, Set<str>)>>(mut r)
+    let value = read_ron<Map<bevy.ecs.Entity, (Option<i32>, Set<str>)>>("{\"1v2\":(None,[]),\"1v2\":(Some(-2),[\"a\",\"a\"]),\"PLACEHOLDER\":(None,[])}", r)?
+    let .Some(map) = from_reflect<Map<bevy.ecs.Entity, (Option<i32>, Set<str>)>>(value) else { assert false; return }
+    assert map.len() == 2 && map.contains(bevy.ecs.PLACEHOLDER)
+    let .Some(item) = map.get_view(bevy.ecs.Entity.new(1, 2)?) else { assert false; return }
+    assert item.0 == .Some(-2) && item.1.len() == 1 && item.1.contains("a")
+    assert (try read_ron<Option<i32>>("Some(1,2)", r)) is .Err(_)
+    assert (try read_ron<Option<i32>>("Other", r)) is .Err(.UnknownVariant("Other"))
+}
+

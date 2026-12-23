@@ -5,7 +5,8 @@ pub enum Value {
     Unsigned(u64), Signed(i64), Float(f64), Float32(f32),
     Ident(str), Text(str), Character(u32),
     Tuple(str, Vec<Value>), Record(str, Map<str, Value>),
-    List(Vec<Value>), Entries(Vec<(Value, Value)>)
+    List(Vec<Value>), Entries(Vec<(Value, Value)>),
+    RepeatedRecord(str, Vec<(str, Value)>, u64)
 }
 
 pub fn Value.field(v: Value, name: str) -> Option<view Value> from { v } {
@@ -14,7 +15,17 @@ pub fn Value.field(v: Value, name: str) -> Option<view Value> from { v } {
 }
 
 pub fn Value.parse(move input: str) -> Value fails { ParseError } {
-    let c = Cursor { input: move input }
+    parse_document(move input, false)?
+}
+
+/// Keep every field occurrence so a typed reader can validate each one.
+/// Ordinary metadata parsing rejects duplicate names at the first repeat.
+pub fn Value.parse_preserving_duplicates(move input: str) -> Value fails { ParseError } {
+    parse_document(move input, true)?
+}
+
+priv fn parse_document(move input: str, preserve_duplicates: bool) -> Value fails { ParseError } {
+    let c = Cursor { input: move input, preserve_duplicates }
     ws(mut c)?
     let result = parse_value(mut c, 0)?
     ws(mut c)?
@@ -49,16 +60,25 @@ priv fn group(mut c: Cursor, depth: u64, move name: str) -> Value fails { ParseE
         if eat(mut c, ":") {
             c.at = start
             let fields = Map.new<str, Value>()
+            let repeated: Vec<(str, Value)> = []
+            let duplicate: Option<u64> = .None
             loop {
                 let at = c.at
                 let key = identifier(mut c)?
-                if fields.contains(key) { fail .DuplicateField(at) }
+                if duplicate.is_none() && fields.contains(key) {
+                    if !c.preserve_duplicates { fail .DuplicateField(at) }
+                    duplicate = .Some(at)
+                    repeated = std.mem.replace(mut fields, Map.new()).into_entries()
+                }
                 ws(mut c)?
                 if !eat(mut c, ":") { fail .Syntax(c.at) }
                 ws(mut c)?
-                fields.insert(move key, parse_value(mut c, depth)?)
+                let item = parse_value(mut c, depth)?
+                if duplicate.is_some() { repeated.push((move key, move item)) }
+                else { fields.insert(move key, move item) }
                 if !separator(mut c, ")")? { break }
             }
+            if duplicate is .Some(at) { return .RepeatedRecord(move name, move repeated, at) }
             return .Record(move name, move fields)
         }
     }

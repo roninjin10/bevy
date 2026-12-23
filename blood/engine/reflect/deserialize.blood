@@ -1,0 +1,224 @@
+namespace bevy.reflect
+
+pub enum DeserializeError {
+    Syntax(bevy.ron.ParseError)
+    Unregistered(str)
+    TypeMismatch(str)
+    OutOfRange(str)
+    UnknownField(str)
+    MissingField(str)
+    UnknownVariant(str)
+    InvalidEntity(str)
+    DuplicateType(str)
+    DepthLimit
+}
+
+priv fn unsigned(value: bevy.ron.Value, limit: u64, ty: str) -> u64 fails { DeserializeError } {
+    let .Unsigned(n) = value else { fail .TypeMismatch(ty.clone()) }
+    if n > limit { fail .OutOfRange(ty.clone()) }
+    n
+}
+
+priv fn signed(value: bevy.ron.Value, min: i64, max: i64, ty: str) -> i64 fails { DeserializeError } {
+    let n = match value {
+        .Unsigned(n) => {
+            if n > max.to_u64() { fail .OutOfRange(ty.clone()) }
+            n.to_i64()
+        },
+        .Signed(n) => n,
+        _ => fail .TypeMismatch(ty.clone()),
+    }
+    if n < min || n > max { fail .OutOfRange(ty.clone()) }
+    n
+}
+
+priv fn floating(value: bevy.ron.Value, ty: str) -> f64 fails { DeserializeError } {
+    match value {
+        .Float32(n) => n.to_f64(),
+        .Float(n) => n,
+        .Unsigned(n) => n.to_f64(),
+        .Signed(n) => n.to_f64(),
+        _ => fail .TypeMismatch(ty.clone()),
+    }
+}
+
+priv fn decode_scalar(ty: TypeId, value: bevy.ron.Value) -> Scalar from {} fails { DeserializeError } {
+    let path = ty.canonical
+    match path {
+        "str" => {
+            let .Text(s) = value else { fail .TypeMismatch("str") }
+            .Text(s.clone())
+        },
+        "bool" => match value {
+            .Ident("true") => .Bool(true),
+            .Ident("false") => .Bool(false),
+            _ => fail .TypeMismatch("bool"),
+        },
+        "bevy.ecs.Entity" => {
+            let .Text(s) = value else { fail .TypeMismatch(path.clone()) }
+            let .Ok(id) = try bevy.ecs.Entity.parse(s) else { fail .InvalidEntity(s.clone()) }
+            .Entity(id)
+        },
+        "u8" => .U8(unsigned(value, 255, path)?.to_u8()),
+        "u16" => .U16(unsigned(value, 65535, path)?.to_u16()),
+        "u32" => .U32(unsigned(value, std.u32.MAX_U64, path)?.to_u32()),
+        "u64" => .U64(unsigned(value, std.u64.MAX, path)?),
+        "i8" => .I8(signed(value, -128, 127, path)?.to_i8()),
+        "i16" => .I16(signed(value, -32768, 32767, path)?.to_i16()),
+        "i32" => .I32(signed(value, -2147483648, 2147483647, path)?.to_i32()),
+        "i64" => .I64(signed(value, std.i64.MIN, std.i64.MAX, path)?),
+        "f32" => .F32(floating(value, path)?.to_f32()),
+        "f64" => .F64(floating(value, path)?),
+        _ => fail .TypeMismatch(path.clone()),
+    }
+}
+
+priv fn decode_key(move scalar: Scalar) -> Key from {} fails { DeserializeError } {
+    match move scalar {
+        .Text(s) => .Text(move s),
+        .Bool(v) => .Bool(v),
+        .Entity(id) => .Entity(id),
+        .U8(n) => .U8(n),
+        .U16(n) => .U16(n),
+        .U32(n) => .U32(n),
+        .U64(n) => .U64(n),
+        .I8(n) => .I8(n),
+        .I16(n) => .I16(n),
+        .I32(n) => .I32(n),
+        .I64(n) => .I64(n),
+        .F32(_) | .F64(_) => fail .TypeMismatch("key"),
+    }
+}
+
+priv fn key_kind(ty: TypeId) -> KeyType from {} {
+    match ty.canonical {
+        "str" => .Text,
+        "u8" => .U8, "u16" => .U16, "u32" => .U32, "u64" => .U64,
+        "i8" => .I8, "i16" => .I16, "i32" => .I32, "i64" => .I64,
+        _ => .Unsupported(ty.canonical.clone()),
+    }
+}
+
+priv fn decode_map(
+    r: TypeRegistry, key: Type, item: Type, value: bevy.ron.Value, depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    let .Entries(entries) = value else { fail .TypeMismatch("map") }
+    let index = KeyIndex { kind: key_kind(key.id), indices: Map.new() }
+    let children: Vec<DynamicValue> = []
+    for entry in entries {
+        let k = decode_key(decode_scalar(key.id, entry.0)?)?
+        let child = decode_value(r, item.id, entry.1, depth + 1)?
+        if index.indices.lookup(k) is .Some(i) { children[i] = move child }
+        else {
+            index.indices.insert(move k, children.len())
+            children.push(move child)
+        }
+    }
+    DynamicValue { shape: .Map(move index), children: move children }
+}
+
+priv fn decode_set(item: Type, value: bevy.ron.Value) -> DynamicValue from {} fails { DeserializeError } {
+    let .List(items) = value else { fail .TypeMismatch("set") }
+    let index = KeyIndex { kind: key_kind(item.id), indices: Map.new() }
+    let children: Vec<DynamicValue> = []
+    for raw in items {
+        let k = decode_key(decode_scalar(item.id, raw)?)?
+        if index.indices.contains(k) { continue }
+        children.push(k.value())
+        index.indices.insert(move k, children.len() - 1)
+    }
+    DynamicValue { shape: .Set(move index), children: move children }
+}
+
+priv fn decode_fields(
+    r: TypeRegistry, fields: Fields, value: bevy.ron.Value, depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    let dest = DynamicValue.structure()
+    if value is .Tuple(_, items) && items.is_empty() { return move dest }
+    if value is .RepeatedRecord(_, pairs, _) {
+        for pair in pairs {
+            let .Some(field) = fields.field(pair.0) else { fail .UnknownField(pair.0.clone()) }
+            dest.insert_field(pair.0.clone(), decode_value(r, field.ty.id, pair.1, depth + 1)?)
+        }
+        return move dest
+    }
+    let .Record(_, entries) = value else { fail .TypeMismatch("struct") }
+    let names = entries.keys_view()
+    let values = entries.values_view()
+    for i in 0..names.len() {
+        let .Some(field) = fields.field(names[i]) else { fail .UnknownField(names[i].clone()) }
+        dest.insert_field(names[i].clone(), decode_value(r, field.ty.id, values[i], depth + 1)?)
+    }
+    move dest
+}
+
+priv fn decode_positions(
+    r: TypeRegistry, fields: Fields, value: bevy.ron.Value, depth: u64
+) -> Vec<DynamicValue> from {} fails { DeserializeError } {
+    let .Tuple(_, items) = value else { fail .TypeMismatch("tuple") }
+    if items.len() != fields.len() { fail .TypeMismatch("tuple") }
+    let children: Vec<DynamicValue> = []
+    for i in 0..items.len() {
+        let .Some(field) = fields.field_at(i) else { fail .TypeMismatch("tuple") }
+        children.push(decode_value(r, field.ty.id, items[i], depth + 1)?)
+    }
+    move children
+}
+
+priv fn decode_variant(
+    r: TypeRegistry, variants: Variants, value: bevy.ron.Value, depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    let name = match value {
+        .Ident(n) | .Tuple(n, _) | .Record(n, _) | .RepeatedRecord(n, _, _) => n.clone(),
+        _ => fail .TypeMismatch("enum"),
+    }
+    let .Some(i) = variants.index_of(name) else { fail .UnknownVariant(move name) }
+    let .Some(v) = variants.variant_at(i) else { fail .UnknownVariant(move name) }
+    match v.kind {
+        .Unit => {
+            if !(value is .Ident(_)) { fail .TypeMismatch(move name) }
+            DynamicValue.unit_variant(move name, i)
+        },
+        .Tuple => DynamicValue.tuple_variant(move name, i, decode_positions(r, v.fields, value, depth)?),
+        .Struct => DynamicValue.struct_variant(move name, i, decode_fields(r, v.fields, value, depth)?),
+    }
+}
+
+priv fn decode_value(
+    r: TypeRegistry, id: TypeId, value: bevy.ron.Value, depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    if depth >= 128 { fail .DepthLimit }
+    let .Some(entry) = r.get(id) else { fail .Unregistered(id.canonical.clone()) }
+    if entry.info is .Struct(_) || entry.info is .TupleStruct(_) {
+        match value {
+            .Tuple(name, _) | .Record(name, _) | .RepeatedRecord(name, _, _) => {
+                if !name.is_empty() && entry.paths.ident != .Some(name.clone()) { fail .TypeMismatch(entry.paths.path.clone()) }
+            },
+            _ => {},
+        }
+    }
+    let dest = match entry.info {
+        .Opaque => { return DynamicValue.scalar(decode_scalar(id, value)?) },
+        .Struct(fields) => decode_fields(r, fields, value, depth)?,
+        .TupleStruct(fields) => DynamicValue.tuple_struct(decode_positions(r, fields, value, depth)?),
+        .Tuple(fields) => DynamicValue.tuple(decode_positions(r, fields, value, depth)?),
+        .Enum(variants) => decode_variant(r, variants, value, depth)?,
+        .List(ty) => {
+            let .List(items) = value else { fail .TypeMismatch(entry.paths.path.clone()) }
+            let children: Vec<DynamicValue> = []
+            children.reserve(items.len())
+            for item in items { children.push(decode_value(r, ty.id, item, depth + 1)?) }
+            DynamicValue.list(move children)
+        },
+        .Set(ty) => decode_set(ty, value)?,
+        .Map { key, value: ty } => decode_map(r, key, ty, value, depth)?,
+    }
+    dest.represented = .Some(Type { id: id.clone(), paths: entry.paths.clone() })
+    move dest
+}
+
+pub fn TypeRegistry.from_ron(
+    r: TypeRegistry, id: TypeId, value: bevy.ron.Value
+) -> DynamicValue from {} fails { DeserializeError } {
+    decode_value(r, id, value, 0)?
+}
