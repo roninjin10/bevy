@@ -12,6 +12,8 @@ pub struct ForwardReport {
 /// A persistent single-camera forward renderer. Keep one per world and device.
 pub linear struct Offscreen3d {
     pub meshes: bevy.ecs.Meshes
+    pub bindposes: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+    priv skins: bevy.pbr.SkinUniforms = bevy.pbr.SkinUniforms.new()
     pub geometry: bevy.asset.Assets<bevy.mesh.Mesh>
     pub assignments: bevy.pbr.MeshMaterials
     pub materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>
@@ -51,7 +53,8 @@ pub fn Device.offscreen_3d<S>(
     let _ = plugin.build(mut app, mut images, mut loaders, bevy.image.ImageLoader.extensions())?
     let _ = bevy.image.ImageLoader.new(bevy.image.CompressedImageFormats {}).register(mut loaders)
     Offscreen3d {
-        meshes: bevy.ecs.Meshes.new(), geometry: bevy.asset.Assets.new(), assignments: bevy.pbr.MeshMaterials.new(),
+        meshes: bevy.ecs.Meshes.new(), bindposes: bevy.asset.Assets.new(),
+        geometry: bevy.asset.Assets.new(), assignments: bevy.pbr.MeshMaterials.new(),
         materials: bevy.asset.LinearAssets.new(), images: move images, loaders: move loaders, plugin: move plugin,
         gpu: GpuMeshes.new(), textures: GpuImages.new(), target: move target, depth: move depth,
         changes: bevy.asset.AssetChanges.new(), pipeline: move pipeline
@@ -59,7 +62,7 @@ pub fn Device.offscreen_3d<S>(
 }
 
 pub fn Offscreen3d.release(move scene: Offscreen3d) needs { Metal } {
-    let Offscreen3d { meshes, geometry, assignments, materials, images, textures, gpu, target, depth, pipeline, .. } = move scene
+    let Offscreen3d { meshes, bindposes, geometry, assignments, materials, images, textures, gpu, target, depth, pipeline, .. } = move scene
     pipeline.release()
     depth.release()
     target.release()
@@ -68,6 +71,7 @@ pub fn Offscreen3d.release(move scene: Offscreen3d) needs { Metal } {
     assignments.deinit()
     materials.deinit()
     meshes.deinit()
+    bindposes.deinit()
     geometry.deinit()
     images.deinit()
 }
@@ -80,6 +84,8 @@ priv fn update_assets(
     mut s: Offscreen3d, d: Device, mut w: bevy.ecs.World<bevy.gltf.SceneComponent>
 ) needs { Metal } fails { MetalError, bevy.ecs.ComponentError } {
     s.meshes.track(w)
+    s.bindposes.track()
+    let _ = s.bindposes.drain_events()
     s.assignments.track(w)
     s.materials.track()
     let _ = s.materials.drain_events()
@@ -127,6 +133,7 @@ pub fn Offscreen3d.frame(
     if s.depth.owner.ptr != d.device.ptr { fail .WrongDevice }
     update_assets(mut s, d, mut w)?
     w.propagate_transforms()
+    s.meshes.update_skinned_mesh_bounds(mut w, s.geometry, s.bindposes)?
     let view = update_camera(mut w, camera, s.depth.size)?
     if !view.camera.is_active { return ForwardReport {} }
     view.global = s.clear
@@ -145,6 +152,7 @@ pub fn Offscreen3d.frame(
     let views = [move culling.visible]
     w.check_light_visibility(views)
     w.finish_visibility_frame()
+    if (try s.skins.extract(w, s.bindposes)) is .Err(_) { fail .OutOfBounds }
     let indices = bevy.pbr.ClusterIndices.new()
     let lighting = extract_view(s, w, camera, move view, mut indices)?
     let result = render_forward(mut s, d, w, views[0], lighting, indices)?

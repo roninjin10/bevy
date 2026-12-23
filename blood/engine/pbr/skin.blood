@@ -1,0 +1,87 @@
+namespace bevy.pbr
+
+@derive(Copy, Eq)
+pub struct SkinRange { pub start: u32, pub count: u32 }
+
+priv struct SkinRow {
+    span: SkinRange
+    bind: bevy.asset.AssetId<bevy.mesh.SkinnedMeshInverseBindposes>
+    joints: Vec<bevy.ecs.Entity>
+}
+
+priv struct SkinFrame {
+    values: Vec<bevy.math.Mat4> = []
+    rows: Map<bevy.ecs.Entity, SkinRow>
+}
+
+pub struct SkinUniforms {
+    priv now: SkinFrame
+    priv prev: SkinFrame
+}
+
+pub fn SkinUniforms.new() -> SkinUniforms {
+    SkinUniforms { now: SkinFrame { rows: Map.new() }, prev: SkinFrame { rows: Map.new() } }
+}
+
+pub fn SkinUniforms.current(s: SkinUniforms) -> [bevy.math.Mat4] from { s } { s.now.values[..] }
+
+pub fn SkinUniforms.range(s: SkinUniforms, id: bevy.ecs.Entity) -> Option<SkinRange> {
+    .Some(s.now.rows.get_view(id)?.span)
+}
+
+pub fn SkinUniforms.matrix(s: SkinUniforms, id: bevy.ecs.Entity, index: u32) -> Option<bevy.math.Mat4> {
+    let span = s.range(id)?
+    if index >= span.count { return .None }
+    .Some(s.now.values[(span.start + index).to_u64()])
+}
+
+priv fn retained(
+    frame: SkinFrame, id: bevy.ecs.Entity, bind: bevy.asset.AssetId<bevy.mesh.SkinnedMeshInverseBindposes>,
+    index: u64, joint: bevy.ecs.Entity
+) -> Option<bevy.math.Mat4> {
+    let row = frame.rows.get_view(id)?
+    if bind != row.bind || index >= row.joints.len() || joint != row.joints[index] { return .None }
+    .Some(frame.values[row.span.start.to_u64() + index])
+}
+
+pub fn SkinUniforms.previous_matrix(s: SkinUniforms, id: bevy.ecs.Entity, index: u32) -> Option<bevy.math.Mat4> {
+    let row = s.now.rows.get_view(id)?
+    let i = index.to_u64()
+    if i >= row.joints.len() { return .None }
+    .Some(retained(s.prev, id, row.bind, i, row.joints[i]) ?? s.now.values[row.span.start.to_u64() + i])
+}
+
+@derive(Copy, Eq)
+pub enum SkinBufferError { TooManyJoints }
+
+/// Four matrices per 256-byte allocation unit. Missing joints start at identity.
+/// A joint that loses its transform keeps its last extracted matrix.
+pub fn SkinUniforms.extract<B>(
+    mut s: SkinUniforms, w: bevy.ecs.World<B>, poses: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+) fails { SkinBufferError } {
+    std.mem.swap(mut s.now, mut s.prev)
+    s.now.values.clear()
+    s.now.rows.clear()
+    errdefer { std.mem.swap(mut s.now, mut s.prev) }
+    let ids = w.query(bevy.ecs.Query { filter: .With(bevy.ecs.SKINNED_MESH) })
+    for id in ids {
+        if !(w.view_visibility(id) is .Some(v) && v.get()) { continue }
+        let .Some(skin) = w.skinned_mesh(id) else { continue }
+        if skin.joints.is_empty() { continue }
+        while s.now.values.len() % 4 != 0 { s.now.values.push(bevy.math.Mat4.identity()) }
+        let start = s.now.values.len()
+        if start > std.u32.MAX_U64 || skin.joints.len() > std.u32.MAX_U64 - start { fail .TooManyJoints }
+        let span = SkinRange { start: start.to_u32(), count: skin.joints.len().to_u32() }
+        let bind = poses.get(skin.inverse_bindposes)
+        for i in 0..skin.joints.len() {
+            let joint = skin.joints[i]
+            if bind is .Some(b) && i < b.matrices.len() && w.matches_default_filters(joint) &&
+                w.global_transform(joint) is .Some(t) {
+                s.now.values.push(t.to_matrix().mul(b.matrices[i]))
+            } else {
+                s.now.values.push(retained(s.prev, id, skin.inverse_bindposes, i, joint) ?? bevy.math.Mat4.identity())
+            }
+        }
+        s.now.rows.insert(id, SkinRow { span, bind: skin.inverse_bindposes, joints: skin.joints[..].to_vec() })
+    }
+}

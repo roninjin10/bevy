@@ -1,0 +1,65 @@
+namespace bevy_metal
+
+priv fn skin_shader() -> str {
+    std.text.join([
+        "struct Skin { uint start, count, joints, weights; };",
+        "float4x4 skin_model(device const float *v, Skin s, device const float4x4 *bones) {",
+        "  ushort4 index = ushort4(as_type<ushort2>(v[s.joints]), as_type<ushort2>(v[s.joints+1]));",
+        "  float4x4 model = float4x4(0.0f);",
+        "  for (uint k = 0; k < 4; ++k) {",
+        "    if (index[k] < s.count) model += v[s.weights+k] * bones[s.start+index[k]];",
+        "  }",
+        "  return model;",
+        "}",
+        "float3 skin_normal(float4x4 model, float3 n) {",
+        "  float3 x = cross(model[1].xyz,model[2].xyz);",
+        "  float3 y = cross(model[2].xyz,model[0].xyz);",
+        "  float3 z = cross(model[0].xyz,model[1].xyz);",
+        "  float det = dot(model[2].xyz,z);",
+        "  return normalize(float3x3(x/det,y/det,z/det) * n);",
+        "}"
+    ], "\n")
+}
+
+@derive(Copy, bevy.render.ShaderType)
+priv struct SkinDraw {
+    start: u32 = 0
+    count: u32 = 0
+    joints: u32 = 0
+    weights: u32 = 0
+}
+
+priv fn skin_draw(gpu: GpuMesh, span: Option<bevy.pbr.SkinRange>) -> SkinDraw {
+    let .Some(r) = span else { return SkinDraw {} }
+    if gpu.joints == std.u32.MAX || gpu.weights == std.u32.MAX { return SkinDraw {} }
+    SkinDraw { start: r.start, count: r.count, joints: gpu.joints, weights: gpu.weights }
+}
+
+/// One upload per view shared by all shadow encoders and the forward pass.
+priv linear struct SkinBinding { buffer: Option<Buffer> }
+
+priv fn upload_skins(d: Device, skins: bevy.pbr.SkinUniforms) -> SkinBinding from {} needs { Metal } fails { MetalError } {
+    if skins.current().is_empty() { return SkinBinding { buffer: .None } }
+    let data = bevy.render.BufferVec.new<bevy.math.Mat4>()
+    for matrix in skins.current() { let _ = data.push(matrix) }
+    SkinBinding { buffer: .Some(d.upload(data.words())?) }
+}
+
+priv fn release_skins(move skin: SkinBinding) needs { Metal } {
+    let SkinBinding { buffer } = move skin
+    match move buffer { .Some(b) => b.release(), .None => {} }
+}
+
+priv fn skin_handle(skin: SkinBinding) -> Option<Object> {
+    let .Some(b) = skin.buffer else { return .None }
+    .Some(b.handle)
+}
+
+priv fn bind_skins(encoder: Object, buffer: Option<Object>) needs { Metal } {
+    if buffer is .Some(handle) {
+        Metal.bind_vertex(encoder, handle, 0, 2)
+    } else {
+        let zero: [u32; 16] = [0; 16]
+        Metal.bind_params(encoder, zero, 64, 2)
+    }
+}

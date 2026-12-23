@@ -1,0 +1,54 @@
+namespace bevy.pbr
+
+test "skin uniforms align visible palettes, retain previous transforms and retire hidden meshes" {
+    let world = bevy.ecs.World.new<u8>()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let poses = bevy.asset.Assets.new<bevy.mesh.SkinnedMeshInverseBindposes>()
+    defer { poses.deinit() }
+    let geometry = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { geometry.deinit() }
+    let a = world.spawn_empty()?
+    let b = world.spawn_empty()?
+    let joint = world.spawn_empty()?
+    let missing = world.spawn_empty()?
+    let matrix = bevy.math.Mat4.from_translation(bevy.math.X.neg())
+    let skin = poses.add(bevy.mesh.SkinnedMeshInverseBindposes { matrices: [matrix, matrix] })
+    defer { skin.release() }
+    let uniform = SkinUniforms.new()
+    for id in [a, b] {
+        meshes.insert(mut world, id, .Mesh3d, geometry.reserve_handle())?
+        meshes.insert_skin(mut world, id, skin.share(), [joint, missing, joint])?
+    }
+    world.insert_spatial(joint, [.GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.X.scale(4.0) })])?
+    uniform.extract(world, poses)?
+    assert uniform.current().is_empty()
+    world.begin_visibility_frame()
+    let _ = world.set_view_visible(a)
+    let _ = world.set_view_visible(b)
+    world.finish_visibility_frame()
+    uniform.extract(world, poses)?
+    let x = uniform.range(a).get()?
+    let y = uniform.range(b).get()?
+    assert x.count == 3 && y.count == 3 && x.start != y.start && x.start % 4 == 0 && y.start % 4 == 0
+    let first = bevy.math.Mat4.from_translation(bevy.math.X.scale(3.0))
+    assert uniform.current()[x.start.to_u64()] == first && uniform.current()[y.start.to_u64()] == first
+    assert uniform.current()[x.start.to_u64() + 1] == bevy.math.Mat4.identity()
+    assert uniform.current()[x.start.to_u64() + 2] == bevy.math.Mat4.identity()
+    assert uniform.previous_matrix(a, 0) == .Some(first)
+    world.clear_trackers()
+    world.insert_spatial(joint, [.GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.Y })])?
+    world.begin_visibility_frame()
+    let _ = world.set_view_visible(b)
+    world.finish_visibility_frame()
+    uniform.extract(world, poses)?
+    assert uniform.range(a).is_none() && uniform.previous_matrix(b, 0) == .Some(first)
+    assert uniform.matrix(b, 0) == .Some(bevy.math.Mat4.from_translation(bevy.math.Y.sub(bevy.math.X)))
+    assert uniform.matrix(b, 3).is_none()
+    assert world.despawn(joint)
+    uniform.extract(world, poses)?
+    assert uniform.matrix(b, 0) == uniform.previous_matrix(b, 0)
+    assert meshes.remove_skin(mut world, b)
+    uniform.extract(world, poses)?
+    assert uniform.current().is_empty()
+}

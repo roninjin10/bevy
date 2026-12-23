@@ -56,13 +56,19 @@ priv fn render_forward(
         },
         .Err(e) => { fail e }
     }
-    report.shadow_draws = render_casters(d, mut s.pipeline, w, s.gpu, s.assignments, s.materials, s.textures, indices, lighting.local_lights.counts().points)?
+    let palette = upload_skins(d, s.skins)?
+    defer { release_skins(move palette) }
+    report.shadow_draws = render_casters(
+        d, mut s.pipeline, s.skins, skin_handle(palette), w, s.gpu, s.assignments, s.materials,
+        s.textures, indices, lighting.local_lights.counts().points
+    )?
     let scene: view View3d = lighting.scene
     let ViewPass { commands, encoder, clip_from_world } = begin_view(
         d, s.target, s.depth, scene.camera_3d.depth_load_op, scene.camera, scene.global, scene.world_from_view
     )?
     {
         errdefer { Metal.end(encoder) }
+        bind_skins(encoder, skin_handle(palette))
         bind_view_lights(d, encoder, lighting)?
     }
     let range = bevy.render.ViewRangefinder3d.from_world_from_view(scene.world_from_view)
@@ -72,7 +78,7 @@ priv fn render_forward(
         let .Some(material) = s.materials.get(item.material.id) else { continue }
         let .Some(mesh) = s.gpu.get(item.geometry) else { continue }
         match (try encode_standard(d, s.target, s.depth, s.pipeline, mesh, transform, lighting, material, s.textures,
-            encoder, clip_from_world, bevy.pbr.MeshFlags.extract(w, entity, transform, .None))) {
+            encoder, clip_from_world, bevy.pbr.MeshFlags.extract(w, entity, transform, .None), skin_draw(mesh, s.skins.range(entity)))) {
             .Ok(_) => { report.draws += 1 },
             .Err(.MissingImage) => { report.missing_images += 1 },
             .Err(e) => { Metal.end(encoder); fail e }
@@ -85,7 +91,8 @@ priv fn render_forward(
 /// Clear all six slices every frame, including faces with no casters. A
 /// light's sorted GPU index selects its cubemap even when ECS order changes.
 priv fn render_casters(
-    d: Device, mut pipeline: MeshPipeline, w: bevy.ecs.World<bevy.gltf.SceneComponent>,
+    d: Device, mut pipeline: MeshPipeline, skins: bevy.pbr.SkinUniforms, palette: Option<Object>,
+    w: bevy.ecs.World<bevy.gltf.SceneComponent>,
     meshes: GpuMeshes, assignments: bevy.pbr.MeshMaterials,
     materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, indices: bevy.pbr.ClusterIndices, points: u64
 ) -> u64 needs { Metal, bevy.color.ColorMath } fails { MetalError } {
@@ -101,7 +108,7 @@ priv fn render_casters(
         if lists.len() <= layer.level { fail .StaleShadow }
         let encoder = begin_shadow(commands, maps, maps.planes, i, .Clear(0.0))?
         defer { Metal.end(encoder) }
-        draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder,
+        draws += encode_casters(d, maps, skins, palette, w, meshes, assignments, materials, images, encoder,
             layer.cascade.clip_from_world, lists[layer.level].entities)?
     }
     for light in indices.objects.keys_view() {
@@ -114,7 +121,7 @@ priv fn render_casters(
             let encoder = begin_shadow(commands, maps, maps.planes, maps.cascades.len() + layer, .Clear(0.0))?
             defer { Metal.end(encoder) }
             let clip = maps.spots[layer].clip_from_world
-            draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder, clip, list.entities)?
+            draws += encode_casters(d, maps, skins, palette, w, meshes, assignments, materials, images, encoder, clip, list.entities)?
             planes += 1
             continue
         }
@@ -124,7 +131,8 @@ priv fn render_casters(
         for j in 0..6 {
             let (encoder, clip) = shadow_face(commands, maps, i, j, .Clear(0.0))?
             defer { Metal.end(encoder) }
-            draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder, clip, faces.faces[j].entities)?
+            draws += encode_casters(d, maps, skins, palette, w, meshes, assignments, materials, images,
+                encoder, clip, faces.faces[j].entities)?
         }
     }
     if cubes != maps.views.len() || planes != maps.spots.len() { fail .StaleShadow }
@@ -144,12 +152,14 @@ priv fn material_ready(material: bevy.pbr.StandardMaterial, images: GpuImages) -
 }
 
 priv fn encode_casters(
-    d: Device, maps: ShadowMaps, w: bevy.ecs.World<bevy.gltf.SceneComponent>,
+    d: Device, maps: ShadowMaps, skins: bevy.pbr.SkinUniforms, palette: Option<Object>,
+    w: bevy.ecs.World<bevy.gltf.SceneComponent>,
     meshes: GpuMeshes, assignments: bevy.pbr.MeshMaterials,
     materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, images: GpuImages, encoder: Object,
     clip: bevy.math.Mat4, entities: [bevy.ecs.Entity]
 ) -> u64 needs { Metal, bevy.color.ColorMath } fails { MetalError } {
     let draws = 0u64
+    bind_skins(encoder, palette)
     for entity in entities {
         let .Some(key) = assignments.get(w, entity) else { continue }
         let .Some(material) = materials.get(key.id) else { continue }
@@ -158,7 +168,7 @@ priv fn encode_casters(
         let .Some(gpu) = meshes.get(id) else { continue }
         let .Some(t) = w.global_transform(entity) else { continue }
         let uv = bind_shadow_material(d, encoder, maps, gpu, material, images)?
-        encode_shadow(encoder, clip, t.to_matrix(), gpu, uv)?
+        encode_shadow(encoder, clip, t.to_matrix(), gpu, uv, skin_draw(gpu, skins.range(entity)))?
         draws += 1
     }
     draws

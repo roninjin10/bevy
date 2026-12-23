@@ -20,25 +20,30 @@ priv fn release_maps(maps: ShadowMaps) needs { Metal } {
 }
 
 @derive(bevy.render.ShaderType)
-priv struct ShadowDraw { clip_from_local: bevy.math.Mat4, stride: u32, position: u32, uv: u32 }
+priv struct ShadowDraw { clip_from_local: bevy.math.Mat4, stride: u32, position: u32, uv: u32, padding: u32 = 0, skin: SkinDraw }
 
 priv fn shadow_library(d: Device) -> Object needs { Metal } fails { MetalError } {
     compile_library(d, std.text.join([
         "#include <metal_stdlib>",
         "using namespace metal;",
-        "struct Params { float4x4 clip; uint stride, position, uv; };",
-        "vertex float4 vs(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]]) {",
-        "  uint i = id * p.stride + p.position;",
-        "  return p.clip * float4(v[i], v[i+1], v[i+2], 1);",
+        skin_shader(),
+        "struct Params { float4x4 clip; uint stride, position, uv, padding; Skin skin; };",
+        "float4 shadow_position(device const float *v, constant Params &p, device const float4x4 *bones) {",
+        "  uint i = p.position;",
+        "  float4 pos = float4(v[i], v[i+1], v[i+2], 1);",
+        "  if (p.skin.count) pos = skin_model(v,p.skin,bones) * pos;",
+        "  return p.clip * pos;",
+        "}",
+        "vertex float4 vs(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]], device const float4x4 *bones [[buffer(2)]]) {",
+        "  return shadow_position(v + id*p.stride,p,bones);",
         "}",
         "struct Mask { float3x3 transform; float4 base; float cutoff; uint textured, premultiplied; };",
         "struct Vertex { float4 position [[position]]; float2 uv; };",
-        "vertex Vertex masked(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]]) {",
-        "  uint i = id * p.stride + p.position;",
+        "vertex Vertex masked(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]], device const float4x4 *bones [[buffer(2)]]) {",
         "  Vertex out;",
-        "  out.position = p.clip * float4(v[i], v[i+1], v[i+2], 1);",
+        "  out.position = shadow_position(v + id*p.stride,p,bones);",
         "  out.uv = float2(0);",
-        "  if (p.uv != 0xffffffffu) { i = id * p.stride + p.uv; out.uv = float2(v[i],v[i+1]); }",
+        "  if (p.uv != 0xffffffffu) { uint i = id * p.stride + p.uv; out.uv = float2(v[i],v[i+1]); }",
         "  return out;",
         "}",
         "fragment void fs(Vertex in [[stage_in]], constant Mask &m [[buffer(0)]],",
@@ -176,9 +181,10 @@ priv fn begin_shadow(
 }
 
 priv fn encode_shadow(
-    encoder: Object, clip_from_world: bevy.math.Mat4, model: bevy.math.Mat4, gpu: GpuMesh, uv: u32
+    encoder: Object, clip_from_world: bevy.math.Mat4, model: bevy.math.Mat4, gpu: GpuMesh, uv: u32, skin: SkinDraw
 ) needs { Metal } fails { MetalError } {
-    let draw = ShadowDraw { clip_from_local: clip_from_world.mul(model), stride: gpu.stride, position: gpu.position, uv }
+    let draw = ShadowDraw { clip_from_local: if skin.count == 0 { clip_from_world.mul(model) } else { clip_from_world },
+        stride: gpu.stride, position: gpu.position, uv, skin }
     let .Ok(words) = try bevy.render.shader_words(draw, .Uniform) else { fail .InvalidLayout }
     Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
     Metal.bind_params(encoder, words, words.len() * 4, 1)
@@ -202,18 +208,21 @@ pub fn Device.draw_shadows(
         for j in 0..6 {
             let (encoder, clip) = shadow_face(commands, maps, i, j, load)?
             defer { Metal.end(encoder) }
-            encode_shadow(encoder, clip, model, gpu, std.u32.MAX)?
+            bind_skins(encoder, .None)
+            encode_shadow(encoder, clip, model, gpu, std.u32.MAX, SkinDraw {})?
         }
     }
     for i in 0..maps.cascades.len() {
         let encoder = begin_shadow(commands, maps, maps.planes, i, load)?
         defer { Metal.end(encoder) }
-        encode_shadow(encoder, maps.cascades[i].cascade.clip_from_world, model, gpu, std.u32.MAX)?
+        bind_skins(encoder, .None)
+        encode_shadow(encoder, maps.cascades[i].cascade.clip_from_world, model, gpu, std.u32.MAX, SkinDraw {})?
     }
     for i in 0..maps.spots.len() {
         let encoder = begin_shadow(commands, maps, maps.planes, maps.cascades.len() + i, load)?
         defer { Metal.end(encoder) }
-        encode_shadow(encoder, maps.spots[i].clip_from_world, model, gpu, std.u32.MAX)?
+        bind_skins(encoder, .None)
+        encode_shadow(encoder, maps.spots[i].clip_from_world, model, gpu, std.u32.MAX, SkinDraw {})?
     }
     pipeline.shadows_ready = false
     wait_for_commands(commands)?

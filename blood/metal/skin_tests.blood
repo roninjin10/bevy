@@ -1,0 +1,49 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "skin uniforms move colored vertices and point shadow casters together" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, blocker) = shadow_fixture(mut scene, mut world)?
+        let green = bevy.pbr.StandardMaterial.from_color(.LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 1.0, blue: 0.0 }))
+        green.properties.unlit = true
+        let _ = scene.assignments.insert(mut world, blocker, scene.materials.add(move green))?
+        let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(0.32, 0.32))?
+        let j = bevy.mesh.JointIndices { lanes: [65535, 0, 0, 1] }
+        let weight = bevy.math.Vec4.new(0.0, 0.25, 0.0, 0.75)
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_INDEX, bevy.mesh.VertexAttributeValues.encode<bevy.mesh.JointIndices>([j; 4]))?
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_WEIGHT, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>([weight; 4]))?
+        mesh.generate_skinned_mesh_bounds()?
+        scene.meshes.insert(mut world, blocker, .Mesh3d, scene.geometry.add(move mesh))?
+        let a = world.spawn_empty()?
+        let b = world.spawn_empty()?
+        let offset = bevy.math.Mat4.from_translation(bevy.math.X.neg())
+        let poses = scene.bindposes.add(bevy.mesh.SkinnedMeshInverseBindposes { matrices: [bevy.math.Mat4.identity(), offset] })
+        scene.meshes.insert_skin(mut world, blocker, move poses, [a, b])?
+        world.set_dynamic_skinned_mesh_bounds(blocker, true)?
+        world.insert_spatial(a, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-2.0) })])?
+        world.insert_spatial(b, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(2.0, 0.0, -2.0) })])?
+        let first = scene.frame(d, mut world, camera)?
+        assert first.draws == 2 && first.shadow_draws > 0
+        let dark = scene.read()?
+        assert dark[2176] < 5 && dark[2236..2240] == [0u8, 255, 0, 255]
+        let masked = bevy.pbr.StandardMaterial.default()
+        masked.properties.alpha_mode = .Mask(0.5)
+        masked.properties.unlit = true
+        masked.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 1.0, blue: 0.0 })
+        let _ = scene.assignments.insert(mut world, blocker, scene.materials.add(move masked))?
+        world.insert_spatial(b, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-2.0) })])?
+        assert scene.frame(d, mut world, camera)?.draws == 2
+        let lit = scene.read()?
+        assert lit[2176] > 60 && lit[2116..2120] == [0u8, 255, 0, 255]
+        assert lit[2236..2240] != dark[2236..2240]
+        world.insert_spatial(b, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(20.0, 0.0, -2.0) })])?
+        world.insert_spatial(a, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(19.0, 0.0, -2.0) })])?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+    }
+}
