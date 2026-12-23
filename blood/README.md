@@ -36,6 +36,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - The [memory source](engine/asset/memory.blood) stores asset files and metadata separately. `bytes` borrows a file, `open` copies a stable snapshot, and buffered writes become visible at flush or close. The reference compares 1,024 operations, including directory membership and file contents after every write, rename and removal. A source has one owner. Thread-shared directory handles are still outstanding.
 
+- The [memory asset server](engine/asset/memory_server.blood) combines these APIs for default and named sources. A decoder receives the registered loader, path and borrowed bytes and returns a value and dependency IDs or an error. Each update processes ready requests and keeps pending loader reservations. The verifier compares 256 end-to-end loads with Bevy, including missing files, unsupported extensions, decode errors and duplicate requests. Decoding runs on the update thread. Metadata-driven loader settings and automatic subasset extraction are still outstanding.
+
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.

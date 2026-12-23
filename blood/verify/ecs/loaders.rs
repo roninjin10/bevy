@@ -1,8 +1,10 @@
 use bevy_app::{App, TaskPoolPlugin};
 use bevy_asset::{
     io::{memory::MemoryAssetReader, AssetSourceBuilder, AssetSourceId, Reader},
-    Asset, AssetApp, AssetLoader, AssetPlugin, AssetServer, LoadContext,
+    Asset, AssetApp, AssetEvent, AssetLoadFailedEvent, AssetLoader, AssetPlugin, AssetServer,
+    Assets, LoadContext,
 };
+use bevy_ecs::prelude::Messages;
 use bevy_reflect::TypePath;
 use std::{
     io::{self, Write},
@@ -27,8 +29,11 @@ impl<const ID: u8> AssetLoader for Decoder<ID> {
         _: &(),
         _: &mut LoadContext<'_>,
     ) -> io::Result<Blob> {
-        let mut blob = Blob(Vec::new());
+        let mut blob = Blob(vec![ID]);
         reader.read_to_end(&mut blob.0).await?;
+        if blob.0.get(1) == Some(&255) {
+            return Err(io::Error::other("fixture decode failed"));
+        }
         Ok(blob)
     }
     fn extensions(&self) -> &[&str] {
@@ -60,13 +65,15 @@ fn lookup<E>(query: impl Future<Output = Result<Arc<dyn bevy_asset::ErasedAssetL
 
 fn main() -> io::Result<()> {
     let mut app = App::new();
+    let reader = MemoryAssetReader::default();
+    let root = reader.root.clone();
     app.register_asset_source(
         AssetSourceId::Default,
-        AssetSourceBuilder::new(|| Box::new(MemoryAssetReader::default())),
+        AssetSourceBuilder::new(move || Box::new(reader.clone())),
     )
     .add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
     .init_asset::<Blob>();
-    let server = app.world().resource::<AssetServer>();
+    let server = app.world().resource::<AssetServer>().clone();
     let mut out = io::BufWriter::new(io::stdout().lock());
     let mut waiting = pin!(server.get_asset_loader_with_extension("ron"));
     for stage in 0..6 {
@@ -123,6 +130,59 @@ fn main() -> io::Result<()> {
                 }
             }
         }
+    }
+    let extensions = ["ron", "scene.ron", "many.parts.txt", "txt", "missing"];
+    for i in 0..256 {
+        let path = format!("units/{i}.{}", extensions[i % extensions.len()]);
+        if i % 7 != 0 {
+            root.insert_asset(
+                std::path::Path::new(&path),
+                vec![
+                    if i % 11 == 0 { 255 } else { (i % 251) as u8 },
+                    (i * 5) as u8,
+                ],
+            );
+        }
+        let h = server.load::<Blob>(path.clone());
+        let copy = server.load::<Blob>(path.clone());
+        assert_eq!(h.id(), copy.id());
+        for _ in 0..1000 {
+            app.update();
+            if !server.load_state(&h).is_loading() {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        let state = server.load_state(&h);
+        assert!(
+            state.is_loaded() || state.is_failed(),
+            "unresolved {path}: {state:?}"
+        );
+        let assets = app.world().resource::<Assets<Blob>>();
+        if let Some(blob) = assets.get(&h) {
+            out.write_all(&blob.0)?;
+        } else {
+            out.write_all(&[0, 0, 0])?;
+        }
+        let failures = app
+            .world_mut()
+            .resource_mut::<Messages<AssetLoadFailedEvent<Blob>>>()
+            .drain()
+            .filter(|event| event.id == h.id())
+            .count();
+        let (mut ready, mut added) = (0, 0);
+        for event in app
+            .world_mut()
+            .resource_mut::<Messages<AssetEvent<Blob>>>()
+            .drain()
+        {
+            match event {
+                AssetEvent::Added { id } if id == h.id() => added += 1,
+                AssetEvent::LoadedWithDependencies { id } if id == h.id() => ready += 1,
+                _ => {}
+            }
+        }
+        out.write_all(&[failures as u8, ready, added])?;
     }
     out.flush()
 }

@@ -1,0 +1,85 @@
+namespace bevy.asset
+
+test "memory loads coalesce and wait on the originally selected loader" {
+    let path = AssetPath.parse("unit.scene.ron")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [10, 20])?
+    let app = MemoryAssetServer.new<u32, u32>(move source)
+    let _ = app.loaders.reserve("first", ["scene.ron"])
+    let h = app.load(path)
+    let copy = app.load(path)
+    assert copy.id() == h.id()
+    let calls: u32 = 0
+    let _ = app.loaders.register("second", ["scene.ron"], 100)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => calls += 1; .Err("early") })
+    assert calls == 0 && app.server.states(h.id()) == .Some(LoadStates.uniform(.Loading))
+    let _ = app.loaders.register("first", ["other"], 7)
+    app.update(bevy.ecs.Tick { value: 2 }, { loader, name, bytes =>
+        calls += 1
+        assert name == path
+        .Ok(LoadedAsset { value: loader + bytes[0].to_u32() })
+    })
+    assert calls == 1
+    if app.server.get(h.id()) is .Some(value) { assert value == 17 } else { assert false }
+    let hit = app.load(path)
+    app.update(bevy.ecs.Tick { value: 3 }, { _, _, _ => calls += 1; .Err("twice") })
+    assert calls == 1
+    hit.release()
+    h.release()
+    copy.release()
+    app.deinit()
+}
+
+test "missing sources, unapproved paths, read errors and decode errors fail before publication" {
+    let missing = AssetPath.parse("missing.bin")?
+    let unknown = AssetPath.parse("other://a.bin")?
+    let outside = AssetPath.parse("../escape.bin")?
+    let undecodable = AssetPath.parse("a.bin")?
+    let unsupported = AssetPath.parse("a.xyz")?
+    let source = MemorySource.new()
+    source.insert("a.bin", .Asset, [1])?
+    source.insert("a.xyz", .Asset, [2])?
+    source.insert("../escape.bin", .Asset, [3])?
+    let app = MemoryAssetServer.new<u32, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let a = app.load(missing)
+    let b = app.load(unknown)
+    let c = app.load(outside)
+    let d = app.load(undecodable)
+    let e = app.load(unsupported)
+    let calls: u32 = 0
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => calls += 1; .Err("corrupt data") })
+    assert calls == 1 && app.server.events.len() == 0
+    assert app.server.failures.len() == 5
+    let named = MemorySource.new()
+    let inserted = try named.insert("a.bin", .Asset, [42])
+    assert inserted is .Ok(_)
+    app.sources.insert("other", move named)
+    let retry = app.load(unknown)
+    assert retry.id() == b.id()
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0].to_u32() }) })
+    if app.server.get(b.id()) is .Some(value) { assert value == 42 } else { assert false }
+    retry.release()
+    a.release()
+    b.release()
+    c.release()
+    d.release()
+    e.release()
+    app.deinit()
+}
+
+test "a loader reservation delays reading even when the file is initially absent" {
+    let path = AssetPath.parse("deferred.bin")?
+    let app = MemoryAssetServer.new<u8, u8>(MemorySource.new())
+    let _ = app.loaders.reserve("binary", ["bin"])
+    let handle = app.load(path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("early") })
+    assert app.server.failures.len() == 0
+    assert app.server.states(handle.id()) == .Some(LoadStates.uniform(.Loading))
+    let _ = app.loaders.register("binary", ["bin"], 9)
+    assert (try app.source.insert(path.path, .Asset, [4])) is .Ok(_)
+    app.update(bevy.ecs.Tick { value: 2 }, { decoder, _, bytes => .Ok(LoadedAsset { value: decoder + bytes[0] }) })
+    if app.server.get(handle.id()) is .Some(value) { assert value == 13 } else { assert false }
+    handle.release()
+    app.deinit()
+}

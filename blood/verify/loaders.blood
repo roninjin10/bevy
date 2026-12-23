@@ -38,11 +38,57 @@ priv fn loader_lookups(data: [u8]) needs { std.sys.Stdio } fails { VerificationE
             }
         }
     }
-    assert data.len() == 2400 && data.len() == actual.len()
+    memory_load_records(move loaders, mut actual)
+    assert data.len() == 3936 && data.len() == actual.len()
     for i in 0..actual.len() {
         if actual[i] != data[i] {
+            if i >= 2400 {
+                std.sys.Stdio.eprintln("memory load ${(i - 2400) / 6} field ${(i - 2400) % 6} expected ${data[i]} got ${actual[i]}")
+                fail .LoaderMismatch
+            }
             std.sys.Stdio.eprintln("loader stage ${i / 400} query ${i % 400} expected ${data[i]} got ${actual[i]}")
             fail .LoaderMismatch
         }
     }
+}
+
+priv fn memory_load_records(move loaders: bevy.asset.AssetLoaders<u8>, mut actual: Vec<u8>) {
+    let app = bevy.asset.MemoryAssetServer.new<Vec<u8>, u8>(bevy.asset.MemorySource.new())
+    app.loaders = move loaders
+    let ok = true
+    let extensions = ["ron", "scene.ron", "many.parts.txt", "txt", "missing"]
+    for i in 0..256 {
+        let path = bevy.asset.AssetPath { path: "units/$i.${extensions[i % extensions.len()]}" }
+        if i % 7 != 0 {
+            let head = if i % 11 == 0 { 255u8 } else { (i % 251).to_u8() }
+            ok = (try app.source.insert(path.path, .Asset, [head, (i * 5 % 256).to_u8()])) is .Ok(_) && ok
+        }
+        let h = app.load(path)
+        let copy = app.load(path)
+        ok = ok && copy.id() == h.id()
+        app.update(bevy.ecs.Tick { value: i.to_u32() }, { decoder, _, bytes =>
+            if bytes[0] == 255 { .Err("fixture decode failed") }
+            else { .Ok(bevy.asset.LoadedAsset { value: [decoder, bytes[0], bytes[1]] }) }
+        })
+        if app.server.get(h.id()) is .Some(blob) { actual.push_bytes(blob.view_of()) }
+        else { actual.push_bytes([0, 0, 0]) }
+        let failures: u8 = 0
+        for event in app.server.failures.drain() {
+            if event.id == h.id() { failures += 1 }
+        }
+        let added: u8 = 0
+        let ready: u8 = 0
+        for event in app.server.events.drain() {
+            match event {
+                .Added(id) => { if id == h.id() { added += 1 } },
+                .LoadedWithDependencies(id) => { if id == h.id() { ready += 1 } },
+                _ => {},
+            }
+        }
+        actual.push_bytes([failures, ready, added])
+        h.release()
+        copy.release()
+    }
+    app.deinit()
+    assert ok
 }
