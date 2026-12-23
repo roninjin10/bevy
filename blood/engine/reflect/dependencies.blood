@@ -1,7 +1,16 @@
 namespace bevy.reflect
 
-@deriver(bevy.reflect.derive_registration, uses: [bevy.reflect.TypeRegistry.register])
+@derive(Copy)
+pub struct RegistrationAttrs { pub ignore: bool = false, pub opaque: bool = false, pub tuple_struct: bool = false }
+
+@deriver(bevy.reflect.derive_registration, attrs: bevy.reflect.RegistrationAttrs, uses: [
+    bevy.reflect.TypeRegistry.register, bevy.reflect.FieldInfo.of,
+    bevy.reflect.TypeInfo.structure, bevy.reflect.TypeInfo.enumeration,
+    bevy.reflect.VariantInfo.unit, bevy.reflect.VariantInfo.tuple, bevy.reflect.VariantInfo.structure,
+    bevy.reflect.TypeInfo.opaque, bevy.reflect.TypeInfo.tuple_struct
+])
 pub trait GetTypeRegistration {
+    fn type_info() -> TypeInfo from {}
     fn register_type_dependencies(mut registry: TypeRegistry)
 }
 
@@ -10,37 +19,138 @@ pub trait GetTypeRegistration {
 pub fn derive_registration(s: std.meta.Schema) -> std.meta.DerivePlan {
     let b = std.meta.builder(s)
     let calls: Vec<std.meta.Expr> = []
-    let fields = s.fields()
-    for variant in s.variants() { fields.append_cloned(variant.fields) }
+    let info = try {
+        if std.meta.attr_bool(std.meta.def_attrs(s, s.target), "opaque")? {
+            std.meta.fn_call(mut b, s.uses[7], [])
+        } else if std.meta.def_info(s, s.target).shape is .Struct { .. } {
+            let tuple = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "tuple_struct")?
+            let constructor = if tuple { s.uses[8] } else { s.uses[2] }
+            let items = field_list(mut b, s, s.fields(), tuple, mut calls)?
+            std.meta.fn_call(mut b, constructor, [std.meta.CallArg { convention: .Move, value: items }])
+        } else {
+            let variants: Vec<std.meta.ListItem> = []
+            for variant in s.variants() {
+                let expr = variant_info(mut b, s, variant, mut calls)?
+                variants.push(.Value { expr })
+            }
+            let items = std.meta.push_expr(mut b, .List { items: move variants, clause: .None })
+            std.meta.fn_call(mut b, s.uses[3], [std.meta.CallArg { convention: .Move, value: items }])
+        }
+    } catch {
+        std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+    }
+    let body = std.meta.block_stmts(mut b, calls)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "register_type_dependencies", overflow: .Default, body },
+        std.meta.ImplFn { name: "type_info", overflow: .Default, body: info }
+    ])
+}
+
+priv fn variant_info(mut b: std.meta.Builder, s: std.meta.Schema, variant: std.meta.Variant, mut calls: Vec<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
+    let name = std.meta.str_lit(mut b, variant.name)
+    if variant.fields.is_empty() { return std.meta.fn_call(mut b, s.uses[4], [std.meta.read_arg(name)]) }
+    let fields = field_list(mut b, s, variant.fields, variant.positional, mut calls)?
+    let constructor = if variant.positional { s.uses[5] } else { s.uses[6] }
+    std.meta.fn_call(mut b, constructor, [std.meta.read_arg(name), std.meta.CallArg { convention: .Move, value: fields }])
+}
+
+// Keep indices dense and exclude ignored types from both generated methods.
+priv fn field_list(
+    mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>,
+    positional: bool, mut calls: Vec<std.meta.Expr>
+) -> std.meta.Expr fails { std.meta.Refused } {
+    let items: Vec<std.meta.ListItem> = []
     for field in fields {
+        if std.meta.attr_bool(field.attrs, "ignore")? { continue }
         let registry = std.meta.param(mut b, 0)
         calls.push(std.meta.push_expr(mut b, .Call {
             callee: s.uses[0], has_member: false, member: "", type_args: [field.ty],
             args: [std.meta.inout_arg(registry)]
         }))
+        let name = std.meta.str_lit(mut b, if positional { "" } else { field.name.clone() })
+        let index = std.meta.u64_lit(mut b, items.len())
+        let expr = std.meta.push_expr(mut b, .Call {
+            callee: s.uses[1], has_member: false, member: "", type_args: [field.ty],
+            args: [std.meta.read_arg(name), std.meta.read_arg(index)]
+        })
+        items.push(.Value { expr })
     }
-    let body = std.meta.block_stmts(mut b, calls)
-    std.meta.emit_one(b, "register_type_dependencies", .Default, body)
+    std.meta.push_expr(mut b, .List { items: move items, clause: .None })
 }
 
 impl<A: TypePath + GetTypeRegistration> GetTypeRegistration for Vec<A> {
+    fn type_info() -> TypeInfo { .List(Type.of<A>()) }
     fn register_type_dependencies(mut registry: TypeRegistry) { TypeRegistry.register<A>(mut registry) }
 }
 
 impl<A: TypePath + GetTypeRegistration> GetTypeRegistration for Option<A> {
+    fn type_info() -> TypeInfo {
+        TypeInfo.enumeration([VariantInfo.unit("None"), VariantInfo.tuple("Some", [FieldInfo.of<A>("", 0)])])
+    }
     fn register_type_dependencies(mut registry: TypeRegistry) { TypeRegistry.register<A>(mut registry) }
 }
 
-impl GetTypeRegistration for () { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for bool { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for str { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for u8 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for u16 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for u32 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for u64 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for i8 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for i16 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for i32 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for i64 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for f32 { fn register_type_dependencies(mut _: TypeRegistry) {} }
-impl GetTypeRegistration for f64 { fn register_type_dependencies(mut _: TypeRegistry) {} }
+impl GetTypeRegistration for () {
+    fn type_info() -> TypeInfo { .Tuple(Fields.new([])) }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for bool {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for str {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for u8 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for u16 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for u32 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for u64 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for i8 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for i16 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for i32 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for i64 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for f32 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}
+
+impl GetTypeRegistration for f64 {
+    fn type_info() -> TypeInfo { .Opaque }
+    fn register_type_dependencies(mut _: TypeRegistry) {}
+}

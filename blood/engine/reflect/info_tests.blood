@@ -1,0 +1,127 @@
+namespace bevy.reflect
+
+@derive(Copy, TypePath, GetTypeRegistration)
+priv struct Layout<T: TypePath + GetTypeRegistration> {
+    width: u32
+    content: T
+    hidden: bool
+}
+
+test "reflected fields preserve declaration order and the concrete generic type" {
+    let entry = TypeRegistration.of<Layout<Vec<f32>>>()
+    let .Struct(fields) = entry.info else { assert false; return }
+    assert fields.len() == 3
+    assert fields.index_of("width") == .Some(0)
+    assert fields.index_of("hidden") == .Some(2)
+    assert fields.index_of("absent").is_none() && fields.field("absent").is_none()
+    assert fields.field_at(3).is_none()
+    let .Some(content) = fields.field("content") else { assert false; return }
+    assert content.index == 1 && content.name == .Some("content")
+    assert content.ty.id == TypeId.of<Vec<f32>>() && content.ty.paths.short_path == "Vec<f32>"
+    let .Some(width) = fields.field_at(0) else { assert false; return }
+    assert width.ty.id == TypeId.of<u32>()
+}
+
+test "registry exposes item, unit and primitive type information without recursive expansion" {
+    let registry = TypeRegistry.empty()
+    TypeRegistry.register<Vec<u32>>(mut registry)
+    TypeRegistry.register<()>(mut registry)
+    let .Some(.List(item)) = registry.get_type_info(TypeId.of<Vec<u32>>()) else { assert false; return }
+    assert item.id == TypeId.of<u32>()
+    assert registry.get_type_info(item.id) is .Some(.Opaque)
+    assert registry.get_type_info(TypeId.of<str>()).is_none()
+    let .Some(.Tuple(fields)) = registry.get_type_info(TypeId.of<()>()) else { assert false; return }
+    assert fields.len() == 0
+}
+
+@derive(Copy, TypePath, GetTypeRegistration)
+priv enum Choice {
+    Stop
+    Delta(i32, i32)
+    Color { intensity: f32 }
+}
+
+test "variant metadata distinguishes unit, tuple and single named field cases" {
+    let entry = TypeRegistration.of<Choice>()
+    let .Enum(variants) = entry.info else { assert false; return }
+    assert variants.len() == 3 && variants.index_of("Stop") == .Some(0)
+    assert variants.index_of("Delta") == .Some(1) && variants.index_of("Color") == .Some(2)
+    assert variants.variant_at(3).is_none() && variants.variant("Other").is_none()
+    let .Some(stop) = variants.variant("Stop") else { assert false; return }
+    assert stop.kind == .Unit && stop.fields.len() == 0
+    let .Some(delta) = variants.variant_at(1) else { assert false; return }
+    assert delta.kind == .Tuple && delta.fields.len() == 2
+    let .Some(y) = delta.fields.field_at(1) else { assert false; return }
+    assert y.name.is_none() && y.index == 1 && y.ty.id == TypeId.of<i32>()
+    let .Some(color) = variants.variant("Color") else { assert false; return }
+    assert color.kind == .Struct && color.fields.len() == 1
+    let .Some(intensity) = color.fields.field("intensity") else { assert false; return }
+    assert intensity.index == 0 && intensity.ty.id == TypeId.of<f32>()
+}
+
+test "option metadata exposes None before Some and reports its concrete payload" {
+    let entry = TypeRegistration.of<Option<Choice>>()
+    let .Enum(variants) = entry.info else { assert false; return }
+    assert variants.index_of("None") == .Some(0) && variants.index_of("Some") == .Some(1)
+    let .Some(some) = variants.variant("Some") else { assert false; return }
+    let .Some(value) = some.fields.field_at(0) else { assert false; return }
+    assert value.ty.id == TypeId.of<Choice>() && value.name.is_none()
+}
+
+priv struct PrivateData { bytes: Vec<u8> }
+
+@derive(TypePath, GetTypeRegistration)
+priv struct Record {
+    first: u8
+    @GetTypeRegistration(ignore)
+    cache: PrivateData
+    priv last: u32
+}
+
+@derive(TypePath, GetTypeRegistration)
+priv enum Mode {
+    Settings { @GetTypeRegistration(ignore) cache: PrivateData, visible: bool }
+    Hidden { @GetTypeRegistration(ignore) cache: PrivateData }
+}
+
+@derive(TypePath, GetTypeRegistration)
+@GetTypeRegistration(opaque)
+priv struct Blob { payload: PrivateData }
+
+test "ignored fields do not participate in metadata indices or dependency discovery" {
+    let reg = TypeRegistry.empty()
+    TypeRegistry.register<Record>(mut reg)
+    TypeRegistry.register<Mode>(mut reg)
+    TypeRegistry.register<Blob>(mut reg)
+    assert reg.len() == 6
+    assert reg.get_type_info(TypeId.of<Blob>()) is .Some(.Opaque)
+    let .Some(.Struct(fields)) = reg.get_type_info(TypeId.of<Record>()) else { assert false; return }
+    assert fields.len() == 2 && fields.field("cache").is_none()
+    assert fields.index_of("last") == .Some(1)
+    let .Some(.Enum(variants)) = reg.get_type_info(TypeId.of<Mode>()) else { assert false; return }
+    let .Some(settings) = variants.variant("Settings") else { assert false; return }
+    assert settings.fields.index_of("visible") == .Some(0)
+    let .Some(hidden) = variants.variant("Hidden") else { assert false; return }
+    assert hidden.kind == .Struct && hidden.fields.len() == 0
+}
+
+@derive(TypePath, GetTypeRegistration)
+@GetTypeRegistration(tuple_struct)
+priv struct Positional { x: f32, @GetTypeRegistration(ignore) cache: PrivateData, y: f32 }
+
+test "a tuple struct reflects consecutive unnamed positions after ignoring a field" {
+    let entry = TypeRegistration.of<Positional>()
+    assert entry.info.kind() == .TupleStruct
+    let .TupleStruct(fields) = entry.info else { assert false; return }
+    assert fields.len() == 2 && fields.index_of("x").is_none()
+    let .Some(y) = fields.field_at(1) else { assert false; return }
+    assert y.name.is_none() && y.index == 1 && y.ty.id == TypeId.of<f32>()
+}
+
+test "reflection names follow Bevy kind display and variant debug names" {
+    assert std.Name.name(ReflectKind.TupleStruct) == "tuple struct"
+    assert std.Name.name(ReflectKind.Enum) == "enum"
+    assert std.Name.name(VariantType.Unit) == "Unit"
+    assert std.Name.name(VariantType.Tuple) == "Tuple"
+    assert std.Name.name(VariantType.Struct) == "Struct"
+}
