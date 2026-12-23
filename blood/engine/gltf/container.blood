@@ -1,0 +1,39 @@
+namespace bevy.gltf
+
+@derive(Copy, Eq)
+pub enum ContainerError { Truncated, Version(u32), Length(u64), ExpectedJson, ExpectedBin, ChunkLength(u64) }
+
+/// Borrow the JSON and optional binary payload while the file is alive.
+@derive(Copy)
+pub struct Container { pub json: [u8], pub bin: [u8] }
+
+priv const MAGIC: u32 = 0x46546c67
+priv const JSON_CHUNK: u32 = 0x4e4f534a
+priv const BIN_CHUNK: u32 = 0x004e4942
+
+priv fn chunk(data: [u8], at: u64, kind: u32) -> [u8] from { data } fails { ContainerError } {
+    if at > data.len() || data.len() - at < 8 { fail .Truncated }
+    if std.bytes.load_u32_le(data, at + 4) != kind {
+        if kind == JSON_CHUNK { fail .ExpectedJson }
+        fail .ExpectedBin
+    }
+    let n = std.bytes.load_u32_le(data, at).to_u64()
+    if n > data.len() - at - 8 { fail .ChunkLength(at) }
+    data[at + 8..at + 8 + n]
+}
+
+pub fn Container.parse(data: [u8]) -> Container from { data } fails { ContainerError } {
+    if data.len() < 4 || std.bytes.load_u32_le(data, 0) != MAGIC {
+        return Container { json: data, bin: data[0..0] }
+    }
+    if data.len() < 12 { fail .Truncated }
+    let length = std.bytes.load_u32_le(data, 8).to_u64()
+    if length < 12 || length > data.len() { fail .Length(length) }
+    let version = std.bytes.load_u32_le(data, 4)
+    if version != 2 { fail .Version(version) }
+    // gltf 1.4 checks the header length, then splits the original slice.
+    let json = chunk(data, 12, JSON_CHUNK)?
+    let next = 20 + json.len()
+    let bin = if next < data.len() { chunk(data, next, BIN_CHUNK)? } else { data[0..0] }
+    Container { json, bin }
+}

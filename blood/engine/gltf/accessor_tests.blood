@@ -1,0 +1,34 @@
+namespace bevy.gltf
+
+test "glTF accessor checks final strided element and never reads GLB padding" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":10}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":2,\"byteLength\":8,\"byteStride\":4}],\"accessors\":[{\"bufferView\":0,\"byteOffset\":1,\"componentType\":5120,\"count\":2,\"type\":\"VEC2\",\"normalized\":true}]}")?
+    let data: Vec<u8> = [4, 5, 0, 128, 127, 0, 0, 0, 129, 0, 9]
+    let source = Buffers { bin: data }
+    assert doc.read_floats(0, source)? == [-1.0, 1.0, 0.0, -1.0]
+    assert (try doc.read_floats(1, source)) is .Err(.InvalidAccessor(1))
+    assert (try doc.read_floats(0, Buffers { bin: data[0..9] })) is .Err(.ShortBuffer(0))
+    doc.accessors[0].count = 3
+    assert (try doc.read_floats(0, source)) is .Err(.Range(0))
+    doc.accessors[0].count = 18446744073709551615
+    assert (try doc.read_floats(0, source)) is .Err(.Range(0))
+    doc.buffer_views[0].byte_length = 9
+    assert (try doc.read_floats(0, source)) is .Err(.InvalidView(0))
+}
+
+test "glTF sparse accessors patch zero elements in order, including padded matrix columns" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":16}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":1},{\"buffer\":0,\"byteOffset\":4,\"byteLength\":12}],\"accessors\":[{\"componentType\":5121,\"count\":2,\"type\":\"MAT3\",\"sparse\":{\"count\":1,\"indices\":{\"bufferView\":0,\"componentType\":5121},\"values\":{\"bufferView\":1}}}]}")?
+    let data: Vec<u8> = [1,0,0,0,1,2,3,0,4,5,6,0,7,8,9,0]
+    assert doc.read_floats(0, Buffers { bin: data })? == [0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,0.0,1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0]
+    data[0] = 2
+    assert (try doc.read_floats(0, Buffers { bin: data })) is .Err(.Sparse(0))
+}
+
+test "glTF normalized external bytes use gltf-rs reciprocal multiplication" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":4,\"uri\":\"raw.bin\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":4}],\"accessors\":[{\"componentType\":5121,\"bufferView\":0,\"count\":1,\"type\":\"VEC4\",\"normalized\":true}]}")?
+    let external: Vec<Vec<u8>> = [[3,0,255,3]]
+    let data: Vec<u8> = []
+    let source = Buffers { bin: data, external: .Some(external) }
+    let values = doc.read_floats(0, source)?
+    assert values[0].to_bits() == 0x3c40c0c2
+    assert values[1] == 0.0 && values[2] == 1.0 && values[3] == values[0]
+}

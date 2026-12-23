@@ -1,0 +1,93 @@
+namespace bevy.gltf
+
+priv fn sample_animation() -> Document fails { DocumentError } {
+    Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{},{}],\"scenes\":[{\"nodes\":[0]}],\"buffers\":[{\"byteLength\":32}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":32}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},{\"bufferView\":0,\"byteOffset\":8,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},{\"bufferView\":0,\"byteOffset\":8,\"componentType\":5126,\"count\":3,\"type\":\"SCALAR\"}],\"animations\":[{\"samplers\":[{\"input\":0,\"output\":1}],\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}}]}]}")?
+}
+
+priv fn animation_data() -> Vec<u8> {
+    let data: Vec<u8> = []
+    let frames: Vec<f32> = [0.0,2.0,1.0,2.0,3.0,5.0,6.0,7.0]
+    for x in frames { data.push_u32_le(x.to_bits()) }
+    move data
+}
+
+test "glTF clips use linear interpolation by default, step on request and skip unreachable targets" {
+    let doc = sample_animation()?
+    let hierarchy = doc.hierarchy()?
+    let data = animation_data()
+    let source = Buffers { bin: data }
+    let id = bevy.animation.AnimationTargetId.from_names(["GltfNode0"])
+    let linear = doc.load_animation(0, hierarchy, source)?
+    assert linear.clip.duration == 2.0 && linear.roots.contains(0)
+    assert linear.clip.sample_translation(id, 1.0) == .Some(bevy.math.Vec3.new(3.0,4.0,5.0))
+    doc.animations[0].samplers[0].interpolation = .Some("STEP")
+    let stepped = doc.load_animation(0, hierarchy, source)?
+    assert stepped.clip.sample_translation(id, 1.0) == .Some(bevy.math.Vec3.new(1.0,2.0,3.0))
+    doc.animations[0].channels[0].target.node = 1
+    let hidden = doc.load_animation(0, hierarchy, source)?
+    assert hidden.roots.is_empty() && hidden.skipped == 1
+    doc.animations[0].channels[0].sampler = 1
+    assert (try doc.load_animation(0, hierarchy, source)) is .Err(.MissingSampler(0))
+}
+
+test "glTF single-key morph weights and transforms have unbounded domains and zero clip duration" {
+    let doc = sample_animation()?
+    let hierarchy = doc.hierarchy()?
+    let data = animation_data()
+    let source = Buffers { bin: data }
+    let id = bevy.animation.AnimationTargetId.from_names(["GltfNode0"])
+    doc.accessors[0].count = 1
+    doc.animations[0].channels[0].target.path = "scale"
+    let constant = doc.load_animation(0, hierarchy, source)?
+    assert constant.clip.duration == 0.0
+    assert constant.clip.sample_scale(id, -10.0) == .Some(bevy.math.Vec3.new(1.0,2.0,3.0))
+    doc.animations[0].channels[0].target.path = "weights"
+    doc.animations[0].samplers[0].output = 2
+    let morph = doc.load_animation(0, hierarchy, source)?
+    assert morph.clip.duration == 0.0
+    assert morph.clip.sample_weights(id, 10.0) == .Some([1.0,2.0,3.0])
+}
+
+test "glTF cubic channels combine value and tangent blocks, skipping malformed samplers" {
+    let doc = sample_animation()?
+    let hierarchy = doc.hierarchy()?
+    let data = animation_data()
+    doc.animations[0].samplers[0].interpolation = .Some("CUBICSPLINE")
+    let invalid = doc.load_animation(0, hierarchy, Buffers { bin: data })?
+    assert invalid.skipped == 1 && invalid.roots.is_empty()
+    let additional: Vec<f32> = [0.0,0.0,0.0, 0.0,0.0,0.0, 7.0,8.0,9.0, 0.0,0.0,0.0]
+    for x in additional { data.push_u32_le(x.to_bits()) }
+    doc.buffers[0].byte_length = data.len()
+    doc.buffer_views[0].byte_length = data.len()
+    doc.accessors[1].count = 6
+    let loaded = doc.load_animation(0, hierarchy, Buffers { bin: data })?
+    let id = bevy.animation.AnimationTargetId.from_names(["GltfNode0"])
+    assert loaded.clip.sample_translation(id, 1.0) == .Some(bevy.math.Vec3.new(6.0,7.0,8.0))
+    doc.accessors[0].sparse = .Some(Sparse {
+        count: 1, indices: SparseIndices { buffer_view: 0, byte_offset: 0, component_type: 5121 },
+        values: SparseValues { buffer_view: 0, byte_offset: 4 }
+    })
+    assert doc.load_animation(0, hierarchy, Buffers { bin: data })?.skipped == 1
+}
+
+test "glTF constant morph channels commit to ECS and discard mismatched weights" {
+    let e = bevy.animation.PoseEvaluator.new()
+    let node = bevy.animation.BlendNodeIndex { index: 1 }
+    let w = bevy.ecs.World.new<u8>()?
+    let actor = w.spawn_empty()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    meshes.insert_morph_weights(mut w, actor, [0.0,0.0], .None)?
+    let one = bevy.animation.PoseTrack.ConstantWeights(bevy.animation.ConstantCurve<Vec<f32>> {
+        domain: bevy.curve.EVERYWHERE, value: [1.0]
+    })
+    let two = bevy.animation.PoseTrack.ConstantWeights(bevy.animation.ConstantCurve<Vec<f32>> {
+        domain: bevy.curve.EVERYWHERE, value: [0.25,0.75]
+    })
+    e.apply(one, node, 1.0, 0.5)?
+    assert (try e.apply(two, node, 1.0, 0.5)) is .Err(.MismatchedWidth(1, 2))
+    assert !e.commit_to(mut w, actor)?
+    e.apply(two, node, 1.0, -5.0)?
+    assert e.commit_to(mut w, actor)?
+    assert w.morph_weights(actor) is .Some(pose) && pose.weights()[0] == 0.25 && pose.weights()[1] == 0.75
+}

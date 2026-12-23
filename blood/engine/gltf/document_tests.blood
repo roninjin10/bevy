@@ -1,0 +1,58 @@
+namespace bevy.gltf
+
+test "glTF document resolves explicit names, generated node names and scene-relative targets" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"name\":\"Root\",\"children\":[1]},{\"translation\":[1,2,3],\"children\":[2]},{\"name\":\"Arm\"},{}],\"scenes\":[{\"nodes\":[0]}]}")?
+    let hierarchy = doc.hierarchy()?
+    assert hierarchy.nodes.len() == 4
+    assert hierarchy.nodes[1].name == "GltfNode1"
+    assert hierarchy.nodes[1].transform.translation == bevy.math.Vec3.new(1.0, 2.0, 3.0)
+    assert hierarchy.nodes[2].root == .Some(0)
+    assert hierarchy.nodes[2].target == .Some(bevy.animation.AnimationTargetId.from_names(["Root", "GltfNode1", "Arm"]))
+    assert hierarchy.nodes[3].target.is_none()
+    assert doc.animations.is_empty()
+}
+
+test "glTF document rejects invalid indices, circular children and wrong transform widths" {
+    let cycle = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[1]},{\"children\":[0]}],\"scenes\":[{\"nodes\":[0]}]}")?
+    assert (try cycle.hierarchy()) is .Err(.CircularChildren(0))
+    let invalid = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[99]}]}")?
+    assert (try invalid.hierarchy()) is .Err(.InvalidNode(99))
+    let short = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"rotation\":[1,2]}]}")?
+    assert (try short.hierarchy()) is .Err(.Transform(0))
+    assert (try Document.parse("{}")).is_err()
+    assert (try Document.parse("{\"asset\":{\"version\":\"1.0\"}}")).is_err()
+}
+
+test "glTF document preserves negative scale and translation in matrix nodes" {
+    let parsed = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"matrix\":[-2,0,0,0,0,3,0,0,0,0,4,0,5,6,7,1]}]}")?
+    let h = parsed.hierarchy()?
+    let t = h.nodes[0].transform
+    assert t.translation == bevy.math.Vec3.new(5.0, 6.0, 7.0)
+    assert t.scale == bevy.math.Vec3.new(-2.0, 3.0, 4.0)
+    assert t.rotation == bevy.math.Quat {}
+}
+
+test "glTF document keeps the first path per scene root and lets later roots replace it" {
+    let parsed = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"children\":[1,2]},{\"children\":[2]},{}],\"scenes\":[{\"nodes\":[0]},{\"nodes\":[1]}]}")?
+    let h = parsed.hierarchy()?
+    assert h.nodes[2].root == .Some(1)
+    assert h.nodes[2].target == .Some(bevy.animation.AnimationTargetId.from_names(["GltfNode1", "GltfNode2"]))
+}
+
+test "glTF document reads the bundled Fox rig and maps the head to the root" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+        let file = Container.parse(bytes)?
+        let doc = Document.parse(file.json)?
+        let h = doc.hierarchy()?
+        assert h.nodes.len() == 26 && doc.animations.len() == 3
+        assert doc.animations[0].name == .Some("Survey")
+        assert doc.animations[1].name == .Some("Walk")
+        assert doc.animations[2].name == .Some("Run")
+        assert h.nodes[8].name == "b_Head_05" && h.nodes[8].root == .Some(0)
+        assert h.nodes[8].target == .Some(bevy.animation.AnimationTargetId.from_names([
+            "root", "_rootJoint", "b_Root_00", "b_Hip_01", "b_Spine01_02", "b_Spine02_03", "b_Neck_04", "b_Head_05"
+        ]))
+        assert file.bin.len() == 146668
+    }
+}

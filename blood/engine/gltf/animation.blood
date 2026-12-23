@@ -1,0 +1,126 @@
+namespace bevy.gltf
+
+pub struct LoadedAnimation {
+    pub clip: bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>
+    pub roots: Set<u64>
+    pub skipped: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum AnimationError {
+    InvalidAnimation(u64), MissingSampler(u64), InvalidTarget(u64), InvalidChannel(u64), Access(AccessError)
+}
+
+priv fn vector_track(move times: Vec<f32>, data: [f32], mode: str) -> bevy.animation.VectorTrack fails { bevy.curve.SampleError } {
+    if times.len() == 1 {
+        return .Constant(bevy.animation.ConstantCurve { domain: bevy.curve.EVERYWHERE, value: vector(data, 0) })
+    }
+    if mode == "CUBICSPLINE" {
+        let values: Vec<bevy.math.Vec3> = []
+        for i in 0..data.len() / 3 { values.push(vector(data, i * 3)) }
+        return .Cubic(bevy.animation.CubicKeyframeCurve.new(move times, move values)?)
+    }
+    let frames: Vec<(f32, bevy.math.Vec3)> = []
+    for i in 0..times.len() {
+        if i >= data.len() / 3 { break }
+        frames.push((times[i], vector(data, i * 3)))
+    }
+    if mode == "STEP" { return .Stepped(bevy.animation.SteppedKeyframeCurve.new(move frames)?) }
+    .Linear(bevy.animation.BlendableKeyframeCurve.new(move frames)?)
+}
+
+priv fn rotation_track(move times: Vec<f32>, data: [f32], mode: str) -> bevy.animation.RotationTrack fails { bevy.curve.SampleError } {
+    if times.len() == 1 {
+        let q = bevy.math.Quat { xyz: vector(data, 0), w: data[3] }
+        return .Constant(bevy.animation.ConstantCurve { domain: bevy.curve.EVERYWHERE, value: q })
+    }
+    if mode == "CUBICSPLINE" {
+        let values: Vec<bevy.math.Vec4> = []
+        for i in 0..data.len() / 4 {
+            let at = i * 4
+            values.push(bevy.math.Vec4.new(data[at], data[at + 1], data[at + 2], data[at + 3]))
+        }
+        return .Cubic(bevy.animation.CubicRotationCurve.new(move times, move values)?)
+    }
+    let frames: Vec<(f32, bevy.math.Quat)> = []
+    for i in 0..times.len() {
+        if i >= data.len() / 4 { break }
+        frames.push((times[i], bevy.math.Quat { xyz: vector(data, i * 4), w: data[i * 4 + 3] }))
+    }
+    if mode == "STEP" { return .Stepped(bevy.animation.SteppedKeyframeCurve.new(move frames)?) }
+    .Linear(bevy.animation.BlendableKeyframeCurve.new(move frames)?)
+}
+
+priv fn pose_track(path: str, mode: str, move times: Vec<f32>, move data: Vec<f32>) -> Option<bevy.animation.PoseTrack> {
+    if data.is_empty() { return .None }
+    if path == "weights" {
+        if times.len() == 1 {
+            return .Some(.ConstantWeights(bevy.animation.ConstantCurve { domain: bevy.curve.EVERYWHERE, value: move data }))
+        }
+        if mode == "CUBICSPLINE" {
+            let .Ok(c) = try bevy.animation.WideKeyframeCurve.cubic(move times, move data) else { return .None }
+            return .Some(.Weights(move c))
+        }
+        if mode == "STEP" {
+            let .Ok(c) = try bevy.animation.WideKeyframeCurve.stepped(move times, move data) else { return .None }
+            return .Some(.Weights(move c))
+        }
+        let .Ok(c) = try bevy.animation.WideKeyframeCurve.linear(move times, move data) else { return .None }
+        return .Some(.Weights(move c))
+    }
+    if path == "rotation" {
+        let .Ok(c) = try rotation_track(move times, data, mode) else { return .None }
+        return .Some(.Rotation(move c))
+    }
+    let .Ok(c) = try vector_track(move times, data, mode) else { return .None }
+    if path == "scale" { return .Some(.Scale(move c)) }
+    .Some(.Translation(move c))
+}
+
+priv fn Document.channel_track(
+    doc: Document, animation: Animation, index: u64, source: Buffers
+) -> Option<bevy.animation.PoseTrack> fails { AnimationError } {
+    let channel = animation.channels[index]
+    if channel.sampler >= animation.samplers.len() { fail .MissingSampler(index) }
+    let s = animation.samplers[channel.sampler]
+    if s.input >= doc.accessors.len() || s.output >= doc.accessors.len() { fail .MissingSampler(index) }
+    let input = doc.accessors[s.input]
+    if input.sparse.is_some() || input.count == 0 { return .None }
+    if input.component_type != 5126 || input.shape != "SCALAR" { fail .InvalidChannel(index) }
+    let path = channel.target.path
+    let shape = match path {
+        "rotation" => "VEC4", "translation" | "scale" => "VEC3", "weights" => "SCALAR",
+        _ => { fail .InvalidChannel(index) }
+    }
+    let output = doc.accessors[s.output]
+    if output.shape != shape || (shape == "VEC3" && output.component_type != 5126) { fail .InvalidChannel(index) }
+    let mode = s.interpolation ?? "LINEAR"
+    if mode != "LINEAR" && mode != "STEP" && mode != "CUBICSPLINE" { fail .InvalidChannel(index) }
+    let times = doc.read_floats(s.input, source) catch { err => { fail .Access(err) } }
+    let values = doc.read_floats(s.output, source) catch { err => { fail .Access(err) } }
+    pose_track(path, mode, move times, move values)
+}
+
+pub fn Document.load_animation(
+    doc: Document, index: u64, hierarchy: Hierarchy, source: Buffers
+) -> LoadedAnimation fails { AnimationError } {
+    if index >= doc.animations.len() { fail .InvalidAnimation(index) }
+    let animation = doc.animations[index]
+    let result = LoadedAnimation {
+        clip: bevy.animation.AnimationClip.new<bevy.animation.PoseTrack, u8>(), roots: Set.new<u64>()
+    }
+    for i in 0..animation.channels.len() {
+        let node = animation.channels[i].target.node
+        if node >= hierarchy.nodes.len() { fail .InvalidTarget(node) }
+        let curve = doc.channel_track(animation, i, source)?
+        if hierarchy.nodes[node].target is .Some(target) && hierarchy.nodes[node].root is .Some(root) {
+            if move curve is .Some(track) {
+                let _ = result.roots.insert(root)
+                result.clip.add_curve_to_target(target, move track)
+                continue
+            }
+        }
+        result.skipped += 1
+    }
+    move result
+}

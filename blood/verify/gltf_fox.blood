@@ -1,0 +1,68 @@
+namespace parity
+
+priv fn compare_fox(data: [u8], mut at: u64, values: [f32], node: u64, frame: u64)
+    needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    for k in 0..values.len() {
+        if at + 4 > data.len() { fail .GltfFoxMismatch }
+        let expected = std.bytes.load_u32_le(data, at)
+        let actual = values[k].to_bits()
+        if actual != expected {
+            std.sys.Stdio.write_out("Fox node $node frame $frame component $k at $at expected $expected got $actual\n")?
+            fail .GltfFoxMismatch
+        }
+        at += 4
+    }
+}
+
+priv fn fox_present(data: [u8], mut at: u64, present: bool) fails { VerificationError } {
+    if at >= data.len() || (data[at] == 1) != present { fail .GltfFoxMismatch }
+    at += 1
+}
+
+priv fn gltf_fox(data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+    let .Ok(file) = try bevy.gltf.Container.parse(bytes) else { fail .GltfFoxMismatch }
+    let .Ok(doc) = try bevy.gltf.Document.parse(file.json) else { fail .GltfFoxMismatch }
+    let .Ok(h) = try doc.hierarchy() else { fail .GltfFoxMismatch }
+    if h.nodes.len() != 26 || doc.animations.len() != 3 { fail .GltfFoxMismatch }
+    let at: u64 = 0
+    for i in 0..h.nodes.len() {
+        let .Some(id) = h.nodes[i].target else { fail .GltfFoxMismatch }
+        if at + 17 > data.len() || h.nodes[i].root != .Some(data[at].to_u64()) ||
+            std.bytes.load_u64_be(data, at + 1) != id.uuid.high || std.bytes.load_u64_be(data, at + 9) != id.uuid.low {
+            std.sys.Stdio.write_out("Fox path $i at $at\n")?
+            fail .GltfFoxMismatch
+        }
+        at += 17
+        let t = h.nodes[i].transform
+        let v = t.translation
+        let q = t.rotation
+        let s = t.scale
+        compare_fox(data, mut at, [v.x, v.y, v.z, q.xyz.x, q.xyz.y, q.xyz.z, q.w, s.x, s.y, s.z], i, 0)?
+    }
+    for a in 0..doc.animations.len() {
+        let .Ok(loaded) = try doc.load_animation(a, h, bevy.gltf.Buffers { bin: file.bin }) else {
+            std.sys.Stdio.write_out("Fox loader failed on animation $a\n")?
+            fail .GltfFoxMismatch
+        }
+        if loaded.skipped != 0 { fail .GltfFoxMismatch }
+        compare_fox(data, mut at, [loaded.clip.duration], 0, 0)?
+        for i in 0..h.nodes.len() {
+            fox_present(data, mut at, loaded.roots.contains(i))?
+            let .Some(id) = h.nodes[i].target else { fail .GltfFoxMismatch }
+            for j in 0..64 {
+                let time = j.to_f32() * 0.0625 - 0.125
+                let position = loaded.clip.sample_translation(id, time)
+                let rotation = loaded.clip.sample_rotation(id, time)
+                let scale = loaded.clip.sample_scale(id, time)
+                fox_present(data, mut at, position.is_some())?
+                if position is .Some(v) { compare_fox(data, mut at, [v.x, v.y, v.z], i, j)? }
+                fox_present(data, mut at, rotation.is_some())?
+                if rotation is .Some(q) { compare_fox(data, mut at, [q.xyz.x, q.xyz.y, q.xyz.z, q.w], i, j)? }
+                fox_present(data, mut at, scale.is_some())?
+                if scale is .Some(s) { compare_fox(data, mut at, [s.x, s.y, s.z], i, j)? }
+            }
+        }
+    }
+    if at != data.len() { fail .GltfFoxMismatch }
+}

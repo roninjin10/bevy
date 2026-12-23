@@ -1,0 +1,100 @@
+namespace bevy.gltf
+
+@derive(Copy, Eq)
+pub enum HierarchyError { InvalidScene(u64), InvalidNode(u64), CircularChildren(u64), Transform(u64) }
+
+pub struct GltfNode {
+    pub name: str
+    pub transform: bevy.transform.Transform
+    pub root: Option<u64> = .None
+    pub target: Option<bevy.animation.AnimationTargetId> = .None
+}
+
+pub struct Hierarchy { pub nodes: Vec<GltfNode> = [] }
+
+priv fn vector(v: [f32], offset: u64) -> bevy.math.Vec3 {
+    bevy.math.Vec3.new(v[offset], v[offset + 1], v[offset + 2])
+}
+
+priv fn decompose(m: [f32], index: u64) -> bevy.transform.Transform fails { HierarchyError } {
+    if m.len() != 16 { fail .Transform(index) }
+    let x = vector(m, 0)
+    let y = vector(m, 4)
+    let z = vector(m, 8)
+    let determinant = x.dot(y.cross(z))
+    if determinant == 0.0 || !determinant.is_finite() { fail .Transform(index) }
+    let sx = if determinant < 0.0 { -x.length() } else { x.length() }
+    let scale = bevy.math.Vec3.new(sx, y.length(), z.length())
+    let rotation = bevy.math.Quat.from_axes(
+        x.scale(1.0 / scale.x), y.scale(1.0 / scale.y), z.scale(1.0 / scale.z)
+    )
+    bevy.transform.Transform { translation: vector(m, 12), rotation, scale }
+}
+
+priv fn local_transform(node: Node, index: u64) -> bevy.transform.Transform fails { HierarchyError } {
+    if node.matrix is .Some(m) { return decompose(m, index)? }
+    let t = bevy.transform.Transform {}
+    if node.translation is .Some(v) {
+        if v.len() != 3 { fail .Transform(index) }
+        t.translation = vector(v, 0)
+    }
+    if node.scale is .Some(v) {
+        if v.len() != 3 { fail .Transform(index) }
+        t.scale = vector(v, 0)
+    }
+    if node.rotation is .Some(q) {
+        if q.len() != 4 { fail .Transform(index) }
+        t.rotation = bevy.math.Quat { xyz: vector(q, 0), w: q[3] }
+    }
+    t
+}
+
+@derive(Copy)
+priv struct Visit { index: u64, child: u64 = 0 }
+
+/// A node may be shared by multiple scenes. Keep the first visit per
+/// root, while distinguishing a completed branch from an active ancestor.
+priv fn collect_paths(doc: Document, mut h: Hierarchy, root: u64) fails { HierarchyError } {
+    if root >= doc.nodes.len() { fail .InvalidNode(root) }
+    let stack: Vec<Visit> = [Visit { index: root }]
+    let path: Vec<str> = []
+    let active = Set.new<u64>()
+    let done = Set.new<u64>()
+    while !stack.is_empty() {
+        let top = stack.len() - 1
+        let item = stack[top]
+        let current = item.index
+        if item.child == 0 {
+            if !active.insert(current) { fail .CircularChildren(current) }
+            path.push(h.nodes[current].name.clone())
+            h.nodes[current].root = .Some(root)
+            h.nodes[current].target = .Some(bevy.animation.AnimationTargetId.from_names(path))
+        }
+        if item.child < doc.nodes[current].children.len() {
+            let next = doc.nodes[current].children[item.child]
+            stack[top].child += 1
+            if !done.contains(next) { stack.push(Visit { index: next }) }
+        } else {
+            let _ = active.remove(current)
+            let _ = done.insert(current)
+            path.truncate(top)
+            stack.truncate(top)
+        }
+    }
+}
+
+pub fn Document.hierarchy(doc: Document) -> Hierarchy fails { HierarchyError } {
+    if doc.scene is .Some(index) && index >= doc.scenes.len() { fail .InvalidScene(index) }
+    let h = Hierarchy {}
+    for i in 0..doc.nodes.len() {
+        for child in doc.nodes[i].children {
+            if child >= doc.nodes.len() { fail .InvalidNode(child) }
+        }
+        let name = if doc.nodes[i].name is .Some(s) { s.clone() } else { "GltfNode$i" }
+        h.nodes.push(GltfNode { name: move name, transform: local_transform(doc.nodes[i], i)? })
+    }
+    for scene in doc.scenes {
+        for root in scene.nodes { collect_paths(doc, mut h, root)? }
+    }
+    move h
+}

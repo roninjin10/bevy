@@ -1,0 +1,159 @@
+namespace bevy.gltf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Buffer { pub byte_length: u64, pub uri: Option<str> }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct BufferView {
+    pub buffer: u64
+    pub byte_length: u64
+    @std.Json(default) pub byte_offset: u64
+    pub byte_stride: Option<u64>
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Accessor {
+    pub buffer_view: Option<u64>
+    @std.Json(default) pub byte_offset: u64
+    pub component_type: u64
+    pub count: u64
+    @std.Json(rename: "type") pub shape: str
+    @std.Json(default) pub normalized: bool
+    pub sparse: Option<Sparse>
+}
+
+@derive(Copy, std.Json)
+pub struct Sparse { pub count: u64, pub indices: SparseIndices, pub values: SparseValues }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SparseIndices {
+    pub buffer_view: u64
+    @std.Json(default) pub byte_offset: u64
+    pub component_type: u64
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SparseValues {
+    pub buffer_view: u64
+    @std.Json(default) pub byte_offset: u64
+}
+
+/// External buffers are indexed by glTF buffer number, including any BIN slot.
+@derive(Copy)
+pub struct Buffers { pub bin: [u8], pub external: Option<[Vec<u8>]> = .None }
+
+@derive(Copy, Eq)
+pub enum AccessError {
+    InvalidAccessor(u64), InvalidView(u64), ShortBuffer(u64), Format(u64), Range(u64), Sparse(u64)
+}
+
+priv fn Document.view(doc: Document, source: Buffers, index: u64) -> [u8] from { source } fails { AccessError } {
+    if index >= doc.buffer_views.len() { fail .InvalidView(index) }
+    let view = doc.buffer_views[index]
+    let i = view.buffer
+    if i >= doc.buffers.len() { fail .InvalidView(index) }
+    let buffer = doc.buffers[i]
+    let data = if buffer.uri.is_none() { source.bin } else {
+        let .Some(all) = source.external else { fail .ShortBuffer(i) }
+        if i >= all.len() { fail .ShortBuffer(i) }
+        all[i][0..all[i].len()]
+    }
+    if data.len() < buffer.byte_length { fail .ShortBuffer(i) }
+    if view.byte_offset > buffer.byte_length || view.byte_length > buffer.byte_length - view.byte_offset {
+        fail .InvalidView(index)
+    }
+    data[view.byte_offset..view.byte_offset + view.byte_length]
+}
+
+priv fn component_size(kind: u64) -> u64 {
+    match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => 0 }
+}
+
+priv fn component(data: [u8], at: u64, kind: u64, normalized: bool) -> f32 {
+    if kind == 5126 { return std.f32.from_bits(std.bytes.load_u32_le(data, at)) }
+    let value = match kind {
+        5120 => data[at].to_i8().to_f32(), 5121 => data[at].to_f32(),
+        5122 => std.bytes.load_i16_le(data, at).to_f32(), 5123 => std.bytes.load_u16_le(data, at).to_f32(),
+        _ => std.bytes.load_u32_le(data, at).to_f32()
+    }
+    if !normalized { return value }
+    let factor: f32 = match kind { 5120 => 127.0, 5121 => 255.0, 5122 => 32767.0, _ => 65535.0 }
+    (value * (1.0 / factor)).max(-1.0)
+}
+
+priv fn fits(size: u64, offset: u64, count: u64, stride: u64, width: u64) -> bool {
+    if offset > size || stride < width { return false }
+    count == 0 || (size - offset >= width && count - 1 <= (size - offset - width) / stride)
+}
+
+@derive(Copy)
+priv struct Layout { rows: u64, columns: u64, size: u64, pitch: u64 }
+
+priv fn layout(a: Accessor, index: u64) -> Layout fails { AccessError } {
+    let size = component_size(a.component_type)
+    if size == 0 || (a.normalized && a.component_type >= 5125) { fail .Format(index) }
+    let rows: u64 = match a.shape {
+        "SCALAR" => 1, "VEC2" | "MAT2" => 2, "VEC3" | "MAT3" => 3, "VEC4" | "MAT4" => 4,
+        _ => { fail .Format(index) }
+    }
+    let columns = if a.shape.starts_with("MAT") { rows } else { 1 }
+    let pitch = if columns == 1 { rows * size } else { (rows * size + 3) / 4 * 4 }
+    Layout { rows, columns, size, pitch }
+}
+
+priv fn unpack(mut values: Vec<f32>, start: u64, data: [u8], at: u64, l: Layout, a: Accessor) {
+    for col in 0..l.columns {
+        for row in 0..l.rows {
+            values[start + col * l.rows + row] = component(data, at + col * l.pitch + row * l.size, a.component_type, a.normalized)
+        }
+    }
+}
+
+pub fn Document.read_floats(doc: Document, index: u64, source: Buffers) -> Vec<f32> fails { AccessError } {
+    if index >= doc.accessors.len() { fail .InvalidAccessor(index) }
+    let a = doc.accessors[index]
+    let l = layout(a, index)?
+    let width = l.pitch * l.columns
+    let n = l.rows * l.columns
+    // Sparse data may describe an arbitrarily large zero-filled base.
+    if a.count > 67108864 / n && a.buffer_view.is_none() { fail .Range(index) }
+    let values: Vec<f32> = []
+    if a.buffer_view is .Some(v) {
+        let data = doc.view(source, v)?
+        let stride = doc.buffer_views[v].byte_stride.unwrap_or(width)
+        if !fits(data.len(), a.byte_offset, a.count, stride, width) { fail .Range(index) }
+        for i in 0..a.count {
+            for _ in 0..n { values.push(0.0) }
+            unpack(mut values, i * n, data, a.byte_offset + i * stride, l, a)
+        }
+    } else {
+        if a.sparse.is_none() { fail .InvalidAccessor(index) }
+        for _ in 0..a.count * n { values.push(0.0) }
+    }
+    if a.sparse is .Some(s) {
+        let kind = s.indices.component_type
+        if kind != 5121 && kind != 5123 && kind != 5125 { fail .Sparse(index) }
+        let size = component_size(kind)
+        let indices = doc.view(source, s.indices.buffer_view)?
+        let data = doc.view(source, s.values.buffer_view)?
+        if s.count > a.count || !fits(indices.len(), s.indices.byte_offset, s.count, size, size)
+            || !fits(data.len(), s.values.byte_offset, s.count, width, width) { fail .Sparse(index) }
+        let next: u64 = 0
+        for i in 0..s.count {
+            let at = s.indices.byte_offset + i * size
+            let j = match kind {
+                5121 => indices[at].to_u64(), 5123 => std.bytes.load_u16_le(indices, at).to_u64(),
+                _ => std.bytes.load_u32_le(indices, at).to_u64()
+            }
+            if j < next || j >= a.count { fail .Sparse(index) }
+            next = j + 1
+            unpack(mut values, j * n, data, s.values.byte_offset + i * width, l, a)
+        }
+    }
+    move values
+}
