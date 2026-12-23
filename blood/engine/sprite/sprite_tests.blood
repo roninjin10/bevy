@@ -1,0 +1,78 @@
+namespace bevy.sprite
+
+priv fn xy(x: f32, y: f32) -> bevy.math.Vec2 { bevy.math.Vec2.new(x, y) }
+
+test "sprite handles survive source release and map custom rectangles relative to the atlas" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let image = images.add(bevy.image.Image.new_target_texture(64, 32, .Rgba8Unorm, .None)?)
+    let sheet = layouts.add(bevy.image.TextureAtlasLayout.from_grid(bevy.math.UVec2.new(32, 16), 2, 2, .None, .None))
+    let original = Sprite.from_atlas_image(move image, bevy.image.TextureAtlas.new(move sheet).with_index(3))
+    let s = original.share()
+    original.release()
+    images.track()
+    layouts.track()
+    assert images.len() == 1 && layouts.len() == 1
+    assert s.compute_pixel_space_point(xy(0.0, 0.0), TOP_LEFT, images, layouts) == .Ok(xy(32.0, 16.0))
+    s.rect = .Some(bevy.math.Rect.new(2.0, 3.0, 12.0, 9.0))
+    s.custom_size = .Some(xy(20.0, 30.0))
+    assert s.compute_pixel_space_point(xy(0.0, 0.0), CENTER, images, layouts) == .Ok(xy(39.0, 22.0))
+    assert s.compute_pixel_space_point(xy(10.0, -15.0), CENTER, images, layouts) == .Ok(xy(44.0, 25.0))
+    s.flip_x = true
+    s.flip_y = true
+    assert s.compute_pixel_space_point(xy(10.0, -15.0), CENTER, images, layouts) == .Ok(xy(34.0, 19.0))
+    assert s.compute_pixel_space_point(xy(12.0, 0.0), CENTER, images, layouts) == .Err(xy(33.0, 22.0))
+    s.release()
+    images.track()
+    layouts.track()
+    assert layouts.is_empty() && images.is_empty()
+}
+
+test "sprite bounds require a size while pixel mapping falls back to one missing texel" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let s = Sprite.default()
+    defer { s.release() }
+    assert s.bounds(CENTER, images, layouts).is_none()
+    assert s.compute_pixel_space_point(xy(0.0, 0.0), CENTER, images, layouts) == .Ok(xy(0.5, 0.5))
+    s.rect = .Some(bevy.math.Rect.new(2.0, 4.0, 10.0, 20.0))
+    let .Some(box2d) = s.bounds(TOP_LEFT, images, layouts) else { assert false; return }
+    assert box2d.center == bevy.math.Vec3.new(4.0, -8.0, 0.0)
+    assert box2d.half_extents == bevy.math.Vec3.new(4.0, 8.0, 0.0)
+    s.custom_size = .Some(xy(0.0, 8.0))
+    assert s.compute_pixel_space_point(xy(1.0, 2.0), TOP_LEFT, images, layouts) == .Err(xy(1.0, -6.0))
+}
+
+test "sprite slice modes validate the complete border and preserve asymmetric inset order" {
+    let border = BorderRect.from_array([1.0, 4.0, 3.0, 6.0])
+    assert border.min_inset == xy(1.0, 3.0) && border.max_inset == xy(4.0, 6.0)
+    let padding = BorderRect.axes(2.0, 1.0)
+    assert border.add(padding).sub(padding).mul(2.0).div(2.0) == border
+    assert BorderRect.all(2.0) == BorderRect.axes(2.0, 2.0)
+    let mode = SpriteImageMode.Sliced(TextureSlicer { border })
+    assert mode.uses_slices() && mode.scale().is_none()
+    assert mode.slice_border_out_of_bounds(xy(5.0, 12.0))
+    assert mode.slice_border_out_of_bounds(xy(12.0, 9.0))
+    assert !mode.slice_border_out_of_bounds(xy(6.0, 10.0))
+    let fit = SpriteImageMode.Scale(.FitEnd)
+    assert !fit.uses_slices() && fit.scale() == .Some(.FitEnd)
+    assert !fit.slice_border_out_of_bounds(xy(0.0, 0.0))
+    let tile = SpriteImageMode.Tiled { tile_x: true, tile_y: false, stretch_value: 0.5 }
+    assert tile.uses_slices()
+}
+
+test "sprite constructors default to white blended sprites and honor a solid color" {
+    let s = Sprite.sized(xy(20.0, 10.0))
+    defer { s.release() }
+    assert s.as_asset_id() == bevy.asset.AssetId.default_id<bevy.image.Image>()
+    assert s.custom_size == .Some(xy(20.0, 10.0)) && s.color == .Srgba(bevy.color.Srgba {})
+    assert s.image_mode == .Auto && s.alpha_mode == .Blend
+    let tint = bevy.color.Color.Srgba(bevy.color.Srgba { alpha: 0.5 })
+    let solid = Sprite.from_color(tint, xy(1.0, 2.0))
+    defer { solid.release() }
+    assert solid.color == tint && solid.custom_size == .Some(xy(1.0, 2.0))
+}

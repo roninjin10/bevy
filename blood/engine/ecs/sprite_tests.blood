@@ -1,0 +1,124 @@
+namespace bevy.ecs
+
+test "sprite insertion installs missing dependencies without resetting existing components" {
+    let w = World.new<u8>()?
+    let sprites = Sprites.new()
+    defer { sprites.deinit() }
+    let id = w.spawn_empty()?
+    w.set_anchor(id, bevy.sprite.TOP_RIGHT)?
+    w.insert_spatial(id, [.Visibility(.Hidden)])?
+    w.clear_trackers()
+    sprites.insert(mut w, id, bevy.sprite.Sprite.default())?
+    assert w.anchor(id) == .Some(bevy.sprite.TOP_RIGHT) && !w.is_changed(id, ANCHOR)
+    assert w.visibility(id) == .Some(.Hidden) && !w.is_changed(id, VISIBILITY)
+    assert w.transform(id).is_some() && w.global_transform(id).is_some()
+    assert w.inherited_visibility(id).is_some() && w.view_visibility(id).is_some()
+    assert w.visibility_class(id).is_some()
+    assert w.is_added(id, SPRITE) && w.sprite_image(id) == .Some(bevy.asset.AssetId.default_id<bevy.image.Image>())
+    let matches = w.query(Query { filter: .All([.With(SPRITE), .With(ANCHOR), .With(TRANSFORM)]) })
+    assert matches == [id]
+    assert sprites.get(w, id) is .Some(s) && s.custom_size.is_none()
+    assert sprites.remove(mut w, id) && !sprites.remove(mut w, id)
+    assert !w.has_component(id, SPRITE) && w.has_component(id, ANCHOR)
+    assert w.removed(SPRITE) == [id]
+}
+
+test "sprite bounds track anchor and size changes, skip identical writes and honor culling exclusions" {
+    let w = World.new<u8>()?
+    let sprites = Sprites.new()
+    defer { sprites.deinit() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let id = w.spawn_empty()?
+    sprites.insert(mut w, id, bevy.sprite.Sprite.sized(bevy.math.Vec2.splat(8.0)))?
+    assert w.anchor(id) == .Some(bevy.sprite.CENTER)
+    assert w.aabb(id).is_none()
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.aabb(id) is .Some(first) && first.half_extents == bevy.math.Vec3.new(4.0, 4.0, 0.0)
+    w.clear_trackers()
+    assert sprites.edit(mut w, id, { mut s => s.flip_x = true })
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.is_changed(id, SPRITE) && !w.is_added(id, SPRITE) && !w.is_changed(id, AABB)
+    w.set_anchor(id, bevy.sprite.TOP_LEFT)?
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.aabb(id) is .Some(second) && second.center == bevy.math.Vec3.new(4.0, -4.0, 0.0)
+    assert w.is_changed(id, AABB)
+    w.set_no_auto_aabb(id, true)?
+    assert sprites.edit(mut w, id, { mut s => s.custom_size = .Some(bevy.math.Vec2.splat(2.0)) })
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.aabb(id) is .Some(old) && old.half_extents.x == 4.0
+    w.set_no_auto_aabb(id, false)?
+    assert w.remove_spatial(id, AABB)
+    w.insert_spatial(id, [.NoFrustumCulling])?
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.aabb(id).is_none()
+    assert w.remove_spatial(id, NO_FRUSTUM_CULLING)
+    let _ = w.set_disabled(id, true)
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.aabb(id).is_none()
+    let _ = w.set_disabled(id, false)
+    sprites.calculate_bounds_2d(mut w, images, layouts)?
+    assert w.aabb(id) is .Some(last) && last.half_extents.x == 1.0
+}
+
+test "sprite owners release on replacement, failed insertion and recursive despawn across reused entity slots" {
+    let w = World.new<u8>()?
+    let sprites = Sprites.new()
+    defer { sprites.deinit() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let first = w.spawn_empty()?
+    let second = w.spawn_empty()?
+    let parent = w.spawn_empty()?
+    w.add_child(parent, first)?
+    sprites.insert(mut w, first, bevy.sprite.Sprite.from_image(images.add(bevy.image.Image.default())))?
+    sprites.insert(mut w, second, bevy.sprite.Sprite.default())?
+    sprites.insert(mut w, first, bevy.sprite.Sprite.from_image(images.add(bevy.image.Image.transparent())))?
+    images.track()
+    assert images.len() == 1
+    assert w.despawn(parent)
+    let fresh = w.spawn_empty()?
+    assert sprites.get(w, first).is_none() && sprites.get(w, fresh).is_none()
+    assert !sprites.edit(mut w, first, { mut s => s.flip_x = true })
+    assert (try sprites.insert(mut w, first, bevy.sprite.Sprite.from_image(images.add(bevy.image.Image.default())))) is .Err(.NotSpawned)
+    sprites.track(w)
+    images.track()
+    assert images.is_empty()
+    assert sprites.get(w, second).is_some()
+}
+
+test "sprite observers see required components on add and the correct image across replacement and removal" {
+    let w = World.new<u8>()?
+    let sprites = Sprites.new()
+    defer { sprites.deinit() }
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let id = w.spawn_empty()?
+    for kind in [Lifecycle.Add, Lifecycle.Discard, Lifecycle.Insert, Lifecycle.Remove] {
+        let _ = w.observe_lifecycle(kind, [id], [SPRITE])?
+    }
+    let steps: Vec<Lifecycle> = []
+    let before = bevy.asset.AssetId.default_id<bevy.image.Image>()
+    sprites.insert_observed(mut w, id, bevy.sprite.Sprite.default(), { event, keys, world =>
+        assert keys.len() >= 8 && world.anchor(id).is_some() && world.view_visibility(id).is_some()
+        assert world.sprite_image(id) == .Some(before)
+        steps.push(event.kind)
+    })?
+    let handle = images.add(bevy.image.Image.default())
+    let after = handle.id()
+    sprites.insert_observed(mut w, id, bevy.sprite.Sprite.from_image(move handle), { event, keys, world =>
+        assert keys == [SPRITE]
+        assert world.sprite_image(id) == .Some(if event.kind == .Discard { before } else { after })
+        steps.push(event.kind)
+    })?
+    assert sprites.remove_observed(mut w, id, { event, keys, world =>
+        assert keys == [SPRITE] && world.sprite_image(id) == .Some(after)
+        steps.push(event.kind)
+    })
+    assert steps == [.Add, .Insert, .Discard, .Insert, .Discard, .Remove]
+    assert w.sprite_image(id).is_none()
+    images.track()
+    assert images.is_empty()
+}

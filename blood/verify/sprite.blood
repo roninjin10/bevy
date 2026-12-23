@@ -1,0 +1,123 @@
+namespace parity
+
+priv fn sprite_at(
+    i: u64, image: bevy.asset.Handle<bevy.image.Image>, sheet: bevy.asset.Handle<bevy.image.TextureAtlasLayout>
+) -> bevy.sprite.Sprite from {} {
+    let handle = if i & 1 == 0 { image.share() } else { bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID) }
+    let sprite = if i & 2 == 0 { bevy.sprite.Sprite.from_image(move handle) } else {
+        bevy.sprite.Sprite.from_atlas_image(move handle, bevy.image.TextureAtlas.new(sheet.share()).with_index(i % 37))
+    }
+    if i & 4 != 0 { sprite.rect = .Some(bevy.math.Rect.new(1.0, 2.0, 9.0, 7.0)) }
+    if i & 8 != 0 { sprite.custom_size = .Some(bevy.math.Vec2.new((i % 29).to_f32(), (i % 17).to_f32())) }
+    sprite.flip_x = i & 16 != 0
+    sprite.flip_y = i & 32 != 0
+    sprite
+}
+
+priv fn sprite_anchor(i: u64) -> bevy.sprite.Anchor {
+    bevy.sprite.Anchor { offset: bevy.math.Vec2.new(
+        ((i / 64) % 5).to_f32() * 0.25 - 0.5, ((i / 320) % 5).to_f32() * 0.25 - 0.5
+    ) }
+}
+
+priv fn sprite_bounds_match(data: [u8], mut at: u64, bounds: Option<bevy.camera.Aabb>) -> bool {
+    if at >= data.len() || bounds.is_some() != (data[at] != 0) { return false }
+    at += 1
+    if bounds is .Some(aabb) {
+        if aabb.center.z != 0.0 || aabb.half_extents.z != 0.0 { return false }
+        for v in [aabb.center.x, aabb.center.y, aabb.half_extents.x, aabb.half_extents.y] {
+            if at + 4 > data.len() || v.to_bits() != std.bytes.load_u32_le(data, at) { return false }
+            at += 4
+        }
+    }
+    true
+}
+
+priv fn change_sprites(
+    frame: u64, mut w: bevy.ecs.World<u8>, mut sprites: bevy.ecs.Sprites, ids: [bevy.ecs.Entity]
+) fails { bevy.ecs.ComponentError } {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let group = (i / 64) % 8
+        if frame == 1 {
+            if group == 1 { w.set_anchor(id, bevy.sprite.TOP_RIGHT)? }
+            if group == 2 { assert sprites.edit(mut w, id, { mut s => s.flip_x = true }) }
+            if group == 3 { let _ = w.remove_spatial(id, bevy.ecs.AABB) }
+            if group == 4 { w.set_no_auto_aabb(id, true)? }
+            if group == 5 { w.insert_spatial(id, [.NoFrustumCulling])? }
+            if group == 6 { assert w.remove_anchor(id) }
+            if group >= 4 {
+                assert sprites.edit(mut w, id, { mut s => s.custom_size = .Some(bevy.math.Vec2.new(5.0, 11.0)) })
+            }
+        } else if frame == 2 {
+            if group == 4 { w.set_no_auto_aabb(id, false)? }
+            if group == 5 { assert w.remove_spatial(id, bevy.ecs.NO_FRUSTUM_CULLING) }
+            if group == 6 { w.set_anchor(id, bevy.sprite.CENTER)? }
+        }
+    }
+}
+
+priv fn sprite_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let img = bevy.image.Image.default_uninit()
+    img.texture_descriptor.size = bevy.image.Extent3d.new(96, 64, 1)
+    let image = images.add(move img)
+    defer { image.release() }
+    let sheet = layouts.add(bevy.image.TextureAtlasLayout.from_grid(
+        bevy.math.UVec2.new(12, 8), 5, 6, .Some(bevy.math.UVec2.new(1, 3)), .Some(bevy.math.UVec2.new(2, 1))
+    ))
+    defer { sheet.release() }
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .SpriteMismatch }
+    let sprites = bevy.ecs.Sprites.new()
+    defer { sprites.deinit() }
+    let ids: Vec<bevy.ecs.Entity> = []
+    let at: u64 = 4096 * 9
+    if data.len() < at { fail .SpriteMismatch }
+    for i in 0..4096 {
+        let sprite = sprite_at(i, image, sheet)
+        defer { sprite.release() }
+        let anchor = sprite_anchor(i)
+        let point = bevy.math.Vec2.new((i % 19).to_f32() - 9.0, (i % 13).to_f32() - 6.0)
+        let result = sprite.compute_pixel_space_point(point, anchor, images, layouts)
+        let p = match result { .Ok(v) => v, .Err(v) => v }
+        if result.is_ok() != (data[i * 9] != 0) || p.x.to_bits() != std.bytes.load_u32_le(data, i * 9 + 1) ||
+            p.y.to_bits() != std.bytes.load_u32_le(data, i * 9 + 5) {
+            std.sys.Stdio.write_out("Sprite $i differs at pixel (${p.x}, ${p.y})\n")?
+            fail .SpriteMismatch
+        }
+        let .Ok(id) = try w.spawn_empty() else { fail .SpriteMismatch }
+        if (try w.set_anchor(id, anchor)) is .Err(_) { fail .SpriteMismatch }
+        if (try sprites.insert(mut w, id, sprite.share())) is .Err(_) { fail .SpriteMismatch }
+        ids.push(id)
+    }
+    let app = bevy.app.App.new<u8>()
+    if (try bevy.sprite.SpritePlugin.build(mut app, 1u8)) is .Err(_) { fail .SpriteMismatch }
+    for frame in 0..4 {
+        if frame == 1 { images.each_mut({ _, mut value => value.texture_descriptor.size.width = 48 }) }
+        if (try change_sprites(frame, mut w, mut sprites, ids)) is .Err(_) { fail .SpriteMismatch }
+        let ok: Option<()> = try app.update(.FixedTimesteps(0), { _, _ =>
+            if (try sprites.calculate_bounds_2d(mut w, images, layouts)) is .Err(_) { return .Err(.SystemFailed) }
+            .Ok(())
+        })
+        if ok.is_none() { fail .SpriteMismatch }
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let flags: u8 = if w.is_added(id, bevy.ecs.AABB) { 1 } else { 0 }
+            if w.is_changed(id, bevy.ecs.AABB) { flags |= 2 }
+            if at >= data.len() || data[at] != flags {
+                std.sys.Stdio.write_out("Sprite $i frame $frame has flags $flags at byte $at\n")?
+                fail .SpriteMismatch
+            }
+            at += 1
+            if !sprite_bounds_match(data, mut at, w.aabb(id)) {
+                std.sys.Stdio.write_out("Sprite $i frame $frame differs at bounds byte $at\n")?
+                fail .SpriteMismatch
+            }
+        }
+        w.clear_trackers()
+    }
+    if at != data.len() { fail .SpriteMismatch }
+}

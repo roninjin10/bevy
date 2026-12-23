@@ -1,0 +1,120 @@
+namespace bevy.ecs
+
+priv linear struct SpriteRow { id: Entity, sprite: bevy.sprite.Sprite }
+
+/// One owner per world. The archetype tracks membership and change ticks.
+/// Dense rows hold the linear image and atlas handles until explicit release.
+pub linear struct Sprites {
+    priv rows: Vec<SpriteRow>
+    priv indices: Map<Entity, u64>
+}
+
+pub fn Sprites.new() -> Sprites {
+    Sprites { rows: Vec.new_linear(), indices: Map.new() }
+}
+
+pub fn Sprites.deinit(move sprites: Sprites) {
+    let Sprites { rows, .. } = move sprites
+    for row in move rows {
+        let SpriteRow { sprite, .. } = move row
+        sprite.release()
+    }
+}
+
+priv fn take_sprite(mut sprites: Sprites, id: Entity) -> Option<bevy.sprite.Sprite> from {} {
+    let .Some(index) = sprites.indices.remove(id) else { return .None }
+    let .Ok(row) = try sprites.rows.swap_remove(index) else { assert false; return .None }
+    if index < sprites.rows.len_linear() {
+        let swapped = sprites.rows.view_linear()[index].id
+        sprites.indices.insert(swapped, index)
+    }
+    let SpriteRow { sprite, .. } = move row
+    .Some(move sprite)
+}
+
+priv fn store_sprite(mut sprites: Sprites, id: Entity, move sprite: bevy.sprite.Sprite) {
+    sprites.indices.insert(id, sprites.rows.len_linear())
+    sprites.rows.push_linear(SpriteRow { id, sprite: move sprite })
+}
+
+priv fn drop_sprite(mut sprites: Sprites, id: Entity) {
+    if take_sprite(mut sprites, id) is .Some(old) { old.release() }
+}
+
+pub fn Sprites.track<B>(mut sprites: Sprites, w: World<B>) {
+    let i = sprites.rows.len_linear()
+    while i > 0 {
+        i -= 1
+        let id = sprites.rows.view_linear()[i].id
+        if !w.has_component(id, SPRITE) { drop_sprite(mut sprites, id) }
+    }
+}
+
+pub fn Sprites.get<B>(sprites: Sprites, w: World<B>, id: Entity) -> Option<view bevy.sprite.Sprite> from { sprites } {
+    if !w.has_component(id, SPRITE) { return .None }
+    let .Some(index) = sprites.indices.lookup(id) else { return .None }
+    let rows = sprites.rows.view_linear()
+    .Some(rows[index].sprite)
+}
+
+pub fn Sprites.insert<B>(
+    mut sprites: Sprites, mut w: World<B>, id: Entity, move sprite: bevy.sprite.Sprite
+) fails { ComponentError } {
+    sprites.insert_observed(mut w, id, move sprite, { _, _, _ => })?
+}
+
+pub fn Sprites.insert_observed<B>(
+    mut sprites: Sprites, mut w: World<B>, id: Entity, move sprite: bevy.sprite.Sprite,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { ComponentError } {
+    let key = sprite.as_asset_id()
+    if (try insert_builtin(mut w, id, [SpriteBundle.Sprite(key)], dispatch)) is .Err(e) {
+        sprite.release()
+        fail e
+    }
+    drop_sprite(mut sprites, id)
+    store_sprite(mut sprites, id, move sprite)
+}
+
+pub fn Sprites.remove<B>(mut sprites: Sprites, mut w: World<B>, id: Entity) -> bool {
+    sprites.remove_observed(mut w, id, { _, _, _ => })
+}
+
+pub fn Sprites.remove_observed<B>(
+    mut sprites: Sprites, mut w: World<B>, id: Entity,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> bool {
+    let removed = remove_builtin(mut w, id, SPRITE, dispatch)
+    drop_sprite(mut sprites, id)
+    removed
+}
+
+pub fn Sprites.edit<B>(
+    mut sprites: Sprites, mut w: World<B>, id: Entity, edit: (mut bevy.sprite.Sprite) -> () from {}
+) -> bool {
+    if !w.has_component(id, SPRITE) { return false }
+    let .Some(s) = take_sprite(mut sprites, id) else { return false }
+    edit(mut s)
+    put_builtin_value(mut w.storage.builtins.sprites.images, id, s.as_asset_id(), w.tick)
+    store_sprite(mut sprites, id, move s)
+    true
+}
+
+pub fn Sprites.calculate_bounds_2d<B>(
+    mut sprites: Sprites, mut w: World<B>, images: bevy.asset.Assets<bevy.image.Image>,
+    layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) fails { ComponentError } {
+    sprites.track(w)
+    let since = w.storage.builtins.sprites.bounds_run
+    let ids = w.query(Query { filter: .All([.With(SPRITE), .With(ANCHOR), .Without(NO_AUTO_AABB), .Without(NO_FRUSTUM_CULLING)]) })
+    for id in ids {
+        let old = w.aabb(id)
+        if old.is_some() && !matches_tick(w, id, SPRITE, since, false) && !matches_tick(w, id, ANCHOR, since, false) { continue }
+        let .Some(s) = sprites.get(w, id) else { continue }
+        let .Some(anchor) = w.anchor(id) else { continue }
+        let .Some(bounds) = s.bounds(anchor, images, layouts) else { continue }
+        if old != .Some(bounds) { apply_builtin(mut w, id, SpatialComponent.Aabb(bounds), { _, _, _ => })? }
+    }
+    let now = w.advance_tick()
+    w.storage.builtins.sprites.bounds_run = now
+}

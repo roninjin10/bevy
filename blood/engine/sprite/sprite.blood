@@ -1,0 +1,126 @@
+namespace bevy.sprite
+
+@derive(Copy, Eq)
+pub struct Anchor { pub offset: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 } }
+
+pub fn Anchor.as_vec(a: Anchor) -> bevy.math.Vec2 { a.offset }
+
+pub const BOTTOM_LEFT: Anchor = Anchor { offset: bevy.math.Vec2 { x: -0.5, y: -0.5 } }
+pub const BOTTOM_CENTER: Anchor = Anchor { offset: bevy.math.Vec2 { x: 0.0, y: -0.5 } }
+pub const BOTTOM_RIGHT: Anchor = Anchor { offset: bevy.math.Vec2 { x: 0.5, y: -0.5 } }
+pub const CENTER_LEFT: Anchor = Anchor { offset: bevy.math.Vec2 { x: -0.5, y: 0.0 } }
+pub const CENTER: Anchor = Anchor { offset: bevy.math.Vec2 { x: 0.0, y: 0.0 } }
+pub const CENTER_RIGHT: Anchor = Anchor { offset: bevy.math.Vec2 { x: 0.5, y: 0.0 } }
+pub const TOP_LEFT: Anchor = Anchor { offset: bevy.math.Vec2 { x: -0.5, y: 0.5 } }
+pub const TOP_CENTER: Anchor = Anchor { offset: bevy.math.Vec2 { x: 0.0, y: 0.5 } }
+pub const TOP_RIGHT: Anchor = Anchor { offset: bevy.math.Vec2 { x: 0.5, y: 0.5 } }
+
+pub linear struct Sprite {
+    pub image: bevy.asset.Handle<bevy.image.Image>
+    pub texture_atlas: Option<bevy.image.TextureAtlas> = .None
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub flip_x: bool = false
+    pub flip_y: bool = false
+    pub custom_size: Option<bevy.math.Vec2> = .None
+    pub rect: Option<bevy.math.Rect> = .None
+    pub image_mode: SpriteImageMode = .Auto
+    pub alpha_mode: SpriteAlphaMode = .Blend
+}
+
+pub fn Sprite.default() -> Sprite {
+    Sprite.from_image(bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+}
+
+pub fn Sprite.sized(size: bevy.math.Vec2) -> Sprite {
+    let s = Sprite.default()
+    s.custom_size = .Some(size)
+    s
+}
+
+pub fn Sprite.from_color(color: bevy.color.Color, size: bevy.math.Vec2) -> Sprite {
+    let s = Sprite.sized(size)
+    s.color = color
+    s
+}
+
+pub fn Sprite.from_image(move image: bevy.asset.Handle<bevy.image.Image>) -> Sprite {
+    Sprite { image: move image }
+}
+
+pub fn Sprite.from_atlas_image(move image: bevy.asset.Handle<bevy.image.Image>, move atlas: bevy.image.TextureAtlas) -> Sprite {
+    Sprite { image: move image, texture_atlas: .Some(move atlas) }
+}
+
+pub fn Sprite.as_asset_id(s: Sprite) -> bevy.asset.AssetId<bevy.image.Image> { s.image.id() }
+
+pub fn Sprite.share(s: Sprite) -> Sprite from {} {
+    let atlas: Option<bevy.image.TextureAtlas> = if s.texture_atlas is .Some(t) {
+        .Some(bevy.image.TextureAtlas.new(t.layout.share()).with_index(t.index))
+    } else { .None }
+    Sprite {
+        image: s.image.share(), texture_atlas: move atlas, color: s.color,
+        flip_x: s.flip_x, flip_y: s.flip_y, custom_size: s.custom_size, rect: s.rect,
+        image_mode: s.image_mode, alpha_mode: s.alpha_mode
+    }
+}
+
+pub fn Sprite.release(move s: Sprite) {
+    let Sprite { image, texture_atlas, .. } = move s
+    image.release()
+    match move texture_atlas { .Some(t) => t.release(), .None => {} }
+}
+
+priv fn atlas_rect(s: Sprite, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>) -> Option<bevy.math.Rect> {
+    let .Some(atlas) = s.texture_atlas else { return .None }
+    let r = atlas.texture_rect(layouts)?
+    .Some(bevy.math.Rect { min: r.min.as_vec2(), max: r.max.as_vec2() })
+}
+
+priv fn sprite_size(
+    s: Sprite, images: bevy.asset.Assets<bevy.image.Image>, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> Option<bevy.math.Vec2> {
+    if s.custom_size is .Some(size) { return .Some(size) }
+    if s.rect is .Some(rect) { return .Some(rect.size()) }
+    if s.texture_atlas.is_some() { return .Some(atlas_rect(s, layouts)?.size()) }
+    let .Some(img) = images.get(s.as_asset_id()) else { return .None }
+    .Some(img.size_f32())
+}
+
+pub fn Sprite.bounds(
+    s: Sprite, anchor: Anchor, images: bevy.asset.Assets<bevy.image.Image>,
+    layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> Option<bevy.camera.Aabb> {
+    let size = sprite_size(s, images, layouts)?
+    .Some(bevy.camera.Aabb {
+        center: anchor.as_vec().scale(-1.0).mul(size).extend(0.0),
+        half_extents: size.scale(0.5).extend(0.0)
+    })
+}
+
+priv fn source_rect(
+    s: Sprite, images: bevy.asset.Assets<bevy.image.Image>, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> bevy.math.Rect {
+    if atlas_rect(s, layouts) is .Some(tile) {
+        if s.rect is .Some(rect) { return rect.translate(tile.min) }
+        return tile
+    }
+    if s.rect is .Some(rect) { return rect }
+    let size = if images.get(s.as_asset_id()) is .Some(img) { img.size_f32() } else { bevy.math.Vec2.splat(1.0) }
+    bevy.math.Rect.new(0.0, 0.0, size.x, size.y)
+}
+
+/// Both outcomes retain the coordinates. Err means the point is outside
+/// the sampled rectangle, or a zero-sized sprite prevented scaling.
+pub fn Sprite.compute_pixel_space_point(
+    s: Sprite, point: bevy.math.Vec2, anchor: Anchor, images: bevy.asset.Assets<bevy.image.Image>,
+    layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> Result<bevy.math.Vec2, bevy.math.Vec2> {
+    let rect = source_rect(s, images, layouts)
+    let size = s.custom_size ?? rect.size()
+    let relative = point.sub(anchor.as_vec().scale(-1.0).mul(size))
+    if s.flip_x { relative.x *= -1.0 }
+    if !s.flip_y { relative.y *= -1.0 }
+    if size.x == 0.0 || size.y == 0.0 { return .Err(relative) }
+    let pixel = relative.mul(rect.size().div(size)).add(rect.center())
+    if rect.contains(pixel) { .Ok(pixel) } else { .Err(pixel) }
+}

@@ -1,0 +1,102 @@
+namespace bevy.ecs
+
+pub const SPRITE: ComponentId = ComponentId { index: 26 }
+pub const ANCHOR: ComponentId = ComponentId { index: 27 }
+pub const NO_AUTO_AABB: ComponentId = ComponentId { index: 28 }
+
+priv fn is_sprite_key(key: ComponentId) -> bool {
+    key == SPRITE || key == ANCHOR || key == NO_AUTO_AABB
+}
+
+priv struct SpriteColumns {
+    images: Map<Entity, Stored<bevy.asset.AssetId<bevy.image.Image>>>
+    anchors: Map<Entity, Stored<bevy.sprite.Anchor>>
+    manual: Map<Entity, Stored<()>>
+    bounds_run: Tick = Tick { value: 0 }
+}
+
+priv fn new_sprite_columns() -> SpriteColumns {
+    SpriteColumns { images: Map.new(), anchors: Map.new(), manual: Map.new() }
+}
+
+priv fn sprite_tick(s: SpriteColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if key == SPRITE { return column_tick(s.images, id, added) }
+    if key == ANCHOR { return column_tick(s.anchors, id, added) }
+    column_tick(s.manual, id, added)
+}
+
+priv fn clear_sprite(mut s: SpriteColumns, id: Entity, key: ComponentId) {
+    if key == SPRITE { let _ = s.images.remove(id) }
+    else if key == ANCHOR { let _ = s.anchors.remove(id) }
+    else { let _ = s.manual.remove(id) }
+}
+
+priv fn clamp_sprites(mut s: SpriteColumns, now: Tick) {
+    let _ = s.bounds_run.clamp_age(now)
+    clamp_column(mut s.images, now)
+    clamp_column(mut s.anchors, now)
+    clamp_column(mut s.manual, now)
+}
+
+priv enum SpriteBundle {
+    Sprite(bevy.asset.AssetId<bevy.image.Image>)
+    Anchor(bevy.sprite.Anchor)
+    NoAutoAabb
+    Spatial(SpatialComponent)
+}
+
+impl BuiltinComponent for SpriteBundle {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v {
+            .Sprite(_) => SPRITE, .Anchor(_) => ANCHOR, .NoAutoAabb => NO_AUTO_AABB,
+            .Spatial(value) => value.key()
+        }
+    }
+
+    fn required_columns(v: Self) -> Vec<Self> {
+        if !(v is .Sprite(_)) { return [] }
+        let defaults: Vec<SpatialComponent> = [
+            .Transform(bevy.transform.Transform {}), .Visibility(.Inherited), .VisibilityClass([])
+        ]
+        let result: Vec<Self> = []
+        for value in move defaults {
+            for dependency in move requirements(value) { result.push(.Spatial(move dependency)) }
+            result.push(.Spatial(move value))
+        }
+        result.push(.Anchor(bevy.sprite.CENTER))
+        result
+    }
+
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Sprite(key) => put_builtin_value(mut columns.sprites.images, id, key, now),
+            .Anchor(value) => put_builtin_value(mut columns.sprites.anchors, id, value, now),
+            .NoAutoAabb => put_builtin_value(mut columns.sprites.manual, id, (), now),
+            .Spatial(value) => write_spatial(mut columns.spatial, id, move value, now)
+        }
+    }
+}
+
+pub fn World.sprite_image<B>(w: World<B>, id: Entity) -> Option<bevy.asset.AssetId<bevy.image.Image>> {
+    column_value(w.storage.builtins.sprites.images, id)
+}
+
+pub fn World.anchor<B>(w: World<B>, id: Entity) -> Option<bevy.sprite.Anchor> {
+    column_value(w.storage.builtins.sprites.anchors, id)
+}
+
+pub fn World.set_anchor<B>(mut w: World<B>, id: Entity, anchor: bevy.sprite.Anchor) fails { ComponentError } {
+    insert_builtin(mut w, id, [SpriteBundle.Anchor(anchor)], { _, _, _ => })?
+}
+
+pub fn World.remove_anchor<B>(mut w: World<B>, id: Entity) -> bool {
+    remove_builtin(mut w, id, ANCHOR, { _, _, _ => })
+}
+
+pub fn World.set_no_auto_aabb<B>(mut w: World<B>, id: Entity, enabled: bool) fails { ComponentError } {
+    if enabled {
+        insert_builtin(mut w, id, [SpriteBundle.NoAutoAabb], { _, _, _ => })?
+    } else {
+        let _ = remove_builtin(mut w, id, NO_AUTO_AABB, { _, _, _ => })
+    }
+}
