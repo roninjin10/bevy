@@ -1,0 +1,158 @@
+namespace bevy.reflect
+
+pub fn require_record(source: DynamicValue, tuple: bool) fails { FromReflectError } {
+    require_kind(source, if tuple { .TupleStruct } else { .Struct })?
+}
+
+priv fn field_index(source: DynamicValue, name: str, position: u64) -> Option<u64> {
+    if name.is_empty() {
+        if position < source.len() { return .Some(position) }
+        return .None
+    }
+    match source.shape {
+        .Struct(names) => names.lookup(name),
+        .Enum(variant) => variant.names.lookup(name),
+        _ => .None,
+    }
+}
+
+pub fn required_field<T: FromReflect>(source: DynamicValue, name: str, position: u64) -> T from {} fails { FromReflectError } {
+    let .Some(i) = field_index(source, name, position) else {
+        if name.is_empty() { fail .MissingIndex(position) }
+        fail .MissingField(name.clone())
+    }
+    FromReflect.reconstruct<T>(source.children[i])?
+}
+
+pub fn default_field<T: FromReflect + std.Default>(source: DynamicValue, name: str, position: u64) -> T from {} fails { FromReflectError } {
+    let .Some(i) = field_index(source, name, position) else { return std.Default.default<T>() }
+    FromReflect.reconstruct<T>(source.children[i])?
+}
+
+pub fn ignored_field<T: std.Default>() -> T from {} { std.Default.default<T>() }
+
+pub fn derive_from(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let body = try {
+        if std.meta.def_info(s, s.target).shape is .Struct { .. } {
+            reconstruct_record(mut b, s)?
+        } else { reconstruct_variant(mut b, s)? }
+    } catch {
+        std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+    }
+    std.meta.emit_one(b, "reconstruct", .Default, body)
+}
+
+priv fn reconstruct_record(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
+    let tuple = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "tuple_struct")?
+    let source = std.meta.param(mut b, 0)
+    let flag = std.meta.bool_lit(mut b, tuple)
+    let check = std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.require_record")?, [std.meta.read_arg(source), std.meta.read_arg(flag)])
+    let guard = std.meta.push_expr(mut b, .Propagate { value: check })
+    let record = if std.meta.attr_bool(std.meta.def_attrs(s, s.target), "default")? {
+        record_from_default(mut b, s, tuple)?
+    } else {
+        let fields = field_initializers(mut b, s, s.fields(), tuple)?
+        std.meta.quote_record(mut b, s.target, fields)
+    }
+    std.meta.block_tail(mut b, [guard], record)
+}
+
+pub fn variant_named(source: DynamicValue, name: str) -> bool {
+    source.shape is .Enum(v) && v.name == name
+}
+
+pub fn variant_failure(source: DynamicValue) -> FromReflectError {
+    if source.shape is .Enum(v) { return .UnknownVariant(v.name.clone()) }
+    .WrongKind { expected: .Enum, actual: source.kind() }
+}
+
+priv fn reconstruct_variant(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
+    let source = std.meta.param(mut b, 0)
+    let failure = std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.variant_failure")?, [std.meta.read_arg(source)])
+    let result = std.meta.push_expr(mut b, .Fail { value: failure })
+    let check = std.meta.declared_use(s, "bevy.reflect.variant_named")?
+    let variants = s.variants()
+    for i in 0..variants.len() {
+        let v = variants[variants.len() - i - 1]
+        let name = std.meta.str_lit(mut b, v.name)
+        let cond = std.meta.fn_call(mut b, check, [std.meta.read_arg(source), std.meta.read_arg(name)])
+        let fields = field_initializers(mut b, s, v.fields, v.positional)?
+        let construct = if v.fields.is_empty() {
+            std.meta.enum_unit(mut b, s.target, v.name)
+        } else if v.positional {
+            std.meta.positional_variant(mut b, s.target, v.name, fields)
+        } else {
+            std.meta.push_expr(mut b, .EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: move fields })
+        }
+        result = std.meta.if_expr(mut b, cond, construct, result)
+    }
+    result
+}
+
+priv fn field_initializers(
+    mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, positional: bool
+) -> Vec<std.meta.FieldInit> fails { std.meta.Refused } {
+    let inits: Vec<std.meta.FieldInit> = []
+    let position: u64 = 0
+    for field in fields {
+        let ignored = std.meta.attr_bool(field.attrs, "ignore")?
+        let args: Vec<std.meta.CallArg> = []
+        let callee = if ignored {
+            std.meta.declared_use(s, "bevy.reflect.ignored_field")?
+        } else {
+            append_field_args(mut b, mut args, field, positional, position)
+            position += 1
+            if std.meta.attr_bool(field.attrs, "default")? {
+                std.meta.declared_use(s, "bevy.reflect.default_field")?
+            } else { std.meta.declared_use(s, "bevy.reflect.required_field")? }
+        }
+        let call = std.meta.push_expr(mut b, .Call {
+            callee, has_member: false, member: "", type_args: [field.ty], args: move args
+        })
+        let value = if ignored { call } else { std.meta.push_expr(mut b, .Propagate { value: call }) }
+        inits.push(std.meta.FieldInit { name: field.name.clone(), value })
+    }
+    move inits
+}
+
+/// A defaultable record keeps its initial field when reconstruction fails.
+/// A field's own default applies only if the input omits the field.
+pub fn override_field<T: FromReflect>(mut field: T, source: DynamicValue, name: str, position: u64) {
+    let .Some(i) = field_index(source, name, position) else { return }
+    if from_reflect<T>(source.children[i]) is .Some(item) { field = move item }
+}
+
+pub fn override_default<T: FromReflect + std.Default>(mut field: T, source: DynamicValue, name: str, position: u64) {
+    if (try default_field<T>(source, name, position)) is .Ok(item) { field = move item }
+}
+
+priv fn record_from_default(mut b: std.meta.Builder, s: std.meta.Schema, positional: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let ty = std.meta.push_ty(mut b, .SelfType)
+    let init = std.meta.push_expr(mut b, .Call {
+        callee: std.meta.declared_use(s, "bevy.reflect.ignored_field")?, has_member: false, member: "", type_args: [ty], args: []
+    })
+    let record = std.meta.local(mut b, "record")
+    let calls: Vec<std.meta.Expr> = []
+    for field in s.fields() {
+        if std.meta.attr_bool(field.attrs, "ignore")? { continue }
+        let helper = if std.meta.attr_bool(field.attrs, "default")? {
+            std.meta.declared_use(s, "bevy.reflect.override_default")?
+        } else { std.meta.declared_use(s, "bevy.reflect.override_field")? }
+        let target = std.meta.field_expr(mut b, record, field.name)
+        let args: Vec<std.meta.CallArg> = [std.meta.inout_arg(target)]
+        append_field_args(mut b, mut args, field, positional, calls.len())
+        calls.push(std.meta.fn_call(mut b, helper, args))
+    }
+    let tail = std.meta.push_expr(mut b, .Move { value: record })
+    let body = std.meta.block_tail(mut b, calls, tail)
+    std.meta.let_expr(mut b, "record", ty, init, body)
+}
+
+priv fn append_field_args(
+    mut b: std.meta.Builder, mut args: Vec<std.meta.CallArg>, field: std.meta.Field, positional: bool, position: u64
+) {
+    args.push(std.meta.read_arg(std.meta.param(mut b, 0)))
+    args.push(std.meta.read_arg(std.meta.str_lit(mut b, if positional { "" } else { field.name.clone() })))
+    args.push(std.meta.read_arg(std.meta.u64_lit(mut b, position)))
+}

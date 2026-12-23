@@ -1,0 +1,117 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.FromReflect)
+priv struct Required {
+    level: u32
+    @bevy.reflect.FromReflect(default)
+    active: bool
+    @bevy.reflect.FromReflect(ignore)
+    cache: u32
+}
+
+@derive(Copy, bevy.reflect.FromReflect)
+@bevy.reflect.FromReflect(default)
+priv struct Prefs {
+    level: u32
+    @bevy.reflect.FromReflect(default)
+    active: bool
+    @bevy.reflect.FromReflect(ignore)
+    cache: u32
+}
+
+impl std.Default for Prefs {
+    fn default() -> Self { Prefs { level: 60, active: true, cache: 11 } }
+}
+
+@derive(Copy, bevy.reflect.FromReflect)
+@bevy.reflect.FromReflect(tuple_struct)
+priv struct Coord {
+    x: i32
+    @bevy.reflect.FromReflect(ignore)
+    cache: u32
+    @bevy.reflect.FromReflect(default)
+    y: i32
+}
+
+@derive(Copy, bevy.reflect.FromReflect)
+priv enum Change<T: bevy.reflect.FromReflect> {
+    Reset
+    Set(T)
+    Configure { level: u32, @bevy.reflect.FromReflect(default) active: bool, @bevy.reflect.FromReflect(ignore) cache: u32 }
+}
+
+priv fn config_fields(i: u32) -> bevy.reflect.DynamicValue {
+    let fields = bevy.reflect.DynamicValue.structure()
+    fields.insert_field("extra", bevy.reflect.DynamicValue.scalar(.U8(42)))
+    fields.insert_field("cache", number_node(13))
+    match i % 4 {
+        1 => fields.insert_field("level", number_node(i + 7)),
+        2 => fields.insert_field("level", comparison_int(i.to_i32())),
+        3 => fields.insert_field("level", number_node(std.u32.MAX)),
+        _ => {},
+    }
+    match i / 4 % 4 {
+        1 => fields.insert_field("active", bevy.reflect.DynamicValue.scalar(.Bool(true))),
+        2 => fields.insert_field("active", bevy.reflect.DynamicValue.scalar(.Bool(false))),
+        3 => fields.insert_field("active", bevy.reflect.DynamicValue.scalar(.U8(1))),
+        _ => {},
+    }
+    move fields
+}
+
+priv fn change_sample(v: bevy.reflect.DynamicValue) -> str {
+    match bevy.reflect.from_reflect<Change<u32>>(v) {
+        .Some(.Reset) => "reset",
+        .Some(.Set(n)) => "set $n",
+        .Some(.Configure { level, active, cache }) => "config $level $active $cache",
+        .None => "-",
+    }
+}
+
+priv fn record_sample(i: u32) -> str {
+    let fields = config_fields(i)
+    let required = match bevy.reflect.from_reflect<Required>(fields) {
+        .Some(Required { level, active, cache }) => "$level $active $cache",
+        .None => "-",
+    }
+    let .Some(Prefs { level, active, cache }) = bevy.reflect.from_reflect<Prefs>(fields) else { return "invalid" }
+    "$required|$level $active $cache"
+}
+
+priv fn pair_sample(i: u32) -> str {
+    let fields: Vec<bevy.reflect.DynamicValue> = []
+    if i & 1 != 0 { fields.push(comparison_int(i.to_i32())) }
+    if i & 2 != 0 { fields.push(comparison_int(-9)) }
+    if i & 4 != 0 { fields.push(bevy.reflect.DynamicValue.scalar(.Bool(false))) }
+    if i & 8 != 0 { fields.push(comparison_int(99)) }
+    match bevy.reflect.from_reflect<Coord>(bevy.reflect.DynamicValue.tuple_struct(move fields)) {
+        .Some(Coord { x, cache, y }) => "$x $cache $y",
+        .None => "-",
+    }
+}
+
+priv fn reconstruction(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .ReconstructionMismatch }
+    let rows = text.split("\n")
+    let out: Vec<str> = []
+    for i: u32 in 0..16 {
+        out.push(record_sample(i))
+        out.push(pair_sample(i))
+        for name in ["Reset", "Set", "Configure", "Unknown"] {
+            out.push(change_sample(bevy.reflect.DynamicValue.unit_variant(name.clone(), 99)))
+            out.push(change_sample(bevy.reflect.DynamicValue.tuple_variant(name.clone(), 99, [number_node(i)])))
+            out.push(change_sample(bevy.reflect.DynamicValue.struct_variant(name.clone(), 99, config_fields(i))))
+            let single = bevy.reflect.DynamicValue.structure()
+            single.insert_field("level", number_node(i))
+            out.push(change_sample(bevy.reflect.DynamicValue.struct_variant(name.clone(), 99, move single)))
+        }
+    }
+    assert rows.len() == 289 && out.len() == 288
+    for i in 0..out.len() {
+        if out[i] == rows[i] { continue }
+        let want = rows[i]
+        let got = out[i]
+        std.sys.Stdio.eprintln("reconstruction row $i expected '$want' got '$got'")
+        fail .ReconstructionMismatch
+    }
+}

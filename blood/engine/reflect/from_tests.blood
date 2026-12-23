@@ -1,0 +1,179 @@
+namespace bevy.reflect
+
+test "reconstruction of scalars requires an exact type and produces independent text" {
+    let v = DynamicValue.scalar(.U32(8))
+    assert from_reflect<u32>(v) == .Some(8)
+    assert from_reflect<i32>(v).is_none() && from_reflect<u64>(v).is_none()
+    assert from_reflect<f32>(v).is_none()
+    let text = DynamicValue.scalar(.Text("original"))
+    let result = from_reflect<str>(text)
+    text = DynamicValue.scalar(.Text("changed"))
+    assert result == .Some("original")
+    assert from_reflect<str>(text) == .Some("changed")
+}
+
+test "reconstruction distinguishes absent option payloads from conversion failure" {
+    let empty = DynamicValue.unit_variant("None", 9)
+    assert from_reflect<Option<u32>>(empty) == .Some(.None)
+    let value = DynamicValue.tuple_variant("Some", 7, [DynamicValue.scalar(.U32(31))])
+    assert from_reflect<Option<u32>>(value) == .Some(.Some(31))
+    assert from_reflect<Option<i32>>(value).is_none()
+    assert from_reflect<Option<u32>>(DynamicValue.unit_variant("Some", 1)).is_none()
+    assert from_reflect<Option<u32>>(DynamicValue.unit_variant("Missing", 0)).is_none()
+    assert from_reflect<Option<u32>>(DynamicValue.scalar(.U32(9))).is_none()
+}
+
+test "reconstruction of nested lists fails on any incompatible element" {
+    let original: Vec<Option<str>> = [.Some("first"), .None, .Some("last")]
+    let tree = to_dynamic(original)?
+    assert from_reflect<Vec<Option<str>>>(tree) == .Some(original.clone())
+    tree.modify_path("[2].0", { mut leaf => leaf = DynamicValue.scalar(.I32(7)) })?
+    assert from_reflect<Vec<Option<str>>>(tree).is_none()
+    assert tree.reflect_path("[0].0")?.as_scalar() is .Some(.Text(s)) && s == "first"
+    assert from_reflect<Vec<i32>>(DynamicValue.array([])).is_none()
+    assert from_reflect<Vec<i32>>(DynamicValue.list([])) is .Some(list) && list.is_empty()
+}
+
+test "reconstruction of unit and tuple values reads the required prefix" {
+    let tuple = DynamicValue.tuple([DynamicValue.scalar(.U16(9)), DynamicValue.scalar(.Bool(true)), DynamicValue.scalar(.Bool(false))])
+    assert from_reflect<()>(tuple).is_some()
+    let .Some((n, flag)) = from_reflect<(u16, bool)>(tuple) else { assert false; return }
+    assert n == 9 && flag
+    assert from_reflect<(u16, u16)>(tuple).is_none()
+    assert from_reflect<(u16, bool)>(DynamicValue.tuple([])).is_none()
+    assert from_reflect<()>(DynamicValue.tuple_struct([])).is_none()
+}
+
+@derive(TypePath, GetTypeRegistration, FromReflect)
+priv struct Loadout<T: TypePath + GetTypeRegistration + FromReflect> {
+    label: str
+    items: Vec<T>
+    @FromReflect(default)
+    visible: bool
+    @GetTypeRegistration(ignore)
+    @FromReflect(ignore)
+    cache: u32
+}
+
+@derive(Copy, TypePath, GetTypeRegistration, FromReflect)
+@GetTypeRegistration(tuple_struct)
+@FromReflect(tuple_struct)
+priv struct PositionPair {
+    x: i32
+    @GetTypeRegistration(ignore)
+    @FromReflect(ignore)
+    padding: u16
+    y: i32
+}
+
+test "reconstruction of generic records follows names and fills only missing defaults" {
+    let value = DynamicValue.structure()
+    value.insert_field("items", DynamicValue.list([DynamicValue.scalar(.U8(7))]))
+    value.insert_field("cache", DynamicValue.scalar(.U32(42)))
+    value.insert_field("unused", DynamicValue.scalar(.Bool(true)))
+    assert from_reflect<Loadout<u8>>(value).is_none()
+    value.insert_field("label", DynamicValue.scalar(.Text("tool")))
+    let .Some(record) = from_reflect<Loadout<u8>>(value) else { assert false; return }
+    assert record.label == "tool" && record.items[0] == 7 && !record.visible && record.cache == 0
+    assert from_reflect<Loadout<u16>>(value).is_none()
+    value.insert_field("visible", DynamicValue.scalar(.U8(1)))
+    assert from_reflect<Loadout<u8>>(value).is_none()
+    value.insert_field("visible", DynamicValue.scalar(.Bool(true)))
+    assert from_reflect<Loadout<u8>>(value) is .Some(updated) && updated.visible
+}
+
+test "reconstruction after an edit builds typed nested values and resets ignored fields" {
+    let input = Loadout<PositionPair> {
+        label: "pair", items: [PositionPair { x: 1, padding: 44, y: 2 }], visible: true, cache: 45
+    }
+    let tree = to_dynamic(input)?
+    tree.modify_path("items[0].1", { mut val => val = DynamicValue.scalar(.I32(99)) })?
+    let result = FromReflect.reconstruct<Loadout<PositionPair>>(tree)?
+    assert result.items[0].x == 1 && result.items[0].y == 99
+    assert result.items[0].padding == 0 && result.cache == 0
+    assert input.items[0].y == 2 && input.cache == 45
+    assert from_reflect<PositionPair>(DynamicValue.tuple([int_leaf(1), int_leaf(2)])).is_none()
+    assert from_reflect<PositionPair>(DynamicValue.tuple_struct([int_leaf(1)])).is_none()
+    assert from_reflect<Loadout<PositionPair>>(DynamicValue.list([])).is_none()
+}
+
+@derive(TypePath, GetTypeRegistration, FromReflect)
+priv enum Edit<T: TypePath + GetTypeRegistration + FromReflect> {
+    Undo
+    Insert(T, bool)
+    Replace { text: str, @GetTypeRegistration(ignore) @FromReflect(ignore) cache: u32, @FromReflect(default) all: bool }
+}
+
+test "reconstruction selects enum variants by name and reads only their declared fields" {
+    let undo = DynamicValue.tuple_variant("Undo", 32, [int_leaf(1)])
+    assert from_reflect<Edit<i32>>(undo) is .Some(.Undo)
+    let insert = DynamicValue.tuple_variant("Insert", 42, [int_leaf(15), DynamicValue.scalar(.Bool(false))])
+    let .Some(.Insert(n, flag)) = from_reflect<Edit<i32>>(insert) else { assert false; return }
+    assert n == 15 && !flag
+    let wrong = DynamicValue.tuple_variant("Insert", 1, [int_leaf(15), int_leaf(0)])
+    assert from_reflect<Edit<i32>>(wrong).is_none()
+    let fields = DynamicValue.structure()
+    fields.insert_field("text", DynamicValue.scalar(.Text("replace")))
+    let replace = DynamicValue.struct_variant("Replace", 0, move fields)
+    let .Some(.Replace { text, cache, all }) = from_reflect<Edit<i32>>(replace) else { assert false; return }
+    assert text == "replace" && !all && cache == 0
+    let unknown = DynamicValue.unit_variant("Other", 0)
+    assert from_reflect<Edit<i32>>(unknown).is_none()
+    assert from_reflect<Edit<i32>>(DynamicValue.structure()).is_none()
+}
+
+@derive(TypePath, GetTypeRegistration, FromReflect)
+priv enum Branch {
+    Leaf(str)
+    Fork { branches: Vec<Branch> }
+}
+
+test "recursive reconstruction recovers owned fields after editing a nested variant" {
+    let source = Branch.Fork { branches: [.Leaf("before")] }
+    let value = to_dynamic(source)?
+    value.modify_path("branches[0].0", { mut v => v = DynamicValue.scalar(.Text("after")) })?
+    let .Some(.Fork { branches }) = from_reflect<Branch>(value) else { assert false; return }
+    assert branches[0] is .Leaf(word) && word == "after"
+}
+
+@derive(FromReflect)
+@FromReflect(default)
+priv struct Preferences {
+    title: str
+    rate: u32
+    @FromReflect(ignore)
+    cache: u32
+    @FromReflect(default)
+    enabled: bool
+}
+
+impl std.Default for Preferences {
+    fn default() -> Self { Preferences { title: "untitled", rate: 60, cache: 33, enabled: true } }
+}
+
+test "reconstruction with a record default keeps failed fields and applies missing field defaults" {
+    let fields = DynamicValue.structure()
+    fields.insert_field("title", DynamicValue.scalar(.Text("new")))
+    fields.insert_field("cache", DynamicValue.scalar(.U32(0)))
+    fields.insert_field("rate", DynamicValue.scalar(.I32(15)))
+    let a = FromReflect.reconstruct<Preferences>(fields)?
+    assert a.title == "new" && a.rate == 60 && a.cache == 33 && !a.enabled
+    fields.insert_field("enabled", DynamicValue.scalar(.U32(1)))
+    fields.insert_field("rate", DynamicValue.scalar(.U32(50)))
+    let b = FromReflect.reconstruct<Preferences>(fields)?
+    assert b.enabled && b.rate == 50 && b.cache == 33
+    assert from_reflect<Preferences>(DynamicValue.tuple([])).is_none()
+}
+
+test "reconstruction diagnostics retain the failing field, position, variant or kind" {
+    let missing = try FromReflect.reconstruct<Loadout<u8>>(DynamicValue.structure())
+    assert missing is .Err(.MissingField(field)) && field == "label"
+    let short = try FromReflect.reconstruct<PositionPair>(DynamicValue.tuple_struct([int_leaf(2)]))
+    assert short is .Err(.MissingIndex(1))
+    let unknown = try FromReflect.reconstruct<Edit<bool>>(DynamicValue.unit_variant("Typo", 1))
+    assert unknown is .Err(.UnknownVariant(name)) && name == "Typo"
+    let wrong = try FromReflect.reconstruct<Vec<u16>>(DynamicValue.array([]))
+    assert wrong is .Err(.WrongKind { expected: .List, actual: .Array })
+    let scalar = try FromReflect.reconstruct<u32>(int_leaf(9))
+    assert scalar is .Err(.WrongScalar)
+}
