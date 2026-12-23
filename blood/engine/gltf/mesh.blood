@@ -1,0 +1,139 @@
+namespace bevy.gltf
+
+@derive(std.Json)
+pub struct MeshInfo {
+    pub name: Option<str>
+    pub primitives: Vec<Primitive>
+    pub extras: Option<MeshExtras>
+    pub weights: Option<Vec<f32>>
+}
+
+@derive(std.Json)
+pub struct Primitive {
+    pub mode: Option<u64>
+    pub indices: Option<u64>
+    pub material: Option<u64>
+    pub attributes: Map<str, u64>
+    @std.Json(default) pub targets: Vec<Map<str, u64>>
+}
+
+@derive(Copy)
+pub struct MeshSettings {
+    pub conversion: GltfConvertCoordinates = GltfConvertCoordinates {}
+    pub dynamic_bounds: bool = false
+    pub usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+}
+
+pub struct LoadedPrimitive { pub mesh: bevy.mesh.Mesh, pub skipped: Vec<str> = [] }
+
+@derive(Copy, Eq)
+pub enum PrimitiveError {
+    InvalidMesh(u64), InvalidPrimitive(u64), UnsupportedPrimitive(u64), Access(AccessError), Mesh(bevy.mesh.MeshAccessError)
+}
+
+priv fn topology(mode: u64) -> bevy.mesh.PrimitiveTopology fails { PrimitiveError } {
+    match mode {
+        0 => .PointList, 1 => .LineList, 3 => .LineStrip, 4 => .TriangleList, 5 => .TriangleStrip,
+        _ => { fail .UnsupportedPrimitive(mode) }
+    }
+}
+
+priv fn semantic(name: str, skinned: bool) -> Option<bevy.mesh.MeshVertexAttribute> {
+    match name {
+        "POSITION" => .Some(bevy.mesh.ATTRIBUTE_POSITION),
+        "NORMAL" => .Some(bevy.mesh.ATTRIBUTE_NORMAL),
+        "TANGENT" => .Some(bevy.mesh.ATTRIBUTE_TANGENT),
+        "TEXCOORD_0" => .Some(bevy.mesh.ATTRIBUTE_UV_0),
+        "TEXCOORD_1" => .Some(bevy.mesh.ATTRIBUTE_UV_1),
+        "COLOR_0" => .Some(bevy.mesh.ATTRIBUTE_COLOR),
+        "JOINTS_0" => if skinned { .Some(bevy.mesh.ATTRIBUTE_JOINT_INDEX) } else { .None },
+        "WEIGHTS_0" => if skinned { .Some(bevy.mesh.ATTRIBUTE_JOINT_WEIGHT) } else { .None },
+        _ => .None
+    }
+}
+
+priv fn compatible(name: str, a: Accessor) -> bool {
+    let signed = a.component_type == 5120 || a.component_type == 5122
+    let unsigned = a.component_type == 5121 || a.component_type == 5123
+    let float = a.component_type == 5126 && !a.normalized
+    let direction = float || (signed && a.normalized)
+    let color = float || (unsigned && a.normalized)
+    match name {
+        "POSITION" => a.shape == .Vec3 && (float || signed || unsigned),
+        "NORMAL" => a.shape == .Vec3 && direction,
+        "TANGENT" => a.shape == .Vec4 && direction,
+        "TEXCOORD_0" | "TEXCOORD_1" => a.shape == .Vec2 && (float || signed || unsigned),
+        "COLOR_0" => (a.shape == .Vec3 || a.shape == .Vec4) && color,
+        "JOINTS_0" => a.shape == .Vec4 && unsigned && !a.normalized,
+        "WEIGHTS_0" => a.shape == .Vec4 && color,
+        _ => false
+    }
+}
+
+priv fn Document.attribute_values(
+    doc: Document, index: u64, source: Buffers, name: str, attr: bevy.mesh.MeshVertexAttribute, rotate: bool
+) -> bevy.mesh.VertexAttributeValues fails { AccessError } {
+    if index >= doc.accessors.len() { fail .InvalidAccessor(index) }
+    let a = doc.accessors[index]
+    if !compatible(name, a) { fail .Format(index) }
+    let bytes: Vec<u8> = []
+    if name == "JOINTS_0" {
+        let joints = doc.read_unsigned_shorts(index, source)?
+        bytes.reserve(joints.len() * 2)
+        for joint in joints { bytes.push_u16_le(joint) }
+    } else {
+        let values = doc.read_floats(index, source)?
+        bytes.reserve(a.count * attr.format.size())
+        let convert = rotate && (name == "POSITION" || name == "NORMAL" || name == "TANGENT")
+        let width: u64 = match a.shape { .Vec2 => 2, .Vec3 => 3, _ => 4 }
+        for i in 0..a.count {
+            for k in 0..width {
+                let x = values[i * width + k]
+                let y = if convert && (k == 0 || k == 2) { -x } else { x }
+                bytes.push_u32_le(y.to_bits())
+            }
+            if name == "COLOR_0" && width == 3 { bytes.push_u32_le(0x3f800000) }
+        }
+    }
+    bevy.mesh.VertexAttributeValues.from_bytes(attr.format, move bytes) catch { _ => { fail .Format(index) } }
+}
+
+pub fn Document.load_primitive(
+    doc: Document, mesh_index: u64, index: u64, source: Buffers, settings: MeshSettings
+) -> LoadedPrimitive fails { PrimitiveError } {
+    if mesh_index >= doc.meshes.len() { fail .InvalidMesh(mesh_index) }
+    if index >= doc.meshes[mesh_index].primitives.len() { fail .InvalidPrimitive(index) }
+    let primitive = doc.meshes[mesh_index].primitives[index]
+    let kind = topology(primitive.mode ?? 4)?
+    let skinned = for node in doc.nodes {
+        if node.mesh == .Some(mesh_index) && node.skin.is_some() { break true }
+    } else { false }
+    let result = LoadedPrimitive { mesh: bevy.mesh.Mesh.new(kind, settings.usage) }
+    let names = primitive.attributes.keys_view()
+    let indices = primitive.attributes.values_view()
+    for i in 0..names.len() {
+        let name = names[i]
+        if semantic(name, skinned) is .Some(attr) {
+            let values = try doc.attribute_values(indices[i], source, name, attr, settings.conversion.rotate_meshes)
+            if move values is .Ok(column) {
+                result.mesh.insert_attribute(attr, move column) catch { err => { fail .Mesh(err) } }
+                continue
+            }
+        }
+        result.skipped.push(name.clone())
+    }
+    if primitive.indices is .Some(v) {
+        let elements = doc.read_indices(v, source) catch { err => { fail .Access(err) } }
+        result.mesh.insert_indices(move elements) catch { err => { fail .Mesh(err) } }
+    }
+    install_targets(doc, primitive, doc.meshes[mesh_index].extras, source, settings.conversion.rotate_meshes, mut result) catch { err => { fail .Mesh(err) } }
+    let normals = result.mesh.contains_attribute(bevy.mesh.ATTRIBUTE_NORMAL.id) catch { err => { fail .Mesh(err) } }
+    if kind == .TriangleList && !normals {
+        result.mesh.duplicate_vertices() catch { err => { fail .Mesh(err) } }
+        result.mesh.compute_flat_normals() catch { err => { fail .Mesh(err) } }
+    }
+    if settings.dynamic_bounds && skinned {
+        if (try result.mesh.generate_skinned_mesh_bounds()) is .Err(_) { result.skipped.push("bounds") }
+    }
+    move result
+}

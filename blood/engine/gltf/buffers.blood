@@ -1,0 +1,35 @@
+namespace bevy.gltf
+
+/// Keep the GLB payload borrowed and own only decoded and external buffers.
+pub struct LoadedBuffers { pub bin: [u8], pub external: Vec<Vec<u8>> }
+
+pub fn LoadedBuffers.view(loaded: LoadedBuffers) -> Buffers from { loaded } {
+    Buffers { bin: loaded.bin, external: .Some(loaded.external) }
+}
+
+pub enum BufferError {
+    MissingBlob(u64), Uri(u64, UriError), Path(u64, bevy.asset.ParseAssetPathError), Read(u64, bevy.asset.AssetLoadError)
+}
+
+pub fn Document.load_buffers(
+    doc: Document, mut context: bevy.asset.LoadContext, bin: [u8]
+) -> LoadedBuffers from { bin } fails { BufferError } {
+    let external = Vec.with_capacity<Vec<u8>>(doc.buffers.len())
+    for i in 0..doc.buffers.len() {
+        let .Some(uri) = doc.buffers[i].uri else {
+            if bin.is_empty() { fail .MissingBlob(i) }
+            external.push([])
+            continue
+        }
+        let decoded = decode_buffer_uri(uri) catch { reason => { fail .Uri(i, reason) } }
+        match move decoded {
+            .Data(bytes) => external.push(move bytes),
+            .External(name) => {
+                let path = context.path.resolve_embed_str(name) catch { reason => { fail .Path(i, reason) } }
+                let reader = context.read_asset(path) catch { reason => { fail .Read(i, move reason) } }
+                external.push(std.mem.take(mut reader.bytes))
+            }
+        }
+    }
+    LoadedBuffers { bin, external: move external }
+}

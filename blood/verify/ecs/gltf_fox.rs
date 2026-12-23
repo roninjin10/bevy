@@ -2,6 +2,8 @@
 // code paths as bevy_gltf while keeping GPU dependencies out of the fixture.
 #[path = "../../../crates/bevy_gltf/src/loader/animation.rs"]
 mod animation;
+#[path = "../../../crates/bevy_gltf/src/convert_coordinates.rs"]
+mod convert_coordinates;
 #[path = "../../../crates/bevy_gltf/src/loader/gltf_ext/scene.rs"]
 mod scene;
 
@@ -67,6 +69,25 @@ fn main() -> io::Result<()> {
                 channel!(translation);
                 channel!(rotation);
                 channel!(scale);
+            }
+        }
+    }
+    // Follow the inverse-bind multiplication in bevy_gltf's loader/mod.rs.
+    for rotate_meshes in [false, true] {
+        let options = convert_coordinates::GltfConvertCoordinates {
+            rotate_scene_entity: false,
+            rotate_meshes,
+        };
+        let skin = file.skins().next().unwrap();
+        let matrices = skin
+            .reader(|buffer| Some(&buffers[buffer.index()]))
+            .read_inverse_bind_matrices()
+            .unwrap();
+        for (node, m) in skin.joints().zip(matrices) {
+            out.write_all(&[node.index() as u8])?;
+            let bind = bevy_math::Mat4::from_cols_array_2d(&m) * options.mesh_conversion_mat4();
+            for x in bind.to_cols_array() {
+                out.write_all(&x.to_le_bytes())?;
             }
         }
     }

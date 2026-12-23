@@ -1,0 +1,55 @@
+namespace bevy.gltf
+
+test "glTF data URIs decode the first comma, escaped padding and raw UTF-8 bytes" {
+    assert decode_buffer_uri("data:application/octet-stream;base64,AAECA%2Fw%3D")? == .Data([0,1,2,3,252])
+    assert decode_buffer_uri("data:application/gltf-buffer;base64,AA==")? == .Data([0])
+    assert decode_buffer_uri("data:application/gltf-buffer;base64,")? == .Data([])
+    assert decode_buffer_uri("data:application/octet-stream,a,b%20c+")? == .Data([97,44,98,32,99,43])
+    assert decode_buffer_uri("../model%20one/a%2Bb.bin")? == .External("../model one/a+b.bin")
+    assert decode_buffer_uri("bad%2-%xx")? == .External("bad%2-%xx")
+    assert decode_buffer_uri("data:no-comma")? == .External("data:no-comma")
+}
+
+test "glTF data URIs reject unsupported MIME, noncanonical base64 and invalid UTF-8" {
+    assert (try decode_buffer_uri("data:image/png;base64,AAAA")) is .Err(.UnsupportedFormat)
+    assert (try decode_buffer_uri("model%ff")) is .Err(.InvalidUtf8)
+    let bad: Vec<str> = ["AA","A===", "AABB=", "A?C=", "AA_B", "AB==", "AA==AAAA", "AAB=", "AA=F", "AA A"]
+    for value in bad {
+        assert (try decode_buffer_uri("data:application/octet-stream;base64,$value")) is .Err(.InvalidBase64(_))
+    }
+}
+
+test "glTF embedded MorphStressTest loads eight weights from each animation" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/MorphStressTest.gltf", 1048576)?
+        let doc = Document.parse(bytes)?
+        let h = doc.hierarchy()?
+        let .Some(uri) = doc.buffers[0].uri else { assert false; return }
+        let .Data(payload) = decode_buffer_uri(uri)? else { assert false; return }
+        assert payload.len() == 563136
+        let buffers: Vec<Vec<u8>> = [move payload]
+        let empty: Vec<u8> = []
+        let source = Buffers { bin: empty, external: .Some(buffers) }
+        let base = doc.load_primitive(0, 0, source, MeshSettings {})?
+        assert base.mesh.try_indices()?.len() == 36 && base.mesh.try_morph_targets()?.len() == 24 * 8
+        let moving = doc.load_primitive(0, 1, source, MeshSettings { conversion: GltfConvertCoordinates { rotate_meshes: true } })?
+        let attrs = moving.mesh.try_morph_targets()?
+        assert attrs.len() == 1504 * 8
+        let .Some(names) = moving.mesh.morph_target_names()? else { assert false; return }
+        assert names.len() == 8 && names[0] == "Key 1" && names[7] == "Key 8"
+        for i in 0..8 {
+            let offset = i * 1504 + 27 + i * 188
+            assert attrs[offset].position.y == 1.0 && attrs[offset].position.x < 0.0
+            assert attrs[offset].tangent == bevy.math.ZERO
+        }
+        let target = bevy.animation.AnimationTargetId.from_names(["Main"])
+        let durations: Vec<f32> = [9.333333, 6.3333335, 1.9583334]
+        for i in 0..3 {
+            let loaded = doc.load_animation(i, h, source)?
+            assert loaded.skipped == 0 && loaded.clip.duration == durations[i]
+            let .Some(weights) = loaded.clip.sample_weights(target, 1.0) else { assert false; return }
+            assert weights.len() == 8
+            if i == 2 { assert weights[2] == 0.648 && weights[5] == 0.648 }
+        }
+    }
+}

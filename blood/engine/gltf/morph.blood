@@ -1,0 +1,70 @@
+namespace bevy.gltf
+
+@derive(std.Json)
+priv struct MorphNames { @std.Json(rename: "targetNames") names: Vec<str> }
+
+priv fn Document.displacements(
+    doc: Document, target: Map<str, u64>, name: str, source: Buffers, rotate: bool
+) -> Vec<bevy.math.Vec3> fails { AccessError } {
+    let .Some(i) = target.lookup(name) else { return [] }
+    if i >= doc.accessors.len() { fail .InvalidAccessor(i) }
+    let a = doc.accessors[i]
+    if a.buffer_view.is_none() && a.sparse.is_none() {
+        if a.count > 22369621 { fail .Range(i) }
+        let zero = Vec.with_capacity<bevy.math.Vec3>(a.count)
+        for _ in 0..a.count { zero.push(bevy.math.ZERO) }
+        return move zero
+    }
+    let signed = a.component_type == 5120 || a.component_type == 5122
+    if a.shape != .Vec3 || (a.component_type != 5126 && !(signed && (name == "POSITION" || a.normalized))) {
+        fail .Format(i)
+    }
+    let data = doc.read_floats(i, source)?
+    let values = Vec.with_capacity<bevy.math.Vec3>(a.count)
+    for j in 0..a.count {
+        let v = vector(data, j * 3)
+        values.push(if rotate { v.convert_coordinates() } else { v })
+    }
+    move values
+}
+
+priv fn Document.target_attributes(
+    doc: Document, primitive: Primitive, source: Buffers, rotate: bool
+) -> Vec<bevy.mesh.MorphAttributes> fails { AccessError } {
+    let result: Vec<bevy.mesh.MorphAttributes> = []
+    for target in primitive.targets {
+        let p = doc.displacements(target, "POSITION", source, rotate)?
+        let n = doc.displacements(target, "NORMAL", source, rotate)?
+        let t = doc.displacements(target, "TANGENT", source, rotate)?
+        let count = std.num.max(p.len(), std.num.max(n.len(), t.len()))
+        result.reserve(count)
+        for i in 0..count {
+            result.push(bevy.mesh.MorphAttributes.new(
+                p.get_cloned(i) ?? bevy.math.ZERO,
+                n.get_cloned(i) ?? bevy.math.ZERO,
+                t.get_cloned(i) ?? bevy.math.ZERO
+            ))
+        }
+    }
+    move result
+}
+
+priv fn install_targets(
+    doc: Document, primitive: Primitive, extras: Option<MeshExtras>, source: Buffers, rotate: bool, mut result: LoadedPrimitive
+) fails { bevy.mesh.MeshAccessError } {
+    if primitive.targets.is_empty() { return }
+    let .Ok(attrs) = try doc.target_attributes(primitive, source, rotate) else {
+        result.skipped.push("targets")
+        return
+    }
+    result.mesh.set_morph_targets(move attrs)?
+    if extras is .Some(raw) {
+        if (try std.json.decode_bytes<MorphNames>(raw.data)) is .Ok(meta) {
+            result.mesh.set_morph_target_names(meta.names.clone())?
+        }
+    }
+}
+
+@derive(std.Json)
+@std.Json(transparent)
+pub struct MeshExtras { @std.Json(raw) pub data: str }

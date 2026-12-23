@@ -1,0 +1,62 @@
+namespace bevy.gltf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Skin {
+    pub name: Option<str>
+    pub joints: Vec<u64>
+    pub skeleton: Option<u64>
+    pub inverse_bind_matrices: Option<u64>
+}
+
+pub struct GltfSkin {
+    pub index: u64
+    pub name: str
+    pub joints: Vec<u64>
+    pub skeleton: Option<u64>
+    pub inverse_bind_matrices: bevy.mesh.SkinnedMeshInverseBindposes
+}
+
+pub fn GltfSkin.label(skin: GltfSkin) -> GltfAssetLabel { .InverseBindMatrices(skin.index) }
+
+@derive(Copy, Eq)
+pub enum SkinError {
+    InvalidSkin(u64), InvalidSkeleton(u64), InvalidJoint(u64), InvalidBindMatrices(u64), Access(AccessError)
+}
+
+priv fn column(data: [f32], at: u64) -> bevy.math.Vec4 { vector(data, at).extend(data[at + 3]) }
+
+pub fn Document.load_skin(
+    doc: Document, index: u64, source: Buffers, conversion: GltfConvertCoordinates
+) -> GltfSkin fails { SkinError } {
+    if index >= doc.skins.len() { fail .InvalidSkin(index) }
+    let skin = doc.skins[index]
+    if skin.skeleton is .Some(root) && root >= doc.nodes.len() { fail .InvalidSkeleton(root) }
+    for joint in skin.joints {
+        if joint >= doc.nodes.len() { fail .InvalidJoint(joint) }
+    }
+    let matrices = Vec.with_capacity<bevy.math.Mat4>(skin.joints.len())
+    if skin.inverse_bind_matrices is .Some(i) {
+        if i >= doc.accessors.len() { fail .InvalidBindMatrices(i) }
+        let accessor = doc.accessors[i]
+        if accessor.shape != .Mat4 || accessor.component_type != 5126 || accessor.count < skin.joints.len() {
+            fail .InvalidBindMatrices(i)
+        }
+        let data = doc.read_floats(i, source) catch { err => { fail .Access(err) } }
+        let basis = conversion.mesh_conversion_mat4()
+        for j in 0..accessor.count {
+            let at = j * 16
+            let m = bevy.math.Mat4.from_columns(
+                column(data, at), column(data, at + 4), column(data, at + 8), column(data, at + 12)
+            )
+            matrices.push(m.mul(basis))
+        }
+    } else {
+        for _ in 0..skin.joints.len() { matrices.push(bevy.math.Mat4.identity()) }
+    }
+    let name = if skin.name is .Some(n) { n.clone() } else { "GltfSkin$index" }
+    GltfSkin {
+        index, name: move name, joints: skin.joints.clone(), skeleton: skin.skeleton,
+        inverse_bind_matrices: bevy.mesh.SkinnedMeshInverseBindposes { matrices: move matrices }
+    }
+}

@@ -1,0 +1,64 @@
+namespace bevy.gltf
+
+test "glTF Fox primitive imports skinning, UVs, generated flat normals and rotated positions" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+        let file = Container.parse(bytes)?
+        let doc = Document.parse(file.json)?
+        let source = Buffers { bin: file.bin }
+        let loaded = doc.load_primitive(0, 0, source, MeshSettings {
+            conversion: GltfConvertCoordinates { rotate_meshes: true }, dynamic_bounds: true
+        })?
+        assert loaded.skipped.is_empty()
+        assert loaded.mesh.primitive_topology() == .TriangleList && loaded.mesh.count_vertices()? == 1728
+        assert loaded.mesh.indices()?.is_none() && loaded.mesh.skinned_mesh_bounds().is_some()
+        let pos = loaded.mesh.try_attribute(bevy.mesh.ATTRIBUTE_POSITION.id)?
+        assert pos.get<bevy.math.Vec3>(0) == .Some(bevy.math.Vec3.new(-2.0563729,35.21442,23.045118))
+        let uv = loaded.mesh.try_attribute(bevy.mesh.ATTRIBUTE_UV_0.id)?
+        assert uv.get<bevy.math.Vec2>(0) == .Some(bevy.math.Vec2.new(0.528712,0.678552))
+        let joints = loaded.mesh.try_attribute(bevy.mesh.ATTRIBUTE_JOINT_INDEX.id)?
+        assert joints.get<bevy.mesh.JointIndices>(0) == .Some(bevy.mesh.JointIndices { lanes: [2,16,0,0] })
+        let weights = loaded.mesh.try_attribute(bevy.mesh.ATTRIBUTE_JOINT_WEIGHT.id)?
+        assert weights.get<bevy.math.Vec4>(0) == .Some(bevy.math.Vec4.new(0.6,0.4,0.0,0.0))
+        let normals = loaded.mesh.try_attribute(bevy.mesh.ATTRIBUTE_NORMAL.id)?
+        assert normals.len() == 1728 && normals.get<bevy.math.Vec3>(0) == normals.get<bevy.math.Vec3>(2)
+    }
+}
+
+test "glTF primitive widens RGB, filters invalid normals and unsupported semantics, checks topology" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":3}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":3}],\"accessors\":[{\"bufferView\":0,\"count\":1,\"type\":\"VEC3\",\"componentType\":5121,\"normalized\":true}],\"meshes\":[{\"primitives\":[{\"mode\":0,\"attributes\":{\"POSITION\":0,\"NORMAL\":0,\"COLOR_0\":0,\"_EXTRA\":0}}]}]}")?
+    let data: Vec<u8> = [255,0,255]
+    let source = Buffers { bin: data }
+    let loaded = doc.load_primitive(0,0,source,MeshSettings {})?
+    assert loaded.mesh.primitive_topology() == .PointList && loaded.skipped.len() == 2
+    assert loaded.mesh.try_attribute(bevy.mesh.ATTRIBUTE_COLOR.id)?.get<bevy.math.Vec4>(0) == .Some(bevy.math.Vec4.new(1.0,0.0,1.0,1.0))
+    assert !loaded.mesh.contains_attribute(bevy.mesh.ATTRIBUTE_NORMAL.id)?
+    doc.meshes[0].primitives[0].mode = .Some(6)
+    assert (try doc.load_primitive(0,0,source,MeshSettings {})) is .Err(.UnsupportedPrimitive(6))
+}
+
+test "glTF morph targets zero fill missing rows and ignore malformed extras or invalid displacement formats" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":3}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":3}],\"accessors\":[{\"bufferView\":0,\"count\":1,\"type\":\"VEC3\",\"componentType\":5120,\"normalized\":true},{\"count\":2,\"type\":\"VEC3\",\"componentType\":5126}],\"meshes\":[{\"extras\":{\"targetNames\":\"not a list\"},\"primitives\":[{\"mode\":1,\"attributes\":{\"POSITION\":0},\"targets\":[{\"NORMAL\":0,\"POSITION\":1}]}]}]}")?
+    let raw: Vec<u8> = [127,0,128]
+    let source = Buffers { bin: raw }
+    let loaded = doc.load_primitive(0, 0, source, MeshSettings {})?
+    assert loaded.mesh.primitive_topology() == .LineList
+    assert loaded.mesh.morph_target_names()?.is_none()
+    let target = loaded.mesh.try_morph_targets()?
+    assert target.len() == 2 && target[0].normal == bevy.math.Vec3.new(1.0,0.0,-1.0)
+    assert target[0].position == bevy.math.ZERO && target[1].normal == bevy.math.ZERO
+    doc.accessors[0].normalized = false
+    let invalid = doc.load_primitive(0, 0, source, MeshSettings {})?
+    assert invalid.skipped == ["targets"] && !invalid.mesh.has_morph_targets()?
+}
+
+test "glTF primitive modes and invalid document indices report typed errors" {
+    assert topology(3)? == .LineStrip
+    assert topology(5)? == .TriangleStrip
+    assert (try topology(2)) is .Err(.UnsupportedPrimitive(2))
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[]}]}")?
+    let empty: Vec<u8> = []
+    let source = Buffers { bin: empty }
+    assert (try doc.load_primitive(0, 1, source, MeshSettings {})) is .Err(.InvalidPrimitive(1))
+    assert (try doc.load_primitive(1, 0, source, MeshSettings {})) is .Err(.InvalidMesh(1))
+}

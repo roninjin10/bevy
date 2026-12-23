@@ -1,0 +1,36 @@
+namespace parity
+
+priv fn gltf_morph(data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/MorphStressTest.gltf", 1048576)?
+    let .Ok(doc) = try bevy.gltf.Document.parse(bytes) else { fail .GltfMorphMismatch }
+    let .Ok(h) = try doc.hierarchy() else { fail .GltfMorphMismatch }
+    if h.nodes.len() != 1 || doc.animations.len() != 3 || doc.buffers.len() != 1 { fail .GltfMorphMismatch }
+    let .Some(target) = h.nodes[0].target else { fail .GltfMorphMismatch }
+    let .Some(uri) = doc.buffers[0].uri else { fail .GltfMorphMismatch }
+    let .Ok(.Data(payload)) = try bevy.gltf.decode_buffer_uri(uri) else { fail .GltfMorphMismatch }
+    let external: Vec<Vec<u8>> = [move payload]
+    let source = bevy.gltf.Buffers { bin: data[0..0], external: .Some(external) }
+    let at: u64 = 0
+    for i in 0..doc.animations.len() {
+        let .Ok(loaded) = try doc.load_animation(i, h, source) else { fail .GltfMorphMismatch }
+        if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != loaded.clip.duration.to_bits() {
+            fail .GltfMorphMismatch
+        }
+        at += 4
+        for j in 0..512 {
+            let time = (j.to_f32() - 8.0) / 48.0
+            let .Some(weights) = loaded.clip.sample_weights(target, time) else { fail .GltfMorphMismatch }
+            if weights.len() != 8 || at + 32 > data.len() { fail .GltfMorphMismatch }
+            for k in 0..8 {
+                let actual = weights[k].to_bits()
+                let expected = std.bytes.load_u32_le(data, at)
+                if actual != expected {
+                    std.sys.Stdio.write_out("Morph clip $i frame $j weight $k at $at expected $expected found $actual\n")?
+                    fail .GltfMorphMismatch
+                }
+                at += 4
+            }
+        }
+    }
+    if at != data.len() { fail .GltfMorphMismatch }
+}

@@ -1,0 +1,61 @@
+namespace bevy.gltf
+
+test "glTF loads percent-escaped sibling data from its asset source and watches dependencies" {
+    let root = bevy.asset.AssetPath.parse("bundle://scene/main.gltf")?
+    let path = "scene/data file.bin"
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":1,\"uri\":\"data%20file.bin\"},{\"byteLength\":1,\"uri\":\"data:application/octet-stream;base64,BA==\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":1}],\"accessors\":[{\"bufferView\":0,\"componentType\":5121,\"count\":1,\"type\":\"SCALAR\"}]}"
+    let blob: Vec<u8> = []
+    blob.push_bytes(json)
+    let source = bevy.asset.MemorySource.new()
+    source.insert(root.path, .Asset, move blob)?
+    source.insert(path, .Asset, [7])?
+    source.watch(.Automatic)
+    let app = bevy.asset.MemoryAssetServer.new<u8, u8>(bevy.asset.MemorySource.new())
+    app.sources.insert("bundle", move source)
+    let _ = app.loaders.register("gltf", ["gltf"], 1)
+    let h = app.load(root)
+    defer { h.release(); app.deinit() }
+    let calls: u64 = 0
+    for step in 0..3 {
+        if step == 1 {
+            let rows = app.sources.values_view_mut()
+            rows[0].insert(path, .Asset, [12])?
+        }
+        app.update_with_context(bevy.ecs.Tick { value: step.to_u32() }, { _, mut context, bytes =>
+            calls += 1
+            let .Ok(doc) = try Document.parse(bytes) else { return .Err("doc") }
+            let .Ok(loaded) = try doc.load_buffers(mut context, bytes[0..0]) else { return .Err("buffers") }
+            let .Ok(first) = try doc.read_floats(0, loaded.view()) else { return .Err("float") }
+            .Ok(bevy.asset.LoadedAsset { value: first[0].to_u8() + loaded.external[1][0] })
+        })
+        let expected: u8 = if step == 2 { 16 } else { 11 }
+        if app.server.get(h.id()) is .Some(value) { assert value == expected } else { assert false }
+    }
+    assert calls == 2 && app.server.store.len() == 1
+}
+
+test "glTF buffer errors retain failing slot and distinguish missing files, malformed URI and absent blob" {
+    let root = bevy.asset.AssetPath.parse("models/scene.gltf")?
+    let source = bevy.asset.MemorySource.new()
+    source.insert(root.path, .Asset, [1])?
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":1,\"uri\":\"data:application/octet-stream,a\"},{\"byteLength\":1}]}")?
+    let app = bevy.asset.MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("gltf", ["gltf"], 1)
+    let h = app.load(root)
+    defer { h.release(); app.deinit() }
+    app.update_with_context(bevy.ecs.Tick { value: 0 }, { _, mut context, bytes =>
+        assert (try doc.load_buffers(mut context, bytes[0..0])) is .Err(.MissingBlob(1))
+        let .Ok(loaded) = try doc.load_buffers(mut context, bytes) else { return .Err("missing GLB") }
+        assert loaded.external[0] == [97] && loaded.external[1].is_empty() && loaded.bin[0] == 1
+        doc.buffers[1].uri = .Some("missing.bin")
+        assert (try doc.load_buffers(mut context, bytes)) is .Err(.Read(1, .AssetReaderError(.NotFound)))
+        doc.buffers[1].uri = .Some("asset://")
+        assert (try doc.load_buffers(mut context, bytes)) is .Err(.Read(1, .EmptyPath))
+        doc.buffers[1].uri = .Some("://bad")
+        assert (try doc.load_buffers(mut context, bytes)) is .Err(.Path(1, .MissingSource))
+        doc.buffers[1].uri = .Some("data:image/png,encoded")
+        assert (try doc.load_buffers(mut context, bytes)) is .Err(.Uri(1, .UnsupportedFormat))
+        .Ok(bevy.asset.LoadedAsset { value: 7 })
+    })
+    assert app.server.is_loaded_with_dependencies(h.id())
+}

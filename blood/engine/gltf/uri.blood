@@ -1,0 +1,87 @@
+namespace bevy.gltf
+
+@derive(Eq)
+pub enum BufferUri { Data(Vec<u8>), External(str) }
+
+@derive(Copy, Eq)
+pub enum UriError { InvalidUtf8, UnsupportedFormat, InvalidBase64(u64) }
+
+priv fn hex_value(c: u8) -> u8 {
+    if c <= 57 { return c - 48 }
+    std.text.ascii_lower(c) - 87
+}
+
+priv fn percent_decode(uri: str) -> str fails { UriError } {
+    let bytes = Vec.with_capacity<u8>(uri.len())
+    let i: u64 = 0
+    while i < uri.len() {
+        if uri.byte(i) == 37 && i + 2 < uri.len() &&
+            std.text.is_ascii_hexdigit(uri.byte(i + 1)) && std.text.is_ascii_hexdigit(uri.byte(i + 2)) {
+            bytes.push(hex_value(uri.byte(i + 1)) * 16 + hex_value(uri.byte(i + 2)))
+            i += 3
+        } else {
+            bytes.push(uri.byte(i))
+            i += 1
+        }
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail .InvalidUtf8 }
+    move text
+}
+
+priv fn sextet(data: str, at: u64) -> u8 fails { UriError } {
+    let c = data.byte(at)
+    if c >= 65 && c <= 90 { return c - 65 }
+    if c >= 97 && c <= 122 { return c - 71 }
+    if c >= 48 && c <= 57 { return c + 4 }
+    if c == 43 { return 62 }
+    if c == 47 { return 63 }
+    fail .InvalidBase64(at)
+}
+
+/// Match the STANDARD alphabet, mandatory padding and zero trailing bits.
+priv fn base64_bytes(data: str) -> Vec<u8> fails { UriError } {
+    if data.len() % 4 != 0 { fail .InvalidBase64(data.len()) }
+    let out = Vec.with_capacity<u8>(data.len() / 4 * 3)
+    for block in 0..data.len() / 4 {
+        let i = block * 4
+        let a = sextet(data, i)?
+        let b = sextet(data, i + 1)?
+        out.push(a * 4 + b / 16)
+        let last = i + 4 == data.len()
+        if last && data.byte(i + 2) == 61 {
+            if data.byte(i + 3) != 61 || b % 16 != 0 { fail .InvalidBase64(i + 2) }
+            break
+        }
+        let c = sextet(data, i + 2)?
+        out.push((b % 16) * 16 + c / 4)
+        if last && data.byte(i + 3) == 61 {
+            if c % 4 != 0 { fail .InvalidBase64(i + 3) }
+            break
+        }
+        out.push((c % 4) * 64 + sextet(data, i + 3)?)
+    }
+    move out
+}
+
+priv fn decoded_buffer(uri: str) -> BufferUri fails { UriError } {
+    if uri.starts_with("data:") {
+        let comma = std.text.find_byte_in(uri, 5, uri.len(), 44)
+        if comma < uri.len() {
+            let encoded = uri[5..comma].ends_with(";base64")
+            let end = if encoded { comma - 7 } else { comma }
+            let mime = uri[5..end]
+            if mime != "application/gltf-buffer" && mime != "application/octet-stream" { fail .UnsupportedFormat }
+            let data = uri[comma + 1..uri.len()]
+            if encoded { return .Data(base64_bytes(data)?) }
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(data)
+            return .Data(move bytes)
+        }
+    }
+    .External(uri.clone())
+}
+
+pub fn decode_buffer_uri(uri: str) -> BufferUri fails { UriError } {
+    if uri.contains("%") { return decoded_buffer(percent_decode(uri)?)? }
+    decoded_buffer(uri)?
+}

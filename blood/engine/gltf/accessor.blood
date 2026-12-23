@@ -13,6 +13,10 @@ pub struct BufferView {
     pub byte_stride: Option<u64>
 }
 
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "UPPERCASE")
+pub enum Shape { Scalar, Vec2, Vec3, Vec4, Mat2, Mat3, Mat4 }
+
 @derive(std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Accessor {
@@ -20,7 +24,7 @@ pub struct Accessor {
     @std.Json(default) pub byte_offset: u64
     pub component_type: u64
     pub count: u64
-    @std.Json(rename: "type") pub shape: str
+    @std.Json(rename: "type") pub shape: Shape
     @std.Json(default) pub normalized: bool
     pub sparse: Option<Sparse>
 }
@@ -98,42 +102,81 @@ priv fn layout(a: Accessor, index: u64) -> Layout fails { AccessError } {
     let size = component_size(a.component_type)
     if size == 0 || (a.normalized && a.component_type >= 5125) { fail .Format(index) }
     let rows: u64 = match a.shape {
-        "SCALAR" => 1, "VEC2" | "MAT2" => 2, "VEC3" | "MAT3" => 3, "VEC4" | "MAT4" => 4,
-        _ => { fail .Format(index) }
+        .Scalar => 1, .Vec2 | .Mat2 => 2, .Vec3 | .Mat3 => 3, .Vec4 | .Mat4 => 4
     }
-    let columns = if a.shape.starts_with("MAT") { rows } else { 1 }
+    let columns = match a.shape { .Mat2 | .Mat3 | .Mat4 => rows, _ => 1 }
     let pitch = if columns == 1 { rows * size } else { (rows * size + 3) / 4 * 4 }
     Layout { rows, columns, size, pitch }
 }
 
-priv fn unpack(mut values: Vec<f32>, start: u64, data: [u8], at: u64, l: Layout, a: Accessor) {
+// Specialize the component decoder while sharing stride, padding and
+// sparse validation. Converting mesh indices through f32 loses high bits.
+priv trait Element {
+    fn decode(data: [u8], at: u64, accessor: Accessor) -> Self from {}
+}
+
+impl Element for f32 {
+    fn decode(data: [u8], at: u64, a: Accessor) -> Self {
+        component(data, at, a.component_type, a.normalized)
+    }
+}
+
+impl Element for u16 {
+    fn decode(data: [u8], at: u64, a: Accessor) -> Self {
+        if a.component_type == 5121 { data[at].to_u16() } else { std.bytes.load_u16_le(data, at) }
+    }
+}
+
+impl Element for u32 {
+    fn decode(data: [u8], at: u64, _: Accessor) -> Self { std.bytes.load_u32_le(data, at) }
+}
+
+priv fn unpack<T: Element>(
+    mut values: Vec<T>, start: u64, data: [u8], at: u64, l: Layout, a: Accessor
+) {
     for col in 0..l.columns {
         for row in 0..l.rows {
-            values[start + col * l.rows + row] = component(data, at + col * l.pitch + row * l.size, a.component_type, a.normalized)
+            let value = Element.decode<T>(data, at + col * l.pitch + row * l.size, a)
+            let dest = start + col * l.rows + row
+            if dest == values.len() { values.push(move value) } else { values[dest] = move value }
         }
     }
 }
 
+pub fn Document.read_indices(doc: Document, index: u64, source: Buffers) -> bevy.mesh.Indices fails { AccessError } {
+    if index >= doc.accessors.len() { fail .InvalidAccessor(index) }
+    let a = doc.accessors[index]
+    if a.normalized || a.shape != .Scalar { fail .Format(index) }
+    match a.component_type {
+        5121 | 5123 => .U16(doc.components<u16>(index, source)?),
+        5125 => .U32(doc.components<u32>(index, source)?),
+        _ => { fail .Format(index) }
+    }
+}
+
 pub fn Document.read_floats(doc: Document, index: u64, source: Buffers) -> Vec<f32> fails { AccessError } {
+    doc.components<f32>(index, source)?
+}
+
+priv fn Document.components<T: Element + std.Default>(doc: Document, index: u64, source: Buffers) -> Vec<T> fails { AccessError } {
     if index >= doc.accessors.len() { fail .InvalidAccessor(index) }
     let a = doc.accessors[index]
     let l = layout(a, index)?
     let width = l.pitch * l.columns
     let n = l.rows * l.columns
-    // Sparse data may describe an arbitrarily large zero-filled base.
-    if a.count > 67108864 / n && a.buffer_view.is_none() { fail .Range(index) }
-    let values: Vec<f32> = []
+    let values: Vec<T> = []
     if a.buffer_view is .Some(v) {
         let data = doc.view(source, v)?
         let stride = doc.buffer_views[v].byte_stride.unwrap_or(width)
         if !fits(data.len(), a.byte_offset, a.count, stride, width) { fail .Range(index) }
+        values.reserve(a.count * n)
         for i in 0..a.count {
-            for _ in 0..n { values.push(0.0) }
             unpack(mut values, i * n, data, a.byte_offset + i * stride, l, a)
         }
     } else {
         if a.sparse.is_none() { fail .InvalidAccessor(index) }
-        for _ in 0..a.count * n { values.push(0.0) }
+        // Sparse data may describe an arbitrarily large zero-filled base.
+        if a.count > 67108864 / n { fail .Range(index) }
     }
     if a.sparse is .Some(s) {
         let kind = s.indices.component_type
@@ -143,6 +186,10 @@ pub fn Document.read_floats(doc: Document, index: u64, source: Buffers) -> Vec<f
         let data = doc.view(source, s.values.buffer_view)?
         if s.count > a.count || !fits(indices.len(), s.indices.byte_offset, s.count, size, size)
             || !fits(data.len(), s.values.byte_offset, s.count, width, width) { fail .Sparse(index) }
+        if a.buffer_view.is_none() {
+            values.reserve(a.count * n)
+            for _ in 0..a.count * n { values.push(std.Default.default<T>()) }
+        }
         let next: u64 = 0
         for i in 0..s.count {
             let at = s.indices.byte_offset + i * size
@@ -156,4 +203,11 @@ pub fn Document.read_floats(doc: Document, index: u64, source: Buffers) -> Vec<f
         }
     }
     move values
+}
+
+pub fn Document.read_unsigned_shorts(doc: Document, index: u64, source: Buffers) -> Vec<u16> fails { AccessError } {
+    if index >= doc.accessors.len() { fail .InvalidAccessor(index) }
+    let a = doc.accessors[index]
+    if a.normalized || (a.component_type != 5121 && a.component_type != 5123) { fail .Format(index) }
+    doc.components<u16>(index, source)?
 }
