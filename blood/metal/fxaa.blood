@@ -1,0 +1,63 @@
+namespace bevy_metal
+
+pub fn Device.fxaa_pipeline(
+    d: Device, format: bevy.image.TextureFormat
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    build_pipeline(d, format, .Fxaa, false)?
+}
+
+/// Returns false without touching the destination if FXAA is disabled.
+pub fn Device.fxaa(
+    d: Device, pass: MeshPipeline, source: GpuImage, mut target: GpuImage, settings: bevy.anti_alias.Fxaa
+) -> bool needs { Metal } fails { MetalError } {
+    if !settings.enabled { return false }
+    if d.device.ptr != pass.owner.ptr { fail .WrongDevice }
+    validate_source(d, source)?
+    if pass.kind != .Fxaa || pass.format != target_format(target) || pass.format != target_format(source) ||
+        source.info.texture_descriptor.size != target.info.texture_descriptor.size { fail .InvalidTarget }
+    let .Ok(words) = try bevy.render.shader_words(settings.thresholds(), .Uniform) else { fail .InvalidLayout }
+    draw_fullscreen(d, pass, mut target, [source.color_view ?? source.handle], words)?
+    true
+}
+
+priv linear struct FxaaTarget {
+    pipeline: MeshPipeline
+    scratch: GpuImage
+}
+
+priv fn release_fxaa(move cached: Option<FxaaTarget>) needs { Metal } {
+    if move cached is .Some(pass) {
+        let FxaaTarget { pipeline, scratch } = move pass
+        pipeline.release()
+        scratch.release()
+    }
+}
+
+priv fn create_fxaa(d: Device, source: GpuImage) -> FxaaTarget needs { Metal } fails { MetalError } {
+    let size = source.info.texture_descriptor.size
+    let format = target_format(source)
+    let .Ok(image) = try bevy.image.Image.new_target_texture(size.width, size.height, format, .None) else { fail .InvalidExtent }
+    let scratch = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+    errdefer { scratch.release() }
+    let pipeline = d.fxaa_pipeline(format)?
+    FxaaTarget { pipeline: move pipeline, scratch: move scratch }
+}
+
+/// Both offscreen renderers have fixed display dimensions and format. Keep
+/// the previous surface for the next frame, swapping only after submission.
+priv fn filter_display(
+    d: Device, mut output: GpuImage, mut cache: Option<FxaaTarget>, settings: Option<bevy.anti_alias.Fxaa>
+) needs { Metal } fails { MetalError } {
+    let .Some(fxaa) = settings else {
+        release_fxaa(std.mem.replace(mut cache, .None))
+        return
+    }
+    if !fxaa.enabled { return }
+    let pending = std.mem.replace(mut cache, .None)
+    let pass = if move pending is .Some(p) { move p } else { create_fxaa(d, output)? }
+    errdefer { release_fxaa(.Some(move pass)) }
+    let _ = d.fxaa(pass.pipeline, output, mut pass.scratch, fxaa)?
+    let FxaaTarget { pipeline, scratch } = move pass
+    let previous = std.mem.replace(mut output, move scratch)
+    release_fxaa(std.mem.replace(mut cache, .Some(FxaaTarget { pipeline: move pipeline, scratch: move previous })))
+}

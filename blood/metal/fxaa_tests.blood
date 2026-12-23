@@ -1,0 +1,185 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "FXAA uses linear subpixel samples, preserves alpha and separates dark and relative sensitivity" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(8, 8, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let pass = d.fxaa_pipeline(.Rgba8Unorm)?
+        defer { pass.release() }
+        let peaks = [255u8, 64, 1]
+        let floor = [0u8, 42, 0]
+        for i in 0..3 {
+            let bytes = Vec.zeroed_u8(256)
+            for n in 0..64 {
+                for c in 0..3 { bytes[4*n+c] = if n == 36 { peaks[i] } else { floor[i] } }
+                bytes[4*n+3] = (3*n).to_u8()
+            }
+            image.data = .Some(move bytes)
+            let source = d.create_image(image, plugin)?
+            defer { source.release() }
+            let fxaa = bevy.anti_alias.Fxaa {}
+            assert d.fxaa(pass, source, mut target, fxaa)?
+            let filtered = target.read(0, 0)?
+            let original = source.read(0, 0)?
+            for n in 0..64 { assert filtered[4*n+3] == original[4*n+3] }
+            // An isolated maximum gets a 0.75 pixel offset into its neighbor.
+            assert filtered[..4] == original[..4]
+            if i == 0 { assert filtered[144..147] == [64u8, 64, 64] }
+            if i == 1 {
+                assert filtered[144] == 47 || filtered[144] == 48
+                fxaa.edge_threshold = .Low
+            }
+            if i == 2 {
+                assert filtered[144] == 0
+                fxaa.edge_threshold_min = .Low
+            }
+            if i != 0 {
+                assert d.fxaa(pass, source, mut target, fxaa)?
+                assert target.read(0, 0)? == original
+            }
+            fxaa.enabled = false
+            assert !d.fxaa(pass, source, mut target, fxaa)?
+            if i == 0 { assert target.read(0, 0)? == filtered }
+        }
+    }
+}
+
+@target(os: "macos")
+test "FXAA on a sprite view feeds screenshots, reuses its surfaces and skips inactive cameras" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 9, 9, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let id = world.spawn_empty()?
+        let color = bevy.color.Color.from_components(.LinearRgba, [1.0, 1.0, 1.0, 1.0])
+        scene.sprites.insert(mut world, id, bevy.sprite.Sprite.from_color(color, bevy.math.Vec2.splat(1.0)))?
+        assert scene.frame(d, mut world)?.draws == 1
+        let stable = scene.read()?
+        assert stable[160] == 255
+        let original = scene.target.handle.ptr
+        scene.view.fxaa = .Some(bevy.anti_alias.Fxaa {})
+        assert scene.frame(d, mut world)?.draws == 1
+        let smooth = scene.read()?
+        assert smooth[160] > 130 && smooth[160] < 150
+        assert scene.target.handle.ptr != original
+        let shots = bevy.render.Screenshots.new()
+        defer { shots.deinit() }
+        let handle = bevy.camera.ManualTextureViewHandle { id: 3 }
+        let _ = shots.spawn(mut world, bevy.render.Screenshot.texture_view(handle))?
+        let requests = shots.extract(mut world)
+        assert scene.capture(mut shots, requests[0], handle)?
+        scene.view.camera.camera.is_active = false
+        assert scene.frame(d, mut world)?.draws == 0
+        assert scene.read()? == smooth && scene.target.handle.ptr != original
+        scene.view.camera.camera.is_active = true
+        assert scene.frame(d, mut world)?.draws == 1
+        assert scene.read()? == smooth && scene.target.handle.ptr == original
+        scene.view.fxaa = .None
+        assert scene.frame(d, mut world)?.draws == 1
+        assert scene.read()? == stable
+        let captured = false
+        shots.trigger(mut world, { mut _, move event =>
+            let .Some(pixels) = event.image.data else { assert false; return }
+            captured = pixels == smooth
+        })
+        assert captured
+        shots.clear(mut world)
+    }
+}
+
+@target(os: "macos")
+test "FXAA camera extraction runs after HDR tone mapping and follows component replacement and removal" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 9, 9, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let id = world.spawn_empty()?
+        let material = bevy.pbr.StandardMaterial.default()
+        material.properties.unlit = true
+        let _ = scene.assignments.insert(mut world, id, scene.materials.add(move material))?
+        let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(0.18, 0.18))?
+        scene.meshes.insert(mut world, id, .Mesh3d, scene.geometry.add(move mesh))?
+        world.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-2.0) })])?
+        let tone = bevy.render.TonemappingSettings { method: .Reinhard, dither: .Disabled }
+        scene.set_tonemapping(d, tone, .None)?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        let stable = scene.read()?
+        assert stable[160] == 188
+        let _ = world.insert_typed(camera, .Fxaa(bevy.anti_alias.Fxaa {}))?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        let smooth = scene.read()?
+        assert smooth[160] >= 103 && smooth[160] <= 107
+        let _ = world.insert_typed(camera, .Fxaa(bevy.anti_alias.Fxaa { enabled: false }))?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        assert scene.read()? == stable
+        tone.method = .None
+        scene.set_tonemapping(d, tone, .None)?
+        let _ = world.insert_typed(camera, .Fxaa(bevy.anti_alias.Fxaa {}))?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        let ldr = scene.read()?
+        assert ldr[160] > 130 && ldr[160] < 150
+        let _ = world.take_typed(camera, bevy.reflect.TypeId.of<bevy.anti_alias.Fxaa>())
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        assert scene.read()?[160] == 255
+    }
+}
+
+@target(os: "macos")
+test "FXAA follows both orientations of a stepped edge to its near endpoint and validates targets" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let image = bevy.image.Image.new_target_texture(64, 64, .Rgba8Unorm, .None)?
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let pass = d.fxaa_pipeline(.Rgba8Unorm)?
+        defer { pass.release() }
+        let output = d.create_image(image, plugin)?
+        defer { output.release() }
+        let short = d.create_image(bevy.image.Image.new_target_texture(63, 64, .Rgba8Unorm, .None)?, plugin)?
+        defer { short.release() }
+        let wrong = d.mesh_pipeline(.Rgba8Unorm)?
+        defer { wrong.release() }
+        let fxaa = bevy.anti_alias.Fxaa {}
+        for axis in 0..4 {
+            let data = Vec.zeroed_u8(64 * 64 * 4)
+            for y in 0..64 {
+                for x in 0..64 {
+                    let along = if axis < 2 { x } else { y }
+                    let normal = if axis < 2 { y } else { x }
+                    let side = if axis % 2 == 0 { along >= 32 } else { along <= 32 }
+                    let bright = normal > 32 || (normal == 32 && side)
+                    let start = (y*64+x)*4
+                    for c in 0..3 { data[start+c] = if bright { 255 } else { 0 } }
+                    data[start+3] = 179
+                }
+            }
+            image.data = .Some(move data)
+            let source = d.create_image(image, plugin)?
+            defer { source.release() }
+            assert (try d.fxaa(wrong, source, mut output, fxaa)) is .Err(.InvalidTarget)
+            assert (try d.fxaa(pass, source, mut short, fxaa)) is .Err(.InvalidTarget)
+            assert d.fxaa(pass, source, mut output, fxaa)?
+            // The first endpoint is 1 pixel away. The other exhausts the
+            // 12-step Bevy quality schedule at 26.5 pixels.
+            let expected = 255.0f32 * (0.5 + 1.0 / 27.5)
+            let center = (32 * 64+32)*4
+            let pixels = output.read(0, 0)?
+            assert (pixels[center].to_f32()-expected).abs() < 1.0 && pixels[center+3] == 179
+        }
+    }
+}
