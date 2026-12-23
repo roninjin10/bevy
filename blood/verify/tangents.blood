@@ -1,0 +1,47 @@
+namespace parity
+
+priv fn tangent_input(data: [u8], mut at: u64, i: u64) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    if at + 8 > data.len() { fail .InvalidLength }
+    let count = std.bytes.load_u32_le(data, at).to_u64()
+    let length = std.bytes.load_u32_le(data, at + 4).to_u64()
+    at += 8
+    if at + count * 48 + length * 4 > data.len() { fail .InvalidLength }
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    for attr in [bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.ATTRIBUTE_NORMAL, bevy.mesh.ATTRIBUTE_UV_0] {
+        let size = attr.format.size() * count
+        let raw = Vec.zeroed_u8(size)
+        raw.copy_from_slice(0, data, at, size)
+        at += size
+        mesh.insert_attribute(attr, bevy.mesh.VertexAttributeValues.from_bytes(attr.format, move raw)?)?
+    }
+    if (i / 9) % 3 != 0 {
+        let indices: bevy.mesh.Indices = if (i / 9) % 3 == 1 { .U16([]) } else { .U32([]) }
+        for _ in 0..length {
+            indices.push(std.bytes.load_u32_le(data, at))
+            at += 4
+        }
+        mesh.insert_indices(move indices)?
+    }
+    move mesh
+}
+
+priv fn tangent_cases(data: [u8]) needs { std.sys.Stdio, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..1536 {
+        let .Ok(mesh) = try tangent_input(data, mut at, i) else { fail .TangentMismatch }
+        let .Ok(_) = try mesh.generate_tangents() else { fail .TangentMismatch }
+        let .Ok(column) = try mesh.try_attribute(bevy.mesh.ATTRIBUTE_TANGENT.id) else { fail .TangentMismatch }
+        let actual = column.bytes()
+        if at + actual.len() > data.len() { fail .TangentMismatch }
+        for k in 0..(actual.len() / 4) {
+            let expected = std.bytes.load_u32_le(data, at + 4 * k)
+            let got = std.bytes.load_u32_le(actual, 4 * k)
+            if expected != got {
+                std.sys.Stdio.write_out("Tangent mesh $i float $k expected $expected got $got\n")?
+                fail .TangentMismatch
+            }
+        }
+        at += actual.len()
+    }
+    if at != data.len() { fail .TangentMismatch }
+}

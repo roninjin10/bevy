@@ -1,0 +1,90 @@
+namespace bevy.mesh
+
+test "disjoint mesh attributes keep request order and offer only the first occurrence for editing" {
+    let mesh = geometry_mesh(.PointList)?
+    mesh.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.Y]))?
+    mesh.try_disjoint_attributes_mut([9, 1, 1, 0, 0], { mut attrs =>
+        assert attrs.len() == 5
+        assert attrs.column(0).is_none() && attrs.column(2).is_none() && attrs.column(4).is_none()
+        assert attrs.column(1) is .Some(n) && n.attribute == ATTRIBUTE_NORMAL
+        assert attrs.column(3) is .Some(p) && p.attribute == ATTRIBUTE_POSITION
+        let .Some(a) = attrs.column(1) else { assert false; return }
+        let value = a.values.get<bevy.math.Vec3>(0) ?? bevy.math.ZERO
+        attrs.set_vertex(3, 0, value.scale(2.0))?
+        assert (try attrs.set_vertex(4, 0, value)) is .Err(.NotFound)
+        assert (try attrs.set_vertex(1, 0, 3u32)) is .Err(.InvalidFormat)
+        assert (try attrs.set_vertex(1, 1, value)) is .Err(.OutOfBounds)
+    })?
+    assert mesh.try_attribute(0)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.Y.scale(2.0))
+    assert mesh.attributes()?[0].attribute == ATTRIBUTE_POSITION
+    mesh.try_disjoint_attributes_mut([], { mut attrs => assert attrs.len() == 0 })?
+}
+
+test "disjoint mesh edits preserve earlier writes on failure and refuse edits after extraction" {
+    let mesh = geometry_mesh(.PointList)?
+    let result = try mesh.try_disjoint_attributes_mut([0, 0], { mut attrs =>
+        attrs.set_vertex(0, 1, bevy.math.Y)?
+        attrs.set_vertex(1, 1, bevy.math.Z)?
+    })
+    assert result is .Err(.NotFound)
+    assert mesh.try_attribute(0)?.get<bevy.math.Vec3>(1) == .Some(bevy.math.Y)
+    let _ = mesh.take_gpu_data()?
+    assert (try mesh.try_disjoint_attributes_mut([], { mut _ => assert false })) is .Err(.ExtractedToRenderWorld)
+}
+
+test "mesh index edits distinguish absent and extracted arrays and keep promotions" {
+    let mesh = geometry_mesh(.TriangleList)?
+    assert !mesh.edit_indices({ mut _ => assert false })?
+    mesh.insert_indices(.U16([2, 4]))?
+    assert mesh.edit_indices({ mut indices => indices.push(65536) })?
+    assert mesh.try_indices()?.format() == .Uint32
+    assert mesh.try_indices()?.values() == [2, 4, 65536]
+    let _ = mesh.take_gpu_data()?
+    assert (try mesh.edit_indices({ mut _ => assert false })) is .Err(.ExtractedToRenderWorld)
+}
+
+@derive(Copy)
+priv enum EditFailure { Interrupted }
+
+priv fn interrupt_edit() fails { EditFailure } { fail .Interrupted }
+
+test "mesh edit scopes restore storage when an application callback fails" {
+    let mesh = geometry_mesh(.PointList)?
+    mesh.insert_indices(.U16([1]))?
+    let stopped = try {
+        let _ = mesh.edit_indices({ mut indices =>
+            indices.push(2)
+            interrupt_edit()?
+        })?
+        false
+    } catch {
+        EditFailure.Interrupted => { true },
+        _ => ?
+    }
+    assert stopped && mesh.try_indices()?.values() == [1, 2]
+    let edited = try {
+        mesh.try_disjoint_attributes_mut([0], { mut attrs =>
+            attrs.set_vertex(0, 1, bevy.math.Y)?
+            interrupt_edit()?
+        })?
+        false
+    } catch {
+        EditFailure.Interrupted => { true },
+        _ => ?
+    }
+    assert edited && mesh.try_attribute(0)?.get<bevy.math.Vec3>(1) == .Some(bevy.math.Y)
+}
+
+test "disjoint mesh edits can resize a whole column and reject incompatible replacements" {
+    let mesh = geometry_mesh(.PointList)?
+    mesh.try_disjoint_attributes_mut([0, 0], { mut attrs =>
+        let points = VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.Z])
+        assert (try attrs.replace(1, points.clone())) is .Err(.NotFound)
+        let previous = attrs.replace(0, move points)?
+        assert previous.len() == 4
+        let wrong = VertexAttributeValues.encode<u32>([1, 2, 3])
+        assert (try attrs.replace(0, move wrong)) is .Err(.InvalidFormat)
+    })?
+    assert mesh.count_vertices()? == 1
+    assert mesh.try_attribute(0)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.Z)
+}

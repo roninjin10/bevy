@@ -1,0 +1,294 @@
+namespace bevy.mesh
+
+// Altered implementation for Blood, adapted from bevy_mikktspace 1.0.0
+// for Bevy's triangle-list meshes. Original notices follow.
+// # Copyright
+//
+// This code is a Rust reimplementation of <https://github.com/mmikk/MikkTSpace>.
+// The copyright notice below reflects that history, and should not be removed.
+//
+// > Copyright (C) 2011 by Morten S. Mikkelsen
+// >
+// > This software is provided 'as-is', without any express or implied
+// > warranty.  In no event will the authors be held liable for any damages
+// > arising from the use of this software.
+// >
+// > Permission is granted to anyone to use this software for any purpose,
+// > including commercial applications, and to alter it and redistribute it
+// > freely, subject to the following restrictions:
+// >
+// > 1. The origin of this software must not be misrepresented; you must not
+// >    claim that you wrote the original software. If you use this software
+// >    in a product, an acknowledgment in the product documentation would be
+// >    appreciated but is not required.
+// > 2. Altered source versions must be plainly marked as such, and must not be
+// >    misrepresented as being the original software.
+// > 3. This notice may not be removed or altered from any source distribution.
+// Copyright (c) 2017 The mikktspace Library Developers
+//
+// Permission is hereby granted, free of charge, to any
+// person obtaining a copy of this software and associated
+// documentation files (the "Software"), to deal in the
+// Software without restriction, including without
+// limitation the rights to use, copy, modify, merge,
+// publish, distribute, sublicense, and/or sell copies of
+// the Software, and to permit persons to whom the Software
+// is furnished to do so, subject to the following
+// conditions:
+//
+// The above copyright notice and this permission notice
+// shall be included in all copies or substantial portions
+// of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+// ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+// TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+// PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+// SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+// CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+// OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+// IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+// DEALINGS IN THE SOFTWARE.
+//
+
+@derive(Eq)
+pub enum GenerateTangentsError {
+    UnsupportedTopology(PrimitiveTopology)
+    MissingVertexAttribute(str)
+    InvalidVertexAttributeFormat(str, VertexFormat)
+    Access(MeshAccessError)
+}
+
+priv fn tangent_column(
+    mesh: Mesh, attr: MeshVertexAttribute
+) -> view VertexAttributeValues from { mesh } fails { GenerateTangentsError } {
+    let .Ok(column) = try mesh.attribute(attr.id) else { fail .Access(.ExtractedToRenderWorld) }
+    let .Some(values) = column else { fail .MissingVertexAttribute(attr.name.clone()) }
+    if values.format() != attr.format { fail .InvalidVertexAttributeFormat(attr.name.clone(), attr.format) }
+    values
+}
+
+@derive(Copy)
+priv struct TangentVertex {
+    id: u64
+    p: bevy.math.Vec3
+    n: bevy.math.Vec3
+    uv: bevy.math.Vec2
+}
+
+priv struct TangentInput {
+    count: u64
+    vertices: Vec<TangentVertex>
+}
+
+priv fn tangent_input(mesh: Mesh) -> TangentInput from {} fails { GenerateTangentsError } {
+    if mesh.topology != .TriangleList { fail .UnsupportedTopology(mesh.topology) }
+    let positions = tangent_column(mesh, ATTRIBUTE_POSITION)?
+    let normals = tangent_column(mesh, ATTRIBUTE_NORMAL)?
+    let uv = tangent_column(mesh, ATTRIBUTE_UV_0)?
+    let count = positions.len()
+    let len = if mesh.index_data is .Some(indices) { indices.len() } else { count }
+    let vertices = Vec.with_capacity<TangentVertex>(len)
+    for i in 0..(len - len % 3) {
+        let id = if mesh.index_data is .Some(indices) { (indices.get(i) ?? 0).to_u64() } else { i }
+        let .Some(p) = positions.get<bevy.math.Vec3>(id) else { fail .Access(.BadIndices) }
+        let .Some(n) = normals.get<bevy.math.Vec3>(id) else { fail .Access(.BadIndices) }
+        let .Some(tex) = uv.get<bevy.math.Vec2>(id) else { fail .Access(.BadIndices) }
+        vertices.push(TangentVertex { id, p, n, uv: tex })
+    }
+    TangentInput { count, vertices: move vertices }
+}
+
+@derive(Copy)
+priv struct TangentBasis {
+    s: bevy.math.Vec3 = bevy.math.ZERO
+    t: bevy.math.Vec3 = bevy.math.ZERO
+    positive: bool = false
+    singular: bool = true
+    degenerate: bool = false
+}
+
+priv fn mikk_nonzero(x: f32) -> bool { x.abs() > std.f32.from_bits(0x00800000) }
+
+priv fn mikk_normalize(v: bevy.math.Vec3) -> bevy.math.Vec3 {
+    if mikk_nonzero(v.x) || mikk_nonzero(v.y) || mikk_nonzero(v.z) { return v.scale(1.0 / v.length()) }
+    v
+}
+
+priv fn tangent_basis(a: TangentVertex, b: TangentVertex, c: TangentVertex) -> TangentBasis {
+    if a.p == b.p || a.p == c.p || b.p == c.p { return TangentBasis { degenerate: true } }
+    let u = b.uv.sub(a.uv)
+    let v = c.uv.sub(a.uv)
+    let det = u.x * v.y - u.y * v.x
+    if !mikk_nonzero(det) { return TangentBasis { positive: det > 0.0 } }
+    let e = b.p.sub(a.p)
+    let f = c.p.sub(a.p)
+    let s = e.scale(v.y).sub(f.scale(u.y))
+    let t = e.scale(-v.x).add(f.scale(u.x))
+    let sign: f32 = if det > 0.0 { 1.0 } else { -1.0 }
+    TangentBasis {
+        s: mikk_normalize(s).scale(sign), t: mikk_normalize(t).scale(sign), positive: det > 0.0,
+        singular: !mikk_nonzero(s.length() / det.abs()) || !mikk_nonzero(t.length() / det.abs())
+    }
+}
+
+priv fn tangent_plane(v: bevy.math.Vec3, n: bevy.math.Vec3) -> bevy.math.Vec3 {
+    mikk_normalize(v.sub(n.scale(n.dot(v))))
+}
+
+pub fn Mesh.generate_tangents(mut mesh: Mesh) needs { bevy.math.Trigonometry } fails { GenerateTangentsError } {
+    let input = tangent_input(mesh)?
+    let tangents = generate_frames(input)
+    let column = VertexAttributeValues.encode<bevy.math.Vec4>(tangents)
+    if (try mesh.insert_attribute(ATTRIBUTE_TANGENT, move column)) is .Err(err) { fail .Access(err) }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct WeldKey { bits: [u32; 8] }
+
+priv fn weld_key(v: TangentVertex) -> WeldKey {
+    let bits: [u32; 8] = [v.p.x.to_bits(), v.p.y.to_bits(), v.p.z.to_bits(), v.n.x.to_bits(),
+        v.n.y.to_bits(), v.n.z.to_bits(), v.uv.x.to_bits(), v.uv.y.to_bits()]
+    // Equality of coordinates treats both signs of zero as one value.
+    for i in 0..8 { if bits[i] == 0x80000000 { bits[i] = 0 } }
+    WeldKey { bits }
+}
+
+priv fn corner_next(i: u64) -> u64 { if i % 3 == 2 { i - 2 } else { i + 1 } }
+priv fn corner_prev(i: u64) -> u64 { if i % 3 == 0 { i + 2 } else { i - 1 } }
+
+priv struct Corner {
+    representative: u64
+    opposite: Option<u64> = .None
+    visited: bool = false
+    s: bevy.math.Vec3 = bevy.math.ZERO
+    t: bevy.math.Vec3 = bevy.math.ZERO
+    weighted: bevy.math.Vec3 = bevy.math.ZERO
+    result: bevy.math.Vec4
+}
+
+priv fn tangent_corners(v: [TangentVertex], faces: [TangentBasis]) -> Vec<Corner> from {} needs { bevy.math.Trigonometry } {
+    let corners = Vec.with_capacity<Corner>(v.len())
+    for i in 0..v.len() { corners.push(Corner { representative: i, result: bevy.math.X.extend(1.0) }) }
+    let welds = Map.new<WeldKey, u64>()
+    for i in 0..v.len() {
+        let face = faces[i / 3]
+        if face.degenerate { continue }
+        let a = v[i]
+        let key = weld_key(a)
+        let rep = welds.ensure(key, i)
+        corners[i].representative = welds.values_view()[rep]
+        if face.singular { continue }
+        let b = tangent_plane(v[corner_next(i)].p.sub(a.p), a.n)
+        let c = tangent_plane(v[corner_prev(i)].p.sub(a.p), a.n)
+        let cosine = b.dot(c)
+        let clamped: f32 = if cosine < -1.0 { -1.0 } else if cosine > 1.0 { 1.0 } else { cosine }
+        // MikkTSpace takes acos in double precision, then rounds the angle once.
+        let angle = bevy.math.Trigonometry.acos_f64(clamped.to_f64()).to_f32()
+        corners[i].s = tangent_plane(face.s, a.n)
+        corners[i].t = tangent_plane(face.t, a.n)
+        corners[i].weighted = corners[i].s.scale(angle)
+    }
+    for i in 0..v.len() {
+        if faces[i / 3].degenerate { corners[i].representative = welds.lookup(weld_key(v[i])) ?? i }
+    }
+    move corners
+}
+
+@derive(Copy, Eq, Ord)
+priv struct TangentEdge { low: u64, high: u64, start: u64 }
+
+/// Only opposite directions pair. Preserve face order for non-manifold edges.
+priv fn link_edges(mut corners: [Corner], faces: [TangentBasis]) {
+    let edges = Vec.with_capacity<TangentEdge>(corners.len())
+    for i in 0..corners.len() {
+        if faces[i / 3].degenerate { continue }
+        let a = corners[i].representative
+        let b = corners[corner_next(i)].representative
+        edges.push(TangentEdge { low: if a < b { a } else { b }, high: if a < b { b } else { a }, start: i })
+    }
+    edges.sort()
+    let pending: Vec<u64> = []
+    let head: u64 = 0
+    for i in 0..edges.len() {
+        let edge = edges[i]
+        if i == 0 || edges[i-1].low != edge.low || edges[i-1].high != edge.high {
+            pending.clear()
+            head = 0
+        }
+        let a = edge.start
+        if head == pending.len() || corners[pending[head]].representative == corners[a].representative {
+            pending.push(a)
+        } else {
+            let b = pending[head]
+            head += 1
+            corners[a].opposite = .Some(b)
+            corners[b].opposite = .Some(a)
+        }
+    }
+}
+
+priv struct Fan { stack: Vec<u64> = [], members: Vec<u64> = [] }
+
+/// Walk both incident edges iteratively. A singular face adopts the
+/// orientation of the first group to reach any of its corners.
+priv fn Fan.collect(mut fan: Fan, start: u64, mut corners: [Corner], mut faces: [TangentBasis]) {
+    let positive = faces[start / 3].positive
+    fan.members.clear()
+    fan.stack.push(start)
+    while (try fan.stack.pop()) is .Ok(i) {
+        if corners[i].visited { continue }
+        let f = i / 3
+        if faces[f].singular && !corners[corner_prev(i)].visited && !corners[corner_next(i)].visited {
+            faces[f].positive = positive
+        }
+        if faces[f].positive != positive { continue }
+        corners[i].visited = true
+        fan.members.push(i)
+        if corners[i].opposite is .Some(next) { fan.stack.push(corner_next(next)) }
+        if corners[corner_prev(i)].opposite is .Some(prev) { fan.stack.push(prev) }
+    }
+    fan.members.sort()
+}
+
+/// MikkTSpace's default threshold is -1. Opposite projected axes split
+/// a fan even when the triangles have the same UV orientation.
+priv fn Fan.evaluate(fan: Fan, mut corners: [Corner], faces: [TangentBasis]) {
+    for i in fan.members {
+        let face = faces[i / 3]
+        let sum = bevy.math.ZERO
+        for j in fan.members {
+            if faces[j / 3].singular { continue }
+            if i == j || face.singular || (corners[i].s.dot(corners[j].s) > -1.0 && corners[i].t.dot(corners[j].t) > -1.0) {
+                sum = sum.add(corners[j].weighted)
+            }
+        }
+        corners[i].result = mikk_normalize(sum).extend(if face.positive { -1.0 } else { 1.0 })
+    }
+}
+
+priv fn generate_frames(input: TangentInput) -> Vec<bevy.math.Vec4> from {} needs { bevy.math.Trigonometry } {
+    let v = input.vertices[..]
+    let faces = Vec.with_capacity<TangentBasis>(v.len() / 3)
+    for face in 0..(v.len() / 3) {
+        let i = face * 3
+        faces.push(tangent_basis(v[i], v[i+1], v[i+2]))
+    }
+    let corners = tangent_corners(v, faces)
+    link_edges(mut corners, faces)
+    let fan = Fan {}
+    for i in 0..v.len() {
+        if corners[i].visited || faces[i / 3].singular { continue }
+        fan.collect(i, mut corners, mut faces)
+        fan.evaluate(mut corners, faces)
+    }
+    let out = Vec.with_capacity<bevy.math.Vec4>(input.count)
+    for _ in 0..input.count { out.push(bevy.math.ZERO.extend(-0.0)) }
+    // Bevy writes back in original face order, so the final incident
+    // corner wins when a single vertex belongs to multiple groups.
+    for i in 0..v.len() {
+        let source = if faces[i / 3].degenerate { corners[i].representative } else { i }
+        out[v[i].id] = corners[source].result
+    }
+    move out
+}

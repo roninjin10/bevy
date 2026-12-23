@@ -1,0 +1,167 @@
+namespace bevy.mesh
+
+priv fn tangent_triangle() -> Mesh fails { MeshAccessError } {
+    let mesh = geometry_mesh(.TriangleList)?
+    mesh.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.Z, bevy.math.Z, bevy.math.Z, bevy.math.Z
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([
+        bevy.math.ZERO.xy(), bevy.math.X.xy(), bevy.math.Y.xy(), bevy.math.ZERO.xy()
+    ]))?
+    move mesh
+}
+
+test "mesh tangent diagnostics check topology, positions, normals and UVs in order" {
+    provide { bevy.math.PortableTrig } {
+        let lines = Mesh.new(.LineList, bevy.asset.RenderAssetUsages {})
+        assert (try lines.generate_tangents()) is .Err(.UnsupportedTopology(.LineList))
+        let no_pos = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+        assert (try no_pos.generate_tangents()) is .Err(.MissingVertexAttribute("Vertex_Position"))
+        let mesh = geometry_mesh(.TriangleList)?
+        assert (try mesh.generate_tangents()) is .Err(.MissingVertexAttribute("Vertex_Normal"))
+        mesh.compute_normals()?
+        assert (try mesh.generate_tangents()) is .Err(.MissingVertexAttribute("Vertex_Uv"))
+        let attr = MeshVertexAttribute { id: 2, name: "uv", format: .Uint32 }
+        mesh.insert_attribute(attr, VertexAttributeValues.encode<u32>([0, 1, 2]))?
+        assert (try mesh.generate_tangents()) is .Err(.InvalidVertexAttributeFormat("Vertex_Uv", .Float32x2))
+        let _ = mesh.take_gpu_data()?
+        assert (try mesh.generate_tangents()) is .Err(.Access(.ExtractedToRenderWorld))
+    }
+}
+
+test "mesh tangent generation flips handedness and preserves signed zero on unused vertices" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_triangle()?
+        mesh.generate_tangents()?
+        let tangents = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        assert tangents.len() == 4
+        for i in 0..3 {
+            assert tangents.get<bevy.math.Vec4>(i) == .Some(bevy.math.X.extend(-1.0))
+        }
+        let unused = tangents.get<bevy.math.Vec4>(3).get()?
+        assert unused.xyz() == bevy.math.ZERO && unused.w.to_bits() == 0x80000000
+        mesh.insert_indices(.U16([0, 1, 2, 9]))?
+        mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([
+            bevy.math.ZERO.xy(), bevy.math.Y.xy(), bevy.math.X.xy()
+        ]))?
+        mesh.generate_tangents()?
+        assert mesh.try_attribute(ATTRIBUTE_TANGENT.id)?.get<bevy.math.Vec4>(0) == .Some(bevy.math.Y.extend(1.0))
+    }
+}
+
+test "mesh tangents reject bad indices without replacing the previous column" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_triangle()?
+        mesh.insert_indices(.U32([2, 1, 0]))?
+        mesh.generate_tangents()?
+        let original = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?.to_owned()
+        mesh.insert_indices(.U32([0, 1, 4]))?
+        assert (try mesh.generate_tangents()) is .Err(.Access(.BadIndices))
+        assert mesh.try_attribute(ATTRIBUTE_TANGENT.id)?.bytes() == original.bytes()
+    }
+}
+
+test "mesh tangents use the fallback frame for singular UVs and isolated repeated positions" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_triangle()?
+        mesh.insert_indices(.U16([0, 0, 1, 0, 1, 2]))?
+        let uv = bevy.math.ZERO.xy()
+        mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([uv, uv, uv]))?
+        mesh.generate_tangents()?
+        let tangents = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        for i in 0..3 { assert tangents.get<bevy.math.Vec4>(i) == .Some(bevy.math.X.extend(1.0)) }
+    }
+}
+
+priv fn tangent_quad() -> Mesh fails { MeshAccessError } {
+    let mesh = tangent_triangle()?
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.ZERO, bevy.math.X, bevy.math.Y, bevy.math.X.add(bevy.math.Y)
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([
+        bevy.math.ZERO.xy(), bevy.math.X.xy(), bevy.math.Y.xy(), bevy.math.Vec2.new(1.0, 2.0)
+    ]))?
+    mesh.insert_indices(.U32([0, 1, 2, 2, 1, 3]))?
+    move mesh
+}
+
+test "mesh tangent fans weld matching corners before averaging adjacent projected frames" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_quad()?
+        let split = mesh.clone()
+        split.duplicate_vertices()?
+        mesh.generate_tangents()?
+        split.generate_tangents()?
+        let outer = bevy.math.Vec3.new(2.0, -1.0, 0.0).try_normalize().get()?
+        let average = bevy.math.X.add(outer).try_normalize().get()?
+        let indexed = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        let plain = split.try_attribute(ATTRIBUTE_TANGENT.id)?
+        let ids: [u64; 6] = [0, 1, 2, 2, 1, 3]
+        for i in 0..6 {
+            let expected = match ids[i] { 0 => bevy.math.X, 3 => outer, _ => average }
+            let v = indexed.get<bevy.math.Vec4>(ids[i]).get()?
+            assert v.w == -1.0 && v.xyz().sub(expected).length() < 0.000001
+            assert plain.get<bevy.math.Vec4>(i) == .Some(v)
+        }
+    }
+}
+
+test "mesh tangents transfer matching corners from complete faces to degenerate faces" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_triangle()?
+        mesh.insert_indices(.U32([0, 1, 2, 2, 1, 1]))?
+        mesh.duplicate_vertices()?
+        mesh.generate_tangents()?
+        let tangents = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        for i in 0..6 { assert tangents.get<bevy.math.Vec4>(i) == .Some(bevy.math.X.extend(-1.0)) }
+    }
+}
+
+test "mesh tangent mirrored UV islands preserve opposite signs along a shared edge" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_quad()?
+        mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([
+            bevy.math.ZERO.xy(), bevy.math.X.xy(), bevy.math.Y.xy(), bevy.math.ZERO.xy()
+        ]))?
+        let split = mesh.clone()
+        split.duplicate_vertices()?
+        split.generate_tangents()?
+        let output = split.try_attribute(ATTRIBUTE_TANGENT.id)?
+        for i in 0..3 {
+            assert output.get<bevy.math.Vec4>(i).get()?.w == -1.0
+            assert output.get<bevy.math.Vec4>(i + 3).get()?.w == 1.0
+        }
+        mesh.generate_tangents()?
+        let indexed = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        assert indexed.get<bevy.math.Vec4>(1) == output.get<bevy.math.Vec4>(4)
+        assert indexed.get<bevy.math.Vec4>(2) == output.get<bevy.math.Vec4>(3)
+    }
+}
+
+test "mesh tangent fans split on a normal seam even when positions and UVs match" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_quad()?
+        mesh.duplicate_vertices()?
+        mesh.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([
+            bevy.math.Z, bevy.math.Z, bevy.math.Z, bevy.math.Z.neg(), bevy.math.Z.neg(), bevy.math.Z.neg()
+        ]))?
+        mesh.generate_tangents()?
+        let out = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        assert out.get<bevy.math.Vec4>(1) == .Some(bevy.math.X.extend(-1.0))
+        assert out.get<bevy.math.Vec4>(4).get()?.y < -0.4
+    }
+}
+
+test "mesh tangents accept no complete triangle and never read unused normal or texture coordinates" {
+    provide { bevy.math.PortableTrig } {
+        let mesh = tangent_triangle()?
+        mesh.insert_attribute(ATTRIBUTE_NORMAL, VertexAttributeValues.encode<bevy.math.Vec3>([]))?
+        mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([]))?
+        mesh.insert_indices(.U32([10, 99]))?
+        mesh.generate_tangents()?
+        let out = mesh.try_attribute(ATTRIBUTE_TANGENT.id)?
+        assert out.len() == 4 && out.get<bevy.math.Vec4>(3).get()?.w.to_bits() == 0x80000000
+        mesh.insert_indices(.U16([0, 1, 2]))?
+        assert (try mesh.generate_tangents()) is .Err(.Access(.BadIndices))
+    }
+}
