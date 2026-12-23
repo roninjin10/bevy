@@ -1,0 +1,115 @@
+namespace parity
+
+@derive(Copy)
+priv struct PropertyInput {
+    rotation: bevy.math.Quat,
+    planar: bevy.math.Rot2,
+    values: [f32; 4],
+    weight: f32,
+    additive: bool
+}
+
+priv fn property_blend<T: bevy.animation.Blendable + std.Copy + std.Storable>(
+    batch: [PropertyInput], sample: (PropertyInput) -> T from {}
+) -> T {
+    let inputs: Vec<bevy.animation.BlendInput<T>> = []
+    for item in batch {
+        inputs.push(bevy.animation.BlendInput { value: sample(item), weight: item.weight, additive: item.additive })
+    }
+    bevy.animation.Blendable.blend<T>(inputs)
+}
+
+priv fn animated_channels<T: bevy.color.ColorModel + bevy.animation.Blendable + std.Copy + std.Storable>(
+    batch: [PropertyInput], base: T, mut values: Vec<f32>
+) {
+    let inputs: Vec<bevy.animation.BlendInput<T>> = []
+    for item in batch {
+        inputs.push(bevy.animation.BlendInput {
+            value: base.with_channels(item.values), weight: item.weight, additive: item.additive
+        })
+    }
+    let result = bevy.animation.Blendable.blend<T>(inputs)
+    for c in result.tagged().components() { values.push(c) }
+}
+
+priv fn property_case(i: u64, data: [u8], mut at: u64) needs { std.sys.Stdio, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    let batch: Vec<PropertyInput> = []
+    if at + 44 * (i % 8) + 216 > data.len() { fail .AnimationPropertyMismatch }
+    for j in 0..i % 8 {
+        let xyz = bevy.math.Vec3.new(scalar(data, at), scalar(data, at + 4), scalar(data, at + 8))
+        batch.push(PropertyInput {
+            rotation: bevy.math.Quat { xyz, w: scalar(data, at + 12) },
+            values: [scalar(data, at + 16), scalar(data, at + 20), scalar(data, at + 24), scalar(data, at + 28)],
+            weight: scalar(data, at + 32),
+            planar: bevy.math.Rot2 { cos: scalar(data, at + 36), sin: scalar(data, at + 40) },
+            additive: (i + 3 * j) % 5 < 3
+        })
+        at += 44
+    }
+    let pose = property_blend<bevy.transform.Transform>(batch, { item =>
+        let v = item.values
+        bevy.transform.Transform {
+            rotation: item.rotation,
+            translation: bevy.math.Vec3.new(v[0], v[1], v[2]),
+            scale: bevy.math.Vec3.new(v[1], v[2], v[3])
+        }
+    })
+    let q = property_blend<bevy.math.Quat>(batch, { item => item.rotation })
+    let planar: Vec<bevy.animation.BlendInput<bevy.math.Rot2>> = []
+    for item in batch {
+        planar.push(bevy.animation.BlendInput { value: item.planar, weight: item.weight, additive: item.additive })
+    }
+    let r = bevy.animation.blend_rotations(planar)
+    let portable = bevy.animation.Blendable.blend<bevy.math.Rot2>(planar)
+    if !((r.cos - portable.cos).abs() < 0.000001 && (r.sin - portable.sin).abs() < 0.000001) {
+        std.sys.Stdio.write_out("Portable rotation $i disagrees with native rotation at $at\n")?
+        fail .AnimationPropertyMismatch
+    }
+    let p = pose.rotation
+    let values: Vec<f32> = [
+        pose.translation.x, pose.translation.y, pose.translation.z, p.xyz.x, p.xyz.y, p.xyz.z, p.w,
+        pose.scale.x, pose.scale.y, pose.scale.z, q.xyz.x, q.xyz.y, q.xyz.z, q.w, r.cos, r.sin
+    ]
+    animated_channels(batch, bevy.color.LinearRgba {}, mut values)
+    animated_channels(batch, bevy.color.Srgba {}, mut values)
+    animated_channels(batch, bevy.color.Laba {}, mut values)
+    animated_channels(batch, bevy.color.Oklaba {}, mut values)
+    animated_channels(batch, bevy.color.Xyza {}, mut values)
+    for k in 0..values.len() {
+        let actual = values[k]
+        let expected = scalar(data, at)
+        if actual.to_bits() != expected.to_bits() {
+            std.sys.Stdio.write_out("Property blend $i channel $k at $at expected $expected found $actual\n")?
+            fail .AnimationPropertyMismatch
+        }
+        at += 4
+    }
+    let d2 = property_blend<bevy.math.DVec2>(batch, { item =>
+        let v = item.values
+        bevy.math.DVec2.new(v[0].to_f64(), v[1].to_f64())
+    })
+    let d3 = property_blend<bevy.math.DVec3>(batch, { item =>
+        let v = item.values
+        bevy.math.DVec3.new(v[0].to_f64(), v[1].to_f64(), v[2].to_f64())
+    })
+    let d4 = property_blend<bevy.math.DVec4>(batch, { item =>
+        let v = item.values
+        bevy.math.DVec4.new(v[0].to_f64(), v[1].to_f64(), v[2].to_f64(), v[3].to_f64())
+    })
+    let doubles = [d2.x, d2.y, d3.x, d3.y, d3.z, d4.x, d4.y, d4.z, d4.w]
+    for k in 0..doubles.len() {
+        let actual = doubles[k].to_bits()
+        let expected = std.bytes.load_u64_le(data, at)
+        if actual != expected {
+            std.sys.Stdio.write_out("Double blend $i channel $k at $at expected $expected found $actual\n")?
+            fail .AnimationPropertyMismatch
+        }
+        at += 8
+    }
+}
+
+priv fn animation_properties(data: [u8]) needs { std.sys.Stdio, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..2048 { property_case(i, data, mut at)? }
+    if at != data.len() { fail .AnimationPropertyMismatch }
+}
