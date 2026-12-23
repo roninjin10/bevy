@@ -1,0 +1,136 @@
+namespace bevy_metal
+
+priv fn ui_gradient_node() -> bevy.ui.UiNode {
+    bevy.ui.UiNode {
+        global: bevy.ui.UiGlobalTransform.from_xy(7.5, 7.5),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(15.0) }
+    }
+}
+
+priv fn ramp_ends() -> Vec<bevy.ui.ColorStop> {
+    [
+        bevy.ui.ColorStop { color: .LinearRgba(bevy.color.LinearRgba { green: 0.0, blue: 0.0 }) },
+        bevy.ui.ColorStop { color: .LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 0.0 }) }
+    ]
+}
+
+@target(os: "macos")
+test "UI gradient Metal handles hints, endpoint extension, radial ellipses and conic border angles" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let target = d.create_image(bevy.image.Image.new_target_texture(16, 16, .Rgba8Unorm, .None)?, plugin)?
+        defer { target.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        let pipeline = d.ui_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let node = ui_gradient_node()
+        let stops = ramp_ends()
+        stops[0].point = .Px(2.5)
+        stops[0].hint = 0.25
+        stops[1].point = .Px(10.5)
+        node.background_gradient.push(.Linear(bevy.ui.LinearGradient { color_space: .LinearRgba, stops: move stops }))
+        let meta = bevy.ui_render.UiMeta {}
+        meta.push_node(node)
+        d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+        d.draw_ui(mut target, pipeline, meta, textures, true)?
+        let linear = target.read(0, 0)?
+        assert ui_pixel(linear, 7, 14) == [255u8, 0, 0, 255]
+        assert ui_pixel(linear, 7, 10) == [128u8, 0, 128, 255]
+        assert ui_pixel(linear, 7, 1) == [0u8, 0, 255, 255]
+        node.background_gradient.clear()
+        node.background_gradient.push(.Radial(bevy.ui.RadialGradient {
+            shape: .Ellipse(.Px(6.0), .Px(4.0)), color_space: .LinearRgba, stops: ramp_ends()
+        }))
+        node.computed.border = bevy.ui.BorderRect.new(1.0, 1.0, 1.0, 1.0)
+        node.border_gradient.push(.Conic(bevy.ui.ConicGradient {
+            color_space: .LinearRgba, stops: [
+                bevy.ui.AngularColorStop { color: .LinearRgba(bevy.color.LinearRgba.gray(0.0)) },
+                bevy.ui.AngularColorStop {}
+            ]
+        }))
+        let rings = bevy.ui_render.UiMeta {}
+        rings.push_node(node)
+        d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+        d.draw_ui(mut target, pipeline, rings, textures, false)?
+        let pixels = target.read(0, 0)?
+        assert ui_pixel(pixels, 7, 7) == [255u8, 0, 0, 255]
+        assert ui_pixel(pixels, 10, 7) == [128u8, 0, 128, 255]
+        assert ui_pixel(pixels, 7, 9) == ui_pixel(pixels, 10, 7)
+        assert ui_pixel(pixels, 13, 7) == [0u8, 0, 255, 255]
+        assert ui_pixel(pixels, 14, 7)[0] == 64
+        // Bevy wraps angles with ((a % TAU) + TAU) % TAU. At pi the
+        // intermediate f32 sum rounds down, giving 127.49999 in UNORM8.
+        let half_turn = (std.f32.PI + std.f32.TAU - std.f32.TAU) / std.f32.TAU
+        assert ui_pixel(pixels, 7, 14)[0] == (half_turn * 255.0).round().to_u8()
+        assert ui_pixel(pixels, 0, 7)[0] == 191
+        rings.vertices[0].gradient_index = 2
+        let result = try d.draw_ui(mut target, pipeline, rings, textures, true)
+        assert result is .Err(.InvalidLayout)
+    }
+}
+
+@target(os: "macos")
+test "UI gradient Metal mixes in linear, perceptual and cylindrical color spaces" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let target = d.create_image(bevy.image.Image.new_target_texture(16, 16, .Rgba8Unorm, .None)?, plugin)?
+        defer { target.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        let pipeline = d.ui_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let spaces: Vec<bevy.ui.InterpolationColorSpace> = [
+            .LinearRgba, .Srgba, .Oklaba, .Hsla, .HslaLong, .Hsva, .HsvaLong, .Oklcha, .OklchaLong, .Okhsla, .OkhslaLong
+        ]
+        for space in spaces {
+            let node = ui_gradient_node()
+            node.background_gradient.push(.Linear(bevy.ui.LinearGradient { color_space: space, stops: ramp_ends() }))
+            let meta = bevy.ui_render.UiMeta {}
+            meta.push_node(node)
+            d.clear_texture(mut target, 0, 0, ClearColor { alpha: 0.0 })?
+            d.draw_ui(mut target, pipeline, meta, textures, false)?
+            let pixels = target.read(0, 0)?
+            let midpoint = ui_pixel(pixels, 7, 7)
+            assert midpoint[3] == 255
+            if space == .LinearRgba { assert midpoint == [128u8, 0, 128, 255] }
+            if space == .Srgba { assert midpoint == [55u8, 0, 55, 255] }
+            if space == .Hsla || space == .Hsva { assert midpoint == [255u8, 0, 255, 255] }
+            if space == .HslaLong || space == .HsvaLong { assert midpoint == [0u8, 255, 0, 255] }
+            if space == .Oklaba || space == .Oklcha || space == .OklchaLong || space == .Okhsla || space == .OkhslaLong {
+                let record = meta.gradients[0]
+                let a = record.first
+                let b = record.last
+                let value = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5, 1.0f32]
+                let model = bevy.color.ColorSpace.Oklaba
+                if space == .Oklcha || space == .OklchaLong {
+                    model = .Oklcha
+                    value[2] = (value[2] + (if space == .Oklcha { 0.5 } else { 0.0 })).rem_euclid(1.0) * 360.0
+                }
+                if space == .Okhsla || space == .OkhslaLong {
+                    model = .Okhsla
+                    value[0] = (value[0] + (if space == .Okhsla { 0.5 } else { 0.0 })).rem_euclid(1.0) * 360.0
+                }
+                let expected = bevy.color.Color.from_components(model, value).to_linear().to_f32_array()
+                for i in 0..3 {
+                    let delta = midpoint[i].to_f32() - expected[i].clamp(0.0, 1.0) * 255.0
+                    assert delta.abs() <= 1.0
+                }
+            }
+        }
+    }
+}

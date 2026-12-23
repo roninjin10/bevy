@@ -86,6 +86,12 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     echo '}'
 } > .blood/reference/box_shadow.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin box_shadow > .blood/reference/box_shadow.bin
+{
+    echo '#[derive(Default, Copy, Clone)]'
+    sed -n '/^pub enum RadialGradientShape {/,/^}/p; /^const fn .*_side/,/^}/p; /^impl RadialGradientShape {/,/^}/p' ../crates/bevy_ui/src/gradients.rs
+    sed -n '/^pub fn compute_gradient_line_length(/,/^}/p; /^fn interpolate_color_stops(/,/^}/p; /^fn compute_color_stops(/,/^}/p' ../crates/bevy_ui_render/src/gradient.rs
+} > .blood/reference/gradient.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin gradient > .blood/reference/gradient.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

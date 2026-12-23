@@ -1,0 +1,199 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.render.ShaderEnum, bevy.reflect.TypePath)
+pub enum InterpolationColorSpace {
+    Oklaba, Oklcha, OklchaLong, Srgba, LinearRgba, Hsla, HslaLong, Hsva, HsvaLong, Okhsla, OkhslaLong
+}
+
+@derive(Copy, bevy.reflect.TypePath)
+pub enum RadialGradientShape {
+    ClosestSide, FarthestSide, ClosestCorner, FarthestCorner, Circle(Val), Ellipse(Val, Val)
+}
+
+pub fn RadialGradientShape.resolve(
+    shape: RadialGradientShape, ctx: ValContext, size: bevy.math.Vec2, center: bevy.math.Vec2,
+    calculate: (u64, mut CalcContext) -> f32
+) -> bevy.math.Vec2 {
+    let half = size.scale(0.5)
+    let a = bevy.math.Vec2.new((half.x + center.x).abs(), (half.y + center.y).abs())
+    let b = bevy.math.Vec2.new((half.x - center.x).abs(), (half.y - center.y).abs())
+    match shape {
+        .ClosestSide => bevy.math.Vec2.splat(a.x.min(b.x).min(a.y.min(b.y))),
+        .FarthestSide => bevy.math.Vec2.splat(a.x.max(b.x).max(a.y.max(b.y))),
+        .ClosestCorner => a.min(b), .FarthestCorner => a.max(b),
+        .Circle(r) => bevy.math.Vec2.splat(or_zero(r, ctx, size.x, calculate)),
+        .Ellipse(x, y) => bevy.math.Vec2.new(or_zero(x, ctx, size.x, calculate), or_zero(y, ctx, size.y, calculate))
+    }
+}
+
+@derive(Copy)
+pub struct ColorStop {
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub point: Val = .Auto
+    pub hint: f32 = 0.5
+}
+
+@derive(Copy)
+pub struct AngularColorStop {
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub angle: Option<f32> = .None
+    pub hint: f32 = 0.5
+}
+
+pub struct LinearGradient {
+    pub color_space: InterpolationColorSpace = .Oklaba
+    pub angle: f32 = 0.0
+    pub stops: Vec<ColorStop> = []
+}
+
+pub struct RadialGradient {
+    pub color_space: InterpolationColorSpace = .Oklaba
+    pub position: UiPosition = CENTER
+    pub shape: RadialGradientShape = .ClosestCorner
+    pub stops: Vec<ColorStop> = []
+}
+
+pub struct ConicGradient {
+    pub color_space: InterpolationColorSpace = .Oklaba
+    pub position: UiPosition = CENTER
+    pub start: f32 = 0.0
+    pub stops: Vec<AngularColorStop> = []
+}
+
+pub enum Gradient { Linear(LinearGradient), Radial(RadialGradient), Conic(ConicGradient) }
+
+pub fn Gradient.is_empty(g: Gradient) -> bool {
+    match g { .Linear(v) => v.stops.is_empty(), .Radial(v) => v.stops.is_empty(), .Conic(v) => v.stops.is_empty() }
+}
+
+pub fn Gradient.get_single(g: Gradient) -> Option<bevy.color.Color> {
+    match g {
+        .Linear(v) => if v.stops.len() == 1 { .Some(v.stops[0].color) } else { .None },
+        .Radial(v) => if v.stops.len() == 1 { .Some(v.stops[0].color) } else { .None },
+        .Conic(v) => if v.stops.len() == 1 { .Some(v.stops[0].color) } else { .None }
+    }
+}
+
+pub fn Gradient.get_color_space(g: Gradient) -> InterpolationColorSpace {
+    match g { .Linear(v) => v.color_space, .Radial(v) => v.color_space, .Conic(v) => v.color_space }
+}
+
+@derive(Copy, Eq)
+pub struct ResolvedColorStop {
+    pub color: bevy.color.LinearRgba
+    pub distance: f32
+    pub hint: f32
+}
+
+@derive(Copy, Eq)
+pub enum GradientKind { Linear, Radial, Conic }
+
+pub struct ResolvedGradient {
+    pub space: InterpolationColorSpace
+    pub kind: GradientKind = .Linear
+    pub start: bevy.math.Vec2
+    pub dir: bevy.math.Vec2
+    pub stops: Vec<ResolvedColorStop> = []
+}
+
+// Sort only explicit entries. A tie keeps the authored order so that
+// adjacent colors at a single distance produce a hard transition.
+priv fn resolve_stops(mut stops: Vec<ResolvedColorStop>, length: f32) {
+    let explicit: Vec<(u64, ResolvedColorStop)> = []
+    for i in 0..stops.len() {
+        if !stops[i].distance.is_nan() { explicit.push((i, stops[i])) }
+    }
+    explicit.sort_by { a, b =>
+        if a.1.distance < b.1.distance { return .Less }
+        if a.1.distance > b.1.distance { return .Greater }
+        a.0.cmp(b.0)
+    }
+    let next = 0u64
+    for i in 0..stops.len() {
+        if stops[i].distance.is_nan() { continue }
+        stops[i] = explicit[next].1
+        next += 1
+    }
+    let last = stops.len() - 1
+    if stops[0].distance.is_nan() {
+        stops[0].distance = if next == 0 { 0.0 } else { explicit[0].1.distance.min(0.0) }
+    }
+    if stops[last].distance.is_nan() {
+        stops[last].distance = if next == 0 { length } else { explicit[next - 1].1.distance.max(length) }
+    }
+    let left = 0u64
+    while left < last {
+        let right = left + 1
+        while right < last && stops[right].distance.is_nan() { right += 1 }
+        let first = stops[left].distance
+        let step = (stops[right].distance - first) / (right - left).to_f32()
+        for i in (left + 1)..right { stops[i].distance = first + step * (i - left).to_f32() }
+        left = right
+    }
+}
+
+priv fn length_stops(
+    stops: [ColorStop], ctx: ValContext, length: f32, calculate: (u64, mut CalcContext) -> f32
+) -> Vec<ResolvedColorStop> from {} needs { bevy.color.ColorMath } {
+    let result: Vec<ResolvedColorStop> = []
+    for s in stops {
+        let distance = if (try s.point.resolve(ctx, length, calculate)) is .Ok(px) { px } else { std.f32.NAN }
+        result.push(ResolvedColorStop { color: s.color.to_linear(), distance, hint: s.hint })
+    }
+    resolve_stops(mut result, length)
+    move result
+}
+
+priv fn line_length(size: bevy.math.Vec2, s: f32, c: f32) -> f32 { size.x * s.abs() + size.y * c.abs() }
+
+pub fn compute_gradient_line_length(angle: f32, size: bevy.math.Vec2) -> f32 needs { bevy.math.Trigonometry } {
+    let (s, c) = bevy.math.Trigonometry.sin_cos(angle)
+    line_length(size, s, c)
+}
+
+pub fn Gradient.resolve(
+    g: Gradient, ctx: ValContext, size: bevy.math.Vec2, calculate: (u64, mut CalcContext) -> f32
+) -> Option<ResolvedGradient> from {} needs { bevy.math.Trigonometry, bevy.color.ColorMath } {
+    if g.is_empty() || size.x <= 0.0 || size.y <= 0.0 { return .None }
+    let half = size.scale(0.5)
+    let fill = ResolvedGradient {
+        space: g.get_color_space(), start: bevy.math.Vec2.new(-half.x, half.y), dir: bevy.math.Vec2.new(0.0, -1.0)
+    }
+    if g.get_single() is .Some(c) {
+        let color = c.to_linear()
+        fill.stops.push(ResolvedColorStop { color, distance: 0.0, hint: 0.5 })
+        fill.stops.push(ResolvedColorStop { color, distance: size.y, hint: 0.5 })
+        return .Some(move fill)
+    }
+    match g {
+        .Linear(v) => {
+            let (s, c) = bevy.math.Trigonometry.sin_cos(v.angle)
+            let quarter = std.f32.PI * 0.5
+            let corner = ((v.angle - quarter).rem_euclid(std.f32.TAU) / quarter).to_u32() % 4
+            fill.start = bevy.math.Vec2.new(
+                if corner == 0 || corner == 3 { -half.x } else { half.x },
+                if corner < 2 { -half.y } else { half.y }
+            )
+            fill.dir = bevy.math.Vec2.new(s, -c)
+            fill.stops = length_stops(v.stops, ctx, line_length(size, s, c), calculate)
+        },
+        .Radial(v) => {
+            fill.kind = .Radial
+            fill.start = v.position.resolve(ctx, size, calculate)
+            let radii = v.shape.resolve(ctx, size, fill.start, calculate)
+            fill.dir = bevy.math.Vec2.splat(if radii.y == 0.0 { 1.0 } else { radii.x / radii.y })
+            fill.stops = length_stops(v.stops, ctx, radii.x, calculate)
+        },
+        .Conic(v) => {
+            fill.kind = .Conic
+            fill.start = v.position.resolve(ctx, size, calculate)
+            fill.dir = bevy.math.Vec2.new(v.start, 0.0)
+            for s in v.stops {
+                let distance = if s.angle is .Some(a) { a.clamp(0.0, std.f32.TAU) } else { std.f32.NAN }
+                fill.stops.push(ResolvedColorStop { color: s.color.to_linear(), distance, hint: s.hint })
+            }
+            resolve_stops(mut fill.stops, std.f32.TAU)
+        }
+    }
+    .Some(move fill)
+}

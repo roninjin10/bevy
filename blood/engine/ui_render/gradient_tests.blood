@@ -1,0 +1,65 @@
+namespace bevy.ui_render
+
+priv fn gray_stop(value: f32, distance: f32) -> bevy.ui.ColorStop {
+    bevy.ui.ColorStop { color: .LinearRgba(bevy.color.LinearRgba.gray(value)), point: .Px(distance) }
+}
+
+test "UI gradient skips repeated stops, preserves hard endpoints and clips once per layer" {
+    let node = bevy.ui.UiNode {
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(20.0, 16.0) },
+        background_gradient: [.Linear(bevy.ui.LinearGradient {
+            color_space: .LinearRgba, stops: [gray_stop(0.0, 3.0), gray_stop(0.25, 3.0),
+                gray_stop(0.5, 7.0), gray_stop(0.75, 7.0), gray_stop(1.0, 7.0)]
+        })]
+    }
+    node.clip.push_rect(bevy.math.Rect.new(2.0, -20.0, 20.0, 20.0), bevy.math.Affine2 {})
+    let meta = UiMeta {}
+    meta.push_node(node)
+    assert meta.gradients.len() == 2 && meta.vertices.len() == 8 && meta.indices.len() == 12
+    assert meta.vertices[0].flags == (GRADIENT | FILL_START)
+    assert meta.vertices[4].flags == (GRADIENT | FILL_END)
+    // The left edge lies 3/5 of the way along the side.
+    let t = 12.0f32 / 20.0
+    assert meta.vertices[0].point.x == -10.0 * (1.0 - t) + 10.0 * t
+    assert meta.vertices[0].point == meta.vertices[0].position
+    assert meta.vertices[0].point.y == -8.0
+    assert meta.vertices[4].point == meta.vertices[0].point && meta.vertices[4].gradient_index == 1
+    assert meta.gradients[0].first == [0.25f32, 0.25, 0.25, 1.0]
+    assert meta.gradients[0].last == [0.5f32, 0.5, 0.5, 1.0]
+    assert meta.gradients[1].first[3] == 0.0
+    assert meta.gradients[1].last == [1.0f32, 1.0, 1.0, 1.0]
+    assert meta.gradients[1].start_len == 7.0 && meta.gradients[1].end_len == 7.0
+}
+
+test "UI gradient preserves panel border and image order, viewport lengths and empty layers" {
+    let image = bevy.ui.UiImage { id: bevy.asset.AssetId.default_id<bevy.image.Image>(), texture_size: bevy.math.Vec2.splat(1.0) }
+    let node = bevy.ui.UiNode {
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(40.0),
+            border: bevy.ui.BorderRect.new(2.0, 2.0, 2.0, 2.0) },
+        paint: bevy.ui.UiPaint { image: .Some(image), background_color: bevy.color.LinearRgba {} },
+        background_gradient: [.Linear(bevy.ui.LinearGradient {}), .Radial(bevy.ui.RadialGradient {
+            stops: [bevy.ui.ColorStop {}, bevy.ui.ColorStop { point: .Vw(25.0) }]
+        })],
+        border_gradient: [.Conic(bevy.ui.ConicGradient {
+            stops: [bevy.ui.AngularColorStop {}, bevy.ui.AngularColorStop {}]
+        })]
+    }
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let id = world.spawn(move node)?
+    let stack = bevy.ui.UiStack.new()
+    stack.update(mut world)
+    let meta = UiMeta {}
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(128.0, 80.0) }
+    assert meta.prepare_view(world, stack, .None, ctx, { _, mut _ => 0.0 }, { x => .Some(x.texture_size) }) == 0
+    assert meta.gradients.len() == 2 && meta.vertices.len() == 16
+    assert meta.vertices[0].flags == 0
+    assert meta.vertices[4].flags == (GRADIENT | RADIAL | FILL_END)
+    assert meta.vertices[8].flags == (GRADIENT | CONIC | FILL_END | BORDER_ALL)
+    assert meta.vertices[12].flags == TEXTURED
+    assert meta.gradients[0].end_len == 32.0
+    assert meta.gradients[1].end_len == std.f32.TAU
+    assert world.despawn(id)
+    stack.update(mut world)
+    meta.prepare(world, stack, .None)
+    assert meta.gradients.is_empty() && meta.vertices.is_empty()
+}

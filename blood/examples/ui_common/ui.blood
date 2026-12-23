@@ -1,0 +1,75 @@
+namespace ui_example
+
+pub struct View {
+    pub title: str
+    pub path: str
+    pub width: u32
+    pub height: u32
+}
+
+pub trait Scene {
+    fn view(example: Self) -> View from {}
+    fn setup(example: Self, mut world: bevy.ecs.World<bevy.ui.UiNode>)
+        fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError }
+}
+
+pub fn capture<T: Scene>(example: T, mode: bevy_example.Mode) -> Vec<u8> from {}
+    needs { std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.sprite_render.SpriteMeshError } {
+    let view = example.view()
+    if mode == .Window { bevy_metal.launch_application()? }
+    let app = bevy.app.App.new<bevy_metal.DesktopSystem<u8>>()
+    app.add_time()?
+    let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+    let desktop = bevy_metal.Desktop.build(mut app, mut w, mode.plugin(move view.title, view.width, view.height))?
+    defer { desktop.release() }
+    let window = w.primary_window()
+    app.add_system(.Update, .User(0))
+    let d = bevy_metal.Device.open()?
+    defer { d.release() }
+    let scene = d.offscreen_2d(mut app, view.width, view.height, bevy.image.ImagePlugin.default_linear())?
+    defer { scene.release() }
+    scene.view.global.color = .LinearRgba(bevy.color.LinearRgba.gray(0.0))
+    let ui = d.ui_pass()?
+    defer { ui.release() }
+    example.setup(mut ui.world)?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    loop {
+        desktop.update(d, mut game, mode.step(16666667), { status => status }, { _, _ => .Ok(true) },
+            { _, input, mut world, mut _ =>
+                if input.keyboard.codes.just_pressed(.Escape) {
+                    let _ = world.write_message(bevy.app.APP_EXIT, bevy.app.AppExit.success())
+                }
+                .Ok(())
+            })?
+        if game.should_exit({ status => status }) is .Some(status) {
+            if status.is_error() { fail bevy.app.AppError.SystemFailed }
+            return []
+        }
+        if window is .Some(id) {
+            let _ = desktop.draw_2d_with_ui(d, mut scene, mut game.world, id, mut ui, { _, mut _ => 0.0 })?
+        } else {
+            let _ = scene.frame(d, mut game.world)?
+            let _ = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+        }
+        if mode != .Window { return scene.read()? }
+    }
+}
+
+pub fn run<T: Scene>(example: T, args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.ColorMath
+} {
+    let .Some(mode) = bevy_example.Mode.parse(args) else { return 64 }
+    let result: Option<Vec<u8>> = try capture(example, mode)
+    let .Some(pixels) = move result else { return 1 }
+    if mode == .Window { return 0 }
+    let view = example.view()
+    let image = bevy.image.DynamicImage {
+        size: bevy.math.UVec2.new(view.width, view.height), format: .Rgba8, data: move pixels
+    }
+    let .Ok(bytes) = try image.encode_png() else { return 2 }
+    std.sys.Fs.write(view.path, bytes) catch { std.sys.IoError { .. } => { return 3 } }
+    std.sys.Stdio.write_out("${view.path}\n") catch { std.sys.IoError { .. } => { return 4 } }
+    0
+}

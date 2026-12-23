@@ -1,0 +1,50 @@
+namespace stacked_gradients
+
+// Evaluate this scene directly in pixel coordinates, without the UI
+// geometry, stop sorting, shader code or vertex records.
+priv fn expected(x: f32, y: f32) -> [u8; 4] needs { bevy.color.ColorMath, bevy.math.Trigonometry } {
+    let red = (640.0 - x + y) / 1000.0
+    let blue = (x + y) / 1000.0
+    let rgb = bevy.color.LinearRgba { red: red * (1.0 - blue), green: 0.0, blue }
+    let yellow = bevy.color.LinearRgba { blue: 0.0 }
+    let angle = bevy.math.Trigonometry.atan2(x - 320.0, y - 180.0)
+    rgb = rgb.mix(yellow, (1.0 - angle.abs() * 2.0 / std.f32.PI).max(0.0))
+    let radius = bevy.math.Vec2.new(x - 352.0, y).length() / 36.0
+    if radius < 1.0 {
+        let white = bevy.color.LinearRgba {}
+        rgb = white.to_oklaba().mix(yellow.to_oklaba(), radius).to_linear()
+    } else if radius < 2.0 {
+        rgb = rgb.mix(yellow, 1.0 - 0.9 * (radius - 1.0))
+    } else if radius < 3.0 { rgb = rgb.mix(yellow, 0.1 * (3.0 - radius)) }
+    let (s, c) = bevy.math.Trigonometry.sin_cos(std.f32.TAU / 16.0)
+    let length = s * 640.0 + c * 360.0
+    let left = (s * x + c * (360.0 - y)) / length
+    let right = (s * (640.0 - x) + c * (360.0 - y)) / length
+    rgb.mix(bevy.color.LinearRgba.gray(0.0), 1.0 - left * right).to_srgba().to_u8_array()
+}
+
+@target(os: "macos")
+test "stacked gradients combine six layers in headless and hidden AppKit modes" {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let pixels = ui_example.capture(Landscape {}, .Headless)?
+        assert pixels.len() == 640 * 360 * 4
+        assert pixels == ui_example.capture(Landscape {}, .Hidden)?
+        for y in 0..360 {
+            for x in 0..640 {
+                let at = (y * 640 + x) * 4
+                assert pixels[at + 3] == 255
+                if x % 8 != 0 || y % 6 != 0 { continue }
+                let goal = expected(x.to_f32() + 0.5, y.to_f32() + 0.5)
+                for channel in 0..3 {
+                    let actual = pixels[at + channel]
+                    let wanted = goal[channel]
+                    // The target rounds to eight bits after each blend.
+                    if (actual.to_f32() - wanted.to_f32()).abs() > 3.0 {
+                        std.sys.Stdio.write_out("Pixel ($x, $y) channel $channel expected $wanted got $actual\n")?
+                        assert false
+                    }
+                }
+            }
+        }
+    }
+}

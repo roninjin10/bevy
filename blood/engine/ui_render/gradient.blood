@@ -1,0 +1,66 @@
+namespace bevy.ui_render
+
+pub const GRADIENT: u32 = 16384
+pub const RADIAL: u32 = 16
+pub const FILL_START: u32 = 32
+pub const FILL_END: u32 = 64
+pub const CONIC: u32 = 128
+
+/// One record per interval. Clipped triangles share all stop data.
+@derive(Copy, Eq)
+pub struct GradientSegment {
+    pub space: bevy.ui.InterpolationColorSpace
+    pub first: [f32; 4]
+    pub last: [f32; 4]
+    pub start: bevy.math.Vec2
+    pub dir: bevy.math.Vec2
+    pub start_len: f32
+    pub end_len: f32
+    pub hint: f32
+}
+
+priv fn gradient_channels(
+    color: bevy.color.LinearRgba, space: bevy.ui.InterpolationColorSpace
+) -> [f32; 4] needs { bevy.color.ColorMath } {
+    let model: bevy.color.ColorSpace = match space {
+        .LinearRgba => .LinearRgba, .Srgba => .Srgba, .Oklaba => .Oklaba,
+        .Oklcha | .OklchaLong => .Oklcha, .Hsla | .HslaLong => .Hsla,
+        .Hsva | .HsvaLong => .Hsva, .Okhsla | .OkhslaLong => .Okhsla
+    }
+    let input: bevy.color.Color = .LinearRgba(color)
+    let c = input.convert(model).components()
+    if model == .Oklcha { c[2] /= 360.0 }
+    if model == .Hsla || model == .Hsva || model == .Okhsla { c[0] /= 360.0 }
+    c
+}
+
+priv fn emit_gradients(
+    mut meta: UiMeta, quad: Quad, polygon: [(bevy.math.Vec2, Varying)], layers: [bevy.ui.Gradient],
+    borders: u32, ctx: bevy.ui.ValContext, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) needs { bevy.math.Trigonometry, bevy.color.ColorMath } {
+    for g in layers {
+        let .Some(fill) = g.resolve(ctx, quad.size, calculate) else { continue }
+        let kind: u32 = match fill.kind { .Linear => 0, .Radial => RADIAL, .Conic => CONIC }
+        let emitted = false
+        let last = fill.stops.len() - 1
+        for i in 0..last {
+            let a = fill.stops[i]
+            let b = fill.stops[i + 1]
+            if a.distance == b.distance {
+                if i + 1 != last { continue }
+                if emitted { a.color = bevy.color.LinearRgba.gray(0.0); a.color.alpha = 0.0 }
+            }
+            let flags = borders | GRADIENT | kind
+            if a.distance > 0.0 && !emitted { flags = flags | FILL_START }
+            if i + 1 == last { flags = flags | FILL_END }
+            let index = meta.gradients.len().to_u32()
+            meta.gradients.push(GradientSegment {
+                space: fill.space, start: fill.start, dir: fill.dir,
+                first: gradient_channels(a.color, fill.space), last: gradient_channels(b.color, fill.space),
+                start_len: a.distance, end_len: b.distance, hint: a.hint
+            })
+            emit_polygon(mut meta, polygon, quad, bevy.color.LinearRgba {}, flags, .None, index)
+            emitted = true
+        }
+    }
+}

@@ -1,0 +1,81 @@
+namespace bevy.ui
+
+priv fn resolve_fill(gradient: Gradient) -> Option<ResolvedGradient> {
+    provide { bevy.math.PortableTrig, bevy.color.PortableMath } {
+        gradient.resolve(ValContext { scale_factor: 2.0 }, bevy.math.Vec2.new(80.0, 40.0), { _, mut _ => 0.0 })
+    }
+}
+
+test "UI gradient sorts explicit stops with hints, retaining gaps and stable ties" {
+    let g: Gradient = .Linear(LinearGradient {
+        stops: [
+            ColorStop {}, ColorStop { point: .Percent(125.0), hint: 0.125 },
+            ColorStop {}, ColorStop {}, ColorStop { point: .Px(-5.0), hint: 0.25 },
+            ColorStop { point: .Percent(-25.0), hint: 0.75 }, ColorStop {}
+        ]
+    })
+    let .Some(fill) = resolve_fill(g) else { assert false; return }
+    assert fill.space == .Oklaba
+    assert fill.kind == .Linear && fill.start == bevy.math.Vec2.new(-40.0, 20.0)
+    assert fill.dir == bevy.math.Vec2.new(0.0, -1.0)
+    assert fill.stops.len() == 7
+    for i in 0..5 { assert fill.stops[i].distance == -10.0 }
+    assert fill.stops[5].distance == 50.0 && fill.stops[6].distance == 50.0
+    assert fill.stops[1].hint == 0.25 && fill.stops[4].hint == 0.75 && fill.stops[5].hint == 0.125
+}
+
+test "UI gradient radial shapes use distances to all four sides even for centers outside" {
+    let size = bevy.math.Vec2.new(80.0, 40.0)
+    let center = bevy.math.Vec2.new(45.0, -12.0)
+    let shapes: Vec<RadialGradientShape> = [
+        .ClosestSide, .FarthestSide, .ClosestCorner, .FarthestCorner,
+        .Circle(.Percent(35.0)), .Ellipse(.Px(3.0), .Percent(25.0))
+    ]
+    let expected = [
+        bevy.math.Vec2.splat(5.0), bevy.math.Vec2.splat(85.0),
+        bevy.math.Vec2.new(5.0, 8.0), bevy.math.Vec2.new(85.0, 32.0),
+        bevy.math.Vec2.splat(28.0), bevy.math.Vec2.new(6.0, 10.0)
+    ]
+    for i in 0..shapes.len() {
+        let ctx = ValContext { scale_factor: 2.0 }
+        assert shapes[i].resolve(ctx, size, center, { _, mut _ => 0.0 }) == expected[i]
+    }
+    let g: Gradient = .Radial(RadialGradient {
+        position: TOP_LEFT.at(.Percent(25.0), .Px(5.0)), shape: .Ellipse(.Percent(75.0), .Px(6.0)),
+        stops: [ColorStop {}, ColorStop {}, ColorStop {}, ColorStop {}]
+    })
+    let .Some(fill) = resolve_fill(g) else { assert false; return }
+    assert fill.kind == .Radial && fill.start == bevy.math.Vec2.new(-20.0, -10.0)
+    assert fill.dir == bevy.math.Vec2.splat(5.0)
+    for i in 0..4 { assert fill.stops[i].distance == i.to_f32() * 20.0 }
+}
+
+test "UI gradient conic stops clamp and sort angles, preserving colors and start offset" {
+    let black: bevy.color.Color = .LinearRgba(bevy.color.LinearRgba.gray(0.0))
+    let g: Gradient = .Conic(ConicGradient {
+        start: -0.25, color_space: .HslaLong,
+        stops: [AngularColorStop { angle: .Some(8.0) }, AngularColorStop {},
+            AngularColorStop { angle: .Some(-1.0), color: black }]
+    })
+    let .Some(fill) = resolve_fill(g) else { assert false; return }
+    assert fill.kind == .Conic && fill.space == .HslaLong
+    assert fill.dir == bevy.math.Vec2.new(-0.25, 0.0)
+    assert fill.stops[0].distance == 0.0 && fill.stops[0].color == bevy.color.LinearRgba.gray(0.0)
+    assert fill.stops[1].distance == std.f32.PI && fill.stops[2].distance == std.f32.TAU
+}
+
+test "UI gradient empty and single stops handle absent geometry and solid fills" {
+    assert resolve_fill(.Linear(LinearGradient {})).is_none()
+    let .Some(fill) = resolve_fill(.Conic(ConicGradient { stops: [AngularColorStop { angle: .Some(1.0) }] })) else { assert false; return }
+    assert fill.kind == .Linear && fill.stops.len() == 2
+    assert fill.stops[0].distance == 0.0 && fill.stops[1].distance == 40.0
+    assert fill.stops[0].color == fill.stops[1].color
+}
+
+test "UI gradient interpolation selectors share their declaration order with the shader" {
+    let names = bevy.render.ShaderEnum.shader_variants<InterpolationColorSpace>()
+    assert names.len() == 11
+    assert names[InterpolationColorSpace.Oklaba.shader_index().to_u64()] == "Oklaba"
+    assert names[InterpolationColorSpace.LinearRgba.shader_index().to_u64()] == "LinearRgba"
+    assert names[InterpolationColorSpace.OkhslaLong.shader_index().to_u64()] == "OkhslaLong"
+}

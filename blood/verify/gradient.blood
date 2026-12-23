@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn ui_gradient(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 393216 { fail .UiGradientMismatch }
+    let units: [bevy.ui.Val; 11] = [
+        .Auto, .Percent(-10.0), .Auto, .Px(14.0), .Percent(130.0), .Auto,
+        .Em(1.25), .Vh(3.0), .Px(14.0), .Auto, .Calc(0, 1.5)
+    ]
+    let shapes: Vec<bevy.ui.RadialGradientShape> = [
+        .ClosestSide, .FarthestSide, .ClosestCorner, .FarthestCorner,
+        .Circle(.Vw(4.0)), .Ellipse(.Percent(15.0), .Px(6.0))
+    ]
+    let at = 0u64
+    provide { bevy.math.PortableTrig, bevy.color.PortableMath } {
+        for i in 0..4096 {
+            let ctx = bevy.ui.ValContext {
+                physical_size: bevy.math.Vec2.new(800.0, 480.0), em_size: 16.0, rem_size: 18.0,
+                scale_factor: 1.0 + 0.5 * (i % 3).to_f32()
+            }
+            let size = bevy.math.Vec2.new(10.0 + (i % 85).to_f32(), 30.0 + (i % 59).to_f32())
+            let p = bevy.math.Vec2.new((i % 97).to_f32() - 48.0, (i % 51).to_f32() - 25.0)
+            let shape = shapes[i % 6]
+            let radius = shape.resolve(ctx, size, p, length_calc)
+            let line = bevy.ui.compute_gradient_line_length((i.to_f32() - 2048.0) * 0.0078125, size)
+            let x = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(data, at + 4))
+            let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at + 8))
+            // PortableTrig rounds double precision sin/cos, Bevy uses sinf/cosf.
+            if x != radius.x || y != radius.y || (line - expected).abs() > 0.00002 || !line.is_finite() {
+                std.sys.Stdio.write_out("Gradient $i radius $x,$y line $expected got ${radius.x},${radius.y} line $line\n")?
+                fail .UiGradientMismatch
+            }
+            at += 12
+            let stops: Vec<bevy.ui.ColorStop> = []
+            let divisor = 1u64
+            for j in 0..7 {
+                let point = units[(i / divisor + j * j + 3 * j) % units.len()]
+                stops.push(bevy.ui.ColorStop {
+                    color: .LinearRgba(bevy.color.LinearRgba.gray(j.to_f32())), point, hint: j.to_f32() * 0.125
+                })
+                divisor *= 2
+            }
+            let g: bevy.ui.Gradient = .Radial(bevy.ui.RadialGradient {
+                shape, position: bevy.ui.CENTER.at_px(p.x / ctx.scale_factor, p.y / ctx.scale_factor), stops: move stops
+            })
+            let .Some(fill) = g.resolve(ctx, size, length_calc) else { fail .UiGradientMismatch }
+            if fill.stops.len() != 7 { fail .UiGradientMismatch }
+            for stop in fill.stops {
+                let color = std.bytes.load_u32_le(data, at).to_f32()
+                let distance = std.f32.from_bits(std.bytes.load_u32_le(data, at + 4))
+                let hint = std.f32.from_bits(std.bytes.load_u32_le(data, at + 8))
+                if stop.color.red != color || stop.distance != distance || stop.hint != hint {
+                    std.sys.Stdio.write_out("Gradient $i byte $at expected $color $distance $hint got ${stop.color.red} ${stop.distance} ${stop.hint}\n")?
+                    fail .UiGradientMismatch
+                }
+                at += 12
+            }
+        }
+    }
+}
