@@ -1,0 +1,230 @@
+namespace bevy.ui
+
+@derive(Copy, Eq)
+pub enum GridPlacementError { InvalidZeroIndex, InvalidZeroSpan }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct GridPlacement {
+    priv first: Option<i16> = .None
+    priv last: Option<i16> = .None
+    priv count: Option<u16> = .Some(1)
+}
+
+pub fn GridPlacement.auto() -> GridPlacement { GridPlacement {} }
+
+pub fn GridPlacement.get_start(p: GridPlacement) -> Option<i16> { p.first }
+pub fn GridPlacement.get_end(p: GridPlacement) -> Option<i16> { p.last }
+pub fn GridPlacement.get_span(p: GridPlacement) -> Option<u16> { p.count }
+
+pub fn GridPlacement.set_start(move p: GridPlacement, line: i16) -> GridPlacement fails { GridPlacementError } {
+    if line == 0 { fail .InvalidZeroIndex }
+    p.first = .Some(line)
+    move p
+}
+
+pub fn GridPlacement.set_end(move p: GridPlacement, line: i16) -> GridPlacement fails { GridPlacementError } {
+    if line == 0 { fail .InvalidZeroIndex }
+    p.last = .Some(line)
+    move p
+}
+
+pub fn GridPlacement.set_span(move p: GridPlacement, size: u16) -> GridPlacement fails { GridPlacementError } {
+    if size == 0 { fail .InvalidZeroSpan }
+    p.count = .Some(size)
+    move p
+}
+
+pub fn GridPlacement.span(size: u16) -> GridPlacement fails { GridPlacementError } {
+    GridPlacement.auto().set_span(size)?
+}
+
+pub fn GridPlacement.start(line: i16) -> GridPlacement fails { GridPlacementError } {
+    GridPlacement.auto().set_start(line)?
+}
+
+pub fn GridPlacement.end(line: i16) -> GridPlacement fails { GridPlacementError } {
+    GridPlacement.auto().set_end(line)?
+}
+
+pub fn GridPlacement.start_span(line: i16, size: u16) -> GridPlacement fails { GridPlacementError } {
+    GridPlacement.start(line)?.set_span(size)?
+}
+
+pub fn GridPlacement.end_span(line: i16, size: u16) -> GridPlacement fails { GridPlacementError } {
+    GridPlacement.end(line)?.set_span(size)?
+}
+
+pub fn GridPlacement.start_end(first: i16, last: i16) -> GridPlacement fails { GridPlacementError } {
+    GridPlacement { count: .None }.set_start(first)?.set_end(last)?
+}
+
+priv const GRID_LIMIT: i32 = 10000
+
+/// Half-open line interval relative to the start of the explicit grid.
+@derive(Copy, Eq)
+pub struct GridLines { pub start: i32, pub end: i32 }
+
+priv fn grid_line(line: i16, tracks: u16) -> i32 {
+    let n = line.to_i32()
+    if n > 0 { std.num.min(n - 1, GRID_LIMIT) }
+    else { std.num.clamp(tracks.to_i32() + 1 + n, -GRID_LIMIT, GRID_LIMIT) }
+}
+
+priv fn grid_lines(first: i32, last: i32) -> GridLines {
+    let start = std.num.clamp(first, -GRID_LIMIT, GRID_LIMIT - 1)
+    GridLines { start, end: std.num.clamp(last, start + 1, GRID_LIMIT) }
+}
+
+pub fn GridPlacement.is_definite(p: GridPlacement) -> bool {
+    p.first is .Some(_) || p.last is .Some(_)
+}
+
+pub fn GridPlacement.resolve(p: GridPlacement, tracks: u16, cursor: i32) -> GridLines {
+    let size = (p.count ?? 1).to_i32()
+    if p.first is .Some(a) {
+        let first = grid_line(a, tracks)
+        if p.last is .Some(b) {
+            let last = grid_line(b, tracks)
+            return grid_lines(std.num.min(first, last), std.num.max(first, last))
+        }
+        return grid_lines(first, first + size)
+    }
+    if p.last is .Some(b) {
+        let last = grid_line(b, tracks)
+        return grid_lines(last - size, last)
+    }
+    let first = std.num.clamp(cursor, -GRID_LIMIT, GRID_LIMIT - 1)
+    grid_lines(first, first + size)
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum GridAutoFlow { Row, Column, RowDense, ColumnDense }
+
+@derive(Copy, Eq)
+pub struct GridItem {
+    pub column: GridPlacement = GridPlacement.auto()
+    pub row: GridPlacement = GridPlacement.auto()
+}
+
+@derive(Copy, Eq)
+pub struct GridArea { pub columns: GridLines, pub rows: GridLines }
+
+pub struct GridPlan {
+    pub columns: GridLines
+    pub rows: GridLines
+    pub areas: Vec<GridArea> = []
+}
+
+priv fn GridArea.transpose(area: GridArea) -> GridArea {
+    GridArea { columns: area.rows, rows: area.columns }
+}
+
+priv fn GridLines.include(a: GridLines, b: GridLines) -> GridLines {
+    GridLines { start: std.num.min(a.start, b.start), end: std.num.max(a.end, b.end) }
+}
+
+priv fn GridLines.overlaps(a: GridLines, b: GridLines) -> bool {
+    a.start < b.end && b.start < a.end
+}
+
+priv fn grid_extent(tracks: u16, items: [GridItem], vertical: bool) -> GridLines {
+    let range = GridLines { start: 0, end: std.num.min(tracks.to_i32(), GRID_LIMIT) }
+    let span = 0i32
+    for item in items {
+        let p = if vertical { item.row } else { item.column }
+        if p.is_definite() { range = range.include(p.resolve(tracks, 0)) }
+        else { span = std.num.max(span, (p.get_span() ?? 1).to_i32()) }
+    }
+    range.end = std.num.min(GRID_LIMIT, std.num.max(range.end, range.start + span))
+    range
+}
+
+// Scan occupied rectangles, skipping an entire collision at once. Storage scales
+// with the item count even for sparsely populated grids with distant lines.
+priv fn grid_jump(occupied: [GridArea], area: GridArea, vertical: bool) -> Option<i32> {
+    let fixed = if vertical { area.columns } else { area.rows }
+    let moving = if vertical { area.rows } else { area.columns }
+    let start = moving.start
+    let width = moving.end - start
+    for other in occupied {
+        let across = if vertical { other.columns } else { other.rows }
+        let along = if vertical { other.rows } else { other.columns }
+        if fixed.overlaps(across) && moving.overlaps(along) {
+            moving = GridLines { start: along.end, end: along.end + width }
+        }
+    }
+    if moving.start == start { .None } else { .Some(moving.start) }
+}
+
+// Express the flow in row order. Transpose exactly once at each boundary.
+priv fn grid_first_fit(
+    occupied: [GridArea], bounds: GridLines, item: GridItem, col_count: u16, row_count: u16,
+    column: i32, row: i32
+) -> GridArea {
+    let fixed_column = item.column.is_definite()
+    let wrap = !fixed_column && !item.row.is_definite()
+    let x = column
+    let y = row
+    let width = (item.column.get_span() ?? 1).to_i32()
+    let vertical = fixed_column || (wrap && width >= bounds.end - bounds.start)
+    while y < GRID_LIMIT && (wrap || x < GRID_LIMIT) {
+        if wrap && x != bounds.start && x + width > bounds.end {
+            y += 1
+            x = bounds.start
+        }
+        let area = GridArea {
+            columns: item.column.resolve(col_count, x), rows: item.row.resolve(row_count, y)
+        }
+        let .Some(next) = grid_jump(occupied, area, vertical) else { return area }
+        if vertical { y = next } else { x = next }
+    }
+    // Clip excess automatic positions into the final track.
+    GridArea { columns: item.column.resolve(col_count, x), rows: item.row.resolve(row_count, y) }
+}
+
+pub fn GridAutoFlow.place(flow: GridAutoFlow, columns: u16, rows: u16, items: [GridItem]) -> GridPlan from {} {
+    let transpose = flow == .Column || flow == .ColumnDense
+    let dense = flow == .RowDense || flow == .ColumnDense
+    let col_count = if transpose { rows } else { columns }
+    let row_count = if transpose { columns } else { rows }
+    let across = grid_extent(col_count, items, transpose)
+    let down = grid_extent(row_count, items, !transpose)
+    let areas: Vec<GridArea> = []
+    let occupied: Vec<GridArea> = []
+    let locked: Map<i32, i32> = Map.new()
+    for _ in items { areas.push(GridArea { columns: across, rows: down }) }
+    let x = across.start
+    let y = down.start
+    // Definite placements can overlap. Lock secondary positions next, then
+    // auto-place the remaining children using either a sparse or dense cursor.
+    for phase in 0..3 {
+        for i in 0..items.len() {
+            let source = items[i]
+            let item = if transpose { GridItem { column: source.row, row: source.column } } else { source }
+            let fixed = item.column.is_definite()
+            let pass = if !item.row.is_definite() { 2u64 } else if fixed { 0u64 } else { 1u64 }
+            if phase != pass { continue }
+            let area = GridArea { columns: item.column.resolve(col_count, 0), rows: item.row.resolve(row_count, 0) }
+            if phase == 1 {
+                let line = area.rows.start
+                let start = if dense { across.start } else { locked.lookup(line) ?? across.start }
+                area = grid_first_fit(occupied, across, item, col_count, row_count, start, line)
+                locked.insert(line, area.columns.end)
+            }
+            if phase == 2 {
+                if !dense && fixed && area.columns.start < x { y += 1 }
+                area = grid_first_fit(occupied, across, item, col_count, row_count, x, y)
+                if !dense {
+                    x = area.columns.end
+                    y = area.rows.start
+                }
+            }
+            across = across.include(area.columns)
+            down = down.include(area.rows)
+            occupied.push(area)
+            areas[i] = if transpose { area.transpose() } else { area }
+        }
+    }
+    if transpose { return GridPlan { columns: down, rows: across, areas: move areas } }
+    GridPlan { columns: across, rows: down, areas: move areas }
+}

@@ -1,0 +1,83 @@
+namespace bevy.ui
+
+test "UI grid validates indices and spans and keeps builder inputs independent" {
+    let a = GridPlacement.auto()
+    assert a.get_start() is .None && a.get_end() is .None && a.get_span() is .Some(1)
+    assert (try GridPlacement.start(0)) is .Err(.InvalidZeroIndex)
+    assert (try GridPlacement.end(0)) is .Err(.InvalidZeroIndex)
+    assert (try GridPlacement.span(0)) is .Err(.InvalidZeroSpan)
+    assert (try GridPlacement.start_span(0, 0)) is .Err(.InvalidZeroIndex)
+    assert (try GridPlacement.end_span(1, 0)) is .Err(.InvalidZeroSpan)
+    assert (try GridPlacement.start_end(1, 0)) is .Err(.InvalidZeroIndex)
+    let p = GridPlacement.start_end(-3, -1)?
+    assert p.get_span() is .None
+    let q = p.set_span(7)?.set_start(1)?.set_end(3)?
+    assert q.get_start() is .Some(1) && q.get_end() is .Some(3) && q.get_span() is .Some(7)
+    assert p.get_start() is .Some(-3) && p.get_end() is .Some(-1)
+    assert q.resolve(4, 0) == GridLines { start: 0, end: 2 }
+}
+
+test "UI grid resolves negative and reversed lines relative to the explicit tracks" {
+    assert GridPlacement.auto().resolve(0, 2) == GridLines { start: 2, end: 3 }
+    assert GridPlacement.span(4)?.resolve(3, -1) == GridLines { start: -1, end: 3 }
+    assert GridPlacement.start_end(-1, 1)?.resolve(5, 0) == GridLines { start: 0, end: 5 }
+    assert GridPlacement.start_end(3, -2)?.resolve(3, 0) == GridLines { start: 2, end: 3 }
+    assert GridPlacement.end_span(2, 3)?.resolve(4, 0) == GridLines { start: -2, end: 1 }
+    assert GridPlacement.start_span(-5, 4)?.resolve(2, 0) == GridLines { start: -2, end: 2 }
+    assert GridPlacement.end(-1)?.resolve(3, 0) == GridLines { start: 2, end: 3 }
+    assert GridPlacement.start(32767)?.resolve(1, 0) == GridLines { start: 9999, end: 10000 }
+    assert GridPlacement.end(-32768)?.resolve(1, 0) == GridLines { start: -10000, end: -9999 }
+}
+
+test "UI grid allows definite overlaps and places locked rows before auto items" {
+    let occupied = GridItem { column: GridPlacement.start(2)?, row: GridPlacement.start(1)? }
+    let row = GridItem { column: GridPlacement.span(2)?, row: GridPlacement.start(1)? }
+    let items = [GridItem {}, row, occupied, occupied, GridItem { row: GridPlacement.start(1)? }]
+    let plan = GridAutoFlow.Row.place(3, 1, items)
+    assert plan.columns == GridLines { start: 0, end: 5 } && plan.rows == GridLines { start: 0, end: 1 }
+    assert plan.areas[0].columns == GridLines { start: 0, end: 1 }
+    assert plan.areas[1].columns == GridLines { start: 2, end: 4 }
+    assert plan.areas[2] == plan.areas[3]
+    assert plan.areas[4].columns.start == 4
+    let dense = GridAutoFlow.RowDense.place(3, 1, items)
+    assert dense.areas[4].columns.start == 0 && dense.areas[0].rows.start == 1
+    assert dense.columns.end == 4
+}
+
+test "UI grid dense column flow fills holes across auto tracks without changing source order" {
+    let tall = GridItem { row: GridPlacement.span(2)? }
+    let items = [tall, tall, GridItem {}]
+    let sparse = GridAutoFlow.Column.place(1, 3, items)
+    let dense = GridAutoFlow.ColumnDense.place(1, 3, items)
+    assert sparse.columns.end == 2 && sparse.areas[2].columns.start == 1
+    assert dense.areas[1] == sparse.areas[1]
+    assert dense.areas[2].rows.start == 2 && dense.areas[2].columns.start == 0
+    let extended = GridAutoFlow.Column.place(0, 0, items)
+    assert extended.columns.end == 3 && extended.rows.end == 2
+}
+
+test "UI grid includes negative implicit tracks and advances a sparse cursor for earlier columns" {
+    let items = [
+        GridItem { column: GridPlacement.end(1)?, row: GridPlacement.end(1)? },
+        GridItem { column: GridPlacement.start(3)? },
+        GridItem { column: GridPlacement.start(1)? },
+        GridItem { column: GridPlacement.span(4)? }
+    ]
+    let plan = GridAutoFlow.Row.place(2, 1, items)
+    assert plan.columns == GridLines { start: -1, end: 3 }
+    assert plan.rows == GridLines { start: -1, end: 2 }
+    assert plan.areas[1].rows.start == -1 && plan.areas[2].rows.start == 0
+    assert plan.areas[3].columns == plan.columns && plan.areas[3].rows.start == 1
+    let empty: Vec<GridItem> = []
+    let blank = GridAutoFlow.Row.place(3, 0, empty)
+    assert blank.areas.len() == 0 && blank.columns.end == 3 && blank.rows.end == 0
+}
+
+test "UI grid clips outlying automatic items into the last track" {
+    let occupied = GridItem { column: GridPlacement.start_span(1, 10000)?, row: GridPlacement.start(1)? }
+    let row = GridItem { row: GridPlacement.start(1)? }
+    let plan = GridAutoFlow.Row.place(1, 1, [occupied, row])
+    assert plan.areas[1].columns == GridLines { start: 9999, end: 10000 }
+    let limit = GridPlacement.span(65535)?
+    assert limit.resolve(0, 0) == GridLines { start: 0, end: 10000 }
+}
