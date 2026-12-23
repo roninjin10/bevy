@@ -1,0 +1,67 @@
+namespace parity
+
+priv fn caret_rect(data: [u8], at: u64, rect: bevy.math.Rect, text: str, size: f32, i: u64, j: u64)
+    needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if at + 16 > data.len() { fail .CursorMismatch }
+    let fields = [rect.min.x, rect.min.y, rect.max.x, rect.max.y]
+    for k in 0..4 {
+        let expected = std.bytes.load_u32_le(data, at + k * 4)
+        if expected != fields[k].to_bits() {
+            std.sys.Stdio.write_out("Caret $text size $size byte $i anchor $j field $k expected ${std.f32.from_bits(expected)} got ${fields[k]} at $at\n")?
+            fail .CursorMismatch
+        }
+    }
+}
+
+priv fn cursors(data: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { VerificationError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+    let .Ok(face) = try bevy.text.FontFace.parse(bytes) else { fail .CursorMismatch }
+    let at = 0u64
+    let widths: Vec<Option<f32>> = [.None, .Some(32.0), .Some(48.0)]
+    for text in ["", "a", "Hello", "a b c", "one\ntwo\n", "\n\n", "fi", "flattr", "AéB", "AV", "a\n\nb", "abc defgh"] {
+        for size in [16.0f32, 20.0, 23.5] {
+            for width in widths {
+                let settings = bevy.text.SimpleText {
+                    font: bevy.text.FontAtlasKey.new(0, bevy.text.RasterSettings { size }),
+                    bounds: bevy.text.TextBounds { width }
+                }
+                let .Ok(block) = try face.layout_simple(text, settings) else { fail .CursorMismatch }
+                for affinity in [bevy.text.Affinity.Downstream, bevy.text.Affinity.Upstream] {
+                    for i in 0..(text.len() + 1) {
+                        let focus = block.cursor_at_byte(i, affinity)
+                        if at >= data.len() || focus.index != data[at].to_u64() {
+                            std.sys.Stdio.write_out("Caret $text byte $i index mismatch at $at\n")?
+                            fail .CursorMismatch
+                        }
+                        caret_rect(data, at + 1, block.cursor_rect(focus, 1.25), text, size, i, 999)?
+                        at += 17
+                        for j in 0..(text.len() + 1) {
+                            let anchor = block.cursor_at_byte(j, affinity)
+                            let rects = block.selection_geometry(anchor, focus)
+                            if at >= data.len() || data[at].to_u64() != rects.len() {
+                                std.sys.Stdio.write_out("Selection $text size $size byte $i anchor $j count ${rects.len()} at $at\n")?
+                                fail .CursorMismatch
+                            }
+                            at += 1
+                            for rect in rects {
+                                caret_rect(data, at, rect, text, size, i, j)?
+                                at += 16
+                            }
+                        }
+                    }
+                }
+                for y in [-5.0f32, 0.0, 10.0, 22.0, 32.0, 45.0, 66.0, 150.0] {
+                    for x in [-5.0f32, 0.0, 4.0, 8.0, 14.0, 24.0, 32.0, 120.0] {
+                        let c = block.cursor_at_point(bevy.math.Vec2.new(x, y))
+                        if at + 2 > data.len() || data[at].to_u64() != c.index || (data[at + 1] != 0) != (c.affinity == .Upstream) {
+                            std.sys.Stdio.write_out("Hit $text size $size point $x $y got ${c.index} at $at\n")?
+                            fail .CursorMismatch
+                        }
+                        at += 2
+                    }
+                }
+            }
+        }
+    }
+    if at != data.len() { fail .CursorMismatch }
+}

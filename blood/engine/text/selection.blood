@@ -1,0 +1,93 @@
+namespace bevy.text
+
+@derive(Copy, Eq)
+pub struct ByteRange { pub start: u64, pub end: u64 }
+
+pub struct SelectionState {
+    pub anchor: TextCursor
+    pub focus: TextCursor
+    pub focused: bool = false
+    pub cursor_hidden: bool = false
+    pub cursor_width: f32 = 0.2
+    pub cursor_blink_period: bevy.time.Duration = bevy.time.Duration { secs: 1 }
+    pub compose: Option<ByteRange> = .None
+}
+
+@derive(Copy)
+pub struct CursorBlink {
+    priv focused: bool = false
+    priv elapsed: bevy.time.Duration = bevy.time.Duration {}
+}
+
+priv fn CursorBlink.tick(
+    mut blink: CursorBlink, state: SelectionState, delta: bevy.time.Duration, changed: bool
+) -> bool {
+    let reset = changed || state.focused != blink.focused
+    blink.focused = state.focused
+    if !state.focused { return false }
+    let period = state.cursor_blink_period
+    if reset || blink.elapsed >= period || delta >= period.minus(blink.elapsed) {
+        blink.elapsed = bevy.time.Duration {}
+    } else {
+        blink.elapsed = blink.elapsed.plus(delta)
+    }
+    let half = bevy.time.Duration { secs: period.secs / 2,
+        nanos: period.nanos / 2 + (period.secs % 2).to_u32() * 500000000 }
+    blink.elapsed < half
+}
+
+pub fn ShapedText.reveal_cursor(
+    block: ShapedText, mut viewport: TextViewport, focus: TextCursor, margin: bevy.math.Vec2
+) {
+    let lines = Vec.with_capacity<TextLineYBounds>(block.lines.len())
+    for line in block.lines { lines.push(TextLineYBounds.new(line.top, line.bottom)) }
+    viewport.reveal_caret(block.cursor_rect(focus, block.reveal_advance), block.full_size, margin, lines)
+}
+
+priv fn compose_underlines(
+    mut info: TextLayoutInfo, block: ShapedText, range: ByteRange
+) {
+    if range.end <= range.start { return }
+    for run in block.runs {
+        let i = run.line_index.to_u64()
+        if i >= block.lines.len() { continue }
+        let line: view VisualLine = block.lines[i]
+        if line.end <= range.start || line.start >= range.end { continue }
+        let x = line.left
+        let start: Option<f32> = .None
+        for stop in line.stops {
+            if stop.byte >= range.end { break }
+            if start.is_none() && stop.end > range.start { start = .Some(x) }
+            x += stop.advance
+        }
+        if start is .Some(left) {
+            let y = run.geometry.underline_y
+            info.preedit_underline_rects.push(bevy.math.Rect.new(left, y, x, y + run.geometry.underline_thickness))
+        }
+    }
+}
+
+/// Resolve physical-pixel selection and IME geometry after layout. Cursor
+/// blinking can advance without rebuilding the glyphs or touching the atlas.
+pub fn TextLayoutInfo.update_selection(
+    mut info: TextLayoutInfo, block: ShapedText, state: SelectionState, mut blink: CursorBlink,
+    delta: bevy.time.Duration, changed: bool
+) {
+    let visible = blink.tick(state, delta, changed)
+    if changed {
+        info.selection_rects = block.selection_geometry(state.anchor, state.focus)
+        // Bridge a pixel gap when separately rounded line boxes do not meet.
+        if info.selection_rects.len() > 1 {
+            for i in 1..info.selection_rects.len() {
+                let top = info.selection_rects[i].min.y
+                if info.selection_rects[i - 1].max.y < top { info.selection_rects[i - 1].max.y = top }
+            }
+        }
+    }
+    if changed || state.compose.is_none() {
+        info.preedit_underline_rects.clear()
+        if state.compose is .Some(range) { compose_underlines(mut info, block, range) }
+    }
+    let width = if state.focused { state.cursor_width * block.font_size } else { 0.0 }
+    info.cursor = if state.cursor_hidden { .None } else { .Some((visible, block.cursor_rect(state.focus, width))) }
+}

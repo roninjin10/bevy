@@ -1,0 +1,73 @@
+namespace bevy.text
+
+test "caret and selection preserve wrap affinity, end-of-line hits and reveal width" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText {
+            font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }),
+            bounds: TextBounds.new_horizontal(60.0)
+        }
+        let block = face.layout_simple("abc def\nxy", settings)?
+        let left = block.cursor_at_byte(4, .Upstream)
+        let right = block.cursor_at_byte(4, .Downstream)
+        assert block.cursor_rect(left, 2.0) == bevy.math.Rect.new(48.0, 0.0, 50.0, 24.0)
+        assert block.cursor_rect(right, 2.0) == bevy.math.Rect.new(0.0, 24.0, 2.0, 48.0)
+        assert block.cursor_at_point(bevy.math.Vec2.new(64.0, 10.0)) == left
+        assert block.cursor_at_point(bevy.math.Vec2.new(0.0, 25.0)) == right
+        let end = block.cursor_at_byte(100, .Downstream)
+        assert end.index == 10 && block.cursor_at_point(bevy.math.Vec2.new(200.0, 30.0)).index == 7
+        let viewport = TextViewport { size: bevy.math.Vec2.new(20.0, 24.0) }
+        block.reveal_cursor(mut viewport, end, bevy.math.Vec2.splat(0.0))
+        assert viewport.offset == bevy.math.Vec2.new(16.0, 48.0)
+        let rects = block.selection_geometry(end, right)
+        assert rects.len() == 2 && rects[0] == bevy.math.Rect.new(0.0, 24.0, 42.0, 48.0)
+        assert rects[1] == bevy.math.Rect.new(0.0, 48.0, 24.0, 72.0)
+    }
+}
+
+test "caret and selection refresh blink phase on focus and edits and underline preedit after wrapping" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 16.0 }) }
+        let text = "prefix preedit text wraps across lines suffix"
+        let info = TextLayoutInfo {}
+        let blink = CursorBlink {}
+        for width in [90.0f32, 140.0, 1000.0] {
+            settings.bounds.width = .Some(width)
+            let block = face.layout_simple(text, settings)?
+            let edit = SelectionState {
+                anchor: block.cursor_at_byte(7, .Downstream), focus: block.cursor_at_byte(14, .Downstream),
+                compose: .Some(ByteRange { start: 7, end: 38 }), focused: true
+            }
+            info.update_selection(block, edit, mut blink, bevy.time.Duration {}, true)
+            assert info.cursor is .Some(c) && c.0 && (c.1.width() - 3.2).abs() < 0.00001
+            assert !info.selection_rects.is_empty()
+            let count = info.preedit_underline_rects.len()
+            if width < 1000.0 { assert count > 1 } else { assert count == 1 }
+            let total = 0.0f32
+            for r in info.preedit_underline_rects {
+                assert r.width() > 0.0 && (r.height() - 0.8).abs() < 0.0001
+                total += r.width()
+            }
+            assert (total - 31.0 * 9.6).abs() < 0.001
+            let half = bevy.time.Duration.from_nanos(500000000)
+            info.update_selection(block, edit, mut blink, half, false)
+            assert info.cursor is .Some(c) && !c.0
+            info.update_selection(block, edit, mut blink, half, false)
+            assert info.cursor is .Some(c) && c.0
+            edit.focused = false
+            edit.compose = .None
+            info.update_selection(block, edit, mut blink, half, false)
+            assert info.cursor is .Some(c) && !c.0 && c.1.width() == 0.0
+            assert info.preedit_underline_rects.is_empty()
+            edit.focused = true
+            info.update_selection(block, edit, mut blink, bevy.time.Duration {}, false)
+            assert info.cursor is .Some(c) && c.0
+            edit.cursor_hidden = true
+            info.update_selection(block, edit, mut blink, half, false)
+            assert info.cursor.is_none()
+        }
+    }
+}

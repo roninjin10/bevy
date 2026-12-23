@@ -1,0 +1,124 @@
+namespace bevy.text
+
+@derive(Copy, Eq)
+pub enum Affinity { Downstream, Upstream }
+
+@derive(Copy, Eq)
+pub struct TextCursor { pub index: u64, pub affinity: Affinity = .Downstream }
+
+@derive(Copy)
+pub struct CursorStop { pub byte: u64, pub end: u64, pub advance: f32 }
+
+pub struct VisualLine {
+    pub start: u64
+    pub end: u64
+    pub top: f32
+    pub bottom: f32
+    pub min_y: f32
+    pub max_y: f32
+    pub left: f32 = 0.0
+    pub advance: f32 = 0.0
+    pub stops: Vec<CursorStop> = []
+    priv newline: f64
+}
+
+priv fn next_scalar(text: str, byte: u64) -> u64 {
+    let end = byte + 1
+    while end < text.len() && !text.is_char_boundary(end) { end += 1 }
+    end
+}
+
+// A single ligature has one image but multiple caret positions. Parley
+// distributes its advance uniformly over the component clusters.
+priv fn append_stops(mut line: VisualLine, text: str, start: u64, end: u64, advance: f32) {
+    let at = start
+    let first = line.stops.len()
+    while at < end {
+        let next = next_scalar(text, at)
+        line.stops.push(CursorStop { byte: at, end: next, advance })
+        at = next
+    }
+    let count = line.stops.len() - first
+    if count > 1 {
+        let part = advance / count.to_f32()
+        for i in first..line.stops.len() { line.stops[i].advance = part }
+    }
+}
+
+priv fn cursor_line(block: ShapedText, cursor: TextCursor) -> u64 {
+    let lo = 0u64
+    let hi = block.lines.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if block.lines[mid].start <= cursor.index { lo = mid } else { hi = mid }
+    }
+    if lo != 0 && cursor.affinity == .Upstream && cursor.index == block.lines[lo - 1].end { return lo - 1 }
+    lo
+}
+
+pub fn ShapedText.cursor_at_byte(block: ShapedText, byte: u64, affinity: Affinity) -> TextCursor {
+    if byte >= block.text_len || block.lines.is_empty() { return TextCursor { index: block.text_len, affinity: .Upstream } }
+    let cursor = TextCursor { index: byte, affinity }
+    let index = cursor_line(block, cursor)
+    for stop in block.lines[index].stops {
+        if byte >= stop.byte && byte < stop.end { cursor.index = stop.byte; break }
+    }
+    if cursor.index == 0 { cursor.affinity = .Downstream }
+    cursor
+}
+
+pub fn ShapedText.cursor_at_point(block: ShapedText, point: bevy.math.Vec2) -> TextCursor {
+    if block.lines.is_empty() { return TextCursor { index: 0 } }
+    let row = 0u64
+    while row + 1 < block.lines.len() && block.lines[row + 1].top <= point.y { row += 1 }
+    let line: view VisualLine = block.lines[row]
+    let x = line.left
+    for stop in line.stops {
+        if point.x <= x + stop.advance * 0.5 { return TextCursor { index: stop.byte } }
+        x += stop.advance
+        if point.x <= x { return TextCursor { index: stop.end, affinity: .Upstream } }
+    }
+    if line.newline > 0.0 || line.stops.is_empty() { return TextCursor { index: line.end } }
+    TextCursor { index: line.end, affinity: .Upstream }
+}
+
+pub fn ShapedText.cursor_rect(block: ShapedText, cursor: TextCursor, width: f32) -> bevy.math.Rect {
+    if block.lines.is_empty() { return bevy.math.Rect.new(0.0, 0.0, 0.0, 0.0) }
+    let line: view VisualLine = block.lines[cursor_line(block, cursor)]
+    let x = line.left
+    for stop in line.stops {
+        if stop.byte >= cursor.index { break }
+        x += stop.advance
+    }
+    bevy.math.Rect.new(x, line.min_y, x + width, line.max_y)
+}
+
+pub fn ShapedText.selection_geometry(
+    block: ShapedText, anchor: TextCursor, focus: TextCursor
+) -> Vec<bevy.math.Rect> from {} {
+    let result: Vec<bevy.math.Rect> = []
+    if block.lines.is_empty() || anchor.index == focus.index { return result }
+    let a = if anchor.index < focus.index { anchor } else { focus }
+    let b = if anchor.index < focus.index { focus } else { anchor }
+    let first = cursor_line(block, a)
+    let last = cursor_line(block, b)
+    for i in first..(last + 1) {
+        let line: view VisualLine = block.lines[i]
+        let left = line.left.to_f64()
+        let right = left
+        if i > first && i < last {
+            right += line.advance.to_f64()
+        } else {
+            for stop in line.stops {
+                if stop.byte >= b.index { break }
+                right += stop.advance.to_f64()
+                if stop.byte < a.index { left = right }
+            }
+        }
+        if i < last { right += line.newline }
+        if left != right {
+            result.push(bevy.math.Rect.new(left.to_f32(), line.min_y, right.to_f32(), line.max_y))
+        }
+    }
+    result
+}

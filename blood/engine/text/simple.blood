@@ -11,7 +11,7 @@ pub struct SimpleText {
 }
 
 @derive(Copy)
-priv struct NominalGlyph { id: u32, advance: f32, code: u32 }
+priv struct NominalGlyph { id: u32, advance: f32, code: u32, byte: u64, end: u64 }
 
 @derive(Copy)
 priv struct TextRow {
@@ -62,7 +62,8 @@ priv fn next_row(glyphs: [NominalGlyph], start: u64, limit: f32, mode: LineBreak
 }
 
 priv fn position_row(
-    row: TextRow, glyphs: [NominalGlyph], justify: Justify, width: f32, baseline: f32
+    row: TextRow, glyphs: [NominalGlyph], justify: Justify, width: f32, baseline: f32,
+    text: str, mut line: VisualLine
 ) -> (Vec<RunGlyph>, f32, f32) from {} {
     let free = (width - row.width + row.hanging).max(0.0)
     let offset = match justify { .Center => 0.5 * free, .Right | .End => free, _ => 0.0f32 }
@@ -72,6 +73,7 @@ priv fn position_row(
         for j in row.start..row.visible_end { if glyphs[j].code == 32 { gaps += 1 } }
         if gaps != 0 { extra = free / gaps.to_f32() }
     }
+    line.left = offset
     let positioned = Vec.with_capacity<RunGlyph>(row.end - row.start)
     let x = offset
     let advance = 0.0f32
@@ -79,9 +81,11 @@ priv fn position_row(
         let g = glyphs[j]
         positioned.push(RunGlyph { id: g.id, position: bevy.math.Vec2.new(x, baseline) })
         let delta = if j < row.visible_end && g.code == 32 { g.advance + extra } else { g.advance }
+        append_stops(mut line, text, g.byte, g.end, delta)
         x += delta
         advance += delta
     }
+    line.advance = advance
     (move positioned, offset, offset + advance)
 }
 
@@ -99,7 +103,13 @@ pub fn FontFace.layout_simple(
     let descent = (-face.descent.to_f32() * scale).round()
     let above = ascent + ((height - (ascent + descent)) * 0.5).floor()
     let below = height - above
-    let block = ShapedText { size: bevy.math.Vec2.splat(0.0) }
+    let block = ShapedText { text_len: text.len(), size: bevy.math.Vec2.splat(0.0) }
+    block.font_size = px
+    block.reveal_advance = px * 0.6
+    let zero = face.glyph_id(48)
+    if !text.is_empty() && zero != 0 && face.horizontal(zero) is .Some(metric) {
+        block.reveal_advance = metric.advance.to_f32() * scale
+    }
     let limit = settings.bounds.width ?? std.f32.INFINITY
     if limit.is_nan() || limit < 0.0 { fail .InvalidSize }
     let nominal = shape_latin(face, text, settings, scale)
@@ -118,7 +128,18 @@ pub fn FontFace.layout_simple(
     for index in 0..rows.len() {
         let top = y.round().to_f32()
         let baseline = top + above
-        let (glyphs, left, right) = position_row(rows[index], nominal, settings.layout.justify, width, baseline)
+        let row = rows[index]
+        let line = VisualLine {
+            start: if row.start < nominal.len() { nominal[row.start].byte } else { text.len() },
+            end: if row.end < nominal.len() { nominal[row.end].byte } else { text.len() },
+            top, bottom: (baseline + below).round(),
+            min_y: top.min(baseline - ascent), max_y: (baseline + below).round().max(baseline + descent),
+            newline: if row.soft || row.end == nominal.len() { 0.0 } else {
+                ((face.ascent.to_f32() * scale).to_f64() - (face.descent.to_f32() * scale).to_f64()) * 0.25
+            }
+        }
+        let (glyphs, left, right) = position_row(row, nominal, settings.layout.justify, width, baseline, text, mut line)
+        block.lines.push(move line)
         if !glyphs.is_empty() {
             let geometry = RunGeometry {
                 section_index: settings.section_index,
@@ -132,6 +153,7 @@ pub fn FontFace.layout_simple(
         }
         y += height.to_f64()
     }
+    block.full_size = bevy.math.Vec2.new(block.size.x, y.to_f32())
     block.size = bevy.math.Vec2.new(block.size.x.ceil(), y.to_f32().ceil())
     move block
 }
