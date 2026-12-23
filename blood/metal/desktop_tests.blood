@@ -97,3 +97,42 @@ test "AppKit desktop AppExit retires native handles but leaves ECS windows intac
         assert desktop.windows.len() == 0
     }
 }
+
+@target(os: "macos")
+test "AppKit desktop draws a lit ECS camera at window scale and rejects retired targets" {
+    provide { AppKit, Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<DesktopSystem<u8>>()
+        let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let window = bevy.window.Window {
+            visible: false, focused: false,
+            resolution: bevy.window.WindowResolution.new(480, 320).with_scale_factor_override(2.0)
+        }
+        let desktop = Desktop.build(mut app, mut w, bevy.window.WindowPlugin { primary_window: .Some(move window) })?
+        defer { desktop.release() }
+        let .Some(id) = w.primary_window() else { assert false; return }
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let (camera, _, _) = shadow_fixture(mut scene, mut w)?
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        for i in 0..2 {
+            desktop.update(d, mut game, .FixedTimesteps(0), { status => .AppExit(status) },
+                { _, _ => .Ok(true) }, { _, _, mut _, mut _ => .Ok(()) })?
+            if i == 0 {
+                let report = desktop.draw_3d(d, mut scene, mut game.world, id, camera)?
+                assert report.draws == 2 && report.shadow_draws == 1
+                assert scene.read()?.len() == 480 * 320 * 4
+                assert game.world.get_typed(camera, bevy.reflect.TypeId.of<bevy.camera.Camera>()) is .Some(.Camera(c)) &&
+                    c.logical_target_size() == .Some(bevy.math.Vec2.new(240.0, 160.0))
+                assert game.world.despawn(id)
+            }
+        }
+        assert game.should_exit({ value =>
+            if value is .AppExit(status) { return status }
+            bevy.app.AppExit.error()
+        }) == .Some(bevy.app.AppExit.success())
+        let invalid: Option<ForwardReport> = try desktop.draw_3d(d, mut scene, mut game.world, id, camera)
+        assert invalid.is_none()
+    }
+}
