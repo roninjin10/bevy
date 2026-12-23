@@ -1,0 +1,88 @@
+namespace bevy.asset
+
+@derive(Copy, Eq)
+pub enum WriteDefaultMetaError {
+    MissingLoader, LoaderPending, MissingSource, MetaAlreadyExists,
+    Serialize(bevy.ron.WriteError), Io(MemoryError)
+}
+
+priv fn hash_value(hash: [u8; 32]) -> bevy.ron.Value {
+    let items: Vec<bevy.ron.Value> = []
+    items.reserve(32)
+    for byte in hash { items.push(.Unsigned(byte.to_u64())) }
+    .Tuple("", move items)
+}
+
+priv fn processed_value(info: ProcessedInfo) -> bevy.ron.Value {
+    let fields = Map.new<str, bevy.ron.Value>()
+    fields.insert("hash", hash_value(info.hash))
+    fields.insert("full_hash", hash_value(info.full_hash))
+    let dependencies: Vec<bevy.ron.Value> = []
+    for dependency in info.dependencies {
+        let entry = Map.new<str, bevy.ron.Value>()
+        entry.insert("full_hash", hash_value(dependency.full_hash))
+        entry.insert("path", .Text(dependency.path.display()))
+        dependencies.push(.Record("", move entry))
+    }
+    fields.insert("process_dependencies", .List(move dependencies))
+    .Tuple("Some", [.Record("", move fields)])
+}
+
+priv fn action_value(action: AssetAction) -> bevy.ron.Value {
+    let fields = Map.new<str, bevy.ron.Value>()
+    match action {
+        .Load(loader, settings) => {
+            fields.insert("loader", .Text(loader.clone()))
+            fields.insert("settings", settings.clone())
+            .Record("Load", move fields)
+        },
+        .Process(processor, settings) => {
+            fields.insert("processor", .Text(processor.clone()))
+            fields.insert("settings", settings.clone())
+            .Record("Process", move fields)
+        },
+        .Ignore => .Ident("Ignore"),
+    }
+}
+
+pub fn AssetMeta.new(move action: AssetAction) -> AssetMeta {
+    AssetMeta { meta_format_version: META_FORMAT_VERSION, asset: move action }
+}
+
+pub fn AssetMeta.serialize(meta: AssetMeta) -> str fails { bevy.ron.WriteError } {
+    let fields = Map.new<str, bevy.ron.Value>()
+    fields.insert("meta_format_version", .Text(meta.meta_format_version.clone()))
+    if meta.processed_info is .Some(info) { fields.insert("processed_info", processed_value(info)) }
+    fields.insert("asset", action_value(meta.asset))
+    bevy.ron.Value.Record("", move fields).pretty()?
+}
+
+pub fn AssetLoaders.default_meta<L>(
+    loaders: AssetLoaders<L>, path: AssetPath, settings: (L) -> bevy.ron.Value from {}
+) -> AssetMeta fails { WriteDefaultMetaError } {
+    let .Some(slot) = loaders.by_path(path) else { fail .MissingLoader }
+    let .Some(loader) = loaders.get(slot) else { fail .LoaderPending }
+    AssetMeta.new(.Load(loaders.slots[slot.index].name.clone(), settings(loader)))
+}
+
+priv fn write_new_meta(mut source: MemorySource, path: str, text: str) fails { WriteDefaultMetaError } {
+    if (try source.bytes(path, .Metadata)) is .Ok(_) { fail .MetaAlreadyExists }
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    if (try source.insert(path, .Metadata, move bytes)) is .Err(reason) { fail .Io(reason) }
+}
+
+pub fn MemoryAssetServer.write_default_meta<A, L>(
+    mut app: MemoryAssetServer<A, L>, path: AssetPath, settings: (L) -> bevy.ron.Value from {}
+) fails { WriteDefaultMetaError } {
+    let meta = app.loaders.default_meta(path, settings)?
+    let text = match (try meta.serialize()) {
+        .Ok(value) => move value,
+        .Err(reason) => { fail .Serialize(reason) },
+    }
+    if path.source is .Some(name) {
+        let .Some(i) = app.sources.index_of_opt(name) else { fail .MissingSource }
+        let sources = app.sources.values_view_mut()
+        write_new_meta(mut sources[i], path.path, text)?
+    } else { write_new_meta(mut app.source, path.path, text)? }
+}

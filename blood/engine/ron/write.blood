@@ -1,0 +1,122 @@
+namespace bevy.ron
+
+@derive(Copy, Eq)
+pub enum WriteError { InvalidIdentifier, InvalidCharacter, DepthLimit }
+
+pub fn Value.pretty(value: Value) -> str fails { WriteError } {
+    let out = std.text.Builder.new()
+    write_value(value, mut out, 0, 0)?
+    out.finish()
+}
+
+priv fn newline(mut out: std.text.Builder, indent: u64) {
+    out.push_str("\n")
+    for _ in 0..indent { out.push_str("    ") }
+}
+
+priv fn write_string(text: str, mut out: std.text.Builder) {
+    out.push_str("\"")
+    let i: u64 = 0
+    while i < text.len() {
+        let cp = std.text.scalar_at(text, i)
+        i += std.text.scalar_len(text.byte(i))
+        match cp {
+            0 => out.push_str("\\0"),
+            9 => out.push_str("\\t"),
+            10 => out.push_str("\\n"),
+            13 => out.push_str("\\r"),
+            34 | 39 | 92 => { out.push_str("\\"); let _ = out.push_scalar(cp) },
+            _ => {
+                if cp < 32 || (cp >= 127 && cp <= 160) {
+                    out.push_str("\\u{")
+                    out.push_str(std.text.fmt_hex_u64(cp.to_u64(), 1))
+                    out.push_str("}")
+                } else { let _ = out.push_scalar(cp) }
+            },
+        }
+    }
+    out.push_str("\"")
+}
+
+priv fn write_name(name: str, mut out: std.text.Builder, field: bool) fails { WriteError } {
+    if name.is_empty() { fail .InvalidIdentifier }
+    let raw = std.text.is_ascii_digit(name.byte(0))
+    if field && (name == "true" || name == "false" || name == "Some" || name == "None" || special(name, false).is_some()) {
+        raw = true
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == 46 || b == 43 || b == 45 { raw = true }
+        else if b < 128 && b != 95 && !std.text.is_ascii_alnum(b) { fail .InvalidIdentifier }
+    }
+    if raw { out.push_str("r#") }
+    out.push_str(name)
+}
+
+priv fn write_value(value: Value, mut out: std.text.Builder, indent: u64, depth: u64) fails { WriteError } {
+    if depth >= 128 { fail .DepthLimit }
+    match value {
+        .Unsigned(n) => out.push_u64(n),
+        .Signed(n) => out.push_i64(n),
+        .Float(n) => {
+            let text: str = ""
+            std.text.push_f64_shortest(mut text, n)
+            out.push_str(text)
+        },
+        .Text(text) => write_string(text, mut out),
+        .Character(cp) => {
+            if cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { fail .InvalidCharacter }
+            out.push_str("'")
+            if cp == 39 || cp == 92 { out.push_str("\\") }
+            let _ = out.push_scalar(cp)
+            out.push_str("'")
+        },
+        .Ident(name) => write_name(name, mut out, false)?,
+        .Tuple(name, values) => {
+            if !name.is_empty() { write_name(name, mut out, false)? }
+            out.push_str("(")
+            for i in 0..values.len() {
+                if i != 0 { out.push_str(", ") }
+                write_value(values[i], mut out, indent, depth + 1)?
+            }
+            out.push_str(")")
+        },
+        .Record(name, fields) => {
+            if !name.is_empty() { write_name(name, mut out, false)? }
+            out.push_str("(")
+            let keys = fields.keys_view()
+            let values = fields.values_view()
+            for i in 0..keys.len() {
+                newline(mut out, indent + 1)
+                write_name(keys[i], mut out, true)?
+                out.push_str(": ")
+                write_value(values[i], mut out, indent + 1, depth + 1)?
+                out.push_str(",")
+            }
+            if !keys.is_empty() { newline(mut out, indent) }
+            out.push_str(")")
+        },
+        .List(values) => {
+            out.push_str("[")
+            for item in values {
+                newline(mut out, indent + 1)
+                write_value(item, mut out, indent + 1, depth + 1)?
+                out.push_str(",")
+            }
+            if !values.is_empty() { newline(mut out, indent) }
+            out.push_str("]")
+        },
+        .Entries(entries) => {
+            out.push_str("{")
+            for entry in entries {
+                newline(mut out, indent + 1)
+                write_value(entry.0, mut out, indent + 1, depth + 1)?
+                out.push_str(": ")
+                write_value(entry.1, mut out, indent + 1, depth + 1)?
+                out.push_str(",")
+            }
+            if !entries.is_empty() { newline(mut out, indent) }
+            out.push_str("}")
+        },
+    }
+}

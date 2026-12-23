@@ -1,0 +1,76 @@
+namespace parity
+
+priv fn fixture_settings(index: Option<u64>) -> bevy.ron.Value {
+    let fields = Map.new<str, bevy.ron.Value>()
+    let layers: Vec<bevy.ron.Value> = []
+    let flag = bevy.ron.Value.Ident("None")
+    if index is .Some(i) {
+        fields.insert("name", .Text("pattern '$i'\n\\\"é🌲\t"))
+        fields.insert("offset", .Tuple("", [.Unsigned(i), .Signed(-i.to_i64() - 1)]))
+        let gains: Vec<f64> = [1.0, 0.025, -0.0, 1.0e-7, 1.0e16]
+        fields.insert("gain", .Float(gains[i % 5]))
+        for j in 0..i % 4 { layers.push(.Ident(if j % 2 == 0 { "true" } else { "false" })) }
+        if i % 2 == 0 { flag = .Tuple("Some", [.Text("λ")]) }
+    } else {
+        fields.insert("name", .Text(""))
+        fields.insert("offset", .Tuple("", [.Unsigned(0), .Signed(0)]))
+        fields.insert("gain", .Float(0.0))
+    }
+    fields.insert("layers", .List(move layers))
+    fields.insert("flag", move flag)
+    .Record("", move fields)
+}
+
+priv fn fixture_meta(i: u64) -> bevy.asset.AssetMeta {
+    let action: bevy.asset.AssetAction = match i % 3 {
+        0 => .Load("meta_write::Decoder", fixture_settings(.Some(i))),
+        1 => .Process("demo::P$i", .Tuple("", [])),
+        _ => .Ignore,
+    }
+    let meta = bevy.asset.AssetMeta.new(move action)
+    if i % 2 == 0 {
+        let deps: Vec<bevy.asset.ProcessDependencyInfo> = []
+        for j in 0..(i / 2) % 3 {
+            let path = bevy.asset.AssetPath { source: .Some("mod"), path: "terrain/$i/mesh.bin", label: .Some("$j") }
+            deps.push(bevy.asset.ProcessDependencyInfo { full_hash: [j.to_u8(); 32], path: move path })
+        }
+        meta.processed_info = .Some(bevy.asset.ProcessedInfo {
+            hash: [i.to_u8(); 32], full_hash: [(255 - i).to_u8(); 32], dependencies: move deps
+        })
+    }
+    move meta
+}
+
+priv fn default_files(mut app: bevy.asset.MemoryAssetServer<u8, u8>, name: str) -> str {
+    let path = bevy.asset.AssetPath { path: name.clone() }
+    let first = try app.write_default_meta(path, { _ => fixture_settings(.None) })
+    assert first is .Ok(_)
+    let duplicate = try app.write_default_meta(path, { _ => fixture_settings(.Some(8)) })
+    assert duplicate is .Err(.MetaAlreadyExists)
+    let .Ok(file) = try app.source.bytes(name, .Metadata) else { return "" }
+    let .Ok(text) = try std.text.from_utf8_slice(file) else { return "" }
+    move text
+}
+
+priv fn meta_writes(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .MetaWriteMismatch }
+    let expected = text.split("\n\n")
+    assert expected.len() == 195
+    let app = bevy.asset.MemoryAssetServer.new<u8, u8>(bevy.asset.MemorySource.new())
+    let _ = app.loaders.register("meta_write::Decoder", ["bin", "scene.ron"], 1)
+    let first = default_files(mut app, "a.bin")
+    let second = default_files(mut app, "dir/a.scene.ron")
+    app.deinit()
+    assert first == expected[0] && second == expected[1]
+    for i in 0..192 {
+        let meta = fixture_meta(i)
+        let .Ok(actual) = try meta.serialize() else { fail .MetaWriteMismatch }
+        if actual != expected[i + 2] {
+            std.sys.Stdio.eprintln("metadata output $i expected ${expected[i + 2]} got $actual")
+            fail .MetaWriteMismatch
+        }
+        let .Ok(parsed) = try bevy.asset.AssetMeta.parse(actual) else { fail .MetaWriteMismatch }
+        let .Ok(roundtrip) = try parsed.serialize() else { fail .MetaWriteMismatch }
+        assert roundtrip == actual
+    }
+}

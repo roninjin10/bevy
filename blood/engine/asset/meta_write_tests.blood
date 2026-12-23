@@ -1,0 +1,50 @@
+namespace bevy.asset
+
+test "default metadata matches Bevy unit settings and never overwrites existing bytes" {
+    let path = AssetPath.parse("abc.cool.ron")?
+    let app = MemoryAssetServer.new<u32, u32>(MemorySource.new())
+    let _ = app.loaders.register("bevy_asset::tests::CoolTextLoader", ["cool.ron"], 1)
+    let result = try app.write_default_meta(path, { _ => .Tuple("", []) })
+    assert result is .Ok(_)
+    let expected = "(\n    meta_format_version: \"1.0\",\n    asset: Load(\n        loader: \"bevy_asset::tests::CoolTextLoader\",\n        settings: (),\n    ),\n)"
+    let .Ok(bytes) = try app.source.bytes(path.path, .Metadata) else { app.deinit(); assert false; return }
+    assert (try std.text.from_utf8_slice(bytes)) == .Ok(expected.clone())
+    assert (try app.write_default_meta(path, { _ => .Unsigned(12) })) is .Err(.MetaAlreadyExists)
+    let .Ok(again) = try app.source.bytes(path.path, .Metadata) else { app.deinit(); assert false; return }
+    assert (try std.text.from_utf8_slice(again)) == .Ok(expected)
+    app.deinit()
+}
+
+test "default metadata uses the loader selected for each extension and named source" {
+    let path = AssetPath.parse("mod://test.a")?
+    let missing = AssetPath.parse("test.other")?
+    let app = MemoryAssetServer.new<u32, u32>(MemorySource.new())
+    let _ = app.loaders.reserve("reader", ["a"])
+    assert (try app.write_default_meta(missing, { _ => .Unsigned(0) })) is .Err(.MissingLoader)
+    assert (try app.write_default_meta(path, { _ => .Unsigned(0) })) is .Err(.LoaderPending)
+    let _ = app.loaders.register("reader", ["a"], 7)
+    let _ = app.loaders.register("reader", ["b"], 11)
+    assert (try app.write_default_meta(path, { _ => .Unsigned(0) })) is .Err(.MissingSource)
+    app.sources.insert("mod", MemorySource.new())
+    assert (try app.write_default_meta(path, { loader => .Unsigned(loader.to_u64()) })) is .Ok(_)
+    assert (try app.source.open(path.path, .Metadata)) is .Err(.NotFound)
+    if app.sources.get_view("mod") is .Some(source) {
+        let .Ok(bytes) = try source.bytes(path.path, .Metadata) else { app.deinit(); assert false; return }
+        let .Ok(text) = try std.text.from_utf8_slice(bytes) else { app.deinit(); assert false; return }
+        assert text.contains("settings: 7,") && text.contains("loader: \"reader\",")
+    } else { assert false }
+    app.deinit()
+}
+
+test "metadata serialization preserves processed dependency hashes and paths" {
+    let path = AssetPath.parse("pack://mesh/tree#Oak")?
+    let info = ProcessedInfo { hash: [1; 32], full_hash: [2; 32], dependencies: [ProcessDependencyInfo { full_hash: [3; 32], path: move path }] }
+    let meta = AssetMeta { meta_format_version: "1.0", processed_info: .Some(move info), asset: .Process("Bake", .Tuple("", [])) }
+    let text = meta.serialize()?
+    assert text.contains("processed_info: Some((")
+    let parsed = AssetMeta.parse(text)?
+    let .Some(record) = parsed.processed_info else { assert false; return }
+    assert record.hash[8] == 1 && record.full_hash[9] == 2 && record.dependencies[0].full_hash[19] == 3
+    assert record.dependencies[0].path.display() == "pack://mesh/tree#Oak"
+    assert parsed.serialize()? == text
+}
