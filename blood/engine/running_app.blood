@@ -1,0 +1,89 @@
+namespace bevy.app
+
+@derive(Copy)
+pub struct Invocation<S> {
+    pub stage: Stage
+    pub node: bevy.ecs.NodeId
+    pub system: S
+    pub time: bevy.time.Time<bevy.time.Generic>
+}
+
+/// Bind the app's schedules to one world. Each stage retains its own system
+/// ticks and deferred buffers across frames, including fixed substeps.
+pub struct RunningApp<S, B> {
+    priv app: App<S>
+    priv slots: Map<Stage, u64>
+    priv executors: Vec<bevy.ecs.Executor<S, B>>
+    pub world: bevy.ecs.World<B>
+}
+
+pub fn RunningApp.new<S: std.Storable, B>(move app: App<S>, move world: bevy.ecs.World<B>) -> RunningApp<S, B> fails { AppError } {
+    let _ = start_frame(app)?
+    let schedules = std.mem.replace(mut app.schedules, Map.new())
+    let game = RunningApp { app: move app, world: move world, slots: Map.new(), executors: [] }
+    for pair in move schedules.into_entries() {
+        let (stage, schedule) = move pair
+        game.set_schedule(stage, move schedule)?
+    }
+    move game
+}
+
+pub fn RunningApp.set_schedule<S, B>(mut game: RunningApp<S, B>, stage: Stage, move schedule: bevy.ecs.Schedule<S>) fails { AppError } {
+    let executor = try bevy.ecs.Executor.new<S, B>(move schedule)
+    match move executor {
+        .Err(reason) => { fail .Schedule(stage, reason) },
+        .Ok(compiled) => {
+            if game.slots.lookup(stage) is .Some(i) {
+                game.executors[i].discard(mut game.world)
+                game.executors[i] = move compiled
+            } else {
+                game.slots.insert(stage, game.executors.len())
+                game.executors.push(move compiled)
+            }
+        },
+    }
+}
+
+pub fn RunningApp.pending_count<S, B>(game: RunningApp<S, B>, stage: Stage) -> u64 {
+    let .Some(i) = game.slots.lookup(stage) else { return 0 }
+    game.executors[i].pending_count()
+}
+
+pub fn RunningApp.apply_deferred<S: std.Storable, B: std.Storable>(mut game: RunningApp<S, B>, stage: Stage) fails { AppError } {
+    let .Some(i) = game.slots.lookup(stage) else { return }
+    if (try game.executors[i].apply_deferred(mut game.world)) is .Err(reason) { fail .Schedule(stage, reason) }
+}
+
+pub fn RunningApp.run_stage<S: std.Copy, B: std.Storable>(
+    mut game: RunningApp<S, B>, stage: Stage,
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError } {
+    let .Some(i) = game.slots.lookup(stage) else { return }
+    let time = game.app.current
+    let result = try game.executors[i].run(mut game.world,
+        { node, system, w => check(Invocation { stage, node, system, time }, w) },
+        { node, system, mut w, mut q => execute(Invocation { stage, node, system, time }, mut w, mut q) })
+    if result is .Err(reason) { fail .Schedule(stage, reason) }
+}
+
+pub fn RunningApp.run_default_schedule<S: std.Copy, B: std.Storable>(
+    mut game: RunningApp<S, B>, step: Step,
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError, bevy.time.TimeError } {
+    let frame = start_frame(game.app)?
+    defer { if game.app.time_enabled { game.app.current = game.app.virtual_time.as_generic() } }
+    while next_stage(mut game.app, mut frame, step)? is .Some(stage) {
+        game.run_stage(stage, check, execute)?
+    }
+}
+
+pub fn RunningApp.update<S: std.Copy, B: std.Storable>(
+    mut game: RunningApp<S, B>, step: Step,
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError, bevy.time.TimeError } {
+    game.run_default_schedule(step, check, execute)?
+    game.world.clear_trackers()
+}

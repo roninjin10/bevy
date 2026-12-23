@@ -1,0 +1,82 @@
+namespace parity
+
+@derive(Copy)
+priv struct Sample {
+    code: u8
+    added: bool
+    changed: bool
+    value: u32
+    time: u64
+}
+
+priv fn running_app(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ScheduleError,
+    bevy.ecs.ComponentError, bevy.ecs.EntityError
+} {
+    let app = bevy.app.App.new<u8>()
+    app.add_time()?
+    let startup = bevy.ecs.Schedule.new<u8>()
+    let _ = startup.add_deferred_system(0)
+    app.set_schedule(.Startup, move startup)?
+    let fixed = bevy.ecs.Schedule.new<u8>()
+    let sample = fixed.add_system(1)
+    let step = fixed.add_deferred_system(4)
+    fixed.run_if(step, 5)?
+    fixed.before(step, sample)?
+    app.set_schedule(.FixedUpdate, move fixed)?
+    app.add_system(.Update, 2)
+    let post = bevy.ecs.Schedule.new<u8>()
+    let after = post.add_system(3)
+    post.run_if(after, 6)?
+    app.set_schedule(.PostUpdate, move post)?
+
+    let w = bevy.ecs.World.new<u32>()?
+    let x = w.register_component("X", .Table)?
+    let v = w.register_component("V", .SparseSet)?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let query = bevy.ecs.Query { filter: .All([.With(x), .With(v)]) }
+    let offset: u64 = 0
+    let samples: Vec<Sample> = []
+    for i in 0..512 {
+        let delta = bevy.time.Duration.from_nanos(((i * 47 + 5) % 129) * 1000000)
+        game.update(.Duration(delta), { call, _ =>
+            if call.system == 6 { return .Ok(i % 3 == 0) }
+            assert call.system == 5
+            .Ok(i % 5 != 2 && (call.time.elapsed.low_nanos() / call.time.delta.low_nanos()) % 7 != 0)
+        }, { call, mut world, mut q =>
+            if call.system == 0 {
+                let .Ok(id) = try q.spawn_empty(mut world) else { return .Err(.DispatchFailed(call.node)) }
+                q.try_insert(id, x, 3)
+                q.try_insert(id, v, 2)
+                return .Ok(())
+            }
+            let .Ok(id) = try world.single(query) else { return .Err(.DispatchFailed(call.node)) }
+            let .Some(pos) = world.find_component(id, x) else { return .Err(.DispatchFailed(call.node)) }
+            if call.system == 4 {
+                let .Some(speed) = world.find_component(id, v) else { return .Err(.DispatchFailed(call.node)) }
+                q.try_insert(id, x, pos.value + speed.value)
+            } else {
+                samples.push(Sample {
+                    code: call.system, added: world.is_added(id, x), changed: world.is_changed(id, x),
+                    value: pos.value, time: call.time.elapsed.low_nanos()
+                })
+            }
+            .Ok(())
+        })?
+        for row in samples {
+            if offset + 15 > data.len() { fail .RunningMismatch }
+            let expected = Sample {
+                code: data[offset], added: data[offset + 1] != 0, changed: data[offset + 2] != 0,
+                value: std.bytes.load_u32_le(data, offset + 3), time: std.bytes.load_u64_le(data, offset + 7)
+            }
+            if row.code != expected.code || row.added != expected.added || row.changed != expected.changed ||
+                row.value != expected.value || row.time != expected.time {
+                std.sys.Stdio.eprintln("running frame $i offset $offset system ${row.code} expected ${expected.code} value ${row.value}/${expected.value} time ${row.time}/${expected.time} added ${row.added}/${expected.added} changed ${row.changed}/${expected.changed}")
+                fail .RunningMismatch
+            }
+            offset += 15
+        }
+        samples.clear()
+    }
+    if offset != data.len() { fail .RunningMismatch }
+}

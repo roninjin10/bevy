@@ -11,6 +11,7 @@ priv struct State {
     position: f64 = 0.0
     stationary: f64 = 0.0
     disabled: f64 = 0.0
+    added: u64 = 0
     changed_frames: u64 = 0
 }
 
@@ -35,31 +36,36 @@ priv fn simulate(frames: u64) -> State fails { bevy.app.AppError, bevy.time.Time
     for id in [mover, disabled] { let _ = world.insert_component(id, velocity, 3.0)? }
     let _ = world.set_disabled(disabled, true)
     let changes = bevy.ecs.Query { filter: .Changed(position), visibility: .AllowDisabled }
+    let game = bevy.app.RunningApp.new(move app, move world)?
     let state = State {}
     for _ in 0..frames {
-        world.clear_trackers()
-        app.update(.Duration(bevy.time.Duration.from_nanos(100000000)), { system, clock =>
-            match system {
+        game.update(.Duration(bevy.time.Duration.from_nanos(100000000)),
+            { _, _ => .Ok(true) }, { call, mut w, mut _ =>
+            match call.system {
                 .Integrate => {
-                    let dt = clock.delta.seconds_f64()
-                    world.join_mut(bevy.ecs.Query {}, position, velocity, { move _, x, v => x + v * dt }) catch {
+                    let dt = call.time.delta.seconds_f64()
+                    w.join_mut(bevy.ecs.Query {}, position, velocity, { move _, x, v => x + v * dt }) catch {
                         bevy.ecs.QueryError.AliasedAccess | bevy.ecs.QueryError.NoEntities |
-                        bevy.ecs.QueryError.MultipleEntities => { return .Err(.SystemFailed) },
+                        bevy.ecs.QueryError.MultipleEntities => { return .Err(.DispatchFailed(call.node)) },
                     }
                     state.steps += 1
                 },
                 .Frame => {
-                    world.visit(changes, { move _ => state.changed_frames += 1; false })
-                    state.elapsed_ms = clock.elapsed.low_nanos() / 1000000
+                    let moved = false
+                    for id in w.query(changes) {
+                        if w.is_added(id, position) { state.added += 1 } else { moved = true }
+                    }
+                    if moved { state.changed_frames += 1 }
+                    state.elapsed_ms = call.time.elapsed.low_nanos() / 1000000
                     state.frames += 1
                 },
             }
             .Ok(())
         })?
     }
-    state.position = world.component(mover, position)?.value
-    state.stationary = world.component(stationary, position)?.value
-    state.disabled = world.component(disabled, position)?.value
+    state.position = game.world.component(mover, position)?.value
+    state.stationary = game.world.component(stationary, position)?.value
+    state.disabled = game.world.component(disabled, position)?.value
     state
 }
 

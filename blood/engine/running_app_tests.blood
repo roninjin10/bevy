@@ -1,0 +1,109 @@
+namespace bevy.app
+
+test "running app owns the world and keeps separate stage change windows" {
+    let app = App.new<u8>()
+    app.add_time()?
+    let startup = bevy.ecs.Schedule.new<u8>()
+    let _ = startup.add_deferred_system(1)
+    app.set_schedule(.Startup, move startup)?
+    let fixed = bevy.ecs.Schedule.new<u8>()
+    let tick = fixed.add_deferred_system(2)
+    fixed.run_if(tick, 4)?
+    app.set_schedule(.FixedUpdate, move fixed)?
+    app.add_system(.Update, 3)
+    let w = bevy.ecs.World.new<u32>()?
+    let id = w.spawn_empty()?
+    let key = w.register_component("position", .Table)?
+    let game = RunningApp.new(move app, move w)?
+    let positions: Vec<u32> = []
+    let times: Vec<u64> = []
+    for _ in 0..3 {
+        game.update(.FixedTimesteps(2), { call, world =>
+            assert call.stage == .FixedUpdate && call.system == 4
+            .Ok(world.has_component(id, key))
+        }, { call, mut world, mut queue =>
+            match call.system {
+                1 => queue.try_insert(id, key, 0),
+                2 => {
+                    let .Some(cell) = world.find_component(id, key) else { return .Err(.DispatchFailed(call.node)) }
+                    times.push(call.time.elapsed.low_nanos())
+                    queue.try_insert(id, key, cell.value + 1)
+                },
+                3 => {
+                    let .Some(cell) = world.find_component(id, key) else { return .Err(.DispatchFailed(call.node)) }
+                    assert world.is_changed(id, key)
+                    positions.push(cell.value)
+                },
+                _ => { assert false },
+            }
+            .Ok(())
+        })?
+        assert !game.world.is_changed(id, key)
+    }
+    assert positions == [0, 2, 4]
+    assert times == [15625000, 31250000, 46875000, 62500000]
+}
+
+test "deferred stage buffers survive a failed replacement and can be flushed manually" {
+    let app = App.new<u8>()
+    let first = bevy.ecs.Schedule.new<u8>()
+    let _ = first.add_deferred_system(1)
+    first.set_apply_final_deferred(false)
+    app.set_schedule(.Update, move first)?
+    let game = RunningApp.new(move app, bevy.ecs.World.new<str>()?)?
+    game.update(.FixedTimesteps(0), { _, _ => .Ok(true) }, { _, mut _, mut q =>
+        q.insert_resource("message", "deferred")
+        .Ok(())
+    })?
+    let invalid = bevy.ecs.Schedule.new<u8>()
+    let node = invalid.add_system(9)
+    invalid.before(node, node)?
+    assert (try game.set_schedule(.Update, move invalid)) is .Err(.Schedule(.Update, .SelfDependency(_)))
+    assert game.pending_count(.Update) == 1 && game.pending_count(.Last) == 0
+    assert game.world.resource_entity("message").is_none()
+    game.apply_deferred(.Update)?
+    assert game.world.resource("message")? == "deferred"
+    assert game.pending_count(.Update) == 0
+}
+
+test "running app reports the actual stage and retains failed frame trackers" {
+    let app = App.new<u8>()
+    app.add_system(.PostUpdate, 1)
+    let w = bevy.ecs.World.new<u8>()?
+    let id = w.spawn_empty()?
+    let key = w.register_component("marker", .SparseSet)?
+    let _ = w.insert_component(id, key, 1)?
+    let game = RunningApp.new(move app, move w)?
+    let result = try game.run_stage(.PostUpdate, { _, _ => .Ok(true) },
+        { call, mut _, mut _ => .Err(.DispatchFailed(call.node)) })
+    assert result is .Err(.Schedule(.PostUpdate, .DispatchFailed(_)))
+    assert game.world.is_added(id, key)
+    game.update(.FixedTimesteps(0), { _, _ => .Ok(true) }, { _, mut _, mut _ => .Ok(()) })?
+    assert !game.world.is_added(id, key)
+}
+
+test "replacing a stage releases reserved spawns and drops its deferred writes" {
+    let app = App.new<u8>()
+    let old = bevy.ecs.Schedule.new<u8>()
+    let _ = old.add_deferred_system(1)
+    old.set_apply_final_deferred(false)
+    app.set_schedule(.Update, move old)?
+    let game = RunningApp.new(move app, bevy.ecs.World.new<u8>()?)?
+    game.run_stage(.Update, { _, _ => .Ok(true) }, { call, mut w, mut q =>
+        for _ in 0..129 {
+            if (try q.spawn_empty(mut w)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+        }
+        q.insert_resource("stale", 1)
+        .Ok(())
+    })?
+    assert game.pending_count(.Update) == 130
+    let fresh = bevy.ecs.Schedule.new<u8>()
+    let _ = fresh.add_system(2)
+    game.set_schedule(.Update, move fresh)?
+    assert game.pending_count(.Update) == 0
+    assert game.world.spawn_empty()?.generation == 1
+    game.run_stage(.Update, { _, _ => .Ok(true) }, { call, mut w, mut _ =>
+        assert call.system == 2 && w.resource_entity("stale").is_none()
+        .Ok(())
+    })?
+}
