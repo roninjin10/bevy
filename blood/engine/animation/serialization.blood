@@ -1,0 +1,161 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+pub enum GraphSaveError { NonPathHandle(BlendNodeIndex), Write(bevy.ron.WriteError) }
+
+@derive(Copy, Eq)
+pub enum GraphLoadError { InvalidGraph, Parse(bevy.ron.ParseError), UnresolvedClip(BlendNodeIndex) }
+
+priv fn target_text(target: AnimationTargetId) -> str {
+    let high = std.text.fmt_hex_u64(target.uuid.high, 16)
+    let low = std.text.fmt_hex_u64(target.uuid.low, 16)
+    let out = std.text.Builder.new()
+    out.push_str(high[0..8])
+    out.push_str("-")
+    out.push_str(high[8..12])
+    out.push_str("-")
+    out.push_str(high[12..16])
+    out.push_str("-")
+    out.push_str(low[0..4])
+    out.push_str("-")
+    out.push_str(low[4..16])
+    out.finish()
+}
+
+priv fn read_target(text: str) -> AnimationTargetId fails { GraphLoadError } {
+    if text.len() != 36 { fail .InvalidGraph }
+    let digits = std.text.Builder.new()
+    for i in 0..36 {
+        let b = text.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45 { fail .InvalidGraph }
+        } else {
+            if !std.text.is_ascii_hexdigit(b) { fail .InvalidGraph }
+            digits.push_byte(b)
+        }
+    }
+    let raw = digits.finish()
+    let hi: Option<u64> = try std.num.parse_u64_radix(raw[0..16], 16)
+    let .Some(high) = hi else { fail .InvalidGraph }
+    let lo: Option<u64> = try std.num.parse_u64_radix(raw[16..32], 16)
+    let .Some(low) = lo else { fail .InvalidGraph }
+    AnimationTargetId { uuid: bevy.asset.Uuid { high, low } }
+}
+
+pub fn BlendGraph.to_ron<A>(
+    g: BlendGraph<A>, path_for: (bevy.asset.AssetId<A>) -> Option<bevy.asset.AssetPath> from {}
+) -> str fails { GraphSaveError } {
+    let nodes: Vec<bevy.ron.Value> = []
+    for i in 0..g.nodes.len() {
+        let node = g.nodes[i]
+        let kind: bevy.ron.Value = match node.node_type {
+            .Blend => .Ident("Blend"),
+            .Add => .Ident("Add"),
+            .Clip(key) => {
+                let .Some(path) = path_for(key) else { fail .NonPathHandle(BlendNodeIndex { index: i.to_u32() }) }
+                .Tuple("Clip", [.Text(path.display())])
+            }
+        }
+        let fields = Map.new<str, bevy.ron.Value>()
+        fields.insert("node_type", move kind)
+        fields.insert("mask", .Unsigned(node.mask))
+        fields.insert("weight", .Float32(node.weight))
+        nodes.push(.Record("", move fields))
+    }
+    let edges: Vec<bevy.ron.Value> = []
+    for edge in g.edges {
+        let row: bevy.ron.Value = .Tuple("", [
+            .Unsigned(edge.0.index.to_u64()), .Unsigned(edge.1.index.to_u64()), .Tuple("", [])
+        ])
+        edges.push(.Tuple("Some", [move row]))
+    }
+    let graph = Map.new<str, bevy.ron.Value>()
+    graph.insert("nodes", .List(move nodes))
+    graph.insert("node_holes", .List([]))
+    graph.insert("edge_property", .Ident("directed"))
+    graph.insert("edges", .List(move edges))
+    let groups: Vec<(bevy.ron.Value, bevy.ron.Value)> = []
+    for i in 0..g.groups.len() {
+        let name = target_text(g.groups.keys_view()[i])
+        groups.push((.Tuple("", [.Text(move name)]), .Unsigned(g.groups.values_view()[i])))
+    }
+    let fields = Map.new<str, bevy.ron.Value>()
+    fields.insert("graph", .Record("", move graph))
+    fields.insert("root", .Unsigned(g.start.index.to_u64()))
+    fields.insert("mask_groups", .Entries(move groups))
+    let document = bevy.ron.Value.Record("", move fields)
+    match (try document.compact()) {
+        .Ok(text) => move text,
+        .Err(reason) => fail .Write(reason)
+    }
+}
+
+priv fn read_edge<A>(mut graph: BlendGraph<A>, value: bevy.ron.Value) fails { GraphLoadError } {
+    let .Tuple("Some", some) = value else { fail .InvalidGraph }
+    if some.len() != 1 { fail .InvalidGraph }
+    let .Tuple("", edge) = some[0] else { fail .InvalidGraph }
+    if edge.len() != 3 || !edge[2].is_unit() { fail .InvalidGraph }
+    let .Unsigned(a) = edge[0] else { fail .InvalidGraph }
+    let .Unsigned(b) = edge[1] else { fail .InvalidGraph }
+    if a >= graph.len() || b >= graph.len() { fail .InvalidGraph }
+    let _ = graph.add_edge(BlendNodeIndex { index: a.to_u32() }, BlendNodeIndex { index: b.to_u32() })
+}
+
+priv fn read_node<A>(
+    mut graph: BlendGraph<A>, mut paths: Vec<(BlendNodeIndex, bevy.asset.AssetPath)>, value: bevy.ron.Value
+) fails { GraphLoadError } {
+    let .Some(.Unsigned(mask)) = value.field("mask") else { fail .InvalidGraph }
+    let .Some(raw) = value.field("weight") else { fail .InvalidGraph }
+    let weight = match raw {
+        .Unsigned(n) => n.to_f32(), .Signed(n) => n.to_f32(), .Float(n) => n.to_f32(),
+        .Float32(n) => n, _ => fail .InvalidGraph
+    }
+    let .Some(kind) = value.field("node_type") else { fail .InvalidGraph }
+    let node = BlendGraphNode<A> { weight, mask }
+    match kind {
+        .Ident("Blend") => {},
+        .Ident("Add") => { node.node_type = .Add },
+        .Tuple("Clip", args) => {
+            if args.len() != 1 { fail .InvalidGraph }
+            let .Text(name) = args[0] else { fail .InvalidGraph }
+            let .Ok(path) = try bevy.asset.AssetPath.parse(name) else { fail .InvalidGraph }
+            paths.push((BlendNodeIndex { index: graph.len().to_u32() }, move path))
+        },
+        _ => fail .InvalidGraph
+    }
+    graph.nodes.push(node)
+    graph.outgoing.push([])
+}
+
+/// Validate the complete graph before asking the asset server for clips.
+pub fn BlendGraph.from_ron<A>(
+    move text: str, resolve: (bevy.asset.AssetPath) -> Option<bevy.asset.AssetId<A>> from {}
+) -> BlendGraph<A> fails { GraphLoadError } {
+    let parsed = try bevy.ron.Value.parse(move text)
+    if parsed is .Err(reason) { fail .Parse(reason) }
+    let .Ok(document) = move parsed else { fail .InvalidGraph }
+    let .Some(raw) = document.field("graph") else { fail .InvalidGraph }
+    let .Some(.List(nodes)) = raw.field("nodes") else { fail .InvalidGraph }
+    let .Some(.List(holes)) = raw.field("node_holes") else { fail .InvalidGraph }
+    let .Some(.Ident("directed")) = raw.field("edge_property") else { fail .InvalidGraph }
+    let .Some(.List(edges)) = raw.field("edges") else { fail .InvalidGraph }
+    let .Some(.Unsigned(root)) = document.field("root") else { fail .InvalidGraph }
+    let .Some(.Entries(groups)) = document.field("mask_groups") else { fail .InvalidGraph }
+    if !holes.is_empty() || root >= nodes.len() || nodes.len() > std.u32.MAX_U64 { fail .InvalidGraph }
+    let graph = BlendGraph<A> { start: BlendNodeIndex { index: root.to_u32() }, nodes: [], outgoing: [], groups: Map.new() }
+    let paths: Vec<(BlendNodeIndex, bevy.asset.AssetPath)> = []
+    for node in nodes { read_node(mut graph, mut paths, node)? }
+    for edge in edges { read_edge(mut graph, edge)? }
+    for entry in groups {
+        let .Tuple("", fields) = entry.0 else { fail .InvalidGraph }
+        if fields.len() != 1 { fail .InvalidGraph }
+        let .Text(name) = fields[0] else { fail .InvalidGraph }
+        let .Unsigned(mask) = entry.1 else { fail .InvalidGraph }
+        graph.groups.insert(read_target(name)?, mask)
+    }
+    for item in paths {
+        let .Some(key) = resolve(item.1) else { fail .UnresolvedClip(item.0) }
+        graph.nodes[item.0.index.to_u64()].node_type = .Clip(key)
+    }
+    move graph
+}

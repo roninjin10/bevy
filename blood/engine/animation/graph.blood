@@ -29,15 +29,29 @@ pub fn BlendGraphNode.remove_mask_group<A>(mut n: BlendGraphNode<A>, group: u32)
 /// asset store, so the caller can retain the associated handles separately.
 pub struct BlendGraph<A> {
     priv nodes: Vec<BlendGraphNode<A>>
-    priv edges: Vec<Vec<BlendNodeIndex>>
+    priv start: BlendNodeIndex = BlendNodeIndex { index: 0 }
+    priv edges: Vec<(BlendNodeIndex, BlendNodeIndex)> = []
+    priv outgoing: Vec<Vec<u64>>
     priv groups: Map<AnimationTargetId, u64>
 }
 
 pub fn BlendGraph.new<A>() -> BlendGraph<A> {
-    BlendGraph { nodes: [BlendGraphNode {}], edges: [[]], groups: Map.new() }
+    BlendGraph { nodes: [BlendGraphNode {}], outgoing: [[]], groups: Map.new() }
 }
 
-pub fn BlendGraph.root<A>(_: BlendGraph<A>) -> BlendNodeIndex { BlendNodeIndex { index: 0 } }
+pub fn BlendGraph.root<A>(g: BlendGraph<A>) -> BlendNodeIndex { g.start }
+
+pub fn BlendGraph.set_root<A>(mut g: BlendGraph<A>, root: BlendNodeIndex) -> bool {
+    if root.index.to_u64() >= g.len() { return false }
+    g.start = root
+    true
+}
+
+pub fn BlendGraph.edge_at<A>(g: BlendGraph<A>, i: u64) -> Option<(BlendNodeIndex, BlendNodeIndex)> {
+    if i >= g.edges.len() { return .None }
+    .Some(g.edges[i])
+}
+
 pub fn BlendGraph.len<A>(g: BlendGraph<A>) -> u64 { g.nodes.len() }
 
 pub fn BlendGraph.get<A>(g: BlendGraph<A>, node: BlendNodeIndex) -> Option<BlendGraphNode<A>> {
@@ -66,20 +80,31 @@ pub fn BlendGraph.active_weight<A>(g: BlendGraph<A>, node: BlendNodeIndex, p: An
 
 pub fn BlendGraph.add_edge<A>(mut g: BlendGraph<A>, parent: BlendNodeIndex, child: BlendNodeIndex) -> bool {
     if parent.index.to_u64() >= g.len() || child.index.to_u64() >= g.len() { return false }
-    g.edges[parent.index.to_u64()].push(child)
+    g.outgoing[parent.index.to_u64()].push(g.edges.len())
+    g.edges.push((parent, child))
     true
 }
 
 pub fn BlendGraph.remove_edge<A>(mut g: BlendGraph<A>, parent: BlendNodeIndex, child: BlendNodeIndex) -> bool {
     let source = parent.index.to_u64()
     if source >= g.len() { return false }
-    let i = g.edges[source].len()
+    // Petgraph selects the newest matching edge and swap-removes
+    // its raw slot. Repair the moved edge without changing its age.
+    let i = g.outgoing[source].len()
     while i > 0 {
         i -= 1
-        if g.edges[source][i] == child {
-            let .Ok(_) = try g.edges[source].remove(i) else { return false }
-            return true
+        let index = g.outgoing[source][i]
+        if g.edges[index].1 != child { continue }
+        let .Ok(_) = try g.outgoing[source].remove(i) else { return false }
+        let .Ok(_) = try g.edges.swap_remove(index) else { return false }
+        if index < g.edges.len() {
+            let moved = g.edges[index].0.index.to_u64()
+            let last = g.edges.len()
+            for slot in mut g.outgoing[moved] {
+                if slot == last { slot = index; break }
+            }
         }
+        return true
     }
     false
 }
@@ -88,8 +113,8 @@ priv fn attach<A>(mut g: BlendGraph<A>, parent: BlendNodeIndex, node: BlendGraph
     assert parent.index.to_u64() < g.len()
     let id = BlendNodeIndex { index: g.len().to_u32() }
     g.nodes.push(node)
-    g.edges.push([])
-    g.edges[parent.index.to_u64()].push(id)
+    g.outgoing.push([])
+    let _ = g.add_edge(parent, id)
     id
 }
 

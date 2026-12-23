@@ -1,0 +1,47 @@
+namespace bevy.animation
+
+test "animation graph serialization requires asset paths and preserves root, edges and masks" {
+    let g = BlendGraph.new<u32>()
+    let original = g.root()
+    let branch = g.add_blend(0.25, original)
+    let clip = g.add_clip(bevy.asset.AssetId.default_id<u32>(), 0.5, branch)
+    let target = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    assert g.add_target_to_mask_group(target, 63)
+    assert g.add_edge(branch, clip)
+    assert g.set_root(branch)
+    assert !g.set_root(BlendNodeIndex { index: 100 })
+    assert (try g.to_ron({ _ => .None })) is .Err(.NonPathHandle(node)) && node == clip
+    let path = bevy.asset.AssetPath.parse("builtin://models/actor.glb#Animation0")?
+    let ron = g.to_ron({ _ => .Some(path.clone()) })?
+    let loaded = BlendGraph.from_ron<u32>(ron.clone(), { found =>
+        assert found.display() == path.display()
+        .Some(bevy.asset.AssetId.default_id<u32>())
+    })?
+    assert loaded.root() == branch && loaded.target_mask(target) == 0x8000000000000000
+    assert loaded.thread()?.nodes() == [clip, clip, branch]
+    assert loaded.to_ron({ _ => .Some(path.clone()) })? == ron
+    assert (try BlendGraph.from_ron<u32>(move ron, { _ => .None })) is .Err(.UnresolvedClip(id)) && id == clip
+}
+
+test "animation graph serialization rejects malformed graph structure before resolving clip paths" {
+    let header = "(graph:(nodes:[(node_type:Clip(\"x.glb#Animation0\"),mask:0,weight:1.0)],node_holes:[],edge_property:directed,edges:"
+    for invalid in [
+        "[Some((0,1,()))]),root:0,mask_groups:{})",
+        "[None]),root:0,mask_groups:{})",
+        "[]),root:1,mask_groups:{})",
+        "[]),root:0,mask_groups:{(\"bad\"):7})"
+    ] {
+        let text = "$header$invalid"
+        assert (try BlendGraph.from_ron<u32>(move text, { _ => assert false; .None })) is .Err(.InvalidGraph)
+    }
+    assert (try BlendGraph.from_ron<u32>("(", { _ => .None })) is .Err(.Parse(_))
+}
+
+test "animation graph masks preserve zero-padded target IDs and reject malformed UUIDs" {
+    let target = AnimationTargetId { uuid: bevy.asset.Uuid { high: 1, low: 3 } }
+    let name = target_text(target)
+    assert name == "00000000-0000-0001-0000-000000000003"
+    assert read_target(name)? == target
+    assert (try read_target("00000000-0000-0001-0000-00000000000g")) is .Err(.InvalidGraph)
+    assert (try read_target("00000000-0000-0001+0000-000000000003")) is .Err(.InvalidGraph)
+}

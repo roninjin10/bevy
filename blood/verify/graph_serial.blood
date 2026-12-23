@@ -1,0 +1,77 @@
+namespace parity
+
+priv fn fox_path(id: bevy.asset.AssetId<u32>) -> Option<bevy.asset.AssetPath> {
+    let .Index(index) = id else { return .None }
+    let n = index.to_bits()
+    let result: Option<bevy.asset.AssetPath> = try bevy.asset.AssetPath.parse("models/animated/Fox.glb#Animation$n")
+    move result
+}
+
+priv fn fox_id(path: bevy.asset.AssetPath) -> Option<bevy.asset.AssetId<u32>> {
+    let name = path.display()
+    for n in 0..5 {
+        if name == "models/animated/Fox.glb#Animation$n" { return .Some(.Index(bevy.asset.AssetIndex.from_bits(n))) }
+    }
+    .None
+}
+
+priv fn build_serial_graph(i: u64) -> bevy.animation.BlendGraph<u32> {
+    let graph = bevy.animation.BlendGraph.new<u32>()
+    let root = graph.root()
+    let layer = graph.add_blend_with_mask(i % 8, (i % 5).to_f32() * 0.25, root)
+    let extra = graph.add_additive_blend_with_mask(1u64 << ((i / 3) % 64), -0.5, root)
+    if i % 7 == 0 { assert graph.set_root(layer) }
+    if i % 2 == 0 {
+        // The upstream fixture uses the precomputed target ID for "Joint".
+        let joint = bevy.animation.AnimationTargetId { uuid: bevy.asset.Uuid {
+            high: 0xa49988e3982f5ad1, low: 0xb2e2fbb77eeac8ee
+        } }
+        assert graph.add_target_to_mask_group(joint, (i % 64).to_u32())
+    }
+    let parents = [root, layer, extra]
+    for j in 0..i % 9 {
+        let parent = parents[(j + i) % 3]
+        let key = bevy.asset.AssetId.Index<u32>(bevy.asset.AssetIndex.from_bits((i + j) % 5))
+        let id = graph.add_clip_with_mask(key, i * j, (i * j).to_f32() * 0.0625, parent)
+        if j % 3 == 1 { assert graph.add_edge(layer, id) }
+        if j % 4 == 2 { assert graph.remove_edge(parent, id) }
+    }
+    move graph
+}
+
+priv fn graph_serial_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..257 {
+        if at + 4 > data.len() { fail .GraphSerialMismatch }
+        let n = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if at + n > data.len() { fail .GraphSerialMismatch }
+        let .Ok(raw) = try std.text.from_utf8_slice(data[at..at + n]) else { fail .GraphSerialMismatch }
+        at += n
+        let .Ok(g) = try bevy.animation.BlendGraph.from_ron<u32>(raw.clone(), fox_id) else {
+            std.sys.Stdio.write_out("Failed to read blend graph $i at byte $at\n")?
+            fail .GraphSerialMismatch
+        }
+        let .Ok(written) = try g.to_ron(fox_path) else { fail .GraphSerialMismatch }
+        if i == 0 {
+            let .Ok(order) = try g.thread() else { fail .GraphSerialMismatch }
+            if order.nodes().len() != 5 { fail .GraphSerialMismatch }
+            for j in 0..5 {
+                let expected: [u32; 5] = [2, 4, 3, 1, 0]
+                if order.nodes()[j].index != expected[j] { fail .GraphSerialMismatch }
+            }
+        } else {
+            let graph = build_serial_graph(i - 1)
+            let .Ok(built) = try graph.to_ron(fox_path) else { fail .GraphSerialMismatch }
+            if built != raw {
+                std.sys.Stdio.write_out("Built blend graph $i differs\n$raw\n$built\n")?
+                fail .GraphSerialMismatch
+            }
+        }
+        if i > 0 && written != raw {
+            std.sys.Stdio.write_out("Blend graph $i differs\n$raw\n$written\n")?
+            fail .GraphSerialMismatch
+        }
+    }
+    if at != data.len() { fail .GraphSerialMismatch }
+}
