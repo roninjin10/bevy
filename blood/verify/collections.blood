@@ -1,0 +1,74 @@
+namespace parity
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+priv struct Bag {
+    entries: Map<i16, Vec<u32>>
+    members: Set<i16>
+}
+
+priv fn bag_metadata(registry: bevy.reflect.TypeRegistry, tree: bevy.reflect.DynamicValue) -> str fails { VerificationError } {
+    let .Some(entries) = tree.field("entries") else { fail .CollectionMismatch }
+    let .Some(members) = tree.field("members") else { fail .CollectionMismatch }
+    let .Some(map_type) = entries.represented_type() else { fail .CollectionMismatch }
+    let .Some(set_type) = members.represented_type() else { fail .CollectionMismatch }
+    let .Some(.Map { key, value }) = registry.get_type_info(map_type.id) else { fail .CollectionMismatch }
+    let .Some(.Set(item)) = registry.get_type_info(set_type.id) else { fail .CollectionMismatch }
+    let k = key.paths.short_path
+    let v = value.paths.short_path
+    let s = item.paths.short_path
+    let as_map = bevy.reflect.from_reflect<Map<u16, Vec<u32>>>(entries).is_some()
+    let as_set = bevy.reflect.from_reflect<Set<u16>>(members).is_some()
+    "$k $v $s $as_map $as_set"
+}
+
+priv fn bag_edit(mut tree: bevy.reflect.DynamicValue, key: i16) -> str fails { VerificationError } {
+    let edit = try tree.modify_path("entries[\"$key\"][1]", { mut child =>
+        let .Some(.U32(n)) = child.as_scalar() else { assert false; return }
+        child = number_node(n + 500)
+    })
+    if edit is .Err(err) {
+        let .InvalidAccess(access) = err else { fail .CollectionMismatch }
+        if access.kind != .MissingField(.Map) { fail .CollectionMismatch }
+    }
+    let found = match (try tree.reflect_path("members[\"$key\"]")) {
+        .Err(.InvalidAccess(err)) => {
+            if err.kind != .MissingField(.Set) { fail .CollectionMismatch }
+            false
+        },
+        .Err(_) => fail .CollectionMismatch,
+        .Ok(child) => child.as_scalar() is .Some(.I16(n)) && n == key,
+    }
+    let .Some(updated) = bevy.reflect.from_reflect<Bag>(tree) else { fail .CollectionMismatch }
+    let pair = if updated.entries.get_view(key) is .Some(v) {
+        let a = v[0]
+        let b = v[1]
+        "$a $b"
+    } else { "-" }
+    let member = updated.members.contains(key)
+    "$pair $found $member"
+}
+
+priv fn typed_collections(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .CollectionMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 2305
+    let registry = bevy.reflect.TypeRegistry.empty()
+    bevy.reflect.TypeRegistry.register<Bag>(mut registry)
+    let keys: Vec<i16> = [std.i16.MIN, -137, -1, 0, 1, 32, 255, std.i16.MAX]
+    for bits in 0..256 {
+        let bag = Bag { entries: Map.new(), members: Set.new() }
+        for i in 0..keys.len() {
+            if bits & (1u64 << i) == 0 { continue }
+            bag.entries.insert(keys[i], [bits.to_u32(), i.to_u32()])
+            let _ = bag.members.insert(keys[i])
+        }
+        let .Ok(tree) = try bevy.reflect.to_dynamic(bag) else { fail .CollectionMismatch }
+        for i in 0..9 {
+            let got = if i == 0 { bag_metadata(registry, tree)? } else { bag_edit(mut tree, keys[i - 1])? }
+            let want = rows[bits * 9 + i]
+            if got == want { continue }
+            std.sys.Stdio.eprintln("map/set mask $bits row $i expected '$want' got '$got'")
+            fail .CollectionMismatch
+        }
+    }
+}

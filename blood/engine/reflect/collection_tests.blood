@@ -1,0 +1,100 @@
+namespace bevy.reflect
+
+test "reflected collection metadata registers both map types and nested set elements" {
+    let registry = TypeRegistry.empty()
+    TypeRegistry.register<Map<str, Set<i64>>>(mut registry)
+    assert registry.len() == 4
+    assert registry.contains(TypeId.of<str>()) && registry.contains(TypeId.of<i64>())
+    let .Some(entry) = registry.get_with_short_type_path("Map<str, Set<i64>>") else { assert false; return }
+    assert entry.paths.path == "std.Map<str, std.Set<i64>>" && entry.info.kind() == .Map
+    let .Map { key, value } = entry.info else { assert false; return }
+    assert key.id == TypeId.of<str>() && value.id == TypeId.of<Set<i64>>()
+    let .Some(.Set(item)) = registry.get_type_info(value.id) else { assert false; return }
+    assert item.id == TypeId.of<i64>()
+}
+
+test "reflected collection edits preserve typed integer map keys and list ownership" {
+    let scores = Map.new<i8, Vec<u16>>()
+    scores.insert(-128, [1, 2])
+    scores.insert(3, [4])
+    let tree = to_dynamic(scores)?
+    assert tree.represents<Map<i8, Vec<u16>>>()
+    tree.modify_path("[\"+003\"][0]", { mut value => value = DynamicValue.scalar(.U16(15)) })?
+    let updated = FromReflect.reconstruct<Map<i8, Vec<u16>>>(tree)?
+    assert updated.len() == 2
+    assert updated.get_view(-128) is .Some(first) && first[1] == 2
+    assert updated.get_view(3) is .Some(second) && second[0] == 15
+    assert scores.get_view(3) is .Some(before) && before[0] == 4
+    assert from_reflect<Map<i16, Vec<u16>>>(tree).is_none()
+    assert from_reflect<Map<i8, Vec<u32>>>(tree).is_none()
+}
+
+test "reflected collection round trip supports a set in a text keyed map" {
+    let names = Set.new<str>()
+    let _ = names.insert("猫")
+    let _ = names.insert("a.b")
+    let groups = Map.new<str, Set<str>>()
+    groups.insert("people", move names)
+    let tree = to_dynamic(groups)?
+    assert tree.reflect_path("[\"people\"][\"猫\"]")?.as_scalar() is .Some(.Text(cat)) && cat == "猫"
+    assert tree.reflect_path("[\"people\"]")?.represents<Set<str>>()
+    let result = FromReflect.reconstruct<Map<str, Set<str>>>(tree)?
+    let .Some(set) = result.get_view("people") else { assert false; return }
+    assert set.len() == 2 && set.contains("a.b") && set.contains("猫")
+    assert from_reflect<Map<str, Set<u8>>>(tree).is_none()
+}
+
+test "reflected collection boolean keys support equality but reject path access" {
+    let flags = Map.new<bool, u64>()
+    flags.insert(true, 4)
+    flags.insert(false, 7)
+    let tree = to_dynamic(flags)?
+    let output = FromReflect.reconstruct<Map<bool, u64>>(tree)?
+    assert output.lookup(false) == .Some(7) && output.lookup(true) == .Some(4)
+    let .Err(.InvalidAccess(err)) = try tree.reflect_path("[\"true\"]") else { assert false; return }
+    assert err.kind == .InvalidKey(.Some("bool"))
+}
+
+priv fn check_key<K: std.Copy + std.Eq + std.Hash + ReflectKey + GetTypeRegistration + TypePath + FromReflect>(k: K) fails { ReflectCloneError, FromReflectError } {
+    let a = Map.new<K, K>()
+    a.insert(k.clone(), k.clone())
+    let dest = to_dynamic(a)?
+    let out = FromReflect.reconstruct<Map<K, K>>(dest)?
+    assert out.lookup(k) is .Some(n) && n == k
+    let set = Set.new<K>()
+    let _ = set.insert(k.clone())
+    let members = to_dynamic(set)?
+    assert FromReflect.reconstruct<Set<K>>(members)?.contains(k)
+}
+
+test "reflected collection integer keys retain their full width across conversion" {
+    check_key(std.u8.MAX)?
+    check_key(std.u16.MAX)?
+    check_key(std.u32.MAX)?
+    check_key(std.u64.MAX)?
+    check_key(std.i8.MIN)?
+    check_key(std.i16.MIN)?
+    check_key(std.i32.MIN)?
+    check_key(std.i64.MIN)?
+}
+
+test "reflected collection empty inputs do not require matching key or value types" {
+    let m = to_dynamic(Map.new<i32, u32>())?
+    let s = to_dynamic(Set.new<i32>())?
+    assert FromReflect.reconstruct<Map<u8, str>>(m)?.is_empty()
+    assert FromReflect.reconstruct<Set<str>>(s)?.is_empty()
+    assert from_reflect<Map<i32, u32>>(s).is_none()
+    assert from_reflect<Set<i32>>(m).is_none()
+}
+
+test "reflected collection edits survive insertions after removing entries in the source" {
+    let values = Map.new<u32, u32>()
+    for i: u32 in 0..9 { values.insert(i, i * 10) }
+    let _ = values.remove(2)
+    let _ = values.remove(7)
+    values.insert(0, 101)
+    let dest = to_dynamic(values)?
+    let out = FromReflect.reconstruct<Map<u32, u32>>(dest)?
+    assert out.len() == 7
+    for i: u32 in 0..9 { assert out.lookup(i) == values.lookup(i) }
+}
