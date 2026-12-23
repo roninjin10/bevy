@@ -1,0 +1,59 @@
+namespace parity
+
+priv fn atlas_pixels(size: bevy.math.UVec2, rgba: bool, n: u8, i: u8) -> bevy.image.Image fails { bevy.image.TextureAccessError } {
+    let format: bevy.image.TextureFormat = if rgba { .Rgba8Unorm } else { .R8Uint }
+    let pixel: Vec<u8> = if !rgba { [n] } else if n == 0 { [0, 0, 0, 0] } else { [n, i, 128, 255] }
+    bevy.image.Image.new_fill(
+        bevy.image.Extent3d.new(size.x, size.y, 1), .D2, pixel, format, bevy.asset.RenderAssetUsages {}
+    )?
+}
+
+priv fn packed_atlas(
+    data: [u8], mut at: u64, i: u32
+) -> bool fails { bevy.image.TextureAccessError, bevy.image.DynamicTextureAtlasBuilderError } {
+    let large = i % 8 == 0
+    let rgba = i % 2 != 0
+    let size = if large { bevy.math.UVec2.new(594 + i, 539) } else { bevy.math.UVec2.new(31 + i, 64 + i) }
+    let image = atlas_pixels(size, rgba, 0, 0)?
+    let layout = bevy.image.TextureAtlasLayout.new_empty(size)
+    let builder = bevy.image.DynamicTextureAtlasBuilder.new(size, i / 2 % 4)?
+    for k in 0..64 {
+        let n = k.to_u32()
+        let w = if large && n % 9 == 0 { 256 + n } else { (17 * i + 19 * n) % 47 + 1 }
+        let h = if large && n % 7 == 0 { 266 - n } else { (13 * i + 29 * n) % 53 + 1 }
+        let tile = atlas_pixels(bevy.math.UVec2.new(w, h), rgba, (k + 1).to_u8(), i.to_u8())?
+        if at >= data.len() { return false }
+        let expected = data[at]
+        at += 1
+        let result = try builder.add_texture(mut layout, tile, mut image)
+        if expected == 255 {
+            if !(result is .Err(.FailedToAllocateSpace)) { return false }
+            continue
+        }
+        let .Ok(index) = result else { return false }
+        if index != expected.to_u64() { return false }
+        let r = layout.textures[index]
+        for v in [r.min.x, r.min.y, r.max.x, r.max.y] {
+            if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != v { return false }
+            at += 4
+        }
+    }
+    let .Some(bytes) = image.data else { return false }
+    for byte in bytes {
+        if at >= data.len() || byte != data[at] { return false }
+        at += 1
+    }
+    true
+}
+
+priv fn dynamic_atlas_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..64 {
+        let matched: Option<bool> = try packed_atlas(data, mut at, i.to_u32())
+        if matched != .Some(true) {
+            std.sys.Stdio.write_out("Dynamic atlas $i differs at byte $at\n")?
+            fail .DynamicAtlasMismatch
+        }
+    }
+    if at != data.len() { fail .DynamicAtlasMismatch }
+}

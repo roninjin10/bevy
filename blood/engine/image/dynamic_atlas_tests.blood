@@ -1,0 +1,112 @@
+namespace bevy.image
+
+priv fn gray_texture(w: u32, h: u32, value: u8) -> Image fails { TextureAccessError } {
+    Image.new_fill(Extent3d.new(w, h, 1), .D2, [value], .R8Uint, bevy.asset.RenderAssetUsages {})?
+}
+
+test "dynamic atlas follows Bevy tie order when the split areas are equal" {
+    let img = gray_texture(30, 30, 0)?
+    let layout = TextureAtlasLayout.new_empty(img.size())
+    let builder = DynamicTextureAtlasBuilder.new(img.size(), 0)?
+    let expected = [point(0, 0), point(10, 0), point(20, 0), point(0, 10), point(0, 20), point(10, 10)]
+    for i in 0..expected.len() {
+        let tile = gray_texture(10, 10, (i + 1).to_u8())?
+        let idx = builder.add_texture(mut layout, tile, mut img)?
+        assert idx == i && layout.textures[i].min == expected[i]
+        assert layout.textures[i].max == expected[i].add(point(10, 10))
+    }
+    let .Some(bytes) = img.data else { assert false; return }
+    for i in 0..expected.len() {
+        for y in 0..10 {
+            for x in 0..10 {
+                let index = (expected[i].y.to_u64() + y) * 30 + expected[i].x.to_u64() + x
+                assert bytes[index] == (i + 1).to_u8()
+            }
+        }
+    }
+}
+
+test "dynamic atlas leaves a clear border and gutters and rejects an oversized allocation without a write" {
+    let img = gray_texture(12, 12, 0)?
+    let layout = TextureAtlasLayout.new_empty(img.size())
+    let builder = DynamicTextureAtlasBuilder.new(img.size(), 1)?
+    let tile = gray_texture(3, 3, 9)?
+    let expected = [point(1, 1), point(5, 1), point(1, 5)]
+    for origin in expected {
+        let i = builder.add_texture(mut layout, tile, mut img)?
+        assert layout.textures[i].min == origin
+    }
+    let snapshot = img.clone()
+    assert (try builder.add_texture(mut layout, gray_texture(8, 8, 7)?, mut img)) is .Err(.FailedToAllocateSpace)
+    assert snapshot == img && layout.len() == 3
+    let .Some(bytes) = img.data else { assert false; return }
+    for i in 0..bytes.len() {
+        let x = i % 12
+        let y = i / 12
+        let filled = x < 8 && y < 8 && x % 4 > 0 && y % 4 > 0 && (x < 4 || y < 4)
+        assert bytes[i] == (if filled { 9u8 } else { 0u8 })
+    }
+}
+
+test "dynamic atlas placement failures consume space but leave the layout untouched" {
+    let size = point(2, 1)
+    let img = gray_texture(2, 1, 0)?
+    let layout = TextureAtlasLayout.new_empty(size)
+    let builder = DynamicTextureAtlasBuilder.new(size, 0)?
+    let absent = Image.default_uninit()
+    let empty = Image.default_uninit()
+    assert (try builder.add_texture(mut layout, absent, mut img)) is .Err(.UninitializedSourceTexture)
+    assert (try builder.add_texture(mut layout, absent, mut empty)) is .Err(.UninitializedAtlas)
+    assert (try builder.add_texture(mut layout, Image.default(), mut img)) is .Err(.FailedToAllocateSpace)
+    assert layout.is_empty()
+}
+
+test "dynamic atlas reports invalid sizes, missing usage, compressed formats and short buffers" {
+    assert (try DynamicTextureAtlasBuilder.new(point(1, 2), 1)) is .Err(.InvalidAtlasSize)
+    let builder = DynamicTextureAtlasBuilder.new(point(5, 1), 0)?
+    let layout = TextureAtlasLayout.new_empty(point(5, 1))
+    let img = gray_texture(5, 1, 0)?
+    let tile = gray_texture(1, 1, 1)?
+    img.asset_usage.main_world = false
+    assert (try builder.add_texture(mut layout, tile, mut img)) is .Err(.MissingMainWorldUsage)
+    img.asset_usage.main_world = true
+    img.texture_descriptor.format = .Bc1RgbaUnorm
+    assert (try builder.add_texture(mut layout, tile, mut img)) is .Err(.TextureAccess(.UnsupportedTextureFormat(_)))
+    img.texture_descriptor.format = .R8Uint
+    img.data = .Some([0])
+    assert (try builder.add_texture(mut layout, tile, mut img)) is .Err(.TextureAccess(.InvalidDataLength))
+    assert img.data == .Some([0]) && layout.is_empty()
+    tile.data = .Some([])
+    assert (try builder.add_texture(mut layout, tile, mut img)) is .Err(.TextureAccess(.InvalidDataLength))
+}
+
+test "dynamic atlas preserves the destination after bounds errors and uses reserved space on subsequent inserts" {
+    let size = point(3, 1)
+    let layout = TextureAtlasLayout.new_empty(size)
+    let builder = DynamicTextureAtlasBuilder.new(size, 0)?
+    let atlas = gray_texture(3, 1, 0)?
+    let tile = gray_texture(1, 1, 42)?
+    let narrow = gray_texture(1, 1, 255)?
+    assert (try builder.add_texture(mut layout, Image.default_uninit(), mut atlas)) is .Err(.UninitializedSourceTexture)
+    assert (try builder.add_texture(mut layout, tile, mut narrow)) is .Err(.TextureAccess(.InvalidDataLength))
+    assert narrow.data == .Some([255])
+    assert builder.add_texture(mut layout, tile, mut atlas)? == 0
+    assert layout.textures[0].min == point(2, 0) && atlas.data == .Some([0, 0, 42])
+}
+
+test "dynamic atlas allocator saturates area scores and rejects unrepresentable or empty requests" {
+    assert (try DynamicTextureAtlasBuilder.new(point(0x80000000, 10), 0)) is .Err(.InvalidAtlasSize)
+    let builder = DynamicTextureAtlasBuilder.new(point(200000, 100000), 0)?
+    assert allocate_tile(mut builder, point(0, 50000)).is_none()
+    let .Some(first) = allocate_tile(mut builder, point(50000, 50000)) else { assert false; return }
+    assert first.min == point(0, 0)
+    let .Some(second) = allocate_tile(mut builder, point(200000, 50000)) else { assert false; return }
+    assert second.min == point(0, 50000)
+    let padded = DynamicTextureAtlasBuilder.new(point(8, 8), 1)?
+    let layout = TextureAtlasLayout.new_empty(point(8, 8))
+    let atlas = gray_texture(8, 8, 0)?
+    let tile = Image.new_uninit(Extent3d.new(0xffffffff, 1, 1), .D2, .R8Uint, bevy.asset.RenderAssetUsages {})
+    assert (try padded.add_texture(mut layout, tile, mut atlas)) is .Err(.FailedToAllocateSpace)
+    tile.texture_descriptor.size = Extent3d.new(1, 0xffffffff, 1)
+    assert (try padded.add_texture(mut layout, tile, mut atlas)) is .Err(.FailedToAllocateSpace)
+}

@@ -1,0 +1,126 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum DynamicTextureAtlasBuilderError {
+    InvalidAtlasSize
+    FailedToAllocateSpace
+    MissingMainWorldUsage
+    UninitializedAtlas
+    UninitializedSourceTexture
+    TextureAccess(TextureAccessError)
+}
+
+/// Only free rectangles need to survive a placement. Bevy's dynamic
+/// builder never frees individual allocations or coalesces siblings.
+pub struct DynamicTextureAtlasBuilder {
+    priv padding: u32
+    priv free: Vec<Vec<bevy.math.URect>> = [[], [], []]
+}
+
+priv fn bucket(width: u32, height: u32) -> u64 {
+    if width >= 256 || height >= 256 { return 2 }
+    if width >= 32 || height >= 32 { return 1 }
+    0
+}
+
+priv fn available(mut b: DynamicTextureAtlasBuilder, min: bevy.math.UVec2, max: bevy.math.UVec2) {
+    if min.x >= max.x || min.y >= max.y { return }
+    let group = bucket(max.x - min.x, max.y - min.y)
+    b.free[group].push(bevy.math.URect { min, max })
+}
+
+pub fn DynamicTextureAtlasBuilder.new(
+    size: bevy.math.UVec2, padding: u32
+) -> DynamicTextureAtlasBuilder fails { DynamicTextureAtlasBuilderError } {
+    if size.x <= padding || size.y <= padding || size.x - padding > 0x7fffffff || size.y - padding > 0x7fffffff {
+        fail .InvalidAtlasSize
+    }
+    let builder = DynamicTextureAtlasBuilder { padding }
+    available(mut builder, bevy.math.UVec2.new(0, 0), bevy.math.UVec2.new(size.x - padding, size.y - padding))
+    builder
+}
+
+priv fn take_space(
+    mut list: Vec<bevy.math.URect>, size: bevy.math.UVec2, prefer_largest: bool
+) -> Option<bevy.math.URect> {
+    let best: Option<u64> = .None
+    let score: u32 = 0
+    for i in 0..list.len() {
+        let r = list[i]
+        let width = r.max.x - r.min.x
+        let height = r.max.y - r.min.y
+        if width < size.x || height < size.y { continue }
+        let dx = width - size.x
+        let dy = height - size.y
+        let distance = if dx < dy { dx } else { dy }
+        if distance == 0 { best = .Some(i); break }
+        if best.is_none() || (if prefer_largest { distance > score } else { distance < score }) {
+            best = .Some(i)
+            score = distance
+        }
+    }
+    let .Some(index) = best else { return .None }
+    list.swap(index, list.len() - 1)
+    list.try_pop()
+}
+
+priv fn area_score(x: u32, y: u32) -> u64 {
+    let product = x.to_u64() * y.to_u64()
+    if product > 0x7fffffff { 0x7fffffff } else { product }
+}
+
+priv fn allocate_tile(mut b: DynamicTextureAtlasBuilder, size: bevy.math.UVec2) -> Option<bevy.math.URect> {
+    if size.x == 0 || size.y == 0 { return .None }
+    let first = bucket(size.x, size.y)
+    for group in first..3 {
+        let .Some(space) = take_space(mut b.free[group], size, first == 2) else { continue }
+        let end = space.min.add(size)
+        let right = bevy.math.UVec2.new(end.x, space.min.y)
+        let below = bevy.math.UVec2.new(space.min.x, end.y)
+        // Preserve the larger full strip. Append that strip first so later
+        // ties follow guillotiere's insertion and swap-removal order.
+        if area_score(space.max.x - end.x, size.y) > area_score(size.x, space.max.y - end.y) {
+            available(mut b, right, space.max)
+            available(mut b, below, bevy.math.UVec2.new(end.x, space.max.y))
+        } else {
+            available(mut b, below, space.max)
+            available(mut b, right, bevy.math.UVec2.new(space.max.x, end.y))
+        }
+        let min = space.min.add(bevy.math.UVec2.new(b.padding, b.padding))
+        return .Some(bevy.math.URect { min, max: end })
+    }
+    .None
+}
+
+priv fn place_tile(
+    mut atlas: Image, texture: Image, rect: bevy.math.URect
+) fails { DynamicTextureAtlasBuilderError } {
+    let stride = atlas.texture_descriptor.format.pixel_size() catch { reason => fail .TextureAccess(reason) }
+    if atlas.data.is_none() { fail .UninitializedAtlas }
+    let .Some(src) = texture.data else { fail .UninitializedSourceTexture }
+    if rect.max.x > atlas.width() || rect.max.y > atlas.height() { fail .TextureAccess(.InvalidDataLength) }
+    let width = atlas.width().to_u64()
+    let row_bytes = texture.width().to_u64() * stride
+    let height = texture.height().to_u64()
+    if row_bytes == 0 || height == 0 { return }
+    if height > src.len() / row_bytes { fail .TextureAccess(.InvalidDataLength) }
+    let .Some(dest) = atlas.data.take() else { fail .UninitializedAtlas }
+    defer { atlas.data = .Some(move dest) }
+    let end = (rect.max.y.to_u64() - 1) * width + rect.max.x.to_u64()
+    if end > dest.len() / stride { fail .TextureAccess(.InvalidDataLength) }
+    for row in 0..height {
+        let start = ((rect.min.y.to_u64() + row) * width + rect.min.x.to_u64()) * stride
+        dest.copy_from_slice(start, src, row * row_bytes, row_bytes)
+    }
+}
+
+pub fn DynamicTextureAtlasBuilder.add_texture(
+    mut b: DynamicTextureAtlasBuilder, mut layout: TextureAtlasLayout, texture: Image, mut atlas: Image
+) -> u64 fails { DynamicTextureAtlasBuilderError } {
+    let width = texture.width().checked_add(b.padding) catch { std.Overflow { .. } => fail .FailedToAllocateSpace }
+    let height = texture.height().checked_add(b.padding) catch { std.Overflow { .. } => fail .FailedToAllocateSpace }
+    let .Some(rect) = allocate_tile(mut b, bevy.math.UVec2.new(width, height)) else { fail .FailedToAllocateSpace }
+    if !atlas.asset_usage.main_world { fail .MissingMainWorldUsage }
+    place_tile(mut atlas, texture, rect)?
+    layout.add_texture(rect)
+}
