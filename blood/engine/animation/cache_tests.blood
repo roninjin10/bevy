@@ -1,0 +1,68 @@
+namespace bevy.animation
+
+test "animation graph cache resolves a late clip and rebuilds only the affected graphs" {
+    let clips = bevy.asset.Assets.new<AnimationClip<ConstantCurve<f32>, u8>>()
+    defer { clips.deinit() }
+    let graphs = bevy.asset.Assets.new<BlendGraph<AnimationClip<ConstantCurve<f32>, u8>>>()
+    defer { graphs.deinit() }
+    let cache = ThreadedBlendGraphs.new<AnimationClip<ConstantCurve<f32>, u8>>()
+    let target = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    let other = AnimationTargetId { uuid: bevy.asset.Uuid { high: 1, low: 42 } }
+    let key = bevy.asset.AssetId.default_id<AnimationClip<ConstantCurve<f32>, u8>>()
+    let a = BlendGraph.new<AnimationClip<ConstantCurve<f32>, u8>>()
+    let root = a.root()
+    let first = a.add_clip(key, 0.5, root)
+    let second = a.add_clip(key, 0.5, root)
+    let h = graphs.add(move a)
+    defer { h.release() }
+    let empty = graphs.add(BlendGraph.new<AnimationClip<ConstantCurve<f32>, u8>>())
+    defer { empty.release() }
+    let id = h.id()
+    let changes = graphs.drain_events()
+    assert cache.update(graphs, clips, changes, [])? == 2
+    assert cache.contains(id) && cache.contains(empty.id())
+    assert cache.subgraph(id, target).is_none()
+    let clip = AnimationClip.new<ConstantCurve<f32>, u8>()
+    clip.add_event_to_target(target, 0.0, 7)
+    clip.add_event(0.25, 8)
+    clips.insert(key, move clip)?
+    assert cache.update(graphs, clips, [], [.Added(key), .LoadedWithDependencies(key)])? == 1
+    assert cache.subgraph(id, target) is .Some(sub) && sub.nodes() == [second, first, root]
+    assert cache.subgraph(empty.id(), target).is_none()
+    let changed = AnimationClip.new<ConstantCurve<f32>, u8>()
+    changed.add_curve_to_target(other, ConstantCurve { domain: bevy.curve.UNIT, value: 2.0 })
+    clips.insert(key, move changed)?
+    let clip_changes = clips.drain_events()
+    assert cache.update(graphs, clips, [], clip_changes)? == 1
+    assert cache.subgraph(id, target).is_none()
+    assert cache.subgraph(id, other) is .Some(next) && next.nodes().len() == 3
+    assert cache.update(graphs, clips, [.Unused(id)], [.Removed(key)])? == 0
+    assert cache.update(graphs, clips, [.Removed(id)], [.Modified(key)])? == 0
+    assert !cache.contains(id) && cache.contains(empty.id())
+}
+
+test "animation graph cache discards replaced clip links and invalidates cyclic edits" {
+    let clips = bevy.asset.Assets.new<AnimationClip<f32, u8>>()
+    defer { clips.deinit() }
+    let graphs = bevy.asset.Assets.new<BlendGraph<AnimationClip<f32, u8>>>()
+    defer { graphs.deinit() }
+    let cache = ThreadedBlendGraphs.new<AnimationClip<f32, u8>>()
+    let key = bevy.asset.AssetId.default_id<AnimationClip<f32, u8>>()
+    let id = bevy.asset.AssetId.default_id<BlendGraph<AnimationClip<f32, u8>>>()
+    let graph = BlendGraph.new<AnimationClip<f32, u8>>()
+    let root = graph.root()
+    let _ = graph.add_clip(key, 1.0, root)
+    graphs.insert(id, move graph)?
+    assert cache.update(graphs, clips, [.Added(id)], [.Added(key)])? == 1
+    graphs.insert(id, BlendGraph.new<AnimationClip<f32, u8>>())?
+    assert cache.update(graphs, clips, [.Modified(id)], [])? == 1
+    assert cache.update(graphs, clips, [], [.Modified(key)])? == 0
+    let cyclic = BlendGraph.new<AnimationClip<f32, u8>>()
+    assert cyclic.add_edge(root, root)
+    graphs.insert(id, move cyclic)?
+    assert (try cache.update(graphs, clips, [.Modified(id)], [])) is .Err(.Cycle(_, _))
+    assert !cache.contains(id)
+    graphs.insert(id, BlendGraph.new<AnimationClip<f32, u8>>())?
+    assert cache.update(graphs, clips, [.LoadedWithDependencies(id)], [])? == 1
+    assert cache.contains(id)
+}

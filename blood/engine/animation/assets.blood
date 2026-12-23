@@ -1,0 +1,93 @@
+namespace bevy.animation
+
+/// One strong reference per distinct loaded clip used by any graph.
+/// IDs inside the graphs remain cheap to copy, and Blood enforces
+/// disposal of the asset collections and their retained references.
+pub linear struct AnimationAssets<C, E> {
+    pub clips: bevy.asset.Assets<AnimationClip<C, E>>
+    pub graphs: bevy.asset.Assets<BlendGraph<AnimationClip<C, E>>>
+    pub cache: ThreadedBlendGraphs<AnimationClip<C, E>>
+    priv holds: Vec<bevy.asset.Handle<AnimationClip<C, E>>>
+    priv retained: Set<bevy.asset.AssetId<AnimationClip<C, E>>>
+}
+
+pub fn AnimationAssets.new<C, E>() -> AnimationAssets<C, E> {
+    AnimationAssets {
+        clips: bevy.asset.Assets.new(), graphs: bevy.asset.Assets.new(),
+        cache: ThreadedBlendGraphs.new(), holds: Vec.new_linear(), retained: Set.new()
+    }
+}
+
+pub fn AnimationAssets.deinit<C, E>(move assets: AnimationAssets<C, E>) {
+    let AnimationAssets { clips, graphs, holds, .. } = move assets
+    for h in move holds { h.release() }
+    graphs.deinit()
+    clips.deinit()
+}
+
+pub fn AnimationAssets.retained_clips<C, E>(assets: AnimationAssets<C, E>) -> u64 {
+    assets.holds.len_linear()
+}
+
+priv fn sync_handles<C, E>(mut assets: AnimationAssets<C, E>) {
+    let i = assets.holds.len_linear()
+    while i != 0 {
+        i -= 1
+        let key = assets.holds.view_linear()[i].id()
+        if assets.cache.dependents.contains(key) { continue }
+        let .Ok(h) = try assets.holds.swap_remove(i) else { assert false; return }
+        h.release()
+        let _ = assets.retained.remove(key)
+    }
+    for key in assets.cache.dependents.keys_view() {
+        if assets.retained.contains(key) { continue }
+        if assets.clips.strong_handle(key) is .Some(h) {
+            assets.holds.push(move h)
+            let _ = assets.retained.insert(key)
+        }
+    }
+}
+
+/// Run during AnimationApply preparation. Collect graph drops first, then
+/// upgrade newly referenced clips before processing pending clip drops.
+pub fn AnimationAssets.prepare<C: std.Storable, E: std.Storable>(
+    mut assets: AnimationAssets<C, E>
+) -> u64 fails { GraphError } {
+    assets.graphs.track()
+    let graphs = assets.graphs.drain_events()
+    let clips = assets.clips.drain_events()
+    let result = try assets.cache.update(assets.graphs, assets.clips, graphs, clips)
+    if !graphs.is_empty() || !clips.is_empty() { sync_handles(mut assets) }
+    assets.clips.track()
+    result?
+}
+
+pub fn AnimationAssets.advance<C, E>(
+    assets: AnimationAssets<C, E>, key: bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>,
+    mut player: AnimationPlayer, delta: f32
+) {
+    if assets.graphs.get(key) is .Some(graph) { graph.advance(mut player, assets.clips, delta) }
+}
+
+pub fn AnimationAssets.trigger_root_events<C, E>(
+    assets: AnimationAssets<C, E>, key: bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>,
+    player: AnimationPlayer, emit: (E, f32, f32) -> ()
+) {
+    let .Some(graph) = assets.graphs.get(key) else { return }
+    for id in player.playing_animations() {
+        let .Some(node) = graph.get(id) else { continue }
+        let .Clip(clip_id) = node.node_type else { continue }
+        let .Some(clip) = assets.clips.get(clip_id) else { continue }
+        let .Some(active) = player.animation(id) else { continue }
+        clip.events.trigger(.Root, active, emit)
+    }
+}
+
+pub fn AnimationAssets.expire<C, E>(
+    assets: AnimationAssets<C, E>, key: bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>,
+    mut transitions: AnimationTransitions, mut player: AnimationPlayer
+) {
+    if assets.graphs.get(key) is .Some(graph) {
+        transitions.expire(mut player, { id => graph.is_blend(id) })
+    } else { transitions.expire(mut player, { _ => false }) }
+}

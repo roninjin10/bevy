@@ -1,0 +1,38 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+priv enum ScheduledAnimation { GameUpdate, Scene, Post, Before, After, Engine(AnimationStep) }
+
+test "animation plugin chains advances before game update and applies after spawning scenes" {
+    let app = bevy.app.App.new<ScheduledAnimation>()
+    app.add_system(.Update, .GameUpdate)
+    app.add_system(.SpawnScene, .Scene)
+    app.add_system(.PostUpdate, .Post)
+    app.add_system_in_set(.PreUpdate, "after", .After)?
+    app.order_sets(.PreUpdate, ADVANCE, "after")?
+    AnimationPlugin.build(mut app, { step => .Engine(step) })?
+    app.add_system_in_set(.PreUpdate, "before", .Before)?
+    app.order_sets(.PreUpdate, "before", ADVANCE)?
+    assert app.is_plugin_added("bevy.animation")
+    assert (try AnimationPlugin.build(mut app, { step => .Engine(step) })) is .Err(.DuplicatePlugin)
+    for _ in 0..2 {
+        let seen: Vec<ScheduledAnimation> = []
+        app.update(.FixedTimesteps(0), { system, _ => seen.push(system); .Ok(()) })?
+        assert seen == [
+            ScheduledAnimation.Before, .Engine(.AdvanceTransitions), .Engine(.AdvanceAnimations),
+            .After, .GameUpdate, .Scene, .Engine(.ThreadGraphs), .Engine(.AnimateTargets),
+            .Engine(.TriggerRootEvents), .Engine(.ExpireTransitions), .Post
+        ]
+    }
+}
+
+test "animation plugin refuses missing post update and prevents running an incomplete schedule" {
+    let app = bevy.app.App.new<AnimationStep>()
+    app.order.main.labels.retain({ value => value != .PostUpdate })
+    assert (try AnimationPlugin.build(mut app, { step => step })) is .Err(.MissingStage(.PostUpdate))
+    app.update(.FixedTimesteps(0), { _, _ => .Ok(()) }) catch {
+        bevy.app.AppError.PluginBuildFailed => { return },
+        _ => { assert false }
+    }
+    assert false
+}

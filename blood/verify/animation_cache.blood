@@ -1,0 +1,72 @@
+namespace parity
+
+priv fn cache_clip(j: u64) -> bevy.asset.AssetId<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>> {
+    .Uuid(bevy.asset.Uuid { high: 1, low: j })
+}
+
+priv fn cache_graph(j: u64) -> bevy.asset.AssetId<bevy.animation.BlendGraph<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>>> {
+    .Uuid(bevy.asset.Uuid { high: 2, low: j })
+}
+
+priv fn cache_target(j: u64) -> bevy.animation.AnimationTargetId {
+    bevy.animation.AnimationTargetId { uuid: bevy.asset.Uuid { high: 3, low: j } }
+}
+
+priv fn animation_cache(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let clips = bevy.asset.Assets.new<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>>()
+    defer { clips.deinit() }
+    let graphs = bevy.asset.Assets.new<bevy.animation.BlendGraph<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>>>()
+    defer { graphs.deinit() }
+    let cache = bevy.animation.ThreadedBlendGraphs.new<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>>()
+    let p = bevy.animation.AnimationPlayer.new()
+    for n in 1..4 {
+        let node = bevy.animation.BlendNodeIndex { index: n.to_u32() }
+        p.play(node)
+        if !p.edit(node, { mut a => a.repeat() }) { fail .AnimationCacheMismatch }
+    }
+    let at: u64 = 0
+    for i in 0..256 {
+        if i < 3 || i % 5 == 0 {
+            let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>>()
+            let root = graph.root()
+            for j in 0..3 {
+                let mask: u64 = if (i + j) % 4 == 0 { 1 } else { 0 }
+                let _ = graph.add_clip_with_mask(cache_clip((i + j) % 5), mask, (j + 1).to_f32() * 0.25, root)
+            }
+            if !graph.add_target_to_mask_group(cache_target((i / 5) % 2), 0) { fail .AnimationCacheMismatch }
+            if (try graphs.insert(cache_graph(i % 3), move graph)) is .Err(_) { fail .AnimationCacheMismatch }
+        } else if i % 17 == 0 {
+            let _ = graphs.remove(cache_graph(i % 3))
+        }
+        let key = cache_clip((i * 3 + i / 7) % 5)
+        if i % 7 == 0 { let _ = clips.remove(key) }
+        else if i % 4 != 0 {
+            let clip = bevy.animation.AnimationClip.new<bevy.animation.ConstantCurve<f32>, u8>()
+            for j in 0..2 {
+                if (i + j) % 3 == 0 { continue }
+                clip.add_curve_to_target(cache_target(j), bevy.animation.ConstantCurve {
+                    domain: bevy.curve.UNIT, value: (i * 3 + j).to_f32() * 0.125
+                })
+            }
+            if (try clips.insert(key, move clip)) is .Err(_) { fail .AnimationCacheMismatch }
+        }
+        let graph_events = graphs.drain_events()
+        let clip_events = clips.drain_events()
+        if (try cache.update(graphs, clips, graph_events, clip_events)) is .Err(_) { fail .AnimationCacheMismatch }
+        for k in 0..3 {
+            let id = cache_graph(k)
+            for j in 0..2 {
+                let value: f32 = -1.0
+                if graphs.get(id) is .Some(graph) && cache.subgraph(id, cache_target(j)) is .Some(sub) {
+                    value = sub.sample(graph, clips, p) ?? -1.0
+                }
+                if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != value.to_bits() {
+                    std.sys.Stdio.write_out("Animation cache frame $i graph $k target $j at byte $at\n")?
+                    fail .AnimationCacheMismatch
+                }
+                at += 4
+            }
+        }
+    }
+    if at != data.len() { fail .AnimationCacheMismatch }
+}

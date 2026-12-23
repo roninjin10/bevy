@@ -1,0 +1,129 @@
+namespace bevy.animation
+
+priv struct CachedGraph<A> {
+    order: ThreadedBlendGraph
+    clips: Set<bevy.asset.AssetId<A>>
+    targets: Map<AnimationTargetId, ThreadedBlendSubgraph>
+}
+
+/// Reverse links include clips that are not loaded yet. Loading a clip
+/// can make new target subgraphs relevant without changing any edges.
+pub struct ThreadedBlendGraphs<A> {
+    priv entries: Map<bevy.asset.AssetId<BlendGraph<A>>, CachedGraph<A>>
+    priv dependents: Map<bevy.asset.AssetId<A>, Set<bevy.asset.AssetId<BlendGraph<A>>>>
+}
+
+pub fn ThreadedBlendGraphs.new<A>() -> ThreadedBlendGraphs<A> {
+    ThreadedBlendGraphs { entries: Map.new(), dependents: Map.new() }
+}
+
+pub fn ThreadedBlendGraphs.contains<A>(cache: ThreadedBlendGraphs<A>, id: bevy.asset.AssetId<BlendGraph<A>>) -> bool {
+    cache.entries.contains(id)
+}
+
+pub fn ThreadedBlendGraphs.subgraph<A>(
+    cache: ThreadedBlendGraphs<A>, id: bevy.asset.AssetId<BlendGraph<A>>, target: AnimationTargetId
+) -> Option<view ThreadedBlendSubgraph> from { cache } {
+    let .Some(entry) = cache.entries.get_view(id) else { return .None }
+    entry.targets.get_view(target)
+}
+
+priv fn unlink_graph<A>(mut cache: ThreadedBlendGraphs<A>, id: bevy.asset.AssetId<BlendGraph<A>>) {
+    let .Some(old) = cache.entries.remove(id) else { return }
+    for key in old.clips.items_view() {
+        let .Some(slot) = cache.dependents.index_of_opt(key) else { continue }
+        let groups = cache.dependents.values_view_mut()
+        let _ = groups[slot].remove(id)
+        if groups[slot].is_empty() { let _ = cache.dependents.remove(key) }
+    }
+}
+
+priv fn target_graphs<C, E>(
+    entry: CachedGraph<AnimationClip<C, E>>, graph: BlendGraph<AnimationClip<C, E>>,
+    clips: bevy.asset.Assets<AnimationClip<C, E>>
+) -> Map<AnimationTargetId, ThreadedBlendSubgraph> {
+    let ids = Set.new<AnimationTargetId>()
+    for key in entry.clips.items_view() {
+        let .Some(clip) = clips.get(key) else { continue }
+        for target in clip.curves.keys_view() { let _ = ids.insert(target) }
+        for destination in clip.events.tracks.keys_view() {
+            if destination is .Node(target) { let _ = ids.insert(target) }
+        }
+    }
+    let results = Map.new<AnimationTargetId, ThreadedBlendSubgraph>()
+    for target in ids.items_view() {
+        results.insert(target, entry.order.for_target(graph, clips, target))
+    }
+    move results
+}
+
+priv fn cache_graph<C, E>(
+    mut cache: ThreadedBlendGraphs<AnimationClip<C, E>>,
+    id: bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>, graph: BlendGraph<AnimationClip<C, E>>,
+    clips: bevy.asset.Assets<AnimationClip<C, E>>
+) fails { GraphError } {
+    unlink_graph(mut cache, id)
+    let entry = CachedGraph<AnimationClip<C, E>> { order: graph.thread()?, clips: Set.new(), targets: Map.new() }
+    for node in graph.nodes {
+        let .Clip(key) = node.node_type else { continue }
+        if !entry.clips.insert(key) { continue }
+        if cache.dependents.index_of_opt(key) is .Some(slot) {
+            let groups = cache.dependents.values_view_mut()
+            let _ = groups[slot].insert(id)
+        } else {
+            let ids = Set.new<bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>>()
+            let _ = ids.insert(id)
+            cache.dependents.insert(key, move ids)
+        }
+    }
+    entry.targets = target_graphs(entry, graph, clips)
+    cache.entries.insert(id, move entry)
+}
+
+/// Process graph events before clip events. A clip-only change reuses
+/// the old postorder and requires at most one rebuild per graph per batch.
+pub fn ThreadedBlendGraphs.update<C, E>(
+    mut cache: ThreadedBlendGraphs<AnimationClip<C, E>>,
+    graphs: bevy.asset.Assets<BlendGraph<AnimationClip<C, E>>>, clips: bevy.asset.Assets<AnimationClip<C, E>>,
+    graph_events: [bevy.asset.AssetEvent<BlendGraph<AnimationClip<C, E>>>],
+    clip_events: [bevy.asset.AssetEvent<AnimationClip<C, E>>]
+) -> u64 fails { GraphError } {
+    let changed = Set.new<bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>>()
+    let first_error: Option<GraphError> = .None
+    for event in graph_events {
+        match event {
+            .Removed(id) => unlink_graph(mut cache, id),
+            .Unused(_) => {},
+            .Added(id) | .Modified(id) | .LoadedWithDependencies(id) => {
+                let .Some(graph) = graphs.get(id) else { continue }
+                if (try cache_graph(mut cache, id, graph, clips)) is .Err(reason) {
+                    if first_error.is_none() { first_error = .Some(reason) }
+                    continue
+                }
+                let _ = changed.insert(id)
+            }
+        }
+    }
+    let refresh = Set.new<bevy.asset.AssetId<BlendGraph<AnimationClip<C, E>>>>()
+    for event in clip_events {
+        match event {
+            .Removed(_) | .Unused(_) => {},
+            .Added(key) | .Modified(key) | .LoadedWithDependencies(key) => {
+                let .Some(ids) = cache.dependents.get_view(key) else { continue }
+                for id in ids.items_view() {
+                    if !changed.contains(id) { let _ = refresh.insert(id) }
+                }
+            }
+        }
+    }
+    for id in refresh.items_view() {
+        let .Some(graph) = graphs.get(id) else { continue }
+        let .Some(slot) = cache.entries.index_of_opt(id) else { continue }
+        let targets = target_graphs(cache.entries.values_view()[slot], graph, clips)
+        let entries = cache.entries.values_view_mut()
+        entries[slot].targets = move targets
+        let _ = changed.insert(id)
+    }
+    if first_error is .Some(reason) { fail reason }
+    changed.len()
+}

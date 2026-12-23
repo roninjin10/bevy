@@ -1,0 +1,78 @@
+namespace bevy.animation
+
+test "animation assets retain shared clip handles until the last graph is released" {
+    let assets = AnimationAssets.new<f32, u8>()
+    defer { assets.deinit() }
+    let h = assets.clips.add(AnimationClip.new<f32, u8>())
+    let key = h.id()
+    let graphs: Vec<bevy.asset.Handle<BlendGraph<AnimationClip<f32, u8>>>> = Vec.new_linear()
+    for _ in 0..2 {
+        let graph = BlendGraph.new<AnimationClip<f32, u8>>()
+        let root = graph.root()
+        let _ = graph.add_clip(key, 0.25, root)
+        let _ = graph.add_clip(key, 0.75, root)
+        graphs.push(assets.graphs.add(move graph))
+    }
+    h.release()
+    {
+        errdefer { for held in move graphs { held.release() } }
+        assert assets.prepare()? == 2 && assets.clips.contains(key)
+        assert assets.retained_clips() == 1
+        let first = graphs.pop()?
+        first.release()
+        assert assets.prepare()? == 0 && assets.clips.contains(key)
+        let second = graphs.pop()?
+        second.release()
+    }
+    for remaining in move graphs { remaining.release() }
+    assert assets.prepare()? == 0
+    assert !assets.clips.contains(key) && assets.retained_clips() == 0
+}
+
+test "animation assets retain newly loaded clips and drop detached graph dependencies" {
+    let assets = AnimationAssets.new<f32, u8>()
+    defer { assets.deinit() }
+    let pending = assets.clips.reserve_handle()
+    let key = pending.id()
+    let graph = BlendGraph.new<AnimationClip<f32, u8>>()
+    let root = graph.root()
+    let _ = graph.add_clip(key, 1.0, root)
+    let h = assets.graphs.add(move graph)
+    defer { h.release() }
+    let target = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    {
+        errdefer { pending.release() }
+        assert assets.prepare()? == 1
+        assert assets.retained_clips() == 0
+        let clip = AnimationClip.new<f32, u8>()
+        clip.add_event_to_target(target, 1.0, 9)
+        assets.clips.insert(key, move clip)?
+    }
+    pending.release()
+    assert assets.prepare()? == 1 && assets.clips.contains(key)
+    assert assets.cache.subgraph(h.id(), target) is .Some(sub) && sub.nodes().len() == 2
+    assets.graphs.insert(h.id(), BlendGraph.new<AnimationClip<f32, u8>>())?
+    assert assets.prepare()? == 1
+    assert !assets.clips.contains(key) && assets.cache.subgraph(h.id(), target).is_none()
+}
+
+test "animation assets still prepare unrelated graphs and release stale references on cyclic edits" {
+    let assets = AnimationAssets.new<f32, u8>()
+    defer { assets.deinit() }
+    let clip = assets.clips.add(AnimationClip.new<f32, u8>())
+    let graph = BlendGraph.new<AnimationClip<f32, u8>>()
+    let root = graph.root()
+    let _ = graph.add_clip(clip.id(), 1.0, root)
+    let first = assets.graphs.add(move graph)
+    defer { first.release() }
+    clip.release()
+    assert assets.prepare()? == 1 && assets.retained_clips() == 1
+    let cyclic = BlendGraph.new<AnimationClip<f32, u8>>()
+    assert cyclic.add_edge(root, root)
+    assets.graphs.insert(first.id(), move cyclic)?
+    let other = assets.graphs.add(BlendGraph.new<AnimationClip<f32, u8>>())
+    defer { other.release() }
+    assert (try assets.prepare()) is .Err(.Cycle(_, _))
+    assert assets.cache.contains(other.id())
+    assert assets.retained_clips() == 0 && assets.clips.is_empty()
+}
