@@ -1,0 +1,59 @@
+namespace bevy.render
+
+test "image extraction moves the bytes once and preserves the source metadata" {
+    let src = bevy.image.Image.default()
+    let extracted = take_gpu_data(mut src, .None)?
+    assert extracted.data == .Some([255u8, 255, 255, 255])
+    assert src.data.is_none() && src.texture_descriptor == extracted.texture_descriptor
+    let plugin = bevy.image.ImagePlugin.default_nearest()
+    let first = prepare_image(extracted, .None, plugin)
+    assert first.action == .Create && !first.reuse_view && first.info.had_data
+    assert first.info.sampler == bevy.image.ImageSamplerDescriptor.nearest()
+    let previous: Option<GpuImageInfo> = .Some(first.info.clone())
+    assert (try take_gpu_data(mut src, previous)) is .Err(.AlreadyExtracted)
+    src.data = .Some([0, 0, 0, 0])
+    src.sampler = .Descriptor(bevy.image.ImageSamplerDescriptor.linear())
+    let update = prepare_image(take_gpu_data(mut src, previous)?, previous, plugin)
+    assert update.action == .Reuse && update.reuse_view
+    assert update.info.sampler == bevy.image.ImageSamplerDescriptor.linear()
+}
+
+test "texture reuse requires copy destination only for pixel uploads and excludes opaque layouts" {
+    let src = bevy.image.Image.default_uninit()
+    src.texture_descriptor.usage.copy_dst = false
+    let plugin = bevy.image.ImagePlugin.default_linear()
+    let old: Option<GpuImageInfo> = .Some(prepare_image(src, .None, plugin).info)
+    let reuse = prepare_image(take_gpu_data(mut src, old)?, old, plugin)
+    assert reuse.action == .Reuse && !reuse.reuse_view && !reuse.info.had_data
+    src.data = .Some([0, 0, 0, 0])
+    assert prepare_image(src, old, plugin).action == .Create
+    src.data = .None
+    src.texture_descriptor.format = .Depth24Plus
+    src.texture_descriptor.usage.copy_dst = true
+    let depth: Option<GpuImageInfo> = .Some(prepare_image(src, .None, plugin).info)
+    assert prepare_image(src, depth, plugin).action == .Create
+}
+
+test "image view inference respects explicit limits and resizing copies the common volume" {
+    let src = bevy.image.Image.default_uninit()
+    let plugin = bevy.image.ImagePlugin.default_linear()
+    src.texture_descriptor.size = bevy.image.Extent3d.new(32, 32, 6)
+    src.copy_on_resize = true
+    for dim in [bevy.image.TextureViewDimension.D2, bevy.image.TextureViewDimension.CubeArray] {
+        src.texture_view_descriptor = .Some(bevy.image.TextureViewDescriptor { dimension: .Some(dim) })
+        assert prepare_image(src, .None, plugin).info.texture_descriptor.texture_binding_view_dimension.is_none()
+    }
+    src.texture_view_descriptor = .Some(bevy.image.TextureViewDescriptor { dimension: .Some(.Cube) })
+    let cube = prepare_image(src, .None, plugin)
+    assert cube.info.texture_descriptor.texture_binding_view_dimension == .Some(.Cube)
+    let previous: Option<GpuImageInfo> = .Some(cube.info.clone())
+    src.texture_descriptor.texture_binding_view_dimension = .Some(.Cube)
+    src.texture_view_descriptor = .None
+    let change = prepare_image(src, previous, plugin)
+    assert change.action == .Reuse && !change.reuse_view
+    src.texture_descriptor.texture_binding_view_dimension = .None
+    src.texture_descriptor.size = bevy.image.Extent3d.new(16, 64, 9)
+    assert prepare_image(src, previous, plugin).action == .Copy(bevy.image.Extent3d.new(16, 32, 6))
+    src.copy_on_resize = false
+    assert prepare_image(src, previous, plugin).action == .Create
+}

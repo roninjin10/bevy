@@ -1,0 +1,150 @@
+namespace bevy_metal
+
+/// A shared-storage RGBA8 or BGRA8 2D texture with optional array slices.
+pub linear struct GpuImage {
+    priv handle: Object
+    priv owner: Object
+    priv color_view: Option<Object>
+    priv info: bevy.render.GpuImageInfo
+}
+
+pub fn GpuImage.release(move image: GpuImage) needs { Metal } {
+    let GpuImage { handle, color_view, .. } = move image
+    if color_view is .Some(v) { Metal.release(v) }
+    Metal.release(handle)
+}
+
+priv fn allocate_texture(
+    d: Device, desc: bevy.image.TextureDescriptor
+) -> Object needs { Metal } fails { MetalError } {
+    if desc.dimension != .D2 || desc.sample_count != 1 { fail .InvalidTarget }
+    let format = metal_format(desc.format)?
+    let size = desc.size
+    validate_extent(size.width, size.height)?
+    let layers = size.depth_or_array_layers
+    if layers == 0 || layers > 2048 || desc.mip_level_count == 0 || desc.mip_level_count > 15 { fail .InvalidExtent }
+    let minimum = 1u32 << (desc.mip_level_count - 1)
+    if minimum > size.width && minimum > size.height { fail .InvalidExtent }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let spec = Metal.describe(Metal.texture_class(), format, size.width.to_u64(), size.height.to_u64(), false)
+    Metal.storage(spec, 0)
+    Metal.levels(spec, desc.mip_level_count.to_u64())
+    if layers > 1 {
+        Metal.kind(spec, 3)
+        Metal.array_length(spec, layers.to_u64())
+    }
+    let usage = 0u64
+    if desc.usage.texture_binding { usage |= 1 }
+    if desc.usage.storage_binding { usage |= 3 }
+    if desc.usage.render_attachment { usage |= 4 }
+    if !desc.view_formats.is_empty() { usage |= 16 }
+    Metal.usage(spec, usage)
+    let texture = Metal.texture(d.device, spec)
+    if texture.ptr == 0 { fail .Texture }
+    texture
+}
+
+priv fn write_pixels(texture: Object, image: bevy.image.Image) needs { Metal } fails { MetalError } {
+    let .Some(bytes) = image.data else { return }
+    let result = try bevy.image.TextureUpload.new(image.texture_descriptor, image.data_order, bytes.len())
+    let it = match result { .Ok(value) => value, .Err(e) => fail .Layout(e) }
+    loop {
+        let next = match (try it.next()) { .Ok(value) => value, .Err(e) => fail .Layout(e) }
+        let .Some(w) = next else { break }
+        let area = Region { width: w.size.width.to_u64(), height: w.size.height.to_u64() }
+        Metal.replace(texture, area, w.mip.to_u64(), w.layer.to_u64(), bytes[w.offset..w.offset + w.length],
+            w.bytes_per_row.to_u64(), w.length)
+    }
+}
+
+priv fn color_view_for(handle: Object, info: bevy.render.GpuImageInfo) -> Option<Object> needs { Metal } fails { MetalError } {
+    let .Some(v) = info.texture_view_descriptor else { return .None }
+    let .Some(format) = v.format else { return .None }
+    let desc: view bevy.image.TextureDescriptor = info.texture_descriptor
+    if format == desc.format { return .None }
+    if !desc.view_formats.contains(format) { fail .InvalidTarget }
+    if !desc.format.srgb_view_formats().contains(format) && !format.srgb_view_formats().contains(desc.format) {
+        fail .InvalidTarget
+    }
+    let requested = metal_format(format)?
+    let result = Metal.new_view(handle, requested)
+    if result.ptr == 0 { fail .Texture }
+    .Some(result)
+}
+
+pub fn Device.create_image(
+    d: Device, image: bevy.image.Image, plugin: bevy.image.ImagePlugin
+) -> GpuImage needs { Metal } fails { MetalError } {
+    let prep = bevy.render.prepare_image(image, .None, plugin)
+    let handle = allocate_texture(d, prep.info.texture_descriptor)?
+    errdefer { Metal.release(handle) }
+    write_pixels(handle, image)?
+    let color_view = color_view_for(handle, prep.info)?
+    GpuImage { handle, color_view, owner: d.device, info: move prep.info }
+}
+
+priv fn copy_texture(
+    d: Device, src: Object, dst: Object, size: bevy.image.Extent3d
+) needs { Metal } fails { MetalError } {
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let commands = Metal.commands(d.queue)
+    if commands.ptr == 0 { fail .CommandBuffer }
+    let encoder = Metal.encoder(commands)
+    if encoder.ptr == 0 { fail .BlitEncoder }
+    let extent = Triple { x: size.width.to_u64(), y: size.height.to_u64(), z: 1 }
+    for i in 0..size.depth_or_array_layers.to_u64() {
+        Metal.blit_texture(encoder, src, i, 0, Triple {}, extent, dst, i, 0, Triple {})
+    }
+    submit(encoder, commands)?
+}
+
+pub fn Device.update_image(
+    d: Device, mut gpu: GpuImage, image: bevy.image.Image, plugin: bevy.image.ImagePlugin
+) -> bevy.render.TextureAction needs { Metal } fails { MetalError } {
+    if d.device.ptr != gpu.owner.ptr { fail .WrongDevice }
+    let prep = bevy.render.prepare_image(image, .Some(gpu.info.clone()), plugin)
+    if prep.action == .Reuse {
+        if prep.reuse_view {
+            write_pixels(gpu.handle, image)?
+        } else {
+            let new_view = color_view_for(gpu.handle, prep.info)?
+            errdefer { if new_view is .Some(v) { Metal.release(v) } }
+            write_pixels(gpu.handle, image)?
+            if gpu.color_view is .Some(v) { Metal.release(v) }
+            gpu.color_view = new_view
+        }
+    } else {
+        let handle = allocate_texture(d, prep.info.texture_descriptor)?
+        errdefer { Metal.release(handle) }
+        if prep.action is .Copy(size) {
+            if !gpu.info.texture_descriptor.usage.copy_src || !prep.info.texture_descriptor.usage.copy_dst ||
+                gpu.info.texture_descriptor.format != prep.info.texture_descriptor.format { fail .InvalidTarget }
+            copy_texture(d, gpu.handle, handle, size)?
+        } else {
+            write_pixels(handle, image)?
+        }
+        let new_view = color_view_for(handle, prep.info)?
+        if gpu.color_view is .Some(v) { Metal.release(v) }
+        gpu.color_view = new_view
+        Metal.release(gpu.handle)
+        gpu.handle = handle
+    }
+    gpu.info = move prep.info
+    prep.action
+}
+
+pub fn GpuImage.read(
+    image: GpuImage, layer: u32, mip: u32
+) -> Vec<u8> from {} needs { Metal } fails { MetalError } {
+    let desc: view bevy.image.TextureDescriptor = image.info.texture_descriptor
+    let .Some(size) = desc.mip_level_size(mip) else { fail .OutOfBounds }
+    if layer >= size.depth_or_array_layers { fail .OutOfBounds }
+    let area = Region { width: size.width.to_u64(), height: size.height.to_u64() }
+    let pitch = area.width * 4
+    let length = pitch * area.height
+    let bytes = Vec.zeroed_u8(length)
+    Metal.read_pixels(image.handle, mut bytes.items.slice_mut(0, length), pitch, length, area, mip.to_u64(), layer.to_u64())
+    bytes
+}

@@ -1,0 +1,77 @@
+namespace bevy.render
+
+@derive(Copy, Eq)
+pub enum AssetExtractionError { AlreadyExtracted }
+
+/// Metadata retained alongside a backend texture, view and sampler.
+@derive(Eq)
+pub struct GpuImageInfo {
+    pub texture_descriptor: bevy.image.TextureDescriptor
+    pub texture_view_descriptor: Option<bevy.image.TextureViewDescriptor>
+    pub sampler: bevy.image.ImageSamplerDescriptor
+    pub had_data: bool
+}
+
+@derive(Copy, Eq)
+pub enum TextureAction { Create, Reuse, Copy(bevy.image.Extent3d) }
+
+pub struct ImagePreparation {
+    pub info: GpuImageInfo
+    pub action: TextureAction
+    pub reuse_view: bool
+}
+
+pub fn take_gpu_data(
+    mut source: bevy.image.Image, previous: Option<GpuImageInfo>
+) -> bevy.image.Image fails { AssetExtractionError } {
+    let data = source.data.take()
+    if data.is_none() && previous is .Some(prev) && prev.had_data { fail .AlreadyExtracted }
+    let extracted = source.clone()
+    extracted.data = move data
+    extracted
+}
+
+priv fn binding_dimension(image: bevy.image.Image) -> Option<bevy.image.TextureViewDimension> {
+    let desc: view bevy.image.TextureDescriptor = image.texture_descriptor
+    if desc.texture_binding_view_dimension.is_some() { return desc.texture_binding_view_dimension }
+    let .Some(v) = image.texture_view_descriptor else { return .None }
+    let layers = desc.array_layer_count()
+    match v.dimension {
+        .Some(.D2) => if layers == 1 { .Some(.D2) } else { .None },
+        .Some(.Cube) => if layers == 6 { .Some(.Cube) } else { .None },
+        .Some(.CubeArray) => .None,
+        _ => v.dimension
+    }
+}
+
+priv fn common_extent(a: bevy.image.Extent3d, b: bevy.image.Extent3d) -> bevy.image.Extent3d {
+    bevy.image.Extent3d.new(
+        if a.width < b.width { a.width } else { b.width },
+        if a.height < b.height { a.height } else { b.height },
+        if a.depth_or_array_layers < b.depth_or_array_layers { a.depth_or_array_layers } else { b.depth_or_array_layers }
+    )
+}
+
+pub fn prepare_image(
+    image: bevy.image.Image, previous: Option<GpuImageInfo>, plugin: bevy.image.ImagePlugin
+) -> ImagePreparation {
+    let info = GpuImageInfo {
+        texture_descriptor: image.texture_descriptor.clone(),
+        texture_view_descriptor: image.texture_view_descriptor.clone(),
+        had_data: image.data.is_some(), sampler: plugin.sampler(image.sampler)
+    }
+    info.texture_descriptor.texture_binding_view_dimension = binding_dimension(image)
+    let action = TextureAction.Create
+    let reuse_view = false
+    if previous is .Some(prev) {
+        let desc: view bevy.image.TextureDescriptor = info.texture_descriptor
+        let same = prev.texture_descriptor == desc
+        if same && (!info.had_data || desc.usage.copy_dst) && desc.format.block_copy_size(.None).is_some() {
+            action = .Reuse
+        } else if !info.had_data && image.copy_on_resize {
+            action = .Copy(common_extent(desc.size, prev.texture_descriptor.size))
+        }
+        reuse_view = same && desc.usage.copy_dst && prev.texture_view_descriptor == info.texture_view_descriptor
+    }
+    ImagePreparation { info: move info, action, reuse_view }
+}

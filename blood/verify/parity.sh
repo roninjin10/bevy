@@ -71,6 +71,20 @@ for record in GpuDirectionalCascade GpuDirectionalLight GpuRectLight GpuLights; 
     sed -n "/^pub struct $record {/,/^}/p" "$light"
 done > .blood/reference/view_types.rs
 
+# Keep Bevy's mip/layer traversal and offsets. Record each write before it
+# reaches the device so compressed formats can be checked on every host.
+{
+    echo '{'
+    sed -n '/^    let desc = &image.texture_descriptor;/,/^            let end_offset =/p' \
+        ../crates/bevy_render/src/texture/gpu_image.rs
+    echo 'for word in [layer, mip, physical_size.width, physical_size.height,
+        physical_size.depth_or_array_layers, bytes_per_row, rows_per_image, offset as u32, data_size] {
+        out.write_all(&word.to_le_bytes())?;
+    }
+    offset = end_offset;
+    } } }'
+} > .blood/reference/texture_writes.rs
+
 # Reuse the clear-color and MSAA decisions from the two render systems.
 {
     echo '{'
@@ -114,7 +128,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

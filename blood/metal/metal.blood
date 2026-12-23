@@ -14,7 +14,25 @@ pub struct ClearColor {
 @repr(C) @derive(Copy)
 priv struct Region { x: u64 = 0, y: u64 = 0, z: u64 = 0, width: u64, height: u64, depth: u64 = 1 }
 
+@repr(C) @derive(Copy)
+priv struct Triple { x: u64 = 0, y: u64 = 0, z: u64 = 0 }
+
 pub extern service Metal {
+    @objc("setMipmapLevelCount:")
+    priv fn levels(desc: Object, count: u64)
+    @objc("setTextureType:")
+    priv fn kind(desc: Object, tag: u64)
+    @objc("setArrayLength:")
+    priv fn array_length(desc: Object, layers: u64)
+    @objc("replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:")
+    priv fn replace(texture: Object, move area: Region, level: u64, layer: u64, @ptr bytes: [u8], pitch: u64, length: u64)
+    @objc("getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:")
+    priv fn read_pixels(texture: Object, @ptr mut bytes: [u8], pitch: u64, length: u64, move area: Region, level: u64, layer: u64)
+    @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+    priv fn blit_texture(
+        encoder: Object, src: Object, layer: u64, level: u64, move origin: Triple, move size: Triple,
+        dst: Object, dst_layer: u64, dst_level: u64, move dst_origin: Triple
+    )
     @objc_class("MTLTextureDescriptor")
     priv fn texture_class() -> Object
     @objc_class("MTLRenderPassDescriptor")
@@ -45,8 +63,12 @@ pub extern service Metal {
     priv fn set_store(attachment: Object, store: u64)
     @objc("renderCommandEncoderWithDescriptor:")
     priv fn render(commands: Object, desc: Object) -> Object
-    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
-    priv fn pixels(texture: Object, @ptr mut dst: [u8], row_size: u64, move area: Region, level: u64)
+    @objc("setLevel:")
+    priv fn set_level(attachment: Object, mip: u64)
+    @objc("setSlice:")
+    priv fn set_slice(attachment: Object, layer: u64)
+    @objc("newTextureViewWithPixelFormat:")
+    priv fn new_view(texture: Object, format: u64) -> Object
     priv fn push_pool() -> Object = "objc_autoreleasePoolPush"
     priv fn pop_pool(pool: Object) = "objc_autoreleasePoolPop"
     priv fn device() -> Object = "MTLCreateSystemDefaultDevice"
@@ -81,7 +103,8 @@ pub extern service Metal {
 @derive(Copy, Eq)
 pub enum MetalError {
     LengthMismatch, EmptyBuffer, OutOfBounds, Unaligned, WrongDevice, NoDevice, NoQueue, Upload, Allocation, CommandBuffer, BlitEncoder,
-    Submission(u64), Readback, InvalidExtent, InvalidTarget, UnsupportedFormat, Texture, RenderPass, RenderEncoder
+    Submission(u64), Readback, InvalidExtent, InvalidTarget, UnsupportedFormat, Texture, RenderPass, RenderEncoder,
+    Layout(bevy.image.TextureUploadError)
 }
 
 pub linear struct Device {
@@ -117,7 +140,19 @@ priv fn submit(encoder: Object, commands: Object) needs { Metal } fails { MetalE
 pub fn Device.clear_rgba8(
     d: Device, width: u32, height: u32, color: ClearColor, mut output: [u8]
 ) needs { Metal } fails { MetalError } {
-    render_clear(d, width, height, RGBA8_UNORM, color, mut output)?
+    validate_extent(width, height)?
+    let row = width.to_u64() * 4
+    let length = row * height.to_u64()
+    if output.len() != length { fail .LengthMismatch }
+    let image = bevy.image.Image.default_uninit()
+    image.texture_descriptor.size = bevy.image.Extent3d.new(width, height, 1)
+    image.texture_descriptor.format = .Rgba8Unorm
+    image.texture_descriptor.usage.render_attachment = true
+    let gpu = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+    defer { gpu.release() }
+    d.clear_texture(mut gpu, 0, 0, color)?
+    let area = Region { width: width.to_u64(), height: height.to_u64() }
+    Metal.read_pixels(gpu.handle, mut output, row, length, area, 0, 0)
 }
 
 priv const RGBA8_UNORM: u64 = 70
@@ -129,24 +164,22 @@ priv fn validate_extent(width: u32, height: u32) fails { MetalError } {
     if width == 0 || height == 0 || width > 16384 || height > 16384 { fail .InvalidExtent }
 }
 
-priv fn render_clear(
-    d: Device, width: u32, height: u32, format: u64, color: ClearColor, mut output: [u8]
+pub fn Device.clear_texture(
+    d: Device, mut gpu: GpuImage, layer: u32, mip: u32, color: ClearColor
 ) needs { Metal } fails { MetalError } {
-    validate_extent(width, height)?
-    let row = width.to_u64() * 4
-    if output.len() != row * height.to_u64() { fail .LengthMismatch }
+    if gpu.owner.ptr != d.device.ptr { fail .WrongDevice }
+    let desc: view bevy.image.TextureDescriptor = gpu.info.texture_descriptor
+    if !desc.usage.render_attachment { fail .InvalidTarget }
+    if layer >= desc.array_layer_count() || mip >= desc.mip_level_count { fail .OutOfBounds }
+    let texture = gpu.color_view ?? gpu.handle
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
-    let desc = Metal.describe(Metal.texture_class(), format, width.to_u64(), height.to_u64(), false)
-    Metal.storage(desc, 0)
-    Metal.usage(desc, 4)
-    let texture = Metal.texture(d.device, desc)
-    if texture.ptr == 0 { fail .Texture }
-    defer { Metal.release(texture) }
     let pass = Metal.pass(Metal.pass_class())
     let attachment = Metal.attachment(Metal.attachments(pass), 0)
     if attachment.ptr == 0 { fail .RenderPass }
     Metal.set_texture(attachment, texture)
+    Metal.set_level(attachment, mip.to_u64())
+    Metal.set_slice(attachment, layer.to_u64())
     Metal.set_load(attachment, 2)
     Metal.set_store(attachment, 1)
     Metal.set_clear(attachment, color)
@@ -155,6 +188,4 @@ priv fn render_clear(
     let encoder = Metal.render(commands, pass)
     if encoder.ptr == 0 { fail .RenderEncoder }
     submit(encoder, commands)?
-    let area = Region { width: width.to_u64(), height: height.to_u64() }
-    Metal.pixels(texture, mut output, row, area, 0)
 }

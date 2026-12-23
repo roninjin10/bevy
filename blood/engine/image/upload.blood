@@ -1,0 +1,160 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum TextureUploadError {
+    UnsupportedFormat
+    SizeOverflow
+    ShortData { layer: u32, mip: u32, end: u64 }
+}
+
+pub fn TextureFormat.is_compressed(f: TextureFormat) -> bool {
+    let none = CompressedImageFormats {}
+    !none.supports(f)
+}
+
+pub fn TextureFormat.block_dimensions(f: TextureFormat) -> bevy.math.UVec2 {
+    match f {
+        .Astc { block, .. } => match block {
+            .B4x4 => bevy.math.UVec2.new(4, 4),
+            .B5x4 => bevy.math.UVec2.new(5, 4),
+            .B5x5 => bevy.math.UVec2.new(5, 5),
+            .B6x5 => bevy.math.UVec2.new(6, 5),
+            .B6x6 => bevy.math.UVec2.new(6, 6),
+            .B8x5 => bevy.math.UVec2.new(8, 5),
+            .B8x6 => bevy.math.UVec2.new(8, 6),
+            .B8x8 => bevy.math.UVec2.new(8, 8),
+            .B10x5 => bevy.math.UVec2.new(10, 5),
+            .B10x6 => bevy.math.UVec2.new(10, 6),
+            .B10x8 => bevy.math.UVec2.new(10, 8),
+            .B10x10 => bevy.math.UVec2.new(10, 10),
+            .B12x10 => bevy.math.UVec2.new(12, 10),
+            .B12x12 => bevy.math.UVec2.new(12, 12)
+        },
+        _ => if f.is_compressed() { bevy.math.UVec2.new(4, 4) } else { bevy.math.UVec2.new(1, 1) }
+    }
+}
+
+pub fn TextureFormat.block_copy_size(f: TextureFormat, aspect: Option<TextureAspect>) -> Option<u32> {
+    match f {
+        .Depth24PlusStencil8 => if aspect == .Some(.StencilOnly) { .Some(1) } else { .None },
+        .Depth32FloatStencil8 => match aspect {
+            .Some(.DepthOnly) => .Some(4), .Some(.StencilOnly) => .Some(1), _ => .None
+        },
+        .NV12 | .P010 => {
+            let sample: u32 = if f == .NV12 { 1 } else { 2 }
+            match aspect {
+                .Some(.Plane0) => .Some(sample), .Some(.Plane1) => .Some(2 * sample), _ => .None
+            }
+        },
+        .Bc1RgbaUnorm | .Bc1RgbaUnormSrgb | .Bc4RUnorm | .Bc4RSnorm |
+        .Etc2Rgb8Unorm | .Etc2Rgb8UnormSrgb | .Etc2Rgb8A1Unorm | .Etc2Rgb8A1UnormSrgb |
+        .EacR11Unorm | .EacR11Snorm => .Some(8),
+        _ => {
+            if f.is_compressed() { return .Some(16) }
+            let .Ok(bytes) = try f.pixel_size() else { return .None }
+            .Some(bytes.to_u32())
+        }
+    }
+}
+
+priv fn block_extent(n: u32, block: u32) -> u32 fails { TextureUploadError } {
+    let extra = (block - n % block) % block
+    n.checked_add(extra) catch { std.Overflow { .. } => fail .SizeOverflow }
+}
+
+pub fn Extent3d.physical_size(s: Extent3d, f: TextureFormat) -> Extent3d fails { TextureUploadError } {
+    let block = f.block_dimensions()
+    Extent3d.new(block_extent(s.width, block.x)?, block_extent(s.height, block.y)?, s.depth_or_array_layers)
+}
+
+priv fn mip_extent(n: u32, level: u32) -> u32 {
+    if level >= 32 { return 1 }
+    let size = n >> level
+    if size == 0 { 1 } else { size }
+}
+
+pub fn Extent3d.mip_level_size(s: Extent3d, level: u32, dim: TextureDimension) -> Extent3d {
+    let height = if dim == .D1 { 1 } else { mip_extent(s.height, level) }
+    let depth = match dim {
+        .D1 => 1, .D2 => s.depth_or_array_layers, .D3 => mip_extent(s.depth_or_array_layers, level)
+    }
+    Extent3d.new(mip_extent(s.width, level), height, depth)
+}
+
+pub fn TextureDescriptor.mip_level_size(desc: TextureDescriptor, level: u32) -> Option<Extent3d> {
+    if level < desc.mip_level_count { .Some(desc.size.mip_level_size(level, desc.dimension)) } else { .None }
+}
+
+pub fn TextureDescriptor.array_layer_count(desc: TextureDescriptor) -> u32 {
+    if desc.dimension == .D2 { desc.size.depth_or_array_layers } else { 1 }
+}
+
+@derive(Copy, Eq)
+pub struct TextureWrite {
+    pub layer: u32
+    pub mip: u32
+    pub size: Extent3d
+    pub bytes_per_row: u32
+    pub rows_per_image: u32
+    pub offset: u64
+    pub length: u64
+}
+
+/// Walk subresources without allocating a list. A short input ends the
+/// upload at the last complete level, even when more layers remain.
+@derive(Copy)
+pub struct TextureUpload {
+    size: Extent3d
+    dimension: TextureDimension
+    format: TextureFormat
+    block_bytes: u32
+    order: TextureDataOrder
+    inner_count: u32
+    outer_count: u32
+    available: u64
+    outer: u32 = 0
+    inner: u32 = 0
+    offset: u64 = 0
+}
+
+pub fn TextureUpload.new(
+    desc: TextureDescriptor, order: TextureDataOrder, available: u64
+) -> TextureUpload fails { TextureUploadError } {
+    let .Some(bytes) = desc.format.block_copy_size(.None) else { fail .UnsupportedFormat }
+    let layers = desc.array_layer_count()
+    let levels = desc.mip_level_count
+    TextureUpload {
+        size: desc.size, dimension: desc.dimension, format: desc.format, block_bytes: bytes, order, available,
+        outer_count: if order == .LayerMajor { layers } else { levels },
+        inner_count: if order == .LayerMajor { levels } else { layers }
+    }
+}
+
+pub fn TextureUpload.bytes_written(it: TextureUpload) -> u64 { it.offset }
+
+pub fn TextureUpload.next(mut it: TextureUpload) -> Option<TextureWrite> fails { TextureUploadError } {
+    if it.outer >= it.outer_count || it.inner_count == 0 { return .None }
+    let layer = if it.order == .LayerMajor { it.outer } else { it.inner }
+    let mip = if it.order == .LayerMajor { it.inner } else { it.outer }
+    let logical = it.size.mip_level_size(mip, it.dimension)
+    if it.dimension != .D3 { logical.depth_or_array_layers = 1 }
+    let size = logical.physical_size(it.format)?
+    let block = it.format.block_dimensions()
+    let pitch = (size.width / block.x).checked_mul(it.block_bytes) catch { std.Overflow { .. } => fail .SizeOverflow }
+    let rows = size.height / block.y
+    let plane = pitch.to_u64() * rows.to_u64()
+    let length = plane.checked_mul(size.depth_or_array_layers.to_u64()) catch { std.Overflow { .. } => fail .SizeOverflow }
+    let offset = it.offset
+    let end = offset.checked_add(length) catch { std.Overflow { .. } => fail .SizeOverflow }
+    if end > it.available {
+        it.outer = it.outer_count
+        fail .ShortData { layer, mip, end }
+    }
+    it.offset = end
+    it.inner += 1
+    if it.inner == it.inner_count {
+        it.inner = 0
+        it.outer += 1
+    }
+    .Some(TextureWrite { layer, mip, size, bytes_per_row: pitch, rows_per_image: rows, offset, length })
+}

@@ -1,0 +1,50 @@
+namespace parity
+
+priv fn texture_upload(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 118 * 9 + 6780 * 36 { fail .TextureUploadMismatch }
+    let aspects: Vec<Option<bevy.image.TextureAspect>> = [
+        .None, .Some(.All), .Some(.StencilOnly), .Some(.DepthOnly), .Some(.Plane0), .Some(.Plane1), .Some(.Plane2)
+    ]
+    let formats = texture_formats()
+    let at = 0u64
+    for i in 0..formats.len() {
+        let format = formats[i]
+        let block = format.block_dimensions()
+        if block.x != data[at].to_u32() || block.y != data[at + 1].to_u32() { fail .TextureUploadMismatch }
+        at += 2
+        for aspect in aspects {
+            if (format.block_copy_size(aspect) ?? 0) != data[at].to_u32() {
+                std.sys.Stdio.write_out("Texture format $i copy size differs at byte $at\n")?
+                fail .TextureUploadMismatch
+            }
+            at += 1
+        }
+        if format.block_copy_size(.None).is_none() { continue }
+        for dim in [bevy.image.TextureDimension.D1, bevy.image.TextureDimension.D2, bevy.image.TextureDimension.D3] {
+            let size = match dim {
+                .D1 => bevy.image.Extent3d.new(37, 1, 1),
+                .D2 => bevy.image.Extent3d.new(37, 23, 3),
+                .D3 => bevy.image.Extent3d.new(37, 23, 9)
+            }
+            let desc = bevy.image.TextureDescriptor { size, dimension: dim, format, mip_level_count: 6 }
+            for order in [bevy.image.TextureDataOrder.LayerMajor, bevy.image.TextureDataOrder.MipMajor] {
+                let .Ok(it) = try bevy.image.TextureUpload.new(desc, order, std.u64.MAX) else { fail .TextureUploadMismatch }
+                loop {
+                    let .Ok(next) = try it.next() else { fail .TextureUploadMismatch }
+                    let .Some(w) = next else { break }
+                    for got in [w.layer, w.mip, w.size.width, w.size.height, w.size.depth_or_array_layers,
+                        w.bytes_per_row, w.rows_per_image, w.offset.to_u32(), w.length.to_u32()] {
+                        if at + 4 > data.len() { fail .TextureUploadMismatch }
+                        let expected = std.bytes.load_u32_le(data, at)
+                        if got != expected {
+                            std.sys.Stdio.write_out("Texture format $i write differs at byte $at expected $expected got $got\n")?
+                            fail .TextureUploadMismatch
+                        }
+                        at += 4
+                    }
+                }
+            }
+        }
+    }
+    if at != data.len() { fail .TextureUploadMismatch }
+}

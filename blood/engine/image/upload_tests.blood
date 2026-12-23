@@ -1,0 +1,62 @@
+namespace bevy.image
+
+test "layer and mip order determine which complete subresources fit a truncated upload" {
+    let desc = TextureDescriptor {
+        dimension: .D2, format: .Bc1RgbaUnorm, size: Extent3d.new(9, 5, 2), mip_level_count: 3
+    }
+    assert desc.mip_level_size(1).get()? == Extent3d.new(4, 2, 2)
+    assert desc.mip_level_size(3).is_none()
+    let a = TextureUpload.new(desc, .LayerMajor, 128)?
+    let b = TextureUpload.new(desc, .MipMajor, 100)?
+    let first = a.next()?.get()?
+    assert first == TextureWrite {
+        layer: 0, mip: 0, offset: 0, size: Extent3d.new(12, 8, 1),
+        bytes_per_row: 24, rows_per_image: 2, length: 48
+    }
+    assert b.next()? == .Some(first)
+    let small = a.next()?.get()?
+    assert small.layer == 0 && small.mip == 1 && small.size == Extent3d.new(4, 4, 1)
+    assert small.offset == 48 && small.length == 8
+    let second = b.next()?.get()?
+    assert second.layer == 1 && second.mip == 0 && second.offset == 48
+    assert (try b.next()) is .Err(.ShortData { mip: 1, layer: 0, end: 104 })
+    assert b.next()?.is_none() && b.bytes_written() == 96
+    let third = a.next()?.get()?
+    assert third.layer == 0 && third.mip == 2 && third.offset == 56
+    assert a.next()?.get()?.layer == 1
+    assert a.next()?.get()?.mip == 1 && a.next()?.get()?.mip == 2
+    assert a.next()?.is_none() && a.bytes_written() == 128
+}
+
+test "volume texture writes shrink depth and detect row and volume overflow" {
+    let d = TextureDescriptor {
+        dimension: .D3, format: .Rgba8Unorm, size: Extent3d.new(7, 6, 5), mip_level_count: 4
+    }
+    assert d.array_layer_count() == 1
+    let it = TextureUpload.new(d, .MipMajor, 1000)?
+    assert it.next()?.get()?.length == 840
+    let next = it.next()?.get()?
+    assert next.size == Extent3d.new(3, 3, 2) && next.length == 72
+    assert it.next()?.get()?.size == Extent3d.new(1, 1, 1)
+    assert it.next()?.get()?.offset == 916 && it.next()?.is_none()
+    d.size.width = std.u32.MAX
+    let row = TextureUpload.new(d, .LayerMajor, 0)?
+    assert (try row.next()) is .Err(.SizeOverflow)
+    d.size = Extent3d.new(1048576, 1048576, 1048576)
+    d.format = .Rgba32Float
+    let volume = TextureUpload.new(d, .LayerMajor, std.u64.MAX)?
+    assert (try volume.next()) is .Err(.SizeOverflow)
+    d.format = .Depth24Plus
+    assert (try TextureUpload.new(d, .LayerMajor, 0)) is .Err(.UnsupportedFormat)
+}
+
+test "texture copies distinguish stencil and multi-plane aspects and non-square ASTC blocks" {
+    assert TextureFormat.Depth32FloatStencil8.block_copy_size(.Some(.DepthOnly)) == .Some(4)
+    assert TextureFormat.Depth24PlusStencil8.block_copy_size(.Some(.StencilOnly)) == .Some(1)
+    assert TextureFormat.P010.block_copy_size(.Some(.Plane1)) == .Some(4)
+    assert TextureFormat.NV12.block_copy_size(.None).is_none()
+    let astc = TextureFormat.Astc { block: .B10x6, channel: .Hdr }
+    assert astc.block_dimensions() == bevy.math.UVec2.new(10, 6)
+    assert Extent3d.new(11, 11, 2).physical_size(astc)? == Extent3d.new(20, 12, 2)
+    assert Extent3d.new(3, 7, 5).mip_level_size(40, .D1) == Extent3d.new(1, 1, 1)
+}
