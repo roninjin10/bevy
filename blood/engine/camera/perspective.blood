@@ -1,0 +1,67 @@
+namespace bevy.camera
+
+@derive(Copy, Eq)
+pub struct PerspectiveProjection {
+    pub fov: f32 = 0.7853981633974483
+    pub aspect_ratio: f32 = 1.0
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+    pub near_clip_plane: bevy.math.Vec4 = bevy.math.Vec4 { x: 0.0, y: 0.0, z: -1.0, w: -0.1 }
+}
+
+priv fn perspective_matrix(p: PerspectiveProjection, x: f32, y: f32, a: f32, b: f32) -> bevy.math.Mat4 {
+    let m = bevy.math.Mat4.from_columns(
+        bevy.math.Vec4.new(x, 0.0, 0.0, 0.0), bevy.math.Vec4.new(0.0, y, 0.0, 0.0),
+        bevy.math.Vec4.new(a, b, 0.0, -1.0), bevy.math.Vec4.new(0.0, 0.0, p.near, 0.0)
+    )
+    let c = p.near_clip_plane
+    if c.xyz() == bevy.math.Z.neg() { return m }
+    // Solve M q = (sign(cx), sign(cy), 0, 1) directly. q lies at infinity.
+    let q = bevy.math.Vec4.new((std.f32.copysign(1.0, c.x) + a) / x,
+        (std.f32.copysign(1.0, c.y) + b) / y, -1.0, 0.0)
+    let row = m.row(3).sub(c.scale(1.0 / c.dot(q)))
+    m.x.z = row.x
+    m.y.z = row.y
+    m.z.z = row.z
+    m.w.z = row.w
+    m
+}
+
+impl CameraProjection for PerspectiveProjection {
+    fn update(mut p: Self, width: f32, height: f32) {
+        assert width != 0.0 && height != 0.0 && width.is_finite() && height.is_finite()
+        p.aspect_ratio = width / height
+    }
+
+    fn far_distance(p: Self) -> f32 { p.far }
+
+    fn get_clip_from_view(p: Self) -> bevy.math.Mat4 {
+        let angle = 0.5 * p.fov
+        let y = angle.cos() / angle.sin()
+        perspective_matrix(p, y / p.aspect_ratio, y, 0.0, 0.0)
+    }
+
+    fn get_clip_from_view_for_sub(p: Self, sub: SubCameraView) -> bevy.math.Mat4 {
+        let full = sub.full_size.as_vec2()
+        let size = sub.size.as_vec2()
+        let x = sub.offset.x
+        let y = full.y - (sub.offset.y + size.y)
+        let h = p.near * (0.5 * p.fov).tan()
+        let w = h * (full.x / full.y)
+        let left = -w + 2.0 * w * x / full.x
+        let right = -w + 2.0 * w * (x + size.x) / full.x
+        let bottom = -h + 2.0 * h * y / full.y
+        let top = -h + 2.0 * h * (y + size.y) / full.y
+        perspective_matrix(p, 2.0 * p.near / (right - left), 2.0 * p.near / (top - bottom),
+            (right + left) / (right - left), (top + bottom) / (top - bottom))
+    }
+
+    fn get_frustum_corners(p: Self, z_near: f32, z_far: f32) -> [bevy.math.Vec3; 8] {
+        let slope = (p.fov * 0.5).tan()
+        let a = z_near.abs() * slope
+        let b = z_far.abs() * slope
+        cascade_corners(
+            bevy.math.Rect.new(-a * p.aspect_ratio, -a, a * p.aspect_ratio, a),
+            bevy.math.Rect.new(-b * p.aspect_ratio, -b, b * p.aspect_ratio, b), z_near, z_far)
+    }
+}

@@ -1,0 +1,70 @@
+namespace bevy.camera
+
+@derive(Copy, Eq)
+pub enum ViewportConversionError { NoViewportSize, PastNearPlane, PastFarPlane, InvalidData }
+
+pub fn Camera.world_to_ndc(c: Camera, t: bevy.transform.GlobalTransform, world: bevy.math.Vec3) -> Option<bevy.math.Vec3> {
+    let point = c.clip_from_view().project_point3(t.inverse().transform_point(world))
+    if point.is_nan() { .None } else { .Some(point) }
+}
+
+pub fn Camera.ndc_to_world(c: Camera, t: bevy.transform.GlobalTransform, ndc: bevy.math.Vec3) -> Option<bevy.math.Vec3> {
+    let point = t.transform_point(c.clip_from_view().inverse().project_point3(ndc))
+    if point.is_nan() { .None } else { .Some(point) }
+}
+
+pub fn Camera.depth_ndc_to_view_z(c: Camera, depth: f32) -> f32 { -c.computed.clip_from_view.w.z / depth }
+pub fn Camera.depth_ndc_to_view_z_2d(c: Camera, depth: f32) -> f32 {
+    (depth - c.computed.clip_from_view.w.z) / c.computed.clip_from_view.z.z
+}
+
+priv fn viewport_point(
+    c: Camera, t: bevy.transform.GlobalTransform, world: bevy.math.Vec3
+) -> (bevy.math.Vec2, f32) fails { ViewportConversionError } {
+    let .Some(rect) = c.logical_viewport_rect() else { fail .NoViewportSize }
+    let .Some(ndc) = c.world_to_ndc(t, world) else { fail .InvalidData }
+    if ndc.z < 0.0 { fail .PastFarPlane }
+    if ndc.z > 1.0 { fail .PastNearPlane }
+    let uv = bevy.math.Vec2.new(ndc.x + 1.0, 1.0 - ndc.y).scale(0.5)
+    (uv.mul(rect.size()).add(rect.min), ndc.z)
+}
+
+pub fn Camera.world_to_viewport(
+    c: Camera, t: bevy.transform.GlobalTransform, world: bevy.math.Vec3
+) -> bevy.math.Vec2 fails { ViewportConversionError } {
+    let (point, _) = viewport_point(c, t, world)?
+    point
+}
+
+pub fn Camera.world_to_viewport_with_depth(
+    c: Camera, t: bevy.transform.GlobalTransform, world: bevy.math.Vec3
+) -> bevy.math.Vec3 fails { ViewportConversionError } {
+    let (point, depth) = viewport_point(c, t, world)?
+    point.extend(-c.depth_ndc_to_view_z(depth))
+}
+
+pub fn Camera.viewport_to_ndc(c: Camera, point: bevy.math.Vec2) -> bevy.math.Vec2 fails { ViewportConversionError } {
+    let .Some(rect) = c.logical_viewport_rect() else { fail .NoViewportSize }
+    let uv = point.sub(rect.min).div(rect.size())
+    bevy.math.Vec2.new(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0)
+}
+
+pub fn Camera.viewport_to_world(
+    c: Camera, t: bevy.transform.GlobalTransform, point: bevy.math.Vec2
+) -> bevy.math.Ray3d fails { ViewportConversionError } {
+    let ndc = c.viewport_to_ndc(point)?
+    let view_from_clip = c.clip_from_view().inverse()
+    let near = view_from_clip.project_point3(ndc.extend(1.0))
+    let far = view_from_clip.project_point3(ndc.extend(std.f32.EPSILON))
+    // Subtract in view space to avoid losing direction at large world translations.
+    let .Some(direction) = t.transform_vector(far.sub(near)).try_normalize() else { fail .InvalidData }
+    bevy.math.Ray3d { origin: t.transform_point(near), direction }
+}
+
+pub fn Camera.viewport_to_world_2d(
+    c: Camera, t: bevy.transform.GlobalTransform, point: bevy.math.Vec2
+) -> bevy.math.Vec2 fails { ViewportConversionError } {
+    let ndc = c.viewport_to_ndc(point)?
+    let .Some(world) = c.ndc_to_world(t, ndc.extend(1.0)) else { fail .InvalidData }
+    world.xy()
+}

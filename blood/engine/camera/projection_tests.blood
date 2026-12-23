@@ -1,0 +1,85 @@
+namespace bevy.camera
+
+test "perspective projection keeps the near plane at reverse depth one and offsets cropped views" {
+    let p = PerspectiveProjection { near: 0.25, fov: std.f32.PI * 0.5 }
+    p.update(800.0, 400.0)
+    assert p.aspect_ratio == 2.0
+    let m = p.get_clip_from_view()
+    assert m.project_point3(bevy.math.Z.scale(-0.25)) == bevy.math.Z
+    assert m.project_point3(bevy.math.Z.scale(-100.0)).z == 0.0025
+    let sub = p.get_clip_from_view_for_sub(top_left())
+    let edge = bevy.math.Vec3.new(0.0, 0.0, -1.0)
+    assert sub.project_point3(edge) == bevy.math.Vec3.new(1.0, -1.0, 0.25)
+    let points = p.get_frustum_corners(-1.0, -3.0)
+    assert points[0].sub(bevy.math.Vec3.new(2.0, -1.0, -1.0)).length() < 0.00001
+    assert points[6].sub(bevy.math.Vec3.new(-6.0, 3.0, -3.0)).length() < 0.00001
+}
+
+priv fn top_left() -> SubCameraView {
+    SubCameraView {
+        full_size: bevy.math.UVec2 { x: 800, y: 400 },
+        size: bevy.math.UVec2 { x: 400, y: 200 }
+    }
+}
+
+test "perspective projection oblique clip plane places points on the plane at reverse depth one" {
+    let p = PerspectiveProjection { near_clip_plane: bevy.math.Vec4.new(0.5, 0.0, -1.0, -2.0) }
+    for m in [p.get_clip_from_view(), p.get_clip_from_view_for_sub(top_left())] {
+        let point = bevy.math.Vec3.new(-1.0, 0.0, -2.5)
+        assert (m.project_point3(point).z - 1.0).abs() < 0.00001
+        assert m.project_point3(point.scale(2.0)).z < 1.0
+    }
+}
+
+test "orthographic projection scales around the viewport origin and handles 2D depth" {
+    let p = OrthographicProjection.default_2d()
+    p.scale = 0.5
+    p.viewport_origin = bevy.math.Vec2.new(0.0, 1.0)
+    p.update(800.0, 400.0)
+    assert p.area == bevy.math.Rect.new(0.0, -200.0, 400.0, 0.0)
+    let m = p.get_clip_from_view()
+    assert m.project_point3(bevy.math.Vec3.new(0.0, 0.0, 1000.0)) == bevy.math.Vec3.new(-1.0, 1.0, 1.0)
+    let sub = p.get_clip_from_view_for_sub(top_left())
+    assert sub.project_point3(bevy.math.Vec3.new(200.0, -100.0, -1000.0)) == bevy.math.Vec3.new(1.0, -1.0, 0.0)
+    let points = p.get_frustum_corners(-1.0, -3.0)
+    assert points[0] == bevy.math.Vec3.new(400.0, -200.0, -1.0)
+    assert points[6] == bevy.math.Vec3.new(0.0, 0.0, -3.0)
+}
+
+test "orthographic projection scales to min and max limits by aspect and supports fixed axes" {
+    let p = OrthographicProjection.default_3d()
+    let modes = [ScalingMode.AutoMin(10.0, 8.0), ScalingMode.AutoMax(10.0, 8.0),
+        ScalingMode.FixedVertical(8.0), ScalingMode.FixedHorizontal(10.0), ScalingMode.Fixed(6.0, 3.0)]
+    let wide = [bevy.math.Vec2.new(16.0, 8.0), bevy.math.Vec2.new(10.0, 5.0),
+        bevy.math.Vec2.new(16.0, 8.0), bevy.math.Vec2.new(10.0, 5.0), bevy.math.Vec2.new(6.0, 3.0)]
+    let tall = [bevy.math.Vec2.new(10.0, 20.0), bevy.math.Vec2.new(4.0, 8.0),
+        bevy.math.Vec2.new(4.0, 8.0), bevy.math.Vec2.new(10.0, 20.0), bevy.math.Vec2.new(6.0, 3.0)]
+    for i in 0..5 {
+        p.scaling_mode = modes[i]
+        p.update(200.0, 100.0)
+        assert p.area.size() == wide[i]
+        p.update(100.0, 200.0)
+        assert p.area.size() == tall[i]
+    }
+}
+
+test "projection switches types and computes world frusta with a finite far plane" {
+    let p = Projection.Perspective(PerspectiveProjection { far: 12.0 })
+    assert p.is_perspective()
+    p.update(6.0, 3.0)
+    assert p.get_clip_from_view().x.x == p.get_clip_from_view().y.y * 0.5
+    let camera = bevy.transform.GlobalTransform {
+        x: bevy.math.Z.neg().scale(2.0), y: bevy.math.Y, z: bevy.math.X.scale(3.0), translation: bevy.math.X
+    }
+    let f = compute_frustum(p, camera)
+    let far = f.shape.half_spaces[bevy.shape.FAR_PLANE_IDX]
+    assert far.normal() == bevy.math.X
+    assert far.distance(bevy.math.X.scale(-11.0)) == 0.0
+    assert f.intersects_sphere(Sphere { center: bevy.math.ZERO, radius: 0.1 }, true)
+    assert !f.intersects_sphere(Sphere { center: bevy.math.X.scale(-12.0), radius: 0.1 }, true)
+    p = .Orthographic(OrthographicProjection.default_3d())
+    p.update(800.0, 400.0)
+    assert !p.is_perspective() && p.far_distance() == 1000.0
+    assert p.get_clip_from_view_for_sub(top_left()).x.x == 0.005
+    assert p.get_frustum_corners(0.0, -1000.0)[3] == bevy.math.Vec3.new(-400.0, -200.0, 0.0)
+}

@@ -1,0 +1,121 @@
+namespace bevy.camera
+
+@derive(Copy, Eq)
+pub struct DepthRange { pub start: f32 = 0.0, pub end: f32 = 1.0 }
+
+@derive(Copy, Eq)
+pub struct Viewport {
+    pub physical_position: bevy.math.UVec2 = bevy.math.UVec2 { x: 0, y: 0 }
+    pub physical_size: bevy.math.UVec2 = bevy.math.UVec2 { x: 1, y: 1 }
+    pub depth: DepthRange = DepthRange {}
+}
+
+priv fn clamp_axis(start: u32, length: u32, limit: u32) -> (u32, u32) {
+    if start <= limit && length <= limit - start { return (start, length) }
+    if start < limit { return (start, limit - start) }
+    if limit == 0 { return (0, 0) }
+    (limit - 1, 1)
+}
+
+pub fn Viewport.clamp_to_size(mut v: Viewport, size: bevy.math.UVec2) {
+    let (x, width) = clamp_axis(v.physical_position.x, v.physical_size.x, size.x)
+    let (y, height) = clamp_axis(v.physical_position.y, v.physical_size.y, size.y)
+    v.physical_position = bevy.math.UVec2 { x, y }
+    v.physical_size = bevy.math.UVec2 { x: width, y: height }
+}
+
+pub fn Viewport.from_viewport_and_override(viewport: Option<Viewport>, resolution: Option<bevy.math.UVec2>) -> Option<Viewport> {
+    let .Some(size) = resolution else { return viewport }
+    let v = viewport ?? Viewport {}
+    v.physical_size = size
+    .Some(v)
+}
+
+@derive(Copy, Eq)
+pub struct RenderTargetInfo {
+    pub physical_size: bevy.math.UVec2 = bevy.math.UVec2 { x: 0, y: 0 }
+    pub scale_factor: f32 = 1.0
+}
+
+@derive(Eq)
+pub struct ComputedCameraValues {
+    pub clip_from_view: bevy.math.Mat4 = bevy.math.Mat4.identity()
+    pub target_info: Option<RenderTargetInfo> = .None
+    pub old_viewport_size: Option<bevy.math.UVec2> = .None
+    pub old_sub_camera_view: Option<SubCameraView> = .None
+}
+
+@derive(Eq)
+pub struct Camera {
+    pub viewport: Option<Viewport> = .None
+    pub order: i64 = 0
+    pub is_active: bool = true
+    pub computed: ComputedCameraValues = ComputedCameraValues {}
+    pub invert_culling: bool = false
+    pub sub_camera_view: Option<SubCameraView> = .None
+}
+
+pub fn Camera.clip_from_view(c: Camera) -> bevy.math.Mat4 { c.computed.clip_from_view }
+
+pub fn Camera.target_scaling_factor(c: Camera) -> Option<f32> { .Some(c.computed.target_info?.scale_factor) }
+pub fn Camera.physical_target_size(c: Camera) -> Option<bevy.math.UVec2> { .Some(c.computed.target_info?.physical_size) }
+pub fn Camera.logical_target_size(c: Camera) -> Option<bevy.math.Vec2> { c.to_logical(c.physical_target_size()?) }
+
+pub fn Camera.to_logical(c: Camera, size: bevy.math.UVec2) -> Option<bevy.math.Vec2> {
+    .Some(size.as_vec2().div(bevy.math.Vec2.splat(c.target_scaling_factor()?)))
+}
+
+pub fn Camera.physical_viewport_size(c: Camera) -> Option<bevy.math.UVec2> {
+    if c.viewport is .Some(v) { .Some(v.physical_size) } else { c.physical_target_size() }
+}
+
+pub fn Camera.logical_viewport_size(c: Camera) -> Option<bevy.math.Vec2> {
+    c.to_logical(c.physical_viewport_size()?)
+}
+
+pub fn Camera.physical_viewport_rect(c: Camera) -> Option<bevy.math.URect> {
+    let min = if c.viewport is .Some(v) { v.physical_position } else { bevy.math.UVec2 { x: 0, y: 0 } }
+    let size = c.physical_viewport_size()?
+    .Some(bevy.math.URect { min, max: bevy.math.UVec2 { x: min.x + size.x, y: min.y + size.y } })
+}
+
+pub fn Camera.logical_viewport_rect(c: Camera) -> Option<bevy.math.Rect> {
+    let r = c.physical_viewport_rect()?
+    .Some(bevy.math.Rect { min: c.to_logical(r.min)?, max: c.to_logical(r.max)? })
+}
+
+priv fn resize_axis(value: u32, factor: f32) -> u32 {
+    let scaled = value.to_f32() * factor
+    if !(scaled > 0.0) { return 0 }
+    if scaled >= 4294967296.0 { return std.u32.MAX }
+    scaled.to_u32()
+}
+
+priv fn resize_pixels(v: bevy.math.UVec2, factor: f32) -> bevy.math.UVec2 {
+    bevy.math.UVec2 { x: resize_axis(v.x, factor), y: resize_axis(v.y, factor) }
+}
+
+/// Apply the resolved target on camera, projection, viewport or target changes.
+/// A scale-factor event preserves the viewport's logical coordinates.
+pub fn Camera.update_target<P: CameraProjection>(
+    mut c: Camera, mut projection: P, target: RenderTargetInfo, scale_changed: bool
+) {
+    if c.viewport is .Some(current) {
+        let v = current
+        if scale_changed && c.target_scaling_factor() is .Some(old) {
+            let ratio = target.scale_factor / old
+            v.physical_position = resize_pixels(v.physical_position, ratio)
+            v.physical_size = resize_pixels(v.physical_size, ratio)
+        }
+        c.computed.old_viewport_size = .Some(v.physical_size)
+        v.clamp_to_size(target.physical_size)
+        c.viewport = .Some(v)
+    } else { c.computed.old_viewport_size = .None }
+    c.computed.old_sub_camera_view = c.sub_camera_view
+    c.computed.target_info = .Some(target)
+    if c.logical_viewport_size() is .Some(size) && size.x != 0.0 && size.y != 0.0 {
+        CameraProjection.update<P>(mut projection, size.x, size.y)
+        c.computed.clip_from_view = if c.sub_camera_view is .Some(sub) { projection.get_clip_from_view_for_sub(sub) }
+            else { projection.get_clip_from_view() }
+    }
+}

@@ -1,0 +1,71 @@
+namespace parity
+
+priv fn projection_case(i: u64) -> bevy.camera.Projection {
+    if i % 8 < 2 {
+        let p = bevy.camera.PerspectiveProjection {
+            fov: 0.5 + (i % 11).to_f32() * 0.125,
+            near: 0.125 + (i % 5).to_f32() * 0.125,
+            far: 64.0
+        }
+        if i % 8 == 1 {
+            p.near_clip_plane = bevy.math.Vec4.new(if i & 8 == 0 { 0.25 } else { -0.125 }, -0.125, -1.0, -0.375)
+        }
+        return .Perspective(p)
+    }
+    let p = if i & 8 == 0 { bevy.camera.OrthographicProjection.default_2d() }
+        else { bevy.camera.OrthographicProjection.default_3d() }
+    p.viewport_origin = bevy.math.Vec2.new((i % 5).to_f32() * 0.25, (i % 9).to_f32() * 0.125)
+    p.scale = 0.25 + (i % 7).to_f32() * 0.125
+    p.scaling_mode = match i % 8 {
+        2 => .WindowSize,
+        3 => .Fixed(12.0, 5.0),
+        4 => .AutoMin(8.0, 6.0),
+        5 => .AutoMax(9.0, 7.0),
+        6 => .FixedVertical(7.0),
+        _ => .FixedHorizontal(8.0),
+    }
+    .Orthographic(p)
+}
+
+priv fn projection_value(data: [u8], offset: u64, value: f32) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let expected = scalar(data, offset)
+    if !((value - expected).abs() <= 0.00001 * expected.abs().max(1.0)) {
+        let row = offset / 368
+        let field = (offset % 368) / 4
+        std.sys.Stdio.write_out("Projection $row field $field expected $expected got $value\n")?
+        fail .ProjectionMismatch
+    }
+}
+
+priv fn projection(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 2048 * 368 { fail .ProjectionMismatch }
+    for i in 0..2048 {
+        let at = i * 368
+        let t = bevy.transform.GlobalTransform {
+            x: vector(data, at), y: vector(data, at + 12), z: vector(data, at + 24), translation: vector(data, at + 36)
+        }
+        let size = bevy.math.UVec2 { x: (240 + i * 43 % 1200).to_u32(), y: (200 + i * 23 % 960).to_u32() }
+        let sub = bevy.camera.SubCameraView {
+            full_size: size, size: bevy.math.UVec2 { x: size.x / 3, y: size.y / 3 },
+            offset: bevy.math.Vec2.new((i % 130).to_f32() + 0.25, (i % 97).to_f32() + 0.5)
+        }
+        let p = projection_case(i)
+        p.update(size.x.to_f32(), size.y.to_f32())
+        let matrices = [p.get_clip_from_view(), p.get_clip_from_view_for_sub(sub)]
+        for j in 0..2 {
+            let m = matrices[j]
+            let cols = [m.x, m.y, m.z, m.w]
+            for k in 0..16 { projection_value(data, at + 48 + j * 64 + k * 4, cols[k / 4].at(k % 4))? }
+        }
+        let corners = p.get_frustum_corners(-0.5, -16.0)
+        for j in 0..8 {
+            let c = corners[j].extend(0.0)
+            for k in 0..3 { projection_value(data, at + 176 + j * 12 + k * 4, c.at(k))? }
+        }
+        let f = bevy.camera.compute_frustum(p, t)
+        for j in 0..6 {
+            let h = f.shape.half_spaces[j].normal_d()
+            for k in 0..4 { projection_value(data, at + 272 + j * 16 + k * 4, h.at(k))? }
+        }
+    }
+}

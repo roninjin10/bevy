@@ -1,0 +1,86 @@
+namespace bevy.camera
+
+@derive(Copy, Eq)
+pub struct SubCameraView {
+    pub full_size: bevy.math.UVec2 = bevy.math.UVec2 { x: 1, y: 1 }
+    pub offset: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+    pub size: bevy.math.UVec2 = bevy.math.UVec2 { x: 1, y: 1 }
+}
+
+priv fn cascade_corners(near: bevy.math.Rect, far: bevy.math.Rect, z_near: f32, z_far: f32) -> [bevy.math.Vec3; 8] {
+    [
+        bevy.math.Vec3.new(near.max.x, near.min.y, z_near),
+        bevy.math.Vec3.new(near.max.x, near.max.y, z_near),
+        bevy.math.Vec3.new(near.min.x, near.max.y, z_near),
+        bevy.math.Vec3.new(near.min.x, near.min.y, z_near),
+        bevy.math.Vec3.new(far.max.x, far.min.y, z_far),
+        bevy.math.Vec3.new(far.max.x, far.max.y, z_far),
+        bevy.math.Vec3.new(far.min.x, far.max.y, z_far),
+        bevy.math.Vec3.new(far.min.x, far.min.y, z_far)
+    ]
+}
+
+pub trait CameraProjection {
+    fn get_clip_from_view(p: Self) -> bevy.math.Mat4
+    fn get_clip_from_view_for_sub(p: Self, sub: SubCameraView) -> bevy.math.Mat4
+    fn get_frustum_corners(p: Self, z_near: f32, z_far: f32) -> [bevy.math.Vec3; 8]
+    fn update(mut p: Self, width: f32, height: f32)
+    fn far_distance(p: Self) -> f32
+}
+
+/// Use a concrete CameraProjection directly for static dispatch, or this
+/// tagged union for cameras that switch projection at runtime.
+@derive(Copy, Eq)
+pub enum Projection {
+    Perspective(PerspectiveProjection)
+    Orthographic(OrthographicProjection)
+}
+
+pub fn Projection.is_perspective(p: Projection) -> bool { p is .Perspective(_) }
+
+impl CameraProjection for Projection {
+    fn update(mut p: Self, width: f32, height: f32) {
+        p = match p {
+            .Perspective(value) => {
+                let next = value
+                next.update(width, height)
+                Projection.Perspective(next)
+            },
+            .Orthographic(value) => {
+                let next = value
+                next.update(width, height)
+                Projection.Orthographic(next)
+            },
+        }
+    }
+
+    fn far_distance(p: Self) -> f32 {
+        match p { .Perspective(v) => v.far, .Orthographic(v) => v.far }
+    }
+
+    fn get_clip_from_view(p: Self) -> bevy.math.Mat4 {
+        match p { .Perspective(v) => v.get_clip_from_view(), .Orthographic(v) => v.get_clip_from_view() }
+    }
+
+    fn get_clip_from_view_for_sub(p: Self, sub: SubCameraView) -> bevy.math.Mat4 {
+        match p {
+            .Perspective(v) => v.get_clip_from_view_for_sub(sub),
+            .Orthographic(v) => v.get_clip_from_view_for_sub(sub),
+        }
+    }
+
+    fn get_frustum_corners(p: Self, z_near: f32, z_far: f32) -> [bevy.math.Vec3; 8] {
+        match p {
+            .Perspective(v) => v.get_frustum_corners(z_near, z_far),
+            .Orthographic(v) => v.get_frustum_corners(z_near, z_far),
+        }
+    }
+}
+
+pub fn compute_frustum<P: CameraProjection>(p: P, camera: bevy.transform.GlobalTransform) -> Frustum {
+    let matrix = p.get_clip_from_view().mul(camera.inverse().to_matrix())
+    let back = camera.z.scale(1.0 / camera.z.length())
+    Frustum { shape: bevy.shape.ViewFrustum.from_clip_from_world_custom_far(
+        matrix, camera.translation, back, p.far_distance()
+    ) }
+}

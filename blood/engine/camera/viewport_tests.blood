@@ -1,0 +1,120 @@
+namespace bevy.camera
+
+test "viewport clamps independently to zero, the last pixel and partial overlaps" {
+    let v = Viewport {
+        physical_position: bevy.math.UVec2 { x: 95, y: 50 }, physical_size: bevy.math.UVec2 { x: 20, y: 10 }
+    }
+    v.clamp_to_size(bevy.math.UVec2 { x: 100, y: 50 })
+    assert v.physical_size == bevy.math.UVec2 { x: 5, y: 1 }
+    assert v.physical_position == bevy.math.UVec2 { x: 95, y: 49 }
+    let size = bevy.math.UVec2 { x: 4, y: 6 }
+    let overridden = Viewport.from_viewport_and_override(.Some(v), .Some(size))
+    assert overridden is .Some(vp) && vp.physical_size == size && vp.physical_position == v.physical_position
+    assert Viewport.from_viewport_and_override(.None, .None).is_none()
+    assert Viewport.from_viewport_and_override(.None, .Some(size)) is .Some(defaulted) && defaulted.physical_size == size
+    v.clamp_to_size(bevy.math.UVec2 { x: 0, y: 0 })
+    assert v.physical_position == v.physical_size && v.physical_size.x == 0 && v.physical_size.y == 0
+}
+
+priv fn scaled_camera() -> Camera {
+    Camera {
+        viewport: .Some(Viewport {
+            physical_position: bevy.math.UVec2 { x: 100, y: 200 },
+            physical_size: bevy.math.UVec2 { x: 800, y: 400 }
+        }),
+        computed: ComputedCameraValues {
+            target_info: .Some(RenderTargetInfo { physical_size: bevy.math.UVec2 { x: 1600, y: 900 }, scale_factor: 2.0 })
+        }
+    }
+}
+
+test "viewport rectangles use physical offsets and logical scale with missing target fallback" {
+    let c = scaled_camera()
+    assert c.logical_viewport_size() == .Some(bevy.math.Vec2.new(400.0, 200.0))
+    assert c.logical_target_size() == .Some(bevy.math.Vec2.new(800.0, 450.0))
+    assert c.logical_viewport_rect() == .Some(bevy.math.Rect.new(50.0, 100.0, 450.0, 300.0))
+    c.computed.target_info = .None
+    assert c.physical_viewport_size() == .Some(bevy.math.UVec2 { x: 800, y: 400 })
+    assert c.logical_viewport_size().is_none() && c.logical_viewport_rect().is_none()
+    assert (try c.viewport_to_ndc(bevy.math.Vec2.splat(0.0))) is .Err(.NoViewportSize)
+    c.viewport = .None
+    assert c.physical_viewport_rect().is_none()
+}
+
+test "viewport conversion maps offset perspective rays, depth and errors" {
+    let c = scaled_camera()
+    let p = PerspectiveProjection { near: 0.5, aspect_ratio: 2.0 }
+    c.computed.clip_from_view = p.get_clip_from_view()
+    let t = bevy.transform.GlobalTransform { translation: bevy.math.Vec3.new(1.0, 2.0, 3.0) }
+    let center = bevy.math.Vec2.new(250.0, 200.0)
+    let point = bevy.math.Vec3.new(1.0, 2.0, -1.0)
+    assert c.viewport_to_ndc(bevy.math.Vec2.new(50.0, 100.0))? == bevy.math.Vec2.new(-1.0, 1.0)
+    assert c.world_to_viewport(t, point)? == center
+    assert c.world_to_viewport_with_depth(t, point)? == center.extend(4.0)
+    let ray = c.viewport_to_world(t, center)?
+    assert ray.origin == bevy.math.Vec3.new(1.0, 2.0, 2.5)
+    assert ray.direction == bevy.math.Z.neg()
+    assert (try c.world_to_viewport(t, t.translation)) is .Err(.InvalidData)
+    assert (try c.world_to_viewport(t, t.translation.add(bevy.math.Z))) is .Err(.PastFarPlane)
+    assert (try c.world_to_viewport(t, t.translation.sub(bevy.math.Z.scale(0.25)))) is .Err(.PastNearPlane)
+}
+
+test "viewport conversion round trips orthographic world coordinates outside viewport edges" {
+    let c = scaled_camera()
+    let p = OrthographicProjection.default_2d()
+    p.update(400.0, 200.0)
+    c.computed.clip_from_view = p.get_clip_from_view()
+    let t = bevy.transform.GlobalTransform {}
+    let point = bevy.math.Vec3.new(-250.0, 200.0, 0.0)
+    let screen = c.world_to_viewport(t, point)?
+    assert screen == bevy.math.Vec2.new(0.0, 0.0)
+    assert c.viewport_to_world_2d(t, screen)?.sub(point.xy()).length() < 0.0001
+    assert c.depth_ndc_to_view_z_2d(0.5) == 0.0
+    c.computed.clip_from_view.y = c.computed.clip_from_view.x
+    assert (try c.viewport_to_world(t, screen)) is .Err(.InvalidData)
+    assert (try c.viewport_to_world_2d(t, screen)) is .Err(.InvalidData)
+}
+
+test "camera target changes rescale, then clamp, preserving logical size across displays" {
+    let c = scaled_camera()
+    let p = PerspectiveProjection {}
+    let target = RenderTargetInfo { physical_size: bevy.math.UVec2 { x: 2400, y: 1350 }, scale_factor: 3.0 }
+    c.update_target(mut p, target, true)
+    assert c.logical_viewport_rect() == .Some(bevy.math.Rect.new(50.0, 100.0, 450.0, 300.0))
+    assert p.aspect_ratio == 2.0 && c.computed.clip_from_view == p.get_clip_from_view()
+    c.sub_camera_view = .Some(top_left())
+    c.update_target(mut p, RenderTargetInfo { physical_size: bevy.math.UVec2 { x: 750, y: 900 }, scale_factor: 3.0 }, false)
+    assert c.computed.old_viewport_size == .Some(bevy.math.UVec2 { x: 1200, y: 600 })
+    assert c.physical_viewport_size() == .Some(bevy.math.UVec2 { x: 600, y: 600 })
+    assert p.aspect_ratio == 1.0 && c.computed.clip_from_view == p.get_clip_from_view_for_sub(top_left())
+    assert c.computed.old_sub_camera_view == c.sub_camera_view
+    let last = c.clip_from_view()
+    c.update_target(mut p, RenderTargetInfo {}, false)
+    assert c.logical_viewport_size() == .Some(bevy.math.Vec2.splat(0.0))
+    assert c.clip_from_view() == last
+}
+
+test "camera view uses one camera for target changes, frustum culling and screen coordinates" {
+    let w = bevy.ecs.World.new<u32>()?
+    let id = w.spawn_empty()?
+    let pos = bevy.math.Vec3.new(2.0, 0.0, -2.0)
+    w.insert_spatial(id, [
+        .Transform(bevy.transform.Transform { translation: pos }), .Visibility(.Inherited),
+        .Aabb(Aabb { center: bevy.math.ZERO, half_extents: bevy.math.ONE.scale(0.01) })
+    ])?
+    let p = PerspectiveProjection { fov: std.f32.PI * 0.5 }
+    let t = bevy.transform.GlobalTransform {}
+    let v = CameraView.new(compute_frustum(p, t))
+    w.propagate_transforms()
+    for width in [800u32, 200u32] {
+        let target = RenderTargetInfo { physical_size: bevy.math.UVec2 { x: width, y: 400 } }
+        v.camera.update_target(mut p, target, false)
+        v.frustum = compute_frustum(p, t)
+        let point = v.camera.world_to_viewport(t, pos)?
+        assert (point.x < width.to_f32()) == (width == 800)
+        w.begin_visibility_frame()
+        v.check_visibility(mut w)
+        w.finish_visibility_frame()
+        assert w.view_visibility(id) is .Some(result) && result.get() == (width == 800)
+    }
+}

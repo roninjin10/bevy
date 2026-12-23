@@ -1,0 +1,56 @@
+namespace parity
+
+priv fn viewport_camera(i: u64) -> bevy.camera.Camera {
+    let c = bevy.camera.Camera {}
+    let target = bevy.camera.RenderTargetInfo {
+        physical_size: bevy.math.UVec2 { x: 1080, y: 720 }, scale_factor: 1.0 + (i % 7).to_f32() * 0.25
+    }
+    if i & 2 != 0 {
+        c.viewport = .Some(bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2 { x: (i * 13 % 280).to_u32(), y: (i * 17 % 240).to_u32() },
+            physical_size: bevy.math.UVec2 { x: 800, y: 480 }
+        })
+    }
+    let p = if i & 1 == 0 { bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection {}) }
+        else { bevy.camera.Projection.Orthographic(bevy.camera.OrthographicProjection.default_2d()) }
+    c.update_target(mut p, target, false)
+    move c
+}
+
+priv fn viewport_values(
+    c: bevy.camera.Camera, t: bevy.transform.GlobalTransform, point: bevy.math.Vec3, pixel: bevy.math.Vec2
+) -> [f32; 21] fails { bevy.camera.ViewportConversionError } {
+    let .Some(size) = c.logical_viewport_size() else { fail .NoViewportSize }
+    let uv = c.viewport_to_ndc(pixel)?
+    let ray = c.viewport_to_world(t, pixel)?
+    let o = ray.origin
+    let d = ray.direction
+    let xy = c.viewport_to_world_2d(t, pixel)?
+    let .Some(n) = c.world_to_ndc(t, point) else { fail .InvalidData }
+    let v = c.world_to_viewport_with_depth(t, point)?
+    let .Some(w) = c.ndc_to_world(t, n) else { fail .InvalidData }
+    [size.x, size.y, uv.x, uv.y, o.x, o.y, o.z, d.x, d.y, d.z, xy.x, xy.y, n.x, n.y, n.z, v.x, v.y, v.z, w.x, w.y, w.z]
+}
+
+priv fn viewport(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 4096 * 144 { fail .ViewportMismatch }
+    for i in 0..4096 {
+        let at = i * 144
+        let t = bevy.transform.GlobalTransform {
+            x: vector(data, at), y: vector(data, at + 12), z: vector(data, at + 24), translation: vector(data, at + 36)
+        }
+        let pixel = bevy.math.Vec2.new((i * 31 % 1200).to_f32() + 0.25, (i * 47 % 900).to_f32() + 0.5)
+        let .Ok(values) = try viewport_values(viewport_camera(i), t, vector(data, at + 48), pixel) else {
+            std.sys.Stdio.write_out("Viewport $i conversion failed\n")?
+            fail .ViewportMismatch
+        }
+        for j in 0..21 {
+            let expected = scalar(data, at + 60 + j * 4)
+            let actual = values[j]
+            if !((actual - expected).abs() <= 0.00001 * expected.abs().max(1.0)) {
+                std.sys.Stdio.write_out("Viewport $i field $j expected $expected got $actual\n")?
+                fail .ViewportMismatch
+            }
+        }
+    }
+}

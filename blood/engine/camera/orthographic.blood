@@ -1,0 +1,79 @@
+namespace bevy.camera
+
+@derive(Copy, Eq)
+pub enum ScalingMode {
+    WindowSize
+    Fixed(f32, f32)
+    AutoMin(f32, f32)
+    AutoMax(f32, f32)
+    FixedVertical(f32)
+    FixedHorizontal(f32)
+}
+
+priv fn dimensions(mode: ScalingMode, width: f32, height: f32) -> bevy.math.Vec2 {
+    match mode {
+        .WindowSize => bevy.math.Vec2.new(width, height),
+        .Fixed(w, h) => bevy.math.Vec2.new(w, h),
+        .AutoMin(w, h) => if width * h > w * height { bevy.math.Vec2.new(width * h / height, h) }
+            else { bevy.math.Vec2.new(w, height * w / width) },
+        .AutoMax(w, h) => if width * h < w * height { bevy.math.Vec2.new(width * h / height, h) }
+            else { bevy.math.Vec2.new(w, height * w / width) },
+        .FixedVertical(h) => bevy.math.Vec2.new(width * h / height, h),
+        .FixedHorizontal(w) => bevy.math.Vec2.new(w, height * w / width),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct OrthographicProjection {
+    pub near: f32 = 0.0
+    pub far: f32 = 1000.0
+    pub viewport_origin: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.5, y: 0.5 }
+    pub scaling_mode: ScalingMode = .WindowSize
+    pub scale: f32 = 1.0
+    pub area: bevy.math.Rect = bevy.math.Rect {
+        min: bevy.math.Vec2 { x: -1.0, y: -1.0 }, max: bevy.math.Vec2 { x: 1.0, y: 1.0 }
+    }
+}
+
+pub fn OrthographicProjection.default_2d() -> OrthographicProjection { OrthographicProjection { near: -1000.0 } }
+pub fn OrthographicProjection.default_3d() -> OrthographicProjection { OrthographicProjection {} }
+
+priv fn ortho_matrix(p: OrthographicProjection, area: bevy.math.Rect) -> bevy.math.Mat4 {
+    let x = 1.0 / area.width()
+    let y = 1.0 / area.height()
+    let z = 1.0 / (p.far - p.near)
+    bevy.math.Mat4.from_columns(
+        bevy.math.Vec4.new(2.0 * x, 0.0, 0.0, 0.0), bevy.math.Vec4.new(0.0, 2.0 * y, 0.0, 0.0),
+        bevy.math.Vec4.new(0.0, 0.0, z, 0.0),
+        bevy.math.Vec4.new(-(area.min.x + area.max.x) * x, -(area.min.y + area.max.y) * y, p.far * z, 1.0)
+    )
+}
+
+impl CameraProjection for OrthographicProjection {
+    fn update(mut p: Self, width: f32, height: f32) {
+        let size = dimensions(p.scaling_mode, width, height)
+        let origin = size.mul(p.viewport_origin)
+        p.area = bevy.math.Rect.from_corners(origin.scale(-p.scale), size.sub(origin).scale(p.scale))
+    }
+
+    fn far_distance(p: Self) -> f32 { p.far }
+
+    fn get_clip_from_view(p: Self) -> bevy.math.Mat4 { ortho_matrix(p, p.area) }
+
+    fn get_clip_from_view_for_sub(p: Self, sub: SubCameraView) -> bevy.math.Mat4 {
+        let full = sub.full_size.as_vec2()
+        let size = sub.size.as_vec2()
+        let half_width = p.area.height() * (full.x / full.y) * 0.5
+        let center = p.area.center().x
+        let left = center - half_width
+        let dx = (center + half_width - left) / full.x
+        let dy = p.area.height() / full.y
+        let x = left + dx * sub.offset.x
+        let y = p.area.max.y - dy * sub.offset.y
+        ortho_matrix(p, bevy.math.Rect.new(x, y - dy * size.y, x + dx * size.x, y))
+    }
+
+    fn get_frustum_corners(p: Self, z_near: f32, z_far: f32) -> [bevy.math.Vec3; 8] {
+        cascade_corners(p.area, p.area, z_near, z_far)
+    }
+}
