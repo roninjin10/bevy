@@ -9,12 +9,16 @@ priv enum Task<S> { System(S), Set, ApplyDeferred }
 priv struct Definition<S> {
     task: Task<S>
     conditions: Vec<S>
+    accesses: Vec<Access> = []
+    condition_reads: Vec<ComponentId> = []
     deferred: bool = false
     exclusive: bool = false
 }
 
 priv struct Plan {
     order: Vec<u64>
+    reach: Reach
+    issues: Vec<Ambiguity>
     parents: Vec<Vec<u64>>
 }
 
@@ -26,6 +30,8 @@ pub struct Schedule<S> {
     priv auto_sync: bool = true
     priv final_sync: bool = true
     priv pending: bool = false
+    priv ignored: Vec<(u64, u64)> = []
+    priv reject: bool = false
 }
 
 pub fn Schedule.new<S>() -> Schedule<S> {
@@ -98,6 +104,18 @@ pub fn Schedule.before<S>(mut s: Schedule<S>, source: NodeId, target: NodeId) fa
     s.dependency(source, target, false)?
 }
 
+pub fn Schedule.before_weak<S>(mut s: Schedule<S>, source: NodeId, target: NodeId) fails { ScheduleError } {
+    s.validate(source)?
+    s.validate(target)?
+    add_ordering(mut s.dependencies, source.index, target.index, false, true)
+    s.plan = .None
+}
+
+pub fn Schedule.chain_weak<S>(mut s: Schedule<S>, nodes: [NodeId]) fails { ScheduleError } {
+    for node in nodes { s.validate(node)? }
+    for i in 1..nodes.len() { s.before_weak(nodes[i - 1], nodes[i])? }
+}
+
 pub fn Schedule.before_ignore_deferred<S>(mut s: Schedule<S>, source: NodeId, target: NodeId) fails { ScheduleError } {
     s.dependency(source, target, true)?
 }
@@ -140,8 +158,33 @@ pub fn Schedule.initialize<S>(mut s: Schedule<S>) fails { ScheduleError } {
     if s.plan.is_some() { return }
     let groups = collect_groups(s)?
     let flat = flatten_dependencies(s, groups)?
-    let order = execution_order(s, groups, flat)?
-    s.plan = .Some(Plan { order: move order, parents: move groups.parents })
+    let graph = synchronize(s, groups, move flat)?
+    let (order, reach) = resolve_order(s, groups, graph)?
+    let issues = find_ambiguities(s, groups, reach)
+    if s.reject && !issues.is_empty() { fail .Ambiguous(issues[0].first, issues[0].second) }
+    s.plan = .Some(Plan { order: move order, reach: move reach, issues: move issues, parents: move groups.parents })
+}
+
+pub fn Schedule.ordered<S>(mut s: Schedule<S>, a: NodeId, b: NodeId) -> bool fails { ScheduleError } {
+    s.validate(a)?
+    s.validate(b)?
+    if s.nodes[a.index].task is .Set { fail .NotASystem(a) }
+    if s.nodes[b.index].task is .Set { fail .NotASystem(b) }
+    s.initialize()?
+    let .Some(plan) = s.plan else { assert false; return false }
+    reaches(plan.reach, a.index, b.index)
+}
+
+pub fn Schedule.dependency_count<S>(mut s: Schedule<S>) -> u64 fails { ScheduleError } {
+    s.initialize()?
+    let .Some(plan) = s.plan else { assert false; return 0 }
+    plan.reach.edges
+}
+
+pub fn Schedule.ambiguities<S>(mut s: Schedule<S>) -> Vec<Ambiguity> fails { ScheduleError } {
+    s.initialize()?
+    let .Some(plan) = s.plan else { assert false; return [] }
+    plan.issues.clone()
 }
 
 priv fn Schedule.check_conditions<S: std.Copy>(

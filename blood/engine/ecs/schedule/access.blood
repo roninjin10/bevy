@@ -1,0 +1,145 @@
+namespace bevy.ecs
+
+/// One query or resource access. Separate queries can have different filters.
+pub struct Access {
+    pub reads: Vec<ComponentId> = []
+    pub writes: Vec<ComponentId> = []
+    pub with: Vec<ComponentId> = []
+    pub without: Vec<ComponentId> = []
+}
+
+pub struct Ambiguity {
+    pub first: NodeId
+    pub second: NodeId
+    pub components: Vec<ComponentId>
+}
+
+pub fn Schedule.access<S>(mut s: Schedule<S>, id: NodeId, move access: Access) fails { ScheduleError } {
+    if id.index >= s.nodes.len() { fail .UnknownNode(id) }
+    if !(s.nodes[id.index].task is .System(_)) { fail .NotASystem(id) }
+    s.nodes[id.index].accesses.push(move access)
+    s.plan = .None
+}
+
+pub fn Schedule.run_if_reading<S>(mut s: Schedule<S>, id: NodeId, move condition: S, keys: [ComponentId]) fails { ScheduleError } {
+    s.run_if(id, move condition)?
+    for key in keys { s.nodes[id.index].condition_reads.push(key) }
+}
+
+pub fn Schedule.reject_ambiguities<S>(mut s: Schedule<S>, reject: bool) {
+    s.reject = reject
+    s.plan = .None
+}
+
+pub fn Schedule.ignore_ambiguity<S>(mut s: Schedule<S>, a: NodeId, b: NodeId) fails { ScheduleError } {
+    if a.index >= s.nodes.len() { fail .UnknownNode(a) }
+    if b.index >= s.nodes.len() { fail .UnknownNode(b) }
+    s.ignored.push((a.index, b.index))
+    s.plan = .None
+}
+
+priv fn excluded(a: Access, b: Access) -> bool {
+    for key in a.with { if b.without.contains(key) { return true } }
+    for key in a.writes { if b.without.contains(key) { return true } }
+    for key in a.reads { if b.without.contains(key) { return true } }
+    false
+}
+
+priv fn conflicts_with(mut keys: Vec<ComponentId>, a: Access, b: Access) {
+    for key in a.writes {
+        if (b.reads.contains(key) || b.writes.contains(key)) && !keys.contains(key) { keys.push(key) }
+    }
+}
+
+priv fn conflicts<S>(s: Schedule<S>, i: u64, j: u64) -> Vec<ComponentId> {
+    let keys: Vec<ComponentId> = []
+    for a in s.nodes[i].accesses {
+        for b in s.nodes[j].accesses {
+            if excluded(a, b) || excluded(b, a) { continue }
+            conflicts_with(mut keys, a, b)
+            conflicts_with(mut keys, b, a)
+        }
+    }
+    move keys
+}
+
+priv fn condition_conflict<S>(s: Schedule<S>, groups: Groups, writer: u64, reader: u64) -> bool {
+    for access in s.nodes[writer].accesses {
+        for key in access.writes {
+            if s.nodes[reader].condition_reads.contains(key) { return true }
+            for parent in groups.parents[reader] {
+                if s.nodes[parent].condition_reads.contains(key) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn keep_order<S>(s: Schedule<S>, groups: Groups, i: u64, j: u64) -> bool {
+    if i >= s.nodes.len() || j >= s.nodes.len() { return true }
+    if s.nodes[i].deferred || s.nodes[i].exclusive || s.nodes[j].exclusive { return true }
+    !conflicts(s, i, j).is_empty() || condition_conflict(s, groups, i, j) || condition_conflict(s, groups, j, i)
+}
+
+priv fn exempt<S>(s: Schedule<S>, groups: Groups, i: u64, j: u64) -> bool {
+    for pair in s.ignored {
+        let (a, b) = pair
+        if (a == i || groups.parents[i].contains(a)) && (b == j || groups.parents[j].contains(b)) { return true }
+        if (a == j || groups.parents[j].contains(a)) && (b == i || groups.parents[i].contains(b)) { return true }
+    }
+    false
+}
+
+priv fn find_ambiguities<S>(s: Schedule<S>, groups: Groups, reach: Reach) -> Vec<Ambiguity> {
+    let issues: Vec<Ambiguity> = []
+    let active: Vec<u64> = []
+    let exclusive = s.nodes.any({ node => node.exclusive && node.task is .System(_) })
+    for i in 0..s.nodes.len() {
+        if !(s.nodes[i].task is .System(_)) { continue }
+        if exclusive || !s.nodes[i].accesses.is_empty() { active.push(i) }
+    }
+    for a in 0..active.len() {
+        let i = active[a]
+        for b in (a + 1)..active.len() {
+            let j = active[b]
+            if reaches(reach, i, j) || reaches(reach, j, i) || exempt(s, groups, i, j) { continue }
+            let keys = conflicts(s, i, j)
+            if keys.is_empty() && !s.nodes[i].exclusive && !s.nodes[j].exclusive { continue }
+            issues.push(Ambiguity {
+                first: NodeId { index: i }, second: NodeId { index: j }, components: move keys
+            })
+        }
+    }
+    move issues
+}
+
+// Use reachability before pruning weak edges. This preserves conflicting
+// endpoints even if every system between them is compatible with both.
+priv fn resolve_order<S>(s: Schedule<S>, groups: Groups, graph: Graph) -> (Vec<u64>, Reach) fails { ScheduleError } {
+    let order = sorted_nodes(graph, false)?
+    let original = closure(graph, order)
+    let weak = false
+    for edges in graph.outgoing {
+        for edge in edges { if edge.weak { weak = true; break } }
+        if weak { break }
+    }
+    if !weak { return (move order, move original) }
+    let reduced = Graph { outgoing: [] }
+    for _ in order { reduced.outgoing.push([]) }
+    let result = empty_reach(order.len())
+    let n = order.len()
+    while n > 0 {
+        n -= 1
+        let i = order[n]
+        for k in (n + 1)..order.len() {
+            let j = order[k]
+            if !reaches(original, i, j) || reaches(result, i, j) { continue }
+            let strict = graph.outgoing[i].any({ edge => edge.target == j && !edge.weak })
+            if strict || keep_order(s, groups, i, j) {
+                add_edge(mut reduced, i, j, false)
+                link(mut result, i, j)
+            }
+        }
+    }
+    (sorted_nodes(reduced, false)?, move result)
+}

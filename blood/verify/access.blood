@@ -1,0 +1,67 @@
+namespace parity
+
+priv fn add_access(
+    mut s: bevy.ecs.Schedule<u8>, set: bevy.ecs.NodeId, kind: u8,
+    x: bevy.ecs.ComponentId, y: bevy.ecs.ComponentId, tag: bevy.ecs.ComponentId
+) fails { bevy.ecs.ScheduleError } {
+    let node = if kind == 6 { s.add_exclusive_system(kind) } else { s.add_system(kind) }
+    s.in_set(node, set)?
+    match kind {
+        0 => s.access(node, bevy.ecs.Access { reads: [x] })?,
+        1 => s.access(node, bevy.ecs.Access { writes: [x] })?,
+        2 => s.access(node, bevy.ecs.Access { writes: [y] })?,
+        3 => s.access(node, bevy.ecs.Access { writes: [x], with: [tag] })?,
+        4 => s.access(node, bevy.ecs.Access { writes: [x], without: [tag] })?,
+        5 => s.access(node, bevy.ecs.Access { writes: [x, y] })?,
+        6 | 7 => {},
+        _ => { assert false },
+    }
+}
+
+priv fn schedule_access(data: [u8]) needs { std.sys.Stdio } fails {
+    bevy.ecs.ScheduleError, bevy.ecs.ComponentError, bevy.ecs.EntityError, VerificationError
+} {
+    assert data.len() == 320 * 5
+    let world = bevy.ecs.World.new<u8>()?
+    let x = world.register_component("X", .Table)?
+    let y = world.register_component("Y", .Table)?
+    let tag = world.register_component("Tag", .Table)?
+    for i in 0..320 {
+        let at = 5 * i
+        let mode = data[at]
+        let a = data[at + 1]
+        let b = data[at + 2]
+        let s = bevy.ecs.Schedule.new<u8>()
+        let left = s.add_set()
+        let right = s.add_set()
+        add_access(mut s, left, a, x, y, tag)?
+        add_access(mut s, right, b, x, y, tag)?
+        match mode {
+            0 => {},
+            1 => s.chain_weak([left, right])?,
+            2 => s.chain([left, right])?,
+            3 => s.ignore_ambiguity(left, right)?,
+            4 => {
+                let middle = s.add_set()
+                add_access(mut s, middle, 7, x, y, tag)?
+                s.chain_weak([left, middle, right])?
+            },
+            _ => { assert false },
+        }
+        let conflicts = s.ambiguities()?
+        let mask: u8 = 0
+        for conflict in conflicts {
+            for key in conflict.components {
+                if key == x { mask = mask | 1 }
+                else if key == y { mask = mask | 2 }
+                else { mask = mask | 4 }
+            }
+        }
+        let count = data[at + 3]
+        let expected = data[at + 4]
+        if conflicts.len() != count.to_u64() || mask != expected {
+            std.sys.Stdio.eprintln("access mode $mode pair $a/$b expected $count mask $expected actual ${conflicts.len()} mask $mask")
+            fail .AccessMismatch
+        }
+    }
+}

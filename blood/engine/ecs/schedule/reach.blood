@@ -1,0 +1,64 @@
+namespace bevy.ecs
+
+// Allocate packed bits only for nodes with successors. Process successors before predecessors so
+// each edge needs only one union with an already complete row.
+priv struct Reach {
+    stride: u64
+    offsets: Vec<Option<u64>>
+    words: Vec<u64>
+    edges: u64 = 0
+}
+
+priv fn empty_reach(count: u64) -> Reach {
+    let stride = (count + 63) / 64
+    let offsets: Vec<Option<u64>> = []
+    offsets.reserve(count)
+    for _ in 0..count { offsets.push(.None) }
+    Reach { stride, offsets: move offsets, words: [] }
+}
+
+priv fn reaches(r: Reach, a: u64, b: u64) -> bool {
+    let .Some(offset) = r.offsets[a] else { return false }
+    (r.words[offset + b / 64] & (1u64 << (b % 64))) != 0
+}
+
+priv fn link(mut r: Reach, a: u64, b: u64) {
+    let offset = if r.offsets[a] is .Some(existing) { existing } else {
+        let start = r.words.len()
+        r.offsets[a] = .Some(start)
+        for _ in 0..r.stride { r.words.push(0) }
+        start
+    }
+    let at = offset + b / 64
+    r.words[at] = r.words[at] | (1u64 << (b % 64))
+    if r.offsets[b] is .Some(child) {
+        for i in 0..r.stride {
+            let inherited = r.words[child + i]
+            r.words[offset + i] = r.words[offset + i] | inherited
+        }
+    }
+    r.edges += 1
+}
+
+priv fn closure(graph: Graph, order: [u64]) -> Reach {
+    let r = empty_reach(order.len())
+    // Sort each adjacency list by topological rank without a comparison sort.
+    let incoming: Vec<Vec<u64>> = []
+    let outgoing: Vec<Vec<u64>> = []
+    for _ in order { incoming.push([]); outgoing.push([]) }
+    for i in order {
+        for edge in graph.outgoing[i] { incoming[edge.target].push(i) }
+    }
+    for j in order {
+        for i in incoming[j] { outgoing[i].push(j) }
+    }
+    let n = order.len()
+    while n > 0 {
+        n -= 1
+        let i = order[n]
+        for j in outgoing[i] {
+            if !reaches(r, i, j) { link(mut r, i, j) }
+        }
+    }
+    move r
+}

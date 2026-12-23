@@ -1,0 +1,126 @@
+namespace bevy.ecs
+
+test "weak chain keeps transitive write conflicts and drops compatible neighbors" {
+    let w = World.new<u32>()?
+    let key = w.register_component("points", .Table)?
+    let s = Schedule.new<u32>()
+    let last = s.add_system(3)
+    let middle = s.add_system(2)
+    let first = s.add_system(1)
+    s.access(first, Access { writes: [key] })?
+    s.access(last, Access { reads: [key] })?
+    s.chain_weak([first, middle, last])?
+    assert s.ordered(first, last)?
+    assert !s.ordered(first, middle)?
+    assert !s.ordered(middle, last)?
+    assert s.dependency_count()? == 1
+    s.before(first, middle)?
+    s.before(middle, last)?
+    assert s.dependency_count()? == 2
+    assert trace(mut s)? == [1, 2, 3]
+}
+
+test "weak edges include set conditions and disjoint query filters" {
+    let w = World.new<u32>()?
+    let value = w.register_component("value", .Table)?
+    let marker = w.register_component("marker", .SparseSet)?
+    let s = Schedule.new<u32>()
+    let first = s.add_system(1)
+    let last = s.add_system(2)
+    let group = s.add_set()
+    s.in_set(last, group)?
+    s.access(first, Access { writes: [value], with: [marker] })?
+    s.access(last, Access { writes: [value], without: [marker] })?
+    s.before_weak(first, group)?
+    assert !s.ordered(first, last)?
+    assert s.ambiguities()?.is_empty()
+    s.run_if_reading(group, 5, [value])?
+    assert s.ordered(first, last)?
+    assert trace(mut s)? == [1, 105, 2]
+}
+
+test "deferred and exclusive systems keep weak dependencies" {
+    let s = Schedule.new<u32>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_system(2)
+    let c = s.add_exclusive_system(3)
+    s.chain_weak([a, b, c])?
+    assert s.dependency_count()? == 3
+    assert trace(mut s)? == [1, 255, 2, 3]
+    s.set_auto_insert_apply_deferred(false)
+    assert s.dependency_count()? == 2
+    assert trace(mut s)? == [1, 2, 3, 255]
+}
+
+test "ambiguities identify the conflicting components and expand set exemptions" {
+    let w = World.new<u32>()?
+    let x = w.register_component("x", .Table)?
+    let y = w.register_component("y", .SparseSet)?
+    let s = Schedule.new<u32>()
+    let a = s.add_system(1)
+    let b = s.add_system(2)
+    let c = s.add_system(3)
+    let group = s.add_set()
+    s.in_set(b, group)?
+    s.in_set(c, group)?
+    s.access(a, Access { writes: [x], reads: [y] })?
+    s.access(b, Access { reads: [x], writes: [y] })?
+    s.access(c, Access { reads: [x] })?
+    let issues = s.ambiguities()?
+    assert issues.len() == 2
+    assert issues[0].first == a && issues[0].second == b
+    assert issues[0].components.len() == 2
+    assert issues[0].components.contains(x) && issues[0].components.contains(y)
+    s.reject_ambiguities(true)
+    assert (try trace(mut s)) is .Err(.Ambiguous(_, _))
+    s.ignore_ambiguity(a, group)?
+    assert s.ambiguities()?.is_empty()
+    assert trace(mut s)?.len() == 3
+}
+
+test "weak ordering never masks a dependency cycle" {
+    let s = Schedule.new<u32>()
+    let a = s.add_system(1)
+    let b = s.add_system(2)
+    s.chain_weak([a, b, a])?
+    assert (try trace(mut s)) is .Err(.DependencyCycle(_, _))
+}
+
+test "ordering queries reject flattened sets and accept empty chains" {
+    let s = Schedule.new<u8>()
+    let set = s.add_set()
+    let a = s.add_system(1)
+    s.chain([])?
+    s.chain_weak([])?
+    s.chain_ignore_deferred([])?
+    assert (try s.ordered(a, set)) is .Err(.NotASystem(_))
+    assert (try s.ordered(set, a)) is .Err(.NotASystem(_))
+    assert (try s.ordered(a, NodeId { index: 5 })) is .Err(.UnknownNode(_))
+    assert !s.ordered(a, a)?
+}
+
+test "only systems with successors need reachability rows" {
+    let s = Schedule.new<u32>()
+    let ids: Vec<NodeId> = []
+    for i in 0..256 { ids.push(s.add_system(i.to_u32())) }
+    s.initialize()?
+    if s.plan is .Some(p) { assert p.reach.words.is_empty() } else { assert false }
+    s.before(ids[255], ids[64])?
+    s.before(ids[64], ids[63])?
+    s.before(ids[255], ids[63])?
+    assert s.ordered(ids[255], ids[63])?
+    assert !s.ordered(ids[63], ids[255])?
+    assert s.dependency_count()? == 2
+    if s.plan is .Some(p) { assert p.reach.words.len() == 8 } else { assert false }
+}
+
+test "exclusive ambiguities include earlier idle systems in registration order" {
+    let s = Schedule.new<u32>()
+    let a = s.add_system(1)
+    let b = s.add_exclusive_system(2)
+    let c = s.add_system(3)
+    let issues = s.ambiguities()?
+    assert issues.len() == 2
+    assert issues[0].first == a && issues[0].second == b
+    assert issues[1].first == b && issues[1].second == c
+}
