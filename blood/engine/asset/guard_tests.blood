@@ -1,0 +1,126 @@
+namespace bevy.asset
+
+test "asset barriers release every waiting worker exactly when the last guard leaves" {
+    let (barrier, root) = AssetBarrier.new()
+    let a = root.share()
+    let b = a.share()
+    root.release()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let ch = barrier.listener()
+            let first = fork { (try ch.recv()) is .Err(_) && ch.is_closed() }
+            let second = fork { (try ch.recv()) is .Err(_) && ch.is_closed() }
+            a.release()
+            assert !barrier.is_ready()
+            b.release()
+            assert barrier.is_ready()
+            assert std.tasks.Task.join_ok(move first)
+            assert std.tasks.Task.join_ok(move second)
+        }
+    }
+    barrier.wait()
+    barrier.release()
+}
+
+test "dropping the observer does not invalidate outstanding load guards" {
+    let path = AssetPath.parse("foo.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [3])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let (barrier, root) = AssetBarrier.new()
+    barrier.release()
+    let next = root.share()
+    root.release()
+    let h = LoadBuilder.new<()>().with_guard(move next).load(mut app, path)
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert app.server.is_loaded(h.id())
+    h.release()
+    app.deinit()
+}
+
+test "load guards cover the decoder but not pending asset dependencies" {
+    let path = AssetPath.parse("test.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [5])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.reserve("binary", ["bin"])
+    let (first, a) = AssetBarrier.new()
+    let (last, b) = AssetBarrier.new()
+    let builder = LoadBuilder.new<()>().with_guard(move a).with_guard(move b)
+    assert first.is_ready() && !last.is_ready()
+    let h = builder.load(mut app, path)
+    let (duplicate, c) = AssetBarrier.new()
+    let copy = LoadBuilder.new<()>().with_guard(move c).load(mut app, path)
+    assert duplicate.is_ready() && copy.id() == h.id()
+    let child = app.server.reserve_load()
+    let dep = child.id()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("too early") })
+    assert !last.is_ready()
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let held = false
+    app.update(bevy.ecs.Tick { value: 2 }, { _, _, bytes =>
+        held = !last.is_ready()
+        .Ok(LoadedAsset { value: bytes[0], dependencies: [dep] })
+    })
+    assert held && last.is_ready()
+    assert app.server.poll_asset(h.id()).is_none()
+    h.release()
+    copy.release()
+    child.release()
+    first.release()
+    last.release()
+    duplicate.release()
+    app.deinit()
+}
+
+test "load guards release on builder cancellation, path rejection and shutdown" {
+    let path = AssetPath.parse("test.bin")?
+    let bad = AssetPath.parse("../test.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.reserve("binary", ["bin"])
+    let (group, root) = AssetBarrier.new()
+    LoadBuilder.new<()>().with_guard(root.share()).cancel()
+    let denied = LoadBuilder.new<()>().with_guard(root.share()).load(mut app, bad)
+    assert denied.is_uuid()
+    denied.release()
+    root.release()
+    assert group.is_ready()
+    group.release()
+    let (last, guard) = AssetBarrier.new()
+    let h = LoadBuilder.new<()>().with_guard(move guard).load(mut app, path)
+    h.release()
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("too early") })
+    assert !last.is_ready()
+    app.deinit()
+    assert last.is_ready()
+    last.release()
+}
+
+test "load guards can signal before the frame publishes a result" {
+    let good = AssetPath.parse("ok.bin")?
+    let bad = AssetPath.parse("missing.bin")?
+    let source = MemorySource.new()
+    source.insert(good.path, .Asset, [7])?
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let (group, root) = AssetBarrier.new()
+    let h = LoadBuilder.new<()>().with_guard(root.share()).load(mut app, good)
+    let failed = LoadBuilder.new<()>().with_guard(move root).load(mut app, bad)
+    assert !group.is_ready()
+    app.poll_loads({ _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+    assert group.is_ready()
+    assert app.server.load_state(h.id()) == .Loading
+    assert app.server.load_state(failed.id()) == .Loading
+    assert app.server.get(h.id()).is_none() && app.server.failures.len() == 0
+    app.update(bevy.ecs.Tick { value: 1 }, { _, _, _ => .Err("decoded twice") })
+    assert app.server.is_loaded(h.id())
+    assert app.server.load_state(failed.id()) is .Failed(_)
+    assert app.server.failures.len() == 1
+    group.release()
+    h.release()
+    failed.release()
+    app.deinit()
+}

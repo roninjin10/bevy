@@ -1,0 +1,99 @@
+namespace parity
+
+priv fn guard_snapshot(
+    app: bevy.asset.MemoryAssetServer<u32, u8, bool>, id: bevy.asset.AssetId<u32>,
+    replaced: bevy.asset.AssetBarrier, group: bevy.asset.AssetBarrier,
+    duplicate: bevy.asset.AssetBarrier, next: bool, mut out: Vec<u8>
+) {
+    let bits: u8 = 0
+    if replaced.is_ready() { bits += 1 }
+    if group.is_ready() { bits += 2 }
+    if duplicate.is_ready() { bits += 4 }
+    if next { bits += 8 }
+    out.push(bits)
+    out.push(state_byte(app.server.load_state(id)))
+}
+
+priv fn guarded_decode(reject: bool, bytes: [u8]) -> Result<bevy.asset.LoadedAsset<u32>, str> {
+    if reject { return .Err("fixture rejection") }
+    .Ok(bevy.asset.LoadedAsset { value: 100000 + bytes[0].to_u32() })
+}
+
+priv fn guard_progress(mut app: bevy.asset.MemoryAssetServer<u32, u8, bool>, phase: u32) {
+    if phase == 0 || phase == 3 {
+        bevy.asset.MemoryAssetServer.poll_loads_with_settings<u32, u8, bool, bool>(mut app,
+            { _, _ => .Ok(false) }, { _, edit, move value => value || edit },
+            { _, mut _context, bytes, reject => guarded_decode(reject, bytes) })
+    } else {
+        for i in 0..4 {
+            let tick = bevy.ecs.Tick { value: phase * 4 + i.to_u32() }
+            bevy.asset.MemoryAssetServer.update_configured<u32, u8, bool, bool>(mut app, tick,
+                { _, _ => .Ok(false) }, { _, edit, move value => value || edit },
+                { _, _, bytes, reject => guarded_decode(reject, bytes) })
+        }
+    }
+}
+
+priv fn guard_round(mode: u64, mut out: Vec<u8>) fails { bevy.asset.MemoryError } {
+    let path = bevy.asset.AssetPath { path: "first.bin" }
+    if mode & 2 != 0 { path.label = .Some("unknown") }
+    let second = bevy.asset.AssetPath { path: "other.bin" }
+    let source = bevy.asset.MemorySource.new()
+    if mode & 4 == 0 { source.insert(path.path, .Asset, [15])? }
+    source.insert(second.path, .Asset, [7])?
+    let app = bevy.asset.MemoryAssetServer.configured<u32, u8, bool>(move source)
+    let _ = app.loaders.reserve("binary", ["bin"])
+    if mode & 1 != 0 { let _ = app.loaders.register("binary", ["bin"], 1) }
+    let (replaced, a) = bevy.asset.AssetBarrier.new()
+    let (group, b) = bevy.asset.AssetBarrier.new()
+    let (duplicate, c) = bevy.asset.AssetBarrier.new()
+    let builder = bevy.asset.LoadBuilder.new<bool>().with_guard(move a).with_guard(b.share())
+    let h = builder.with_settings(mode & 8 != 0).load(mut app, path)
+    let copy = bevy.asset.LoadBuilder.new<bool>().with_guard(move c).load(mut app, path)
+    let other = bevy.asset.LoadBuilder.new<bool>().with_guard(move b).load(mut app, second)
+    let id = h.id()
+    let same = copy.id() == id
+    copy.release()
+    let held: Option<bevy.asset.Handle<u32>> = if mode & 16 == 0 { .Some(h.share()) } else { .None }
+    h.release()
+    for phase in 0..3 {
+        if phase == 2 && mode & 1 == 0 { let _ = app.loaders.register("binary", ["bin"], 1) }
+        guard_progress(mut app, phase.to_u32())
+        guard_snapshot(app, id, replaced, group, duplicate, true, mut out)
+    }
+    let (next, d) = bevy.asset.AssetBarrier.new()
+    let retry = bevy.asset.LoadBuilder.new<bool>().with_guard(move d).load(mut app, path)
+    for phase in 3..5 {
+        guard_progress(mut app, phase.to_u32())
+        guard_snapshot(app, id, replaced, group, duplicate, next.is_ready(), mut out)
+    }
+    let correct = if app.server.get(other.id()) is .Some(value) { value == 100007 } else { false }
+    retry.release()
+    other.release()
+    release_optional(move held)
+    next.release()
+    replaced.release()
+    group.release()
+    duplicate.release()
+    app.deinit()
+    assert same && correct
+}
+
+priv fn guard_lifetimes(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let actual: Vec<u8> = []
+    for mode in 0..32 {
+        if (try guard_round(mode, mut actual)) is .Err(_) { fail .GuardMismatch }
+    }
+    assert data.len() == 320 && actual.len() == 320
+    for i in 0..320 {
+        if actual[i] != data[i] {
+            let mode = i / 10
+            let phase = (i % 10) / 2
+            let field = if i % 2 == 0 { "guards" } else { "state" }
+            let expected = data[i]
+            let got = actual[i]
+            std.sys.Stdio.eprintln("load mode $mode phase $phase $field expected $expected got $got")
+            fail .GuardMismatch
+        }
+    }
+}
