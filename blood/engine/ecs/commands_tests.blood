@@ -9,18 +9,18 @@ test "queued hierarchy changes are deferred and applied in insertion order" {
     w.add_child(parent, child)?
     w.add_child(parent, sibling)?
     w.add_child(child, grandchild)?
-    let queue = Commands.new()
+    let queue = Commands.new<u8>()
     queue.disable_recursive(parent)
     queue.enable_recursive(child)
     assert !w.is_disabled(parent)
     assert !w.is_disabled(child)
-    queue.apply(mut w)
+    queue.apply(mut w)?
     assert w.is_disabled(parent)
     assert w.is_disabled(sibling)
     assert !w.is_disabled(child)
     assert !w.is_disabled(grandchild)
     assert w.set_disabled(parent, false)
-    queue.apply(mut w)
+    queue.apply(mut w)?
     assert !w.is_disabled(parent)
 }
 
@@ -31,7 +31,7 @@ test "including disabled rows lets commands clean up overlapping trees" {
     let survivor = w.spawn(2)?
     w.add_child(parent, child)?
     assert w.set_disabled(parent, true)
-    let queue = Commands.new()
+    let queue = Commands.new<u8>()
     w.inspect(.AllowDisabled, { move id, value =>
         if value < 2 { queue.try_despawn(id) }
     })
@@ -39,12 +39,138 @@ test "including disabled rows lets commands clean up overlapping trees" {
     w.inspect(.Default, { move _, _ => count += 1 })
     assert count == 2
     assert w.contains(child)
-    queue.apply(mut w)
+    queue.apply(mut w)?
     assert !w.contains(parent)
     assert !w.contains(child)
     assert w.contains(survivor)
     queue.disable_recursive(parent)
     queue.try_despawn(child)
-    queue.apply(mut w)
+    queue.apply(mut w)?
     assert !w.is_disabled(parent)
+}
+
+test "owned commands transfer values in order across appended queues" {
+    let w = World.new<Vec<u32>>()?
+    let a = w.spawn_empty()?
+    let table = w.register_component("A", .Table)?
+    let sparse = w.register_component("B", .SparseSet)?
+    let q = Commands.new<Vec<u32>>()
+    let other = Commands.new<Vec<u32>>()
+    let data: Vec<u32> = [1, 2]
+    q.try_insert(a, table, move data)
+    q.try_insert_if_new(a, table, [3])
+    other.try_insert(a, sparse, [4])
+    other.try_remove(a, table)
+    other.try_insert_if_new(a, table, [5, 6])
+    q.append(mut other)
+    assert other.is_empty()
+    assert q.len() == 5
+    assert !w.has_component(a, table)
+    w.clear_trackers()
+    q.apply(mut w)?
+    assert w.component(a, table)?.value == [5, 6]
+    assert w.component(a, sparse)?.value == [4]
+    assert w.is_added(a, sparse)
+    assert w.removed(table) == [a]
+    w.clear_trackers()
+    q.try_insert_if_new(a, table, [7])
+    q.try_insert(a, sparse, [8])
+    q.apply(mut w)?
+    assert w.component(a, table)?.value == [5, 6]
+    assert !w.is_changed(a, table)
+    assert w.is_changed(a, sparse) && !w.is_added(a, sparse)
+    assert q.is_empty()
+}
+
+test "deferred resources survive stale entity targets and reuse their marker" {
+    let w = World.new<str>()?
+    let id = w.spawn_empty()?
+    let key = w.register_component("A", .Table)?
+    let q = Commands.new<str>()
+    q.try_despawn(id)
+    q.try_insert(id, key, "orphan")
+    q.try_remove(id, key)
+    q.insert_resource("score", "first")
+    assert w.contains(id) && w.resource_entity("score").is_none()
+    q.apply(mut w)?
+    let marker = w.resource_entity("score")
+    assert !w.contains(id) && w.resource("score")? == "first"
+    q.remove_resource("score")
+    q.insert_resource("score", "again")
+    q.apply(mut w)?
+    assert marker == w.resource_entity("score")
+    assert w.resource("score")? == "again"
+    q.remove_resource("score")
+    q.apply(mut w)?
+    assert (try w.resource("score")) is .Err(.NotSpawned)
+}
+
+test "command failure preserves the unexecuted suffix for recovery" {
+    let w = World.new<u8>()?
+    let a = w.spawn_empty()?
+    let key = w.register_component("A", .Table)?
+    let q = Commands.new<u8>()
+    q.try_insert(a, key, 1)
+    q.try_insert(a, ComponentId { index: 100 }, 2)
+    q.try_insert(a, key, 3)
+    assert (try q.apply(mut w)) is .Err(.UnknownComponent(_))
+    assert w.component(a, key)?.value == 1
+    assert q.len() == 1
+    q.apply(mut w)?
+    assert w.component(a, key)?.value == 3 && q.is_empty()
+}
+
+test "reserved spawns stay invisible until their own queue applies" {
+    let w = World.new<str>()?
+    let tag = w.register_component("Tag", .SparseSet)?
+    let first = Commands.new<str>()
+    let second = Commands.new<str>()
+    let a = first.spawn(mut w, "a")?
+    first.try_insert(a, tag, "first")
+    let b = second.spawn_empty(mut w)?
+    second.try_insert(b, tag, "second")
+    let c = w.spawn("c")?
+    assert a.index + 1 == b.index && b.index + 1 == c.index
+    assert !w.contains(a) && !w.contains(b)
+    assert w.location(a).is_none() && !w.despawn(b)
+    assert w.entities.count == 2
+    second.apply(mut w)?
+    assert w.component(b, tag)?.value == "second"
+    assert !w.contains(a)
+    assert w.get(c)? == "c"
+    first.apply(mut w)?
+    assert w.entities.count == 4
+    assert w.get(a)? == "a"
+    assert w.component(a, tag)?.value == "first"
+    assert w.component(b, tag)?.value == "second"
+    assert w.get(c)? == "c"
+}
+
+test "discarding deferred spawns recycles slots without reviving their old IDs" {
+    let w = World.new<u8>()?
+    let q = Commands.new<u8>()
+    let reserved: Vec<Entity> = []
+    let survivor = w.spawn(4)?
+    q.try_despawn(survivor)
+    for _ in 0..129 { reserved.push(q.spawn_empty(mut w)?) }
+    q.discard(mut w)
+    assert q.is_empty() && w.contains(survivor)
+    let fresh = q.spawn(mut w, 8)?
+    assert fresh.index == reserved[127].index && fresh != reserved[127]
+    assert !w.contains(fresh)
+    q.apply(mut w)?
+    assert !w.contains(reserved[127]) && w.get(fresh)? == 8
+    assert w.entities.count == 3
+}
+
+test "applying a spawn without its reservation fails before modifying the world" {
+    let w = World.new<u8>()?
+    let other = World.new<u8>()?
+    let q = Commands.new<u8>()
+    let id = q.spawn(mut w, 42)?
+    assert (try q.apply(mut other)) is .Err(.NotReserved(_))
+    assert !other.contains(id) && other.entities.count == 1
+    assert q.len() == 1
+    q.apply(mut w)?
+    assert w.get(id)? == 42 && q.is_empty()
 }

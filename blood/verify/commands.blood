@@ -1,0 +1,76 @@
+namespace parity
+
+priv const COMMAND_BYTES: u64 = 1024 * 3 * 136
+
+priv fn sample_commands(
+    w: bevy.ecs.World<u32>, ids: [bevy.ecs.Entity], keys: [bevy.ecs.ComponentId],
+    data: [u8], sample: u64
+) needs { std.sys.Stdio } fails { VerificationError } {
+    let offset = sample * 136
+    let score = if (try w.resource("score")) is .Ok(value) { value.to_owned() } else { 0u32 }
+    let expected = std.bytes.load_u32_le(data, offset)
+    if score != expected {
+        std.sys.Stdio.eprintln("commands sample $sample score expected $expected got $score")
+        fail .CommandMismatch
+    }
+    for j in 0..ids.len() {
+        let id = ids[j]
+        let at = offset + 4 + 33 * j
+        let bits = std.bytes.load_u64_le(data, at)
+        let live = data[at + 8] != 0
+        if bits != id.to_bits() || live != w.contains(id) {
+            std.sys.Stdio.eprintln("commands sample $sample slot $j expected $bits live $live got ${id.to_bits()} live ${w.contains(id)}")
+            fail .CommandMismatch
+        }
+        for k in 0..keys.len() {
+            let cell = w.find_component(id, keys[k])
+            let fields = if cell is .Some(c) { [c.value, c.added.value, c.changed.value] } else { [0u32, 0u32, 0u32] }
+            for f in 0..3 {
+                let want = std.bytes.load_u32_le(data, at + 9 + 12 * k + 4 * f)
+                if fields[f] != want {
+                    std.sys.Stdio.eprintln("commands sample $sample slot $j key $k field $f expected $want got ${fields[f]}")
+                    fail .CommandMismatch
+                }
+            }
+        }
+    }
+}
+
+priv fn command_queues(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.CommandError
+} {
+    assert data.len() == COMMAND_BYTES
+    let w = bevy.ecs.World.new<u32>()?
+    let x = w.register_component("X", .Table)?
+    let y = w.register_component("Y", .SparseSet)?
+    let keys = [x, y]
+    let old = [w.spawn_empty()?, w.spawn_empty()?]
+    let left = bevy.ecs.Commands.new<u32>()
+    let right = bevy.ecs.Commands.new<u32>()
+    for frame in 0..1024 {
+        w.clear_trackers()
+        let i = frame.to_u32() + 1
+        let a = left.spawn_empty(mut w)?
+        left.try_insert(a, x, i)
+        left.try_insert_if_new(a, x, i + 1)
+        left.try_despawn(old[0])
+        left.try_insert(old[0], x, 32)
+        left.try_insert_if_new(old[1], y, i)
+        left.insert_resource("score", i)
+        let b = right.spawn_empty(mut w)?
+        right.try_insert(b, y, i + 2)
+        right.try_insert(a, y, i + 3)
+        right.try_despawn(old[1])
+        right.try_remove(old[0], x)
+        if i % 3 == 0 { right.remove_resource("score") }
+        let ids = [old[0], old[1], a, b]
+        sample_commands(w, ids, keys, data, frame * 3)?
+        if i % 4 == 0 { left.append(mut right) }
+        if i % 2 == 0 { left.apply(mut w)? } else { right.apply(mut w)? }
+        sample_commands(w, ids, keys, data, frame * 3 + 1)?
+        w.clear_trackers()
+        if i % 2 == 0 { right.apply(mut w)? } else { left.apply(mut w)? }
+        sample_commands(w, ids, keys, data, frame * 3 + 2)?
+        old = [a, b]
+    }
+}

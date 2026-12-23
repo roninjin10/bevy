@@ -1,40 +1,124 @@
 namespace bevy.ecs
 
-@derive(Copy)
-priv enum Command { TryDespawn(Entity), SetDisabledRecursive(Entity, bool) }
+@derive(Copy, Eq)
+pub enum CommandError { UnknownComponent(ComponentId), TooManyEntities, NotReserved(Entity) }
+
+priv enum Command<B> {
+    Spawn(Entity, Option<B>),
+    TryDespawn(Entity),
+    SetDisabledRecursive(Entity, bool),
+    Insert(Entity, ComponentId, B, bool),
+    Remove(Entity, ComponentId),
+    InsertResource(str, B),
+    RemoveResource(str)
+}
 
 /// Deferred structural changes. Entity generations are checked when applied.
-pub struct Commands { pending: Vec<Command> }
+pub struct Commands<B> { pending: Vec<Command<B>> }
 
-pub fn Commands.new() -> Commands { Commands { pending: [] } }
+pub fn Commands.new<B>() -> Commands<B> { Commands { pending: [] } }
 
-pub fn Commands.try_despawn(mut queue: Commands, id: Entity) {
+pub fn Commands.len<B>(queue: Commands<B>) -> u64 { queue.pending.len() }
+
+pub fn Commands.is_empty<B>(queue: Commands<B>) -> bool { queue.pending.is_empty() }
+
+pub fn Commands.append<B: std.Storable>(mut queue: Commands<B>, mut other: Commands<B>) {
+    queue.pending.append_move(std.mem.take(mut other.pending))
+}
+
+/// Reserve an ID immediately. Apply or discard this queue on the same world.
+pub fn Commands.spawn_empty<B>(mut queue: Commands<B>, mut w: World<B>) -> Entity fails { EntityError } {
+    let id = reserve_id(mut w.entities)?
+    queue.pending.push(.Spawn(id, .None))
+    id
+}
+
+pub fn Commands.spawn<B>(mut queue: Commands<B>, mut w: World<B>, move value: B) -> Entity fails { EntityError } {
+    let id = reserve_id(mut w.entities)?
+    queue.pending.push(.Spawn(id, .Some(move value)))
+    id
+}
+
+pub fn Commands.discard<B>(mut queue: Commands<B>, mut w: World<B>) {
+    for command in queue.pending {
+        if command is .Spawn(id, _) && reserved(w.entities, id) { recycle(mut w.entities, id) }
+    }
+    queue.pending.clear()
+}
+
+pub fn Commands.try_despawn<B>(mut queue: Commands<B>, id: Entity) {
     queue.pending.push(.TryDespawn(id))
 }
 
-pub fn Commands.disable_recursive(mut queue: Commands, id: Entity) {
+pub fn Commands.disable_recursive<B>(mut queue: Commands<B>, id: Entity) {
     queue.pending.push(.SetDisabledRecursive(id, true))
 }
 
-pub fn Commands.enable_recursive(mut queue: Commands, id: Entity) {
+pub fn Commands.enable_recursive<B>(mut queue: Commands<B>, id: Entity) {
     queue.pending.push(.SetDisabledRecursive(id, false))
 }
 
-pub fn Commands.apply<B>(mut queue: Commands, mut w: World<B>) {
-    let stack: Vec<Entity> = []
-    for command in queue.pending {
-        match command {
-            .TryDespawn(id) => { let _ = w.despawn(id) },
-            .SetDisabledRecursive(root, disabled) => {
-                stack.push(root)
-                while stack.try_pop() is .Some(id) {
-                    if !w.set_disabled(id, disabled) { continue }
-                    if w.children_view(id) is .Some(children) {
-                        for i in 0..children.len() { stack.push(children[i]) }
-                    }
-                }
-            },
+pub fn Commands.try_insert<B>(mut queue: Commands<B>, id: Entity, key: ComponentId, move value: B) {
+    queue.pending.push(.Insert(id, key, move value, false))
+}
+
+pub fn Commands.try_insert_if_new<B>(mut queue: Commands<B>, id: Entity, key: ComponentId, move value: B) {
+    queue.pending.push(.Insert(id, key, move value, true))
+}
+
+pub fn Commands.try_remove<B>(mut queue: Commands<B>, id: Entity, key: ComponentId) {
+    queue.pending.push(.Remove(id, key))
+}
+
+pub fn Commands.insert_resource<B>(mut queue: Commands<B>, key: str, move value: B) {
+    queue.pending.push(.InsertResource(key.clone(), move value))
+}
+
+pub fn Commands.remove_resource<B>(mut queue: Commands<B>, key: str) {
+    queue.pending.push(.RemoveResource(key.clone()))
+}
+
+priv fn set_tree_disabled<B>(mut w: World<B>, root: Entity, disabled: bool, mut stack: Vec<Entity>) {
+    stack.push(root)
+    while stack.try_pop() is .Some(id) {
+        if !w.set_disabled(id, disabled) { continue }
+        if w.children_view(id) is .Some(children) {
+            for i in 0..children.len() { stack.push(children[i]) }
         }
     }
-    queue.pending.clear()
+}
+
+/// A failed write is consumed. A missing reservation keeps the spawn for
+/// retry on its original world. The unexecuted suffix stays in FIFO order.
+pub fn Commands.apply<B>(mut queue: Commands<B>, mut w: World<B>) fails { CommandError } {
+    let stack: Vec<Entity> = []
+    queue.pending.reverse()
+    defer { queue.pending.reverse() }
+    while queue.pending.try_pop() is .Some(command) {
+        match move command {
+            .Spawn(id, bundle) => {
+                if !reserved(w.entities, id) {
+                    queue.pending.push(.Spawn(id, move bundle))
+                    fail .NotReserved(id)
+                }
+                activate(mut w.entities, id)
+                add_empty_row(mut w.storage, id)
+                match move bundle {
+                    .Some(value) => { let _ = put_component(mut w.storage, id, BUNDLE, move value, w.tick) },
+                    .None => {},
+                }
+            },
+            .TryDespawn(id) => { let _ = w.despawn(id) },
+            .SetDisabledRecursive(root, disabled) => set_tree_disabled(mut w, root, disabled, mut stack),
+            .Insert(id, key, value, only_new) => {
+                if !w.contains(id) || (only_new && w.has_component(id, key)) { continue }
+                if (try w.insert_component(id, key, move value)) is .Err(_) { fail .UnknownComponent(key) }
+            },
+            .Remove(id, key) => { let _ = w.take_component(id, key) },
+            .InsertResource(key, value) => {
+                if (try w.insert_resource(key, move value)) is .Err(_) { fail .TooManyEntities }
+            },
+            .RemoveResource(key) => { let _ = w.remove_resource(key) },
+        }
+    }
 }

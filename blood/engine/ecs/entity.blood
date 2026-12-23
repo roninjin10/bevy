@@ -49,10 +49,13 @@ pub fn Entity.parse(s: str) -> Entity fails { EntityError } {
     Entity.new(number(s[0..at])?, number(s[at + 1..s.len()])?)?
 }
 
+@derive(Copy, Eq)
+priv enum SlotState { Free, Reserved, Spawned }
+
 @derive(Copy)
 priv struct Slot {
     generation: u32 = 0
-    live: bool = true
+    state: SlotState = .Reserved
     next: Option<u32> = .None
 }
 
@@ -71,7 +74,7 @@ pub fn Entities.new() -> Entities { Entities { slots: [] } }
 
 pub fn Entities.at(pool: Entities, index: u32) -> Option<Entity> {
     let .Some(slot) = pool.slots.get_view(index.to_u64()) else { return .None }
-    if !slot.live { return .None }
+    if slot.state != .Spawned { return .None }
     .Some(Entity { index, generation: slot.generation })
 }
 
@@ -79,24 +82,37 @@ pub fn Entities.contains(pool: Entities, id: Entity) -> bool {
     pool.at(id.index) == .Some(id)
 }
 
-pub fn Entities.spawn(mut pool: Entities) -> Entity fails { EntityError } {
+priv fn reserve_id(mut pool: Entities) -> Entity fails { EntityError } {
     if pool.available is .Some(index) {
         let i = index.to_u64()
         let slot = pool.slots[i]
         pool.available = slot.next
         pool.slots[i] = Slot { generation: slot.generation }
-        pool.count += 1
         return Entity { index, generation: slot.generation }
     }
     if pool.slots.len() == std.u32.MAX_U64 { fail .TooManyEntities }
     let index = pool.slots.len().to_u32()
     pool.slots.push(Slot {})
-    pool.count += 1
     Entity { index, generation: 0 }
 }
 
-pub fn Entities.despawn(mut pool: Entities, id: Entity) -> bool {
-    if !pool.contains(id) { return false }
+priv fn reserved(pool: Entities, id: Entity) -> bool {
+    let .Some(slot) = pool.slots.get_view(id.index.to_u64()) else { return false }
+    slot.state == .Reserved && slot.generation == id.generation
+}
+
+priv fn activate(mut pool: Entities, id: Entity) {
+    pool.slots[id.index.to_u64()].state = .Spawned
+    pool.count += 1
+}
+
+pub fn Entities.spawn(mut pool: Entities) -> Entity fails { EntityError } {
+    let id = reserve_id(mut pool)?
+    activate(mut pool, id)
+    id
+}
+
+priv fn recycle(mut pool: Entities, id: Entity) {
     if pool.pending_count == 128 {
         pool.slots[pool.tail.to_u64()].next = pool.available
         pool.available = pool.pending
@@ -105,12 +121,17 @@ pub fn Entities.despawn(mut pool: Entities, id: Entity) -> bool {
     }
     if pool.pending_count == 0 { pool.tail = id.index }
     pool.slots[id.index.to_u64()] = Slot {
-        live: false
+        state: .Free
         generation: id.generation.wrapping_add(1)
         next: pool.pending
     }
     pool.pending = .Some(id.index)
     pool.pending_count += 1
+}
+
+pub fn Entities.despawn(mut pool: Entities, id: Entity) -> bool {
+    if !pool.contains(id) { return false }
+    recycle(mut pool, id)
     pool.count -= 1
     true
 }
