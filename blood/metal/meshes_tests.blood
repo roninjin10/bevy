@@ -1,0 +1,82 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "resident mesh upload shares layouts, respects asset usages and survives CPU removal until unused" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let store = GpuMeshes.new()
+        defer { store.release() }
+        let meshes = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+        defer { meshes.deinit() }
+        let quad = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(2.0, 1.0))?
+        let len = bevy.render.mesh_byte_len(quad)?
+        let a = meshes.add(quad.clone())
+        defer { a.release() }
+        let id = a.id()
+        quad.asset_usage.main_world = false
+        let b = meshes.add(quad.clone())
+        let second = b.id()
+        quad.asset_usage.main_world = true
+        quad.asset_usage.render_world = false
+        let c = meshes.add(move quad)
+        defer { c.release() }
+        let events = meshes.drain_events()
+        let limiter = bevy.render.RenderAssetBytesPerFrameLimiter { max_bytes: .Some(2 * len) }
+        {
+            errdefer { b.release() }
+            store.sync_limited(d, mut meshes, events, mut limiter)?
+            assert limiter.bytes_written == 2 * len && store.len() == 2
+            assert store.get(id) is .Some(x) && store.get(second) is .Some(y) && x.mesh.layout == y.mesh.layout
+            assert store.get(c.id()).is_none()
+            assert meshes.get(second) is .Some(m) && (try m.count_vertices()) is .Err(.ExtractedToRenderWorld)
+            let _ = meshes.remove(second)
+            let removed = meshes.drain_events()
+            store.sync_limited(d, mut meshes, removed, mut limiter)?
+            assert store.len() == 2
+        }
+        b.release()
+        meshes.track()
+        let unused = meshes.drain_events()
+        store.sync_limited(d, mut meshes, unused, mut limiter)?
+        assert store.len() == 1 && store.get(id).is_some() && store.get(second).is_none()
+    }
+}
+
+@target(os: "macos")
+test "resident mesh deferred snapshots survive retries, update atomically and reject broken uploads" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let store = GpuMeshes.new()
+        defer { store.release() }
+        let meshes = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+        defer { meshes.deinit() }
+        let quad = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(2.0, 1.0))?
+        quad.asset_usage.main_world = false
+        let h = meshes.add(move quad)
+        defer { h.release() }
+        let id = h.id()
+        let limiter = bevy.render.RenderAssetBytesPerFrameLimiter { max_bytes: .Some(0) }
+        let events = meshes.drain_events()
+        store.sync_limited(d, mut meshes, events, mut limiter)?
+        assert store.pending_count() == 1 && store.get(id).is_none()
+        assert meshes.get(id) is .Some(m) && (try m.count_vertices()) is .Err(.ExtractedToRenderWorld)
+        limiter.max_bytes = .Some(1)
+        store.sync_limited(d, mut meshes, events, mut limiter)?
+        assert store.pending_count() == 0 && store.get(id) is .Some(g) && g.mesh.vertex_count == 4
+        let cube = bevy.mesh.Mesh.from_shape(bevy.shape.Cuboid.new(1.0, 1.0, 1.0))?
+        meshes.insert(id, move cube)?
+        let changed = meshes.drain_events()
+        store.sync_limited(d, mut meshes, changed, mut limiter)?
+        assert store.get(id).is_none() && store.pending_count() == 1
+        limiter.reset()
+        store.sync_limited(d, mut meshes, [], mut limiter)?
+        assert store.get(id) is .Some(g) && g.mesh.vertex_count == 24
+        meshes.insert(id, bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {}))?
+        let broken = meshes.drain_events()
+        limiter.reset()
+        assert (try store.sync_limited(d, mut meshes, broken, mut limiter)) is .Err(.InvalidLayout)
+        assert store.get(id) is .Some(g) && g.mesh.vertex_count == 24 && limiter.bytes_written == 0
+    }
+}

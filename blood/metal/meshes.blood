@@ -1,0 +1,103 @@
+namespace bevy_metal
+
+pub linear struct GpuMeshes {
+    priv layouts: bevy.mesh.MeshVertexBufferLayouts
+    priv pending: Vec<Pending<bevy.mesh.Mesh>> = []
+    priv resident: Residents<bevy.mesh.Mesh, GpuMesh>
+}
+
+pub fn GpuMeshes.new() -> GpuMeshes {
+    GpuMeshes { layouts: bevy.mesh.MeshVertexBufferLayouts.new(), resident: resident_new<bevy.mesh.Mesh, GpuMesh>() }
+}
+
+pub fn GpuMeshes.release(move store: GpuMeshes) needs { Metal } {
+    let GpuMeshes { resident, .. } = move store
+    let Residents { rows, .. } = move resident
+    for row in move rows {
+        let ResidentEntry { gpu, .. } = move row
+        gpu.release()
+    }
+}
+
+priv fn GpuMeshes.evict(mut store: GpuMeshes, id: bevy.asset.AssetId<bevy.mesh.Mesh>) needs { Metal } {
+    match move resident_remove(mut store.resident, id) {
+        .Some(gpu) => gpu.release(),
+        .None => {}
+    }
+}
+
+pub fn GpuMeshes.len(store: GpuMeshes) -> u64 { resident_len(store.resident) }
+pub fn GpuMeshes.pending_count(store: GpuMeshes) -> u64 { store.pending.len() }
+
+pub fn GpuMeshes.get(
+    store: GpuMeshes, id: bevy.asset.AssetId<bevy.mesh.Mesh>
+) -> Option<view GpuMesh> from { store } { resident_get(store.resident, id) }
+
+pub fn GpuMeshes.sync(
+    mut store: GpuMeshes, d: Device, mut meshes: bevy.asset.Assets<bevy.mesh.Mesh>,
+    events: [bevy.asset.AssetEvent<bevy.mesh.Mesh>]
+) needs { Metal } fails { MetalError } {
+    let unlimited = bevy.render.RenderAssetBytesPerFrameLimiter {}
+    store.sync_limited(d, mut meshes, events, mut unlimited)?
+}
+
+priv fn prepare_geometry(
+    mut store: GpuMeshes, d: Device, id: bevy.asset.AssetId<bevy.mesh.Mesh>, mesh: bevy.mesh.Mesh,
+    mut limiter: bevy.render.RenderAssetBytesPerFrameLimiter
+) -> bool needs { Metal } fails { MetalError } {
+    let .Ok(bytes) = try bevy.render.mesh_byte_len(mesh) else { fail .InvalidMesh }
+    if !limiter.can_prepare(.Some(bytes)) { return false }
+    let gpu = d.upload_mesh(mesh, mut store.layouts)?
+    store.evict(id)
+    resident_insert(mut store.resident, id, move gpu)
+    limiter.write_bytes(bytes)
+    true
+}
+
+pub fn GpuMeshes.sync_limited(
+    mut store: GpuMeshes, d: Device, mut meshes: bevy.asset.Assets<bevy.mesh.Mesh>,
+    events: [bevy.asset.AssetEvent<bevy.mesh.Mesh>], mut limiter: bevy.render.RenderAssetBytesPerFrameLimiter
+) needs { Metal } fails { MetalError } {
+    let changes = Map.new<bevy.asset.AssetId<bevy.mesh.Mesh>, bool>()
+    for event in events {
+        match event {
+            .Added(id) | .Modified(id) => {
+                let .Some(mesh) = meshes.get(id) else { continue }
+                if !mesh.asset_usage.render_world { continue }
+                if (try mesh.count_vertices()) is .Err(.ExtractedToRenderWorld) { continue }
+                changes.insert(id, true)
+            },
+            .Unused(id) => changes.insert(id, false),
+            .Removed(_) | .LoadedWithDependencies(_) => {}
+        }
+    }
+    let queue = std.mem.take(mut store.pending)
+    queue.retain({ job => !changes.contains(job.id) })
+    defer {
+        queue.retain({ job => !job.prepared })
+        store.pending = move queue
+    }
+    for i in 0..queue.len() {
+        if limiter.exhausted() { break }
+        queue[i].prepared = prepare_geometry(mut store, d, queue[i].id, queue[i].snapshot, mut limiter)?
+    }
+    for id in changes.keys_view() {
+        if changes.lookup(id) == .Some(false) {
+            store.evict(id)
+            continue
+        }
+        let .Some(mesh) = meshes.get(id) else { continue }
+        let consume = !mesh.asset_usage.main_world
+        let ready = prepare_geometry(mut store, d, id, mesh, mut limiter)?
+        if !ready {
+            store.evict(id)
+            if !consume { queue.push(Pending { id, snapshot: mesh.to_owned() }) }
+        }
+        if consume {
+            let _ = meshes.modify_untracked(id, { mut src =>
+                let .Ok(snapshot) = try src.take_gpu_data() else { assert false; return }
+                if !ready { queue.push(Pending { id, snapshot: move snapshot }) }
+            })
+        }
+    }
+}

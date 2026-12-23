@@ -1,0 +1,47 @@
+namespace bevy_metal
+
+@derive(Copy)
+priv struct Pending<A> {
+    id: bevy.asset.AssetId<A>
+    snapshot: A
+    prepared: bool = false
+}
+
+priv linear struct ResidentEntry<A, G> { id: bevy.asset.AssetId<A>, gpu: G }
+
+/// The map only holds indices. Each live allocation has exactly one linear owner.
+priv linear struct Residents<A, G> {
+    rows: Vec<ResidentEntry<A, G>>
+    indices: Map<bevy.asset.AssetId<A>, u64>
+}
+
+priv fn resident_new<A, G: ?Discard>() -> Residents<A, G> {
+    Residents { rows: Vec.new_linear(), indices: Map.new() }
+}
+
+priv fn resident_len<A, G: ?Discard>(store: Residents<A, G>) -> u64 { store.rows.len_linear() }
+
+priv fn resident_get<A, G: ?Discard>(
+    store: Residents<A, G>, id: bevy.asset.AssetId<A>
+) -> Option<view G> from { store } {
+    let index = store.indices.lookup(id)?
+    let rows = store.rows.view_linear()
+    .Some(rows[index].gpu)
+}
+
+priv fn resident_remove<A, G: ?Discard>(
+    mut store: Residents<A, G>, id: bevy.asset.AssetId<A>
+) -> Option<G> {
+    let .Some(index) = store.indices.remove(id) else { return .None }
+    let .Ok(row) = try store.rows.swap_remove(index) else { assert false; return .None }
+    if index < resident_len(store) { store.indices.insert(store.rows.view_linear()[index].id, index) }
+    let ResidentEntry { gpu, .. } = move row
+    .Some(move gpu)
+}
+
+priv fn resident_insert<A, G: ?Discard>(
+    mut store: Residents<A, G>, id: bevy.asset.AssetId<A>, move gpu: G
+) {
+    store.indices.insert(id, resident_len(store))
+    store.rows.push_linear(ResidentEntry { id, gpu: move gpu })
+}

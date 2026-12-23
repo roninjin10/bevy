@@ -1,49 +1,36 @@
 namespace bevy_metal
 
-priv linear struct TextureEntry {
-    id: bevy.asset.AssetId<bevy.image.Image>
-    gpu: GpuImage
-}
-
-priv struct PendingImage {
-    id: bevy.asset.AssetId<bevy.image.Image>
-    image: bevy.image.Image
-    prepared: bool = false
-}
-
 pub linear struct GpuImages {
-    priv pending: Vec<PendingImage> = []
-    priv rows: Vec<TextureEntry>
-    priv indices: Map<bevy.asset.AssetId<bevy.image.Image>, u64>
+    priv pending: Vec<Pending<bevy.image.Image>> = []
+    priv resident: Residents<bevy.image.Image, GpuImage>
 }
 
-pub fn GpuImages.new() -> GpuImages { GpuImages { rows: Vec.new_linear(), indices: Map.new() } }
+pub fn GpuImages.new() -> GpuImages {
+    GpuImages { resident: resident_new<bevy.image.Image, GpuImage>() }
+}
 
 pub fn GpuImages.release(move store: GpuImages) needs { Metal } {
-    let GpuImages { rows, .. } = move store
+    let GpuImages { resident, .. } = move store
+    let Residents { rows, .. } = move resident
     for row in move rows {
-        let TextureEntry { gpu, .. } = move row
+        let ResidentEntry { gpu, .. } = move row
         gpu.release()
     }
 }
 
-pub fn GpuImages.len(store: GpuImages) -> u64 { store.rows.len_linear() }
+priv fn GpuImages.evict(mut store: GpuImages, id: bevy.asset.AssetId<bevy.image.Image>) needs { Metal } {
+    match move resident_remove(mut store.resident, id) {
+        .Some(gpu) => gpu.release(),
+        .None => {}
+    }
+}
+
+pub fn GpuImages.len(store: GpuImages) -> u64 { resident_len(store.resident) }
+pub fn GpuImages.pending_count(store: GpuImages) -> u64 { store.pending.len() }
 
 pub fn GpuImages.get(
     store: GpuImages, id: bevy.asset.AssetId<bevy.image.Image>
-) -> Option<view GpuImage> from { store } {
-    let index = store.indices.lookup(id)?
-    let rows = store.rows.view_linear()
-    .Some(rows[index].gpu)
-}
-
-priv fn remove_texture(mut store: GpuImages, id: bevy.asset.AssetId<bevy.image.Image>) needs { Metal } {
-    let .Some(index) = store.indices.remove(id) else { return }
-    let .Ok(row) = try store.rows.swap_remove(index) else { assert false; return }
-    if index < store.len() { store.indices.insert(store.rows.view_linear()[index].id, index) }
-    let TextureEntry { gpu, .. } = move row
-    gpu.release()
-}
+) -> Option<view GpuImage> from { store } { resident_get(store.resident, id) }
 
 /// CPU removal leaves textures available to active handles. Only Unused
 /// evicts. The caller retains the event slice for retries after an error.
@@ -55,8 +42,6 @@ pub fn GpuImages.sync(
     store.sync_limited(d, plugin, mut images, events, mut unlimited)?
 }
 
-pub fn GpuImages.pending_count(store: GpuImages) -> u64 { store.pending.len() }
-
 priv fn prepare_texture(
     mut store: GpuImages, d: Device, plugin: bevy.image.ImagePlugin,
     id: bevy.asset.AssetId<bevy.image.Image>, image: bevy.image.Image,
@@ -64,13 +49,11 @@ priv fn prepare_texture(
 ) -> bool needs { Metal } fails { MetalError } {
     let size: Option<u64> = if image.data is .Some(bytes) { .Some(bytes.len()) } else { .None }
     if !limiter.can_prepare(size) { return false }
-    if store.indices.lookup(id) is .Some(i) {
-        let _ = d.update_image(mut store.rows[i].gpu, image, plugin)?
+    if store.resident.indices.lookup(id) is .Some(i) {
+        let _ = d.update_image(mut store.resident.rows[i].gpu, image, plugin)?
     } else {
         let gpu = d.create_image(image, plugin)?
-        let index = store.len()
-        store.indices.insert(id, index)
-        store.rows.push_linear(TextureEntry { id, gpu: move gpu })
+        resident_insert(mut store.resident, id, move gpu)
     }
     limiter.write_bytes(size ?? 0)
     true
@@ -84,7 +67,7 @@ priv fn can_extract(
     if image.asset_usage.main_world || image.data.is_some() { return true }
     if store.get(id) is .Some(previous) { return !previous.info.had_data }
     // A retried batch can refer to an image whose bytes already moved into the queue.
-    for job in store.pending { if job.id == id { return job.image.data.is_none() } }
+    for job in store.pending { if job.id == id { return job.snapshot.data.is_none() } }
     true
 }
 
@@ -113,25 +96,25 @@ pub fn GpuImages.sync_limited(
     }
     for i in 0..queue.len() {
         if limiter.exhausted() { break }
-        queue[i].prepared = prepare_texture(mut store, d, plugin, queue[i].id, queue[i].image, mut limiter)?
+        queue[i].prepared = prepare_texture(mut store, d, plugin, queue[i].id, queue[i].snapshot, mut limiter)?
     }
     for id in changes.keys_view() {
         if changes.lookup(id) == .Some(false) {
-            remove_texture(mut store, id)
+            store.evict(id)
             continue
         }
         let .Some(image) = images.get(id) else { continue }
         let consume = !image.asset_usage.main_world
         if !prepare_texture(mut store, d, plugin, id, image, mut limiter)? {
-            remove_texture(mut store, id)
+            store.evict(id)
             if consume {
                 let _ = images.modify_untracked(id, { mut src =>
                     let .Ok(snapshot) = try bevy.render.take_gpu_data(mut src, .None) else { assert false; return }
-                    queue.push(PendingImage { id, image: move snapshot })
+                    queue.push(Pending { id, snapshot: move snapshot })
                 })
                 continue
             }
-            queue.push(PendingImage { id, image: image.to_owned() })
+            queue.push(Pending { id, snapshot: image.to_owned() })
         }
         if consume { let _ = images.modify_untracked(id, { mut src => src.data = .None }) }
     }
