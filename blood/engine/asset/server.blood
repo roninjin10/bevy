@@ -2,6 +2,7 @@ namespace bevy.asset
 
 priv enum Completion<A> {
     Loaded(AssetIndex, A, Vec<AssetIndex>),
+    Release(AssetIndex),
     Failed(AssetIndex, Option<AssetPath>, AssetLoadError)
 }
 
@@ -18,6 +19,7 @@ pub linear struct AssetServer<A> {
     priv store: Assets<A>
     priv paths: Map<AssetPath, AssetIndex>
     priv names: Map<AssetIndex, AssetPath>
+    priv label_counts: Map<AssetPath, u64>
     priv loads: LoadGraph
     priv completions: Vec<Completion<A>> = []
     pub events: bevy.ecs.Messages<AssetEvent<A>>
@@ -27,7 +29,7 @@ pub linear struct AssetServer<A> {
 
 pub fn AssetServer.new<A>() -> AssetServer<A> {
     AssetServer {
-        store: Assets.new<A>(), paths: Map.new(), names: Map.new(), loads: LoadGraph.new(),
+        store: Assets.new<A>(), paths: Map.new(), names: Map.new(), label_counts: Map.new(), loads: LoadGraph.new(),
         failures: bevy.ecs.Messages.new<AssetLoadFailedEvent<A>>(),
         events: bevy.ecs.Messages.new<AssetEvent<A>>(), changes: AssetChanges.new<A>()
     }
@@ -93,6 +95,11 @@ priv fn path_index<A>(mut server: AssetServer<A>, path: AssetPath) -> AssetIndex
     let key = reserve_pending(mut server.store)
     server.paths.insert(path.clone(), key)
     server.names.insert(key, path.clone())
+    if path.label.is_some() {
+        let base = path.without_label()
+        let count = server.label_counts.lookup(base) ?? 0
+        server.label_counts.insert(move base, count + 1)
+    }
     server.loads.start(key, .NotLoaded)
     key
 }
@@ -157,7 +164,9 @@ priv fn apply_completions<A: std.Storable>(mut server: AssetServer<A>) {
     let completions = std.mem.take(mut server.completions)
     for completion in move completions {
         match move completion {
+            .Release(key) => release_index(server.store.drops, key),
             .Loaded(key, value, dependencies) => {
+                if !server.is_managed(.Index(key)) { continue }
                 let result = try server.store.insert(.Index(key), move value)
                 assert result is .Ok(_)
                 server.loads.loaded(key, dependencies)
@@ -179,7 +188,15 @@ priv fn finish_update<A: std.Storable>(mut server: AssetServer<A>, tick: bevy.ec
     for event in server.store.events {
         if event is .Unused(.Index(key)) {
             server.loads.forget(key)
-            if server.names.remove(key) is .Some(path) { let _ = server.paths.remove(path) }
+            if server.names.remove(key) is .Some(path) {
+                let _ = server.paths.remove(path)
+                if path.label.is_some() {
+                    let base = path.without_label()
+                    let count = server.label_counts.lookup(base) ?? 0
+                    if count > 1 { server.label_counts.insert(move base, count - 1) }
+                    else { let _ = server.label_counts.remove(base) }
+                }
+            }
         }
     }
     server.store.flush_events(mut server.events, mut server.changes, tick)

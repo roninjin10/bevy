@@ -14,7 +14,7 @@ use std::io;
 pub struct Node(pub u32);
 
 #[derive(TypePath)]
-struct Loader;
+pub struct Loader;
 
 impl AssetLoader for Loader {
     type Asset = Node;

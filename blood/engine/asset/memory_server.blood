@@ -10,11 +10,13 @@ pub fn UnapprovedPathMode.validate_path(mode: UnapprovedPathMode, path: AssetPat
     }
 }
 
-priv struct PendingRead<A> {
-    id: AssetId<A>
+@derive(Copy)
+priv enum ReadTarget { Load(AssetIndex), Reload(AssetIndex), LiveLabels }
+
+priv struct PendingRead {
+    target: ReadTarget
     path: AssetPath
     selection: Result<Selection, AssetLoadError>
-    reload: bool
     retained: Option<AssetIndex> = .None
 }
 
@@ -31,7 +33,7 @@ pub linear struct MemoryAssetServer<A, L, C> {
     pub source: MemorySource
     pub sources: Map<str, MemorySource>
     priv transforms: Map<AssetIndex, Vec<C>>
-    priv pending: Vec<PendingRead<A>> = []
+    priv pending: Vec<PendingRead> = []
 }
 
 pub fn MemoryAssetServer.new<A, L>(move source: MemorySource) -> MemoryAssetServer<A, L, ()> {
@@ -65,26 +67,37 @@ priv fn request_read<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPa
         return Handle.uuid<A>(DEFAULT_UUID)
     }
     let (handle, start) = app.server.request(path)
-    if start { enqueue_read(mut app, handle.id(), path, false) }
+    if start && handle.id() is .Index(key) { enqueue_read(mut app, .Load(key), path) }
     move handle
 }
 
 /// Force a fresh loader selection for an active path. The old value and
 /// load state remain available until the new result is published.
 pub fn MemoryAssetServer.reload<A, L, C>(mut app: MemoryAssetServer<A, L, C>, path: AssetPath) {
-    let .Some(.Index(key)) = app.server.id_for_path(path) else { return }
-    if is_live(app.server, key) { enqueue_read(mut app, .Index(key), path, true) }
+    if app.server.id_for_path(path) is .Some(.Index(key)) && is_live(app.server, key) {
+        enqueue_read(mut app, .Reload(key), path)
+        return
+    }
+    if !app.server.label_counts.contains(path) { return }
+    if memory_source(app, path) is .Some(source) && source.mode != .Off {
+        enqueue_read(mut app, .LiveLabels, path)
+    }
 }
 
-priv fn enqueue_read<A, L, C>(mut app: MemoryAssetServer<A, L, C>, id: AssetId<A>, path: AssetPath, reload: bool) {
+priv fn enqueue_read<A, L, C>(mut app: MemoryAssetServer<A, L, C>, target: ReadTarget, path: AssetPath) {
     let selection = prepare_read(app, path)
     // Bevy retains the input handle while awaiting a preregistered loader.
     let retained: Option<AssetIndex> = .None
-    if selection is .Ok(choice) && app.loaders.get(choice.slot).is_none() && id is .Index(index) {
-        retain_index(mut app.server.store, index)
-        retained = .Some(index)
+    if selection is .Ok(choice) && app.loaders.get(choice.slot).is_none() {
+        match target {
+            .Load(index) | .Reload(index) => {
+                retain_index(mut app.server.store, index)
+                retained = .Some(index)
+            },
+            .LiveLabels => {},
+        }
     }
-    app.pending.push(PendingRead { id, path: path.clone(), selection: move selection, reload, retained })
+    app.pending.push(PendingRead { target, path: path.clone(), selection: move selection, retained })
 }
 
 priv fn memory_source<A, L, C>(app: MemoryAssetServer<A, L, C>, path: AssetPath) -> Option<view MemorySource> from { app } {
@@ -172,29 +185,17 @@ pub fn MemoryAssetServer.update_configured<A: std.Storable, L, C, S>(
     apply: (L, C, move S) -> S,
     decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
 ) {
-    let batch = std.mem.take(mut app.pending)
-    for request in move batch {
-        if app.server.states(request.id).is_none() { continue }
-        let .Index(key) = request.id else { continue }
-        match decode_memory(app, request.path, request.selection, .Direct(key), configure, apply, decode) {
-            .Pending => app.pending.push(move request),
-            .Existing => { assert false },
-            .Ready(result) => {
-                if request.retained is .Some(index) { release_index(app.server.store.drops, index) }
-                let outcome = publish_result(mut app.server, request.id, request.path, move result)
-                if !request.reload || !(outcome is .DecodeFailed) { continue }
-                if !is_live(app.server, key) { continue }
-                if decode_memory(app, request.path, request.selection, .Fallback, configure, apply, decode) is .Ready(fallback) {
-                    let _ = publish_result(mut app.server, request.id, request.path, move fallback)
-                }
-            },
-        }
-    }
+    drive_reads(mut app, configure, apply, decode)
     update_folders(mut app, configure, decode)
     apply_completions(mut app.server)
     apply_completions(mut app.folders)
     poll_members(mut app)
+    // Source events start new reads after this frame's completion queue
+    // has been drained. Their results are visible on the following update.
+    let waiting = std.mem.take(mut app.pending)
     process_changes(mut app)
+    if !app.pending.is_empty() { drive_reads(mut app, configure, apply, decode) }
+    app.pending.append_move(move waiting)
     let retired: Vec<AssetId<A>> = []
     finish_update(mut app.folders, tick, { folder => for id in folder.ids { retired.push(id) } })
     release_members(app.server.store.drops, retired)
@@ -205,6 +206,41 @@ pub fn MemoryAssetServer.update_configured<A: std.Storable, L, C, S>(
             if app.server.events.get_view(id) is .Some(.Unused(.Index(key))) {
                 let _ = app.transforms.remove(key)
             }
+        }
+    }
+}
+
+priv fn drive_reads<A: std.Storable, L, C, S>(
+    mut app: MemoryAssetServer<A, L, C>,
+    configure: (L, Option<bevy.ron.Value>) -> Result<S, str> from {},
+    apply: (L, C, move S) -> S,
+    decode: (L, AssetPath, [u8], S) -> Result<LoadedAsset<A>, str> from {}
+) {
+    let batch = std.mem.take(mut app.pending)
+    for request in move batch {
+        let mode: ReadMode = match request.target {
+            .Load(index) | .Reload(index) => {
+                if !app.server.is_managed(.Index(index)) { continue }
+                .Direct(index)
+            },
+            .LiveLabels => .Fallback,
+        }
+        match decode_memory(app, request.path, request.selection, mode, configure, apply, decode) {
+            .Pending => app.pending.push(move request),
+            .Existing => { assert false },
+            .Ready(result) => {
+                if request.retained is .Some(index) { release_index(app.server.store.drops, index) }
+                let .Direct(key) = mode else {
+                    publish_label_reload(mut app.server, request.path, move result)
+                    continue
+                }
+                let outcome = publish_result(mut app.server, .Index(key), request.path, move result)
+                if !(request.target is .Reload(_)) || !(outcome is .DecodeFailed) { continue }
+                if !is_live(app.server, key) { continue }
+                if decode_memory(app, request.path, request.selection, .Fallback, configure, apply, decode) is .Ready(fallback) {
+                    let _ = publish_result(mut app.server, .Index(key), request.path, move fallback)
+                }
+            },
         }
     }
 }

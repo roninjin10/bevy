@@ -172,3 +172,92 @@ test "removing a directory updates its parents while a live child folder keeps i
     root.release()
     app.deinit()
 }
+
+priv fn pack_tick(mut app: MemoryAssetServer<u8, u8, ()>, step: u32) {
+    app.update(bevy.ecs.Tick { value: step }, { _, _, bytes =>
+        let loaded = LoadedAsset<u8> { value: 0 }
+        if bytes[0] == 255 { return .Err("rejected") }
+        if bytes[0] > 0 { loaded.add_labeled_asset("leaf", bytes[0]) }
+        .Ok(move loaded)
+    })
+}
+
+test "watched packs reload live labels after the base has been retired" {
+    let path = AssetPath.parse("pack.bin#leaf")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(path)
+    let id = h.id()
+    pack_tick(mut app, 1)
+    assert app.server.id_for_path(path.without_label()).is_none()
+    assert (try app.source.insert(path.path, .Asset, [2])) is .Ok(_)
+    pack_tick(mut app, 2)
+    pack_tick(mut app, 3)
+    if app.server.get(id) is .Some(value) { assert value == 2 } else { assert false }
+    assert app.server.store.len() == 1 && app.server.id_for_path(path) == .Some(id)
+    assert (try app.source.insert(path.path, .Asset, [0])) is .Ok(_)
+    pack_tick(mut app, 4)
+    pack_tick(mut app, 5)
+    if app.server.get(id) is .Some(value) { assert value == 2 } else { assert false }
+    assert app.server.failures.len() == 0
+    h.release()
+    pack_tick(mut app, 6)
+    assert app.server.store.is_empty()
+    assert (try app.source.insert(path.path, .Asset, [3])) is .Ok(_)
+    pack_tick(mut app, 7)
+    assert app.pending.is_empty()
+    app.deinit()
+}
+
+test "untyped fallback failures belong to the temporary base and preserve the label" {
+    let path = AssetPath.parse("pack.bin#leaf")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(path)
+    pack_tick(mut app, 1)
+    assert (try app.source.insert(path.path, .Asset, [255])) is .Ok(_)
+    pack_tick(mut app, 2)
+    pack_tick(mut app, 3)
+    let failures = app.server.failures.drain()
+    assert failures.len() == 1 && failures[0].id != h.id()
+    assert failures[0].path == .Some(path.without_label()) && failures[0].error is .AssetLoaderError(_)
+    assert app.server.is_loaded(h.id()) && app.server.store.len() == 1
+    assert (try app.source.remove(path.path, .Asset)) is .Ok(_)
+    app.reload(path.without_label())
+    pack_tick(mut app, 4)
+    assert app.server.failures.len() == 0
+    h.release()
+    app.deinit()
+}
+
+test "a watched label releases its temporary parent before publication and never overwrites a reused slot" {
+    let path = AssetPath.parse("pack.bin#leaf")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let child = app.load(path)
+    pack_tick(mut app, 1)
+    let _ = app.server.events.drain()
+    assert (try app.source.insert(path.path, .Asset, [3])) is .Ok(_)
+    pack_tick(mut app, 2)
+    let events = app.server.events.drain()
+    assert events.len() == 1 && events[0] is .Unused(_)
+    let other = app.server.add(55)
+    pack_tick(mut app, 3)
+    if app.server.get(child.id()) is .Some(value) { assert value == 3 } else { assert false }
+    if app.server.get(other.id()) is .Some(value) { assert value == 55 } else { assert false }
+    assert app.server.store.len() == 2
+    child.release()
+    other.release()
+    pack_tick(mut app, 4)
+    assert app.server.label_counts.is_empty()
+    app.deinit()
+}

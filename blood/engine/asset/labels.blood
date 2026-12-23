@@ -63,9 +63,13 @@ priv fn publish_tree<A>(
             for child in move group {
                 let LabeledAsset { label, value: item, dependencies: deps } = move child
                 let path = base.without_label().with_label(move label)
-                let handle = server.reserve_path(path)
-                if accepted { let _ = server.complete(handle.id(), move item, deps) }
-                handle.release()
+                let key = path_index(mut server, path)
+                if accepted {
+                    // The completion owns its child until publication, even
+                    // if the temporary parent is retired a frame earlier.
+                    let _ = server.complete(.Index(key), move item, deps)
+                    server.completions.push(.Release(key))
+                } else { release_index(server.store.drops, key) }
             }
         }
     }
@@ -120,4 +124,15 @@ priv fn publish_result<A>(
     parent.release()
     publish_tree(mut server, base_id, base, move asset, true)
     .Published
+}
+
+// An untyped reload has no input handle. Only a successful reader lookup
+// reserves the temporary base. Children keep their own handle lifetimes.
+priv fn publish_label_reload<A>(
+    mut server: AssetServer<A>, base: AssetPath, move result: Result<LoadedAsset<A>, AssetLoadError>
+) {
+    if result is .Err(reason) && !(reason is .AssetLoaderError(_)) { return }
+    let (key, _) = request_index(mut server, base)
+    release_index(server.store.drops, key)
+    let _ = publish_result(mut server, .Index(key), base, move result)
 }

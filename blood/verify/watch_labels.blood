@@ -1,0 +1,51 @@
+namespace parity
+
+priv fn watch_label_trial(
+    mut app: bevy.asset.MemoryAssetServer<u32, u8, ()>, id: bevy.asset.AssetId<u32>,
+    base: bevy.asset.AssetPath, mode: u64, i: u64
+) -> str {
+    if i != 0 {
+        let n = if i % 13 == 0 { 128u8 } else { i.to_u8() }
+        assert (try app.source.insert(base.path, .Asset, [n])) is .Ok(_)
+        if i % 17 == 0 { assert (try app.source.remove(base.path, .Asset)) is .Ok(_) }
+        if mode == 2 { app.source.notify(.ModifiedAsset(base.path.clone())) }
+        else { app.reload(base) }
+    }
+    let changes = std.text.Builder.new()
+    let errors = std.text.Builder.new()
+    for frame in 0..3 {
+        decode_scene(mut app, (i * 3 + frame).to_u32())
+        changes.push_str(label_events(mut app.server))
+        for error in app.server.failures.drain() {
+            if error.path is .Some(path) { errors.push_str("${path.display()}=${asset_bits(error.id)},") }
+        }
+    }
+    assert app.server.is_loaded_with_dependencies(id) && app.server.store.len() == 1
+    let value = if app.server.get(id) is .Some(leaf) { "$leaf" } else { "absent" }
+    "$mode $i $value ${changes.finish()} ${errors.finish()}"
+}
+
+priv fn watch_labels(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .WatchLabelsMismatch }
+    let expected = text.split("\n")
+    assert expected.len() == 241
+    let base = bevy.asset.AssetPath { path: "root.bundle" }
+    let actual: Vec<str> = []
+    for mode in 0..3 {
+        let source = bevy.asset.MemorySource.new()
+        assert (try source.insert(base.path, .Asset, [1])) is .Ok(_)
+        if mode != 0 { source.watch(.Manual) }
+        let app = bevy.asset.MemoryAssetServer.new<u32, u8>(move source)
+        let _ = app.loaders.register("scene::Loader", ["bundle"], 1)
+        let h = app.load(base.without_label().with_label("Z"))
+        for i in 0..80 { actual.push(watch_label_trial(mut app, h.id(), base, mode, i)) }
+        h.release()
+        app.deinit()
+    }
+    for i in 0..240 {
+        if actual[i] != expected[i] {
+            std.sys.Stdio.eprintln("watched label $i expected ${expected[i]} got ${actual[i]}")
+            fail .WatchLabelsMismatch
+        }
+    }
+}
