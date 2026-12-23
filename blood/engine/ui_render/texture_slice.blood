@@ -1,0 +1,76 @@
+namespace bevy.ui_render
+
+pub const SLICED: u32 = 32768
+
+/// Source and destination slice boundaries are normalized independently.
+/// Atlas bounds are applied after mapping a fragment into the source.
+@derive(Copy, Eq)
+pub struct TextureSlices {
+    pub texture: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    pub target: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    pub repeat: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    pub atlas: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+}
+
+priv fn repeats(source: bevy.math.Vec2, dest: bevy.math.Vec2, mode: bevy.sprite.SliceScaleMode) -> bevy.math.Vec2 {
+    match mode {
+        .Stretch => bevy.math.Vec2.splat(1.0),
+        .Tile { stretch_value } => dest.div(source.scale(stretch_value))
+    }
+}
+
+priv fn edges(border: bevy.sprite.BorderRect, size: bevy.math.Vec2, scale: f32) -> [f32; 4] {
+    let lo = border.min_inset.div(size).scale(scale)
+    let hi = border.max_inset.div(size).scale(scale)
+    [lo.x, lo.y, 1.0 - hi.x, 1.0 - hi.y]
+}
+
+priv fn inner_size(size: bevy.math.Vec2, bounds: [f32; 4]) -> bevy.math.Vec2 {
+    size.mul(bevy.math.Vec2.new(bounds[2] - bounds[0], bounds[3] - bounds[1]))
+}
+
+pub fn compute_texture_slices(
+    source: bevy.math.Vec2, dest: bevy.math.Vec2, mode: bevy.ui.NodeImageMode
+) -> Option<TextureSlices> {
+    if source.x <= 0.0 || source.y <= 0.0 || dest.x <= 0.0 || dest.y <= 0.0 { return .None }
+    match mode {
+        .Auto | .Stretch => .None,
+        .Tiled { tile_x, tile_y, stretch_value } => {
+            let ratio = dest.div(source.scale(stretch_value))
+            .Some(TextureSlices { repeat: [1.0, 1.0, if tile_x { ratio.x } else { 1.0 }, if tile_y { ratio.y } else { 1.0 }] })
+        },
+        .Sliced(slicer) => {
+            let ratio = dest.div(source)
+            let corner = ratio.x.min(ratio.y).min(slicer.max_corner_scale)
+            let texture = edges(slicer.border, source, 1.0)
+            let target = edges(slicer.border, dest, corner)
+            let image = inner_size(source, texture)
+            let area = inner_size(dest, target)
+            let side = repeats(image, area, slicer.sides_scale_mode)
+            let center = repeats(image, area, slicer.center_scale_mode)
+            .Some(TextureSlices { texture, target, repeat: [side.x, side.y, center.x, center.y] })
+        }
+    }
+}
+
+priv fn push_slices(
+    mut meta: UiMeta, node: bevy.ui.UiNode, image: bevy.ui.UiImage, q: Quad, natural: bevy.math.Vec2
+) {
+    let logical = q.size.scale(node.computed.inverse_scale_factor)
+    let .Some(slices) = compute_texture_slices(natural, logical, image.image_mode) else { return }
+    let polygon = clipped_quad(node.clip, q)
+    if polygon.is_empty() { return }
+    let a = bevy.math.Vec2.splat(0.0)
+    let b = bevy.math.Vec2.splat(1.0)
+    if image.source_rect() is .Some(r) {
+        if image.texture_size.x <= 0.0 || image.texture_size.y <= 0.0 { return }
+        a = r.min.div(image.texture_size)
+        b = r.max.div(image.texture_size)
+    }
+    if image.flip_x { std.mem.swap(mut a.x, mut b.x) }
+    if image.flip_y { std.mem.swap(mut a.y, mut b.y) }
+    slices.atlas = [a.x, a.y, b.x, b.y]
+    let index = meta.slices.len().to_u32()
+    meta.slices.push(slices)
+    emit_polygon(mut meta, polygon, q, image.color, TEXTURED | SLICED, .Some(image.id), index)
+}

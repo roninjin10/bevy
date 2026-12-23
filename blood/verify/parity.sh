@@ -92,6 +92,16 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     sed -n '/^pub fn compute_gradient_line_length(/,/^}/p; /^fn interpolate_color_stops(/,/^}/p; /^fn compute_color_stops(/,/^}/p' ../crates/bevy_ui_render/src/gradient.rs
 } > .blood/reference/gradient.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin gradient > .blood/reference/gradient.bin
+{
+    sed -n '/^pub struct BorderRect {/,/^}/p' ../crates/bevy_sprite/src/texture_slice/border_rect.rs
+    echo '#[derive(Default)]'
+    sed -n '/^pub enum SliceScaleMode {/,/^}/p' ../crates/bevy_sprite/src/texture_slice/slicer.rs
+    sed -n '/^pub struct TextureSlicer {/,/^}/p' ../crates/bevy_sprite/src/texture_slice/slicer.rs
+    echo '#[derive(Default)]'
+    sed -n '/^pub enum SpriteImageMode {/,/^}/p' ../crates/bevy_sprite/src/sprite.rs
+    sed -n '/^fn compute_texture_slices(/,/^}/p; /^fn compute_tiled_axis(/,/^}/p; /^fn compute_tiled_subaxis(/,/^}/p' ../crates/bevy_ui_render/src/ui_texture_slice_pipeline.rs
+} > .blood/reference/slices.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin slices > .blood/reference/slices.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

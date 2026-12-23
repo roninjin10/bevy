@@ -1,6 +1,8 @@
 namespace bevy_metal
 
 priv fn ui_shader() -> str {
+    let sliced = bevy.ui_render.SLICED
+    let stride = UI_VERTEX_WORDS
     let gradient = bevy.ui_render.GRADIENT
     let all = bevy.ui_render.BORDER_ALL
     let tex = bevy.ui_render.TEXTURED
@@ -18,12 +20,12 @@ priv fn ui_shader() -> str {
         "    uint flags [[flat]], segment [[flat]], aa [[flat]], samples [[flat]];",
         "};",
         "vertex Vertex vs(uint id [[vertex_id]], device const float* data [[buffer(0)]], constant uint* args [[buffer(1)]]) {",
-        "    device const float* v = data + id * 25;",
+        "    device const float* v = data + id * ${stride}u;",
         "    Vertex o;",
         "    o.position = float4(v[0] * 2 / args[0] - 1, 1 - v[1] * 2 / args[1], 0, 1);",
         "    o.uv = float2(v[2], v[3]);",
         "    o.color = float4(v[4], v[5], v[6], v[7]);",
-        "    o.segment = (as_type<uint>(v[8]) & ${gradient}u) ? as_type<uint>(v[2]) : 0;",
+        "    o.segment = as_type<uint>(v[25]);",
         "    o.flags = as_type<uint>(v[8]);",
         "    o.rx = float4(v[9], v[10], v[11], v[12]);",
         "    o.ry = float4(v[13], v[14], v[15], v[16]);",
@@ -72,7 +74,7 @@ priv fn ui_shader() -> str {
         "}",
         "float shadow_coverage(Vertex v) {",
         "    if (v.samples == 0) return 0;",
-        "    float blur = max(v.border.x, 0.01f);",
+        "    float blur = max(as_type<float>(v.segment), 0.01f);",
         "    float2 h = v.size * 0.5f;",
         "    float2 r = corner_radius(v.point, v.rx, v.ry);",
         "    float2 range = clamp(float2(-3, 3) * blur, v.point.y - h.y, v.point.y + h.y);",
@@ -91,8 +93,20 @@ priv fn ui_shader() -> str {
         "    }",
         "    return value;",
         "}",
+        "float slice_axis(float p, float lo, float hi, float a, float b, float repeat) {",
+        "    if (p < lo) return (p / lo) * a;",
+        "    if (p > hi) return b + (p - hi) / (1 - hi) * (1 - b);",
+        "    return a + fract(repeat * (p - lo) / (hi - lo)) * (b - a);",
+        "}",
+        "float2 slice_uv(float2 uv, device const float* p) {",
+        "    bool center = p[4] <= uv.x && uv.x <= p[6] && p[5] <= uv.y && uv.y <= p[7];",
+        "    float x = slice_axis(uv.x, p[4], p[6], p[0], p[2], center ? p[10] : p[8]);",
+        "    float y = slice_axis(uv.y, p[5], p[7], p[1], p[3], center ? p[11] : p[9]);",
+        "    return float2(p[12], p[13]) + float2(x,y) * float2(p[14]-p[12], p[15]-p[13]);",
+        "}",
         gradient_shader(),
         "fragment float4 fs(Vertex v [[stage_in]], device const float* data [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {",
+        "    if (v.flags & ${sliced}u) return v.color * tex.sample(s, slice_uv(v.uv, data + v.segment));",
         "    float4 color = (v.flags & ${gradient}u) ? gradient_color(v, data + v.segment) : v.color;",
         "    if (v.flags & ${shadow}u) return float4(color.rgb, color.a * shadow_coverage(v));",
         "    if (v.flags & ${tex}u) color *= tex.sample(s, v.uv);",

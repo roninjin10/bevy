@@ -21,7 +21,7 @@ pub struct UiVertex {
     pub size: bevy.math.Vec2
     pub point: bevy.math.Vec2
     pub blur: f32 = 0.0
-    pub gradient_index: u32 = 0
+    pub record_index: u32 = 0
 }
 
 @derive(Eq)
@@ -32,6 +32,7 @@ pub struct UiBatch {
 }
 
 pub struct UiMeta {
+    pub slices: Vec<TextureSlices> = []
     pub gradients: Vec<GradientSegment> = []
     pub batches: Vec<UiBatch> = []
     pub vertices: Vec<UiVertex> = []
@@ -92,7 +93,7 @@ priv fn clipped_quad(clip: bevy.ui.CalculatedClip, quad: Quad) -> Vec<(bevy.math
 
 priv fn emit_polygon(
     mut meta: UiMeta, polygon: [(bevy.math.Vec2, Varying)], quad: Quad, color: bevy.color.LinearRgba,
-    flags: u32, image: Option<bevy.asset.AssetId<bevy.image.Image>>, gradient_index: u32
+    flags: u32, image: Option<bevy.asset.AssetId<bevy.image.Image>>, record_index: u32
 ) {
     if polygon.is_empty() { return }
     extend_batch(mut meta, image, 3 * (polygon.len() - 2))
@@ -100,7 +101,7 @@ priv fn emit_polygon(
     for v in polygon {
         meta.vertices.push(UiVertex {
             position: v.0, uv: v.1.uv, point: v.1.point, color, flags,
-            radius: quad.radius, border: quad.border, size: quad.size, blur: quad.blur, gradient_index
+            radius: quad.radius, border: quad.border, size: quad.size, blur: quad.blur, record_index
         })
     }
     for i in 1..(polygon.len() - 1) {
@@ -258,7 +259,12 @@ priv fn push_image(mut meta: UiMeta, node: bevy.ui.UiNode, image: bevy.ui.UiImag
     let natural = if source is .Some(r) { r.size() } else { image.texture_size }
     let q = quad.clone()
     q.size = available
-    if image.auto_sized && natural.x > 0.0 && natural.y > 0.0 {
+    q.transform.translation = quad.transform.transform_point(visual.center())
+    if image.image_mode.uses_slices() {
+        push_slices(mut meta, node, image, q, natural)
+        return
+    }
+    if image.image_mode == .Auto && natural.x > 0.0 && natural.y > 0.0 {
         let fit = available.div(natural)
         q.size = natural.scale(fit.x.min(fit.y))
     }
@@ -266,7 +272,6 @@ priv fn push_image(mut meta: UiMeta, node: bevy.ui.UiNode, image: bevy.ui.UiImag
     inset.min_inset = inset.min_inset.add(gap)
     inset.max_inset = inset.max_inset.add(gap)
     q.radius = shrink_border_radius(q.radius, inset, q.size)
-    q.transform.translation = quad.transform.transform_point(visual.center())
     if source is .Some(rect) {
         if natural.x <= 0.0 || natural.y <= 0.0 || image.texture_size.x <= 0.0 || image.texture_size.y <= 0.0 { return }
         let scale = q.size.div(natural)
@@ -306,6 +311,7 @@ pub fn UiMeta.prepare_view(
     meta.vertices.clear()
     meta.indices.clear()
     meta.batches.clear()
+    meta.slices.clear()
     meta.gradients.clear()
     for id in stack.entities() {
         if !world.matches_default_filters(id) { continue }

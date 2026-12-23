@@ -4,24 +4,22 @@ pub fn Device.ui_pipeline(d: Device, format: bevy.image.TextureFormat) -> MeshPi
     make_pipeline(d, format, .Ui)?
 }
 
-// The shader reads a tightly packed stream of 25 words per vertex.
-// Keep the flag word integral even when its bits encode a subnormal.
+// One shared vertex stream followed by fixed-width gradient and slice records.
+// The final word of each vertex holds a record offset or a shadow blur value.
+priv const UI_VERTEX_WORDS: u32 = 26
+priv const UI_RECORD_WORDS: u32 = 16
+
 priv fn ui_words(meta: bevy.ui_render.UiMeta) -> Vec<u32> from {} {
     let words: Vec<u32> = []
+    let gradient_base = meta.vertices.len().to_u32() * UI_VERTEX_WORDS
+    let slice_base = gradient_base + meta.gradients.len().to_u32() * UI_RECORD_WORDS
     for v in meta.vertices {
         let c = v.color
         let r = v.radius
-        // A shadow has no border. Its blur shares the first inset word.
         let b = v.border
-        if (v.flags & bevy.ui_render.BOX_SHADOW) != 0 { b.min_inset.x = v.blur }
-        words.push(v.position.x.to_bits())
-        words.push(v.position.y.to_bits())
-        // Gradients never sample a texture. Reuse the UV word to address
-        // their shared 16-word records at the end of this upload.
-        if (v.flags & bevy.ui_render.GRADIENT) != 0 {
-            words.push(meta.vertices.len().to_u32() * 25 + v.gradient_index * 16)
-        } else { words.push(v.uv.x.to_bits()) }
-        for x in [v.uv.y, c.red, c.green, c.blue, c.alpha] { words.push(x.to_bits()) }
+        for x in [v.position.x, v.position.y, v.uv.x, v.uv.y, c.red, c.green, c.blue, c.alpha] {
+            words.push(x.to_bits())
+        }
         words.push(v.flags)
         for x in [
             r.top_left.x, r.top_right.x, r.bottom_right.x, r.bottom_left.x,
@@ -29,6 +27,11 @@ priv fn ui_words(meta: bevy.ui_render.UiMeta) -> Vec<u32> from {} {
             b.min_inset.x, b.min_inset.y, b.max_inset.x, b.max_inset.y,
             v.size.x, v.size.y, v.point.x, v.point.y
         ] { words.push(x.to_bits()) }
+        if (v.flags & bevy.ui_render.GRADIENT) != 0 {
+            words.push(gradient_base + v.record_index * UI_RECORD_WORDS)
+        } else if (v.flags & bevy.ui_render.SLICED) != 0 {
+            words.push(slice_base + v.record_index * UI_RECORD_WORDS)
+        } else { words.push(v.blur.to_bits()) }
     }
     for s in meta.gradients {
         for x in s.first { words.push(x.to_bits()) }
@@ -36,15 +39,24 @@ priv fn ui_words(meta: bevy.ui_render.UiMeta) -> Vec<u32> from {} {
         for x in [s.start.x, s.start.y, s.dir.x, s.dir.y, s.start_len, s.end_len, s.hint] { words.push(x.to_bits()) }
         words.push(s.space.shader_index())
     }
+    for s in meta.slices {
+        for group in [s.texture, s.target, s.repeat, s.atlas] {
+            for x in group { words.push(x.to_bits()) }
+        }
+    }
     move words
 }
 
 priv fn validate_ui(d: Device, meta: bevy.ui_render.UiMeta, textures: GpuImages) fails { MetalError } {
-    if meta.vertices.len() * 25 + meta.gradients.len() * 16 > 4294967295 { fail .InvalidLayout }
+    let count = meta.gradients.len() + meta.slices.len()
+    if meta.vertices.len() * UI_VERTEX_WORDS.to_u64() + count * UI_RECORD_WORDS.to_u64() > 4294967295 {
+        fail .InvalidLayout
+    }
     for vertex in meta.vertices {
-        if (vertex.flags & bevy.ui_render.GRADIENT) != 0 && vertex.gradient_index.to_u64() >= meta.gradients.len() {
-            fail .InvalidLayout
-        }
+        let gradient = (vertex.flags & bevy.ui_render.GRADIENT) != 0
+        let sliced = (vertex.flags & bevy.ui_render.SLICED) != 0
+        if gradient && (sliced || vertex.record_index.to_u64() >= meta.gradients.len()) { fail .InvalidLayout }
+        if sliced && vertex.record_index.to_u64() >= meta.slices.len() { fail .InvalidLayout }
     }
     let start = 0u64
     for batch in meta.batches {
