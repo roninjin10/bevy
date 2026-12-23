@@ -1,0 +1,128 @@
+namespace bevy.asset
+
+@derive(Copy)
+priv struct Part { start: u64, end: u64 }
+
+// Separators are ASCII, so each range is also a valid UTF-8 slice.
+// Preserve a leading "." for Path equality and parent lookup.
+priv fn next_part(path: str, mut at: u64) -> Option<Part> {
+    while at < path.len() {
+        let start = at
+        let end = std.text.find_byte_in(path, at, path.len(), 47)
+        at = end
+        if at < path.len() { at += 1 }
+        if start == end || (start > 0 && path[start..end] == ".") { continue }
+        return .Some(Part { start, end })
+    }
+    .None
+}
+
+pub fn AssetPath.parent(a: AssetPath) -> Option<AssetPath> {
+    let end: u64 = if a.path.starts_with("/") { 1 } else { 0 }
+    let at: u64 = 0
+    let .Some(first) = next_part(a.path, mut at) else { return .None }
+    let last = first
+    while next_part(a.path, mut at) is .Some(part) {
+        end = last.end
+        last = part
+    }
+    .Some(AssetPath { source: a.source.clone(), path: a.path[0..end].clone() })
+}
+
+pub fn AssetPath.full_extension(a: AssetPath) -> Option<str> {
+    let at: u64 = 0
+    let .Some(first) = next_part(a.path, mut at) else { return .None }
+    let last = first
+    while next_part(a.path, mut at) is .Some(part) { last = part }
+    let name: view str = a.path[last.start..last.end]
+    if name == "." || name == ".." { return .None }
+    let .Some(dot) = std.text.find_sub_in(name, 0, name.len(), ".") else { return .None }
+    let end = std.text.find_byte_in(name, dot + 1, name.len(), 63)
+    .Some(name[dot + 1..end].clone())
+}
+
+pub fn AssetPath.extension(a: AssetPath) -> Option<str> {
+    let .Some(ext) = a.full_extension() else { return .None }
+    let i = ext.rfind(".") catch { NotFound { .. } => { return .Some(move ext) } }
+    .Some(ext[i + 1..ext.len()].clone())
+}
+
+pub fn AssetPath.is_unapproved(a: AssetPath) -> bool {
+    if a.path.starts_with("/") { return true }
+    let depth: u64 = 0
+    for part in a.path.split_views("/") {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if depth == 0 { return true }
+            depth -= 1
+        } else { depth += 1 }
+    }
+    false
+}
+
+priv fn normalize(path: str) -> str {
+    let stack: Vec<Part> = []
+    let at: u64 = 0
+    while next_part(path, mut at) is .Some(part) {
+        let value: view str = path[part.start..part.end]
+        if value == "." { continue }
+        if value == ".." && !stack.is_empty() {
+            let top = stack[stack.len() - 1]
+            if path[top.start..top.end] != ".." {
+                stack.truncate(stack.len() - 1)
+                continue
+            }
+        }
+        stack.push(part)
+    }
+    let result = std.text.Builder.new()
+    if path.starts_with("/") { result.push_str("/") }
+    for i in 0..stack.len() {
+        if i != 0 { result.push_str("/") }
+        let part = stack[i]
+        result.push_str(path[part.start..part.end])
+    }
+    result.finish()
+}
+
+priv fn resolve_parts(base: AssetPath, target: AssetPath, embed: bool) -> AssetPath {
+    if target.path.is_empty() && target.source.is_none() && target.label.is_some() {
+        return AssetPath { source: base.source.clone(), path: base.path.clone(), label: target.label.clone() }
+    }
+    let source = if target.source.is_some() { target.source.clone() } else { base.source.clone() }
+    let path = if target.path.starts_with("/") {
+        let at: u64 = 1
+        while at < target.path.len() && target.path.byte(at) == 47 { at += 1 }
+        normalize(target.path[at..target.path.len()])
+    } else if target.source.is_some() || base.path.is_empty() {
+        normalize(target.path)
+    } else if embed && !base.path.ends_with("/") {
+        if base.parent() is .Some(parent) && !parent.path.is_empty() {
+            normalize("${parent.path}/${target.path}")
+        } else { normalize(target.path) }
+    } else { normalize("${base.path}/${target.path}") }
+    AssetPath { source: move source, path: move path, label: target.label.clone() }
+}
+
+pub fn AssetPath.resolve(base: AssetPath, target: AssetPath) -> AssetPath {
+    resolve_parts(base, target, false)
+}
+
+pub fn AssetPath.resolve_embed(base: AssetPath, target: AssetPath) -> AssetPath {
+    resolve_parts(base, target, true)
+}
+
+priv fn resolve_input(base: AssetPath, input: str, embed: bool) -> AssetPath fails { ParseAssetPathError } {
+    if input.starts_with("#") {
+        return AssetPath { source: base.source.clone(), path: base.path.clone(), label: .Some(input[1..input.len()].clone()) }
+    }
+    resolve_parts(base, AssetPath.parse(input)?, embed)
+}
+
+pub fn AssetPath.resolve_str(base: AssetPath, input: str) -> AssetPath fails { ParseAssetPathError } {
+    resolve_input(base, input, false)?
+}
+
+pub fn AssetPath.resolve_embed_str(base: AssetPath, input: str) -> AssetPath fails { ParseAssetPathError } {
+    resolve_input(base, input, true)?
+}

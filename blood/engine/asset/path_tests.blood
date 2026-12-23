@@ -1,0 +1,79 @@
+namespace bevy.asset
+
+test "paths split at the first source delimiter and final label marker" {
+    let a = AssetPath.parse("embedded://textures/木#夕.png#Sprite")?
+    assert a.source == .Some("embedded")
+    assert a.path == "textures/木#夕.png"
+    assert a.label == .Some("Sprite")
+    assert a.display() == "embedded://textures/木#夕.png#Sprite"
+    assert a.take_label() == .Some("Sprite")
+    assert a.label.is_none()
+    let remote = AssetPath.parse("http://localhost:80/fetch?uri=http://host/")?
+    assert remote.path == "localhost:80/fetch?uri=http://host/"
+    assert remote.source == .Some("http")
+    assert AssetPath.parse("")?.display() == ""
+    assert AssetPath.parse("zip://")?.path == ""
+    assert AssetPath.parse("#Mesh")?.label == .Some("Mesh")
+}
+
+test "malformed asset paths surface distinct errors with upstream precedence" {
+    assert (try AssetPath.parse("x#y://p")) is .Err(.InvalidSourceSyntax)
+    assert (try AssetPath.parse("a://x#y://p")) is .Err(.InvalidLabelSyntax)
+    assert (try AssetPath.parse("://p#")) is .Err(.MissingSource)
+    assert (try AssetPath.parse("a.png#")) is .Err(.MissingLabel)
+    assert AssetPath.parse("s://a#b://c#d")?.path == "a#b://c"
+}
+
+test "parent removes the label and extensions ignore queries and dotted directories" {
+    let p = AssetPath.parse("pack://a.b/./file.config.RON?x=1.2#Sub")?
+    let .Some(folder) = p.parent() else { assert false; return }
+    assert folder.display() == "pack://a.b"
+    assert p.full_extension() == .Some("config.RON")
+    assert p.extension() == .Some("RON")
+    assert AssetPath.parse("file.")?.extension() == .Some("")
+    assert AssetPath.parse(".hidden")?.extension() == .Some("hidden")
+    assert AssetPath.parse("a.b/x/./")?.extension().is_none()
+    assert AssetPath.parse("..")?.extension().is_none()
+    assert AssetPath.parse("/")?.parent().is_none()
+    assert AssetPath.parse("")?.parent().is_none()
+    let .Some(root) = AssetPath.parse("/a")?.parent() else { assert false; return }
+    assert root.path == "/"
+}
+
+test "embedded paths replace the filename, preserve source and handle labels separately" {
+    let p = AssetPath.parse("custom://dir/scene.gltf#A")?
+    assert p.resolve_str("a.bin")?.display() == "custom://dir/scene.gltf/a.bin"
+    assert p.resolve_embed_str("a.bin")?.display() == "custom://dir/a.bin"
+    assert p.resolve_embed_str("#B")?.display() == "custom://dir/scene.gltf#B"
+    assert p.resolve_str("#a#b")?.label == .Some("a#b")
+    assert p.resolve(AssetPath.parse("#a#b")?).path == "dir/scene.gltf/#a"
+    assert p.resolve_str("#")?.label == .Some("")
+    assert p.resolve_str("/x/../a#y")?.display() == "custom://a#y"
+    assert p.resolve_embed_str("local://folder/c")?.display() == "local://folder/c"
+    assert AssetPath.parse("dir/")?.resolve_embed_str("../foo")?.path == "foo"
+    assert AssetPath.parse("../../b")?.resolve_embed_str("a")?.path == "../../a"
+}
+
+test "unmatched parent traversal remains visible after normalization" {
+    let p = AssetPath.parse("a/b")?
+    assert !p.resolve_str("../../foo")?.is_unapproved()
+    let escaped = p.resolve_str("../../../foo")?
+    assert escaped.path == "../foo" && escaped.is_unapproved()
+    assert AssetPath.parse("/a")?.is_unapproved()
+    assert AssetPath.parse("a/.././../b")?.is_unapproved()
+    assert !AssetPath.parse("embedded://a/../b")?.is_unapproved()
+}
+
+test "path identity normalizes redundant separators while preserving parent components" {
+    let p = AssetPath.parse("a//b/./c/#Mesh")?
+    let equal = AssetPath.parse("a/b/c#Mesh")?
+    assert p == equal
+    assert p != AssetPath.parse("a/b/c#Other")?
+    assert p != AssetPath.parse("zip://a/b/c#Mesh")?
+    assert p != AssetPath.parse("./a/b/c#Mesh")?
+    assert p != AssetPath.parse("a/b/d/../c#Mesh")?
+    assert p != AssetPath.parse("/a/b/c#Mesh")?
+    let m: Map<AssetPath, u32> = Map.new()
+    m.insert(move p, 42)
+    assert m.lookup(equal) == .Some(42)
+}

@@ -22,6 +22,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 ## Verified behavior
 
+- [Asset paths](engine/asset/path.blood) parse sources, paths and labels and compare keys by Unix path components. [Resolution](engine/asset/resolve.blood) supports directory and embedded references, label-only strings, parent paths, compound extensions and unapproved traversal checks. Paths use UTF-8 and Unix separators. The verifier compares 3,024 combinations against Bevy, including malformed references and paths that leave their source.
+
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.
