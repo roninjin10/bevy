@@ -1,0 +1,94 @@
+namespace bevy.world_serialization
+
+/// A concrete ECS world that can be copied into another world.
+pub struct WorldAsset<B> { pub world: bevy.ecs.World<B> }
+
+pub fn WorldAsset.new<B>(move world: bevy.ecs.World<B>) -> WorldAsset<B> {
+    WorldAsset { world: move world }
+}
+
+priv fn fresh_world<B: std.Storable>() -> bevy.ecs.World<B> from {} fails { WorldInstanceSpawnError } {
+    match (try bevy.ecs.World.new<B>()) {
+        .Ok(world) => move world,
+        .Err(e) => fail .Entity(e),
+    }
+}
+
+pub fn WorldAsset.from_dynamic_world<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    scene: DynamicWorld, registry: bevy.ecs.ComponentRegistry<B>
+) -> WorldAsset<B> from {} fails { WorldInstanceSpawnError } {
+    let dest = fresh_world<B>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    scene.write_to_world_with(mut dest, mut table, registry)?
+    WorldAsset.new(move dest)
+}
+
+pub fn DynamicWorld.from_world_asset<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    asset: WorldAsset<B>, registry: bevy.ecs.ComponentRegistry<B>
+) -> DynamicWorld from {} fails { bevy.ecs.ReflectComponentError } {
+    DynamicWorld.from_world_with(asset.world, registry)?
+}
+
+pub fn WorldAsset.clone_with<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    asset: WorldAsset<B>, registry: bevy.ecs.ComponentRegistry<B>
+) -> WorldAsset<B> from {} fails { WorldInstanceSpawnError } {
+    let dest = fresh_world<B>()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    asset.write_to_world_with(mut dest, mut table, registry)?
+    WorldAsset.new(move dest)
+}
+
+// The pinned WorldAsset implementation checks the source entity and
+// component ID in the destination before copying. Resource values are
+// copied verbatim here, before the scene's entity map is populated.
+priv fn copy_resources<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    src: bevy.ecs.World<B>, mut dest: bevy.ecs.World<B>, registry: bevy.ecs.ComponentRegistry<B>
+) fails { WorldInstanceSpawnError } {
+    for owner in src.typed_resource_entities() {
+        let .Some(key) = src.resource_component_id(owner) else { continue }
+        if !dest.has_component(owner, key) { continue }
+        let .Some(ty) = src.component_type_id(key) else { fail .UnregisteredType(key) }
+        let .Some(entry) = registry.types.get(ty) else { fail .UnregisteredType(key) }
+        let .Some(c) = registry.get(ty) else { fail .UnregisteredResource(entry.paths.path.clone()) }
+        if !c.resource { fail .UnregisteredResource(entry.paths.path.clone()) }
+        let id = match dest.resource_entity_by_id(key) {
+            .Some(existing) => existing,
+            .None => spawn(mut dest)?,
+        }
+        if (try c.copy_to(src, mut dest, owner, id)) is .Err(e) { fail .Write(move e) }
+    }
+}
+
+pub fn WorldAsset.write_to_world_with<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    asset: WorldAsset<B>, mut dest: bevy.ecs.World<B>, mut table: Map<bevy.ecs.Entity, bevy.ecs.Entity>,
+    registry: bevy.ecs.ComponentRegistry<B>
+) fails { WorldInstanceSpawnError } {
+    let src = asset.world
+    copy_resources(src, mut dest, registry)?
+    for i in 0..src.archetype_count() {
+        for id in src.archetype_entities(i) {
+            if src.is_resource_entity(id) || table.contains(id) { continue }
+            table.insert(id, spawn(mut dest)?)
+        }
+    }
+    for i in 0..src.archetype_count() {
+        for id in src.archetype_entities(i) {
+            if src.is_resource_entity(id) { continue }
+            let .Some(target) = table.lookup(id) else { assert false; return }
+            for key in src.archetype_components(i) {
+                let .Some(ty) = src.component_type_id(key) else { fail .UnregisteredType(key) }
+                let .Some(c) = registry.get(ty) else {
+                    let .Some(entry) = registry.types.get(ty) else { fail .UnregisteredType(key) }
+                    fail .UnregisteredComponent(entry.paths.path.clone())
+                }
+                if c.ignore_clone { continue }
+                let value = match (try c.reflect(src, id)) {
+                    .Ok(.Some(v)) => move v,
+                    .Ok(.None) => { continue },
+                    .Err(e) => fail .Write(move e),
+                }
+                write_mapped(mut dest, mut table, target, c, value)?
+            }
+        }
+    }
+}

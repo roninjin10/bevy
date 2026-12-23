@@ -24,10 +24,11 @@ test "typed ECS routes component variants to separate table and sparse columns" 
     assert w.typed_id(position).is_none()
     assert w.insert_typed(a, .Position(Coordinates { x: 2, y: -5 }))?
     let p = w.typed_id(position).get()?
-    let m = w.typed_id(motion).get()?
-    assert p != m && w.storage_type(p) == .Some(.Table) && w.storage_type(m) == .Some(.SparseSet)
+    assert w.typed_id(motion).is_none()
     let original = w.location(a).get()?
     assert w.insert_typed(a, .Speed(Motion { dx: 7 }))?
+    let m = w.typed_id(motion).get()?
+    assert p != m && w.storage_type(p) == .Some(.Table) && w.storage_type(m) == .Some(.SparseSet)
     assert original.table == w.location(a).get()?.table
     assert w.insert_typed(a, .Title("unit"))?
     assert w.component(a, p)?.value is .Position(pos) && pos.x == 2 && pos.y == -5
@@ -140,4 +141,29 @@ test "typed ECS bulk migration retains unrelated cells after two new earlier col
     assert w.component(b, raw)?.value is .Title(other) && other == "swapped"
     assert !w.is_changed(a, raw) && !w.is_changed(b, raw)
     assert w.location(b).get()?.table_row == 0 && w.location(a).get()?.archetype == 3
+}
+
+test "typed ECS registers only the requested payloads in first-use bundle order" {
+    let w = World.new<Gameplay>()?
+    let pos = bevy.reflect.TypeId.of<Coordinates>()
+    let speed = bevy.reflect.TypeId.of<Motion>()
+    let title = bevy.reflect.TypeId.of<str>()
+    let id = w.spawn_typed([.Title("first"), .Speed(Motion { dx: 3 })])?
+    assert w.typed_id(pos).is_none()
+    let t = w.typed_id(title).get()?
+    let s = w.typed_id(speed).get()?
+    assert t.index < s.index
+    assert w.insert_typed(id, .Position(Coordinates { x: 2, y: 0 }))?
+    assert w.typed_id(pos).get()?.index > s.index
+    w.register_components()?
+    assert w.typed_id(title) == .Some(t) && w.typed_id(speed) == .Some(s)
+    let other = World.new<Gameplay>()?
+    let e = other.spawn_empty()?
+    assert other.insert_typed(e, .Title("local"))?
+    assert other.typed_id(speed).is_none() && other.typed_id(pos).is_none()
+    let q = Commands.new<Gameplay>()
+    q.try_insert_typed(mut other, e, .Speed(Motion { dx: 5 }), false)?
+    q.apply(mut other)?
+    assert other.typed_id(speed).get()?.index > other.typed_id(title).get()?.index
+    assert other.typed_id(pos).is_none()
 }

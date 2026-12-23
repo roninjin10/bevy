@@ -1,0 +1,75 @@
+namespace bevy.world_serialization
+
+test "world asset allocates in archetype order then remaps references into existing and new rows" {
+    let src = bevy.ecs.World.new<Objects>()?
+    let dst = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = src.spawn_empty()?
+    let b = src.spawn_typed([.LinkValue(Link { target: a }), .Local("skip")])?
+    assert src.insert_typed(a, .LinkValue(Link { target: b }))?
+    let c = src.spawn_empty()?
+    let asset = WorldAsset.new(move src)
+    let old = dst.spawn_typed([.LinkValue(Link { target: bevy.ecs.PLACEHOLDER }), .Local("keep")])?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    table.insert(b, old)
+    asset.write_to_world_with(mut dst, mut table, r)?
+    let .Some(x) = table.lookup(a) else { assert false; return }
+    let .Some(z) = table.lookup(c) else { assert false; return }
+    assert z.index == 2 && x.index == 3 && table.lookup(b) == .Some(old)
+    let link = bevy.reflect.TypeId.of<Link>()
+    assert dst.get_typed(x, link) is .Some(.LinkValue(v)) && v.target == old
+    assert dst.get_typed(old, link) is .Some(.LinkValue(v)) && v.target == x
+    assert dst.get_typed(old, bevy.reflect.TypeId.of<str>()) is .Some(.Local("keep"))
+    let .Some(key) = dst.typed_id(link) else { assert false; return }
+    dst.clear_trackers()
+    asset.write_to_world_with(mut dst, mut table, r)?
+    assert table.len() == 3 && !dst.is_added(old, key) && dst.is_changed(old, key)
+}
+
+test "world asset copies resources only when the source row and component already match in the destination" {
+    let src = bevy.ecs.World.new<Objects>()?
+    let dst = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = src.spawn_empty()?
+    let id = src.insert_typed_resource(.FocusValue(Focus { target: a }))?
+    let asset = WorldAsset.new(move src)
+    let copy = asset.clone_with(r)?
+    let ty = bevy.reflect.TypeId.of<Focus>()
+    assert copy.world.get_typed_resource(ty).is_none()
+    let x = dst.spawn_empty()?
+    assert dst.insert_typed_resource(.FocusValue(Focus { target: x }))? == id
+    let replacement = dst.spawn_empty()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    table.insert(a, replacement)
+    asset.write_to_world_with(mut dst, mut table, r)?
+    assert dst.get_typed_resource(ty) is .Some(.FocusValue(v)) && v.target == a
+    assert table.len() == 1 && table.lookup(a) == .Some(replacement)
+}
+
+test "world asset converts a dynamic world and retains independently owned snapshots" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = bevy.ecs.Entity.new(9, 3)?
+    let scene = DynamicWorld {
+        entities: [DynamicEntity { entity: a, components: [bevy.reflect.to_dynamic(Link { target: a })?] }]
+        resources: [bevy.reflect.to_dynamic(Focus { target: a })?]
+    }
+    let asset = WorldAsset.from_dynamic_world(scene, r)?
+    let snapshot = DynamicWorld.from_world_asset(asset, r)?
+    assert snapshot.entities.len() == 1 && snapshot.resources.len() == 1
+    let first = snapshot.entities[0].entity
+    assert first != a && asset.world.despawn(first)
+    assert bevy.reflect.from_reflect<Link>(snapshot.entities[0].components[0]) is .Some(l) && l.target == first
+    assert bevy.reflect.from_reflect<Focus>(snapshot.resources[0]) is .Some(f) && f.target == first
+}
+
+test "world asset missing type information fails after destination allocation" {
+    let src = bevy.ecs.World.new<Objects>()?
+    let dst = bevy.ecs.World.new<Objects>()?
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let a = src.spawn(.Local("raw"))?
+    let b = src.spawn_empty()?
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    let asset = WorldAsset.new(move src)
+    assert (try asset.write_to_world_with(mut dst, mut table, r)) is .Err(.UnregisteredType(_))
+    assert table.len() == 2 && table.contains(a) && table.contains(b)
+}
