@@ -1,0 +1,105 @@
+namespace bevy.asset
+
+test "the asset server defers values and publishes completion before storage events" {
+    let server = AssetServer.new<str>()
+    let h = server.add("leaf")
+    let id = h.id()
+    assert server.states(id) == .Some(LoadStates.uniform(.Loading))
+    assert server.get(id).is_none()
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert server.states(id) == .Some(LoadStates.uniform(.Loaded))
+    if server.get(id) is .Some(value) { assert value == "leaf" } else { assert false }
+    assert server.events.drain() == [AssetEvent.LoadedWithDependencies(id), .Added(id)]
+    h.release()
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.states(id).is_none() && server.get(id).is_none()
+    assert server.events.drain() == [AssetEvent.Unused(id), .Removed(id)]
+    server.deinit()
+}
+
+test "path additions reuse handles and pending drops cannot remove a new reference" {
+    let path = AssetPath.parse("mod://units/./trees.bin#Oak")?
+    let alias = AssetPath.parse("mod://units/trees.bin#Oak")?
+    let server = AssetServer.new<u32>()
+    let first = server.add_with_path(path, 1)
+    let id = first.id()
+    assert first.path() == .Some(path.clone())
+    assert server.states(id) == .Some(LoadStates.uniform(.NotLoaded))
+    server.update(bevy.ecs.Tick { value: 1 })
+    first.release()
+    let second = server.add_with_path(alias, 2)
+    assert second.id() == id
+    server.update(bevy.ecs.Tick { value: 2 })
+    if server.get(id) is .Some(value) { assert value == 2 } else { assert false }
+    assert server.events.drain() == [AssetEvent.LoadedWithDependencies(id), .Added(id), .LoadedWithDependencies(id), .Modified(id)]
+    assert server.id_for_path(alias) == .Some(id)
+    second.release()
+    server.update(bevy.ecs.Tick { value: 3 })
+    assert server.id_for_path(path).is_none()
+    let third = server.add_with_path(path, 3)
+    assert third.id() != id
+    third.release()
+    server.deinit()
+}
+
+test "load requests coalesce and retry once after a reported failure" {
+    let path = AssetPath.parse("a.bin")?
+    let server = AssetServer.new<str>()
+    let (first, start) = server.request(path)
+    let (second, duplicate) = server.request(path)
+    let id = first.id()
+    assert start && !duplicate && id == second.id()
+    assert server.fail_load(id, "short input")
+    server.update(bevy.ecs.Tick { value: 1 })
+    let errors = server.failures.drain()
+    assert errors.len() == 1 && errors[0].id == id && errors[0].message == "short input"
+    assert errors[0].path == .Some(path.clone())
+    assert server.events.len() == 0 && server.get(id).is_none()
+    let (retry, restart) = server.request(path)
+    assert restart && retry.id() == id
+    assert server.states(id) == .Some(LoadStates.uniform(.Loading))
+    assert server.complete(id, "bytes", [])
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.states(id) == .Some(LoadStates.uniform(.Loaded))
+    let (hit, should_load) = server.request(path)
+    assert !should_load && hit.id() == id
+    first.release()
+    second.release()
+    retry.release()
+    hit.release()
+    server.update(bevy.ecs.Tick { value: 3 })
+    assert server.id_for_path(path).is_none()
+    server.deinit()
+}
+
+test "late completions never overwrite a recycled reservation" {
+    let server = AssetServer.new<u32>()
+    let old = server.reserve_load()
+    let stale = old.id()
+    old.release()
+    server.update(bevy.ecs.Tick { value: 1 })
+    let fresh = server.reserve_load()
+    assert !server.complete(stale, 1, []) && !server.fail_load(stale, "late")
+    assert !server.complete(AssetId.default_id<u32>(), 2, [])
+    assert server.complete(fresh.id(), 3, [])
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.failures.len() == 0
+    if server.get(fresh.id()) is .Some(value) { assert value == 3 } else { assert false }
+    fresh.release()
+    server.deinit()
+}
+
+test "server completion waits for children and notifies them before their parents" {
+    let server = AssetServer.new<u32>()
+    let root = server.reserve_load()
+    let leaf = server.reserve_load()
+    assert server.complete(root.id(), 10, [leaf.id(), leaf.id()])
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert server.events.drain() == [AssetEvent.Added(root.id())]
+    assert server.complete(leaf.id(), 20, [])
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.events.drain() == [AssetEvent.LoadedWithDependencies(leaf.id()), .LoadedWithDependencies(root.id()), .Added(leaf.id())]
+    root.release()
+    leaf.release()
+    server.deinit()
+}

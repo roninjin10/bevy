@@ -1,7 +1,7 @@
 use bevy_app::{App, TaskPoolPlugin};
 use bevy_asset::{
     io::{memory::MemoryAssetReader, AssetSourceBuilder, AssetSourceId},
-    Asset, AssetApp, AssetEvent, AssetId, AssetPlugin, Assets, InvalidGenerationError,
+    Asset, AssetApp, AssetEvent, AssetId, AssetPlugin, AssetServer, Assets, InvalidGenerationError,
 };
 use bevy_ecs::prelude::Messages;
 use bevy_reflect::TypePath;
@@ -44,8 +44,7 @@ fn sample(app: &mut App, out: &mut impl Write, ids: [AssetId<Item>; 3]) -> io::R
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let mut out = io::BufWriter::new(io::stdout().lock());
+fn make_app() -> App {
     let mut app = App::new();
     app.register_asset_source(
         AssetSourceId::Default,
@@ -53,6 +52,12 @@ fn main() -> io::Result<()> {
     )
     .add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
     .init_asset::<Item>();
+    app
+}
+
+fn main() -> io::Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    let mut app = make_app();
     let uuid = AssetId::<Item>::default();
     for round in 1..=512u32 {
         let mut assets = app.world_mut().resource_mut::<Assets<Item>>();
@@ -115,6 +120,35 @@ fn main() -> io::Result<()> {
         ));
         drop(newer);
         sample(&mut app, &mut out, ids)?;
+    }
+    drop(app);
+    let mut app = make_app();
+    let server = app.world().resource::<AssetServer>().clone();
+    for round in 1..=128u32 {
+        let first = server.add_with_path("units/data.bin#Tree", Item(round));
+        let other = server.add(Item(round + 10));
+        let ids = [first.id(), other.id(), uuid];
+        assert!(matches!(
+            server.load_state(&first),
+            bevy_asset::LoadState::NotLoaded
+        ));
+        assert!(server.load_state(&other).is_loading());
+        sample(&mut app, &mut out, ids)?;
+        assert!(server.is_loaded_with_dependencies(&first));
+        let copy = server.load::<Item>("units/./data.bin#Tree");
+        assert_eq!(first.id(), copy.id());
+        drop(first);
+        let keep = (round % 2 == 0).then(|| copy.clone());
+        drop(copy);
+        let replacement = server.add_with_path("units/data.bin#Tree", Item(round + 20));
+        assert_eq!(replacement.id(), ids[0]);
+        drop(other);
+        sample(&mut app, &mut out, ids)?;
+        drop(replacement);
+        sample(&mut app, &mut out, ids)?;
+        drop(keep);
+        sample(&mut app, &mut out, ids)?;
+        assert!(server.get_load_states(ids[0]).is_none());
     }
     out.flush()
 }

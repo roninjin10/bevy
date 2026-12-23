@@ -1,0 +1,140 @@
+namespace bevy.asset
+
+priv enum Completion<A> {
+    Loaded(AssetIndex, A, Vec<AssetIndex>),
+    Failed(AssetIndex, str)
+}
+
+pub struct AssetLoadFailedEvent<A> {
+    pub id: AssetId<A>
+    pub path: Option<AssetPath>
+    pub message: str
+}
+
+/// One asset type per server. Handles are available immediately. Updates
+/// apply queued values, notify waiters and then retire unused assets.
+pub linear struct AssetServer<A> {
+    priv store: Assets<A>
+    priv paths: Map<AssetPath, AssetIndex>
+    priv names: Map<AssetIndex, AssetPath>
+    priv loads: LoadGraph
+    priv completions: Vec<Completion<A>> = []
+    pub events: bevy.ecs.Messages<AssetEvent<A>>
+    pub failures: bevy.ecs.Messages<AssetLoadFailedEvent<A>>
+    pub changes: AssetChanges<A>
+}
+
+pub fn AssetServer.new<A>() -> AssetServer<A> {
+    AssetServer {
+        store: Assets.new<A>(), paths: Map.new(), names: Map.new(), loads: LoadGraph.new(),
+        failures: bevy.ecs.Messages.new<AssetLoadFailedEvent<A>>(),
+        events: bevy.ecs.Messages.new<AssetEvent<A>>(), changes: AssetChanges.new<A>()
+    }
+}
+
+pub fn AssetServer.deinit<A>(move server: AssetServer<A>) {
+    let AssetServer { store, .. } = move server
+    store.deinit()
+}
+
+pub fn AssetServer.states<A>(server: AssetServer<A>, id: AssetId<A>) -> Option<LoadStates> {
+    let .Index(key) = id else { return .None }
+    server.loads.states(key)
+}
+
+pub fn AssetServer.id_for_path<A>(server: AssetServer<A>, path: AssetPath) -> Option<AssetId<A>> {
+    let .Some(key) = server.paths.lookup(path) else { return .None }
+    .Some(.Index(key))
+}
+
+pub fn AssetServer.get<A>(server: AssetServer<A>, id: AssetId<A>) -> Option<view A> from { server } {
+    server.store.get(id)
+}
+
+pub fn AssetServer.add<A>(mut server: AssetServer<A>, move value: A) -> Handle<A> {
+    let handle = server.reserve_load()
+    let _ = server.complete(handle.id(), move value, [])
+    move handle
+}
+
+priv fn path_index<A>(mut server: AssetServer<A>, path: AssetPath) -> AssetIndex {
+    if server.paths.lookup(path) is .Some(key) {
+        retain_index(mut server.store, key)
+        return key
+    }
+    let key = reserve_pending(mut server.store)
+    server.paths.insert(path.clone(), key)
+    server.names.insert(key, path.clone())
+    server.loads.start(key, .NotLoaded)
+    key
+}
+
+pub fn AssetServer.add_with_path<A>(mut server: AssetServer<A>, path: AssetPath, move value: A) -> Handle<A> {
+    let key = path_index(mut server, path)
+    server.completions.push(.Loaded(key, move value, []))
+    make_strong<A>(server.store.drops, key, .Some(path.clone()))
+}
+
+pub fn AssetServer.reserve_load<A>(mut server: AssetServer<A>) -> Handle<A> {
+    let key = reserve_pending(mut server.store)
+    server.loads.start(key, .Loading)
+    make_strong<A>(server.store.drops, key, .None)
+}
+
+/// The caller starts work only if the second result is true.
+pub fn AssetServer.request<A>(mut server: AssetServer<A>, path: AssetPath) -> (Handle<A>, bool) {
+    let key = path_index(mut server, path)
+    let states = server.loads.states(key) ?? LoadStates.uniform(.NotLoaded)
+    let start = states.asset == .NotLoaded || states.asset is .Failed(_)
+    if start { server.loads.start(key, .Loading) }
+    (make_strong<A>(server.store.drops, key, .Some(path.clone())), start)
+}
+
+pub fn AssetServer.complete<A>(mut server: AssetServer<A>, id: AssetId<A>, move value: A, dependencies: [AssetId<A>]) -> bool {
+    let .Index(key) = id else { return false }
+    if server.loads.states(key).is_none() { return false }
+    let children: Vec<AssetIndex> = []
+    for dep in dependencies {
+        if dep is .Index(index) { children.push(index) }
+    }
+    server.completions.push(.Loaded(key, move value, move children))
+    true
+}
+
+pub fn AssetServer.fail_load<A>(mut server: AssetServer<A>, id: AssetId<A>, move message: str) -> bool {
+    let .Index(key) = id else { return false }
+    if server.loads.states(key).is_none() { return false }
+    server.completions.push(.Failed(key, move message))
+    true
+}
+
+pub fn AssetServer.update<A: std.Storable>(mut server: AssetServer<A>, tick: bevy.ecs.Tick) {
+    server.events.update()
+    server.failures.update()
+    let completions = std.mem.take(mut server.completions)
+    for completion in move completions {
+        match move completion {
+            .Loaded(key, value, dependencies) => {
+                let result = try server.store.insert(.Index(key), move value)
+                assert result is .Ok(_)
+                server.loads.loaded(key, dependencies)
+            },
+            .Failed(key, message) => {
+                server.loads.failed(key)
+                let path = server.names.lookup(key)
+                let _ = server.failures.write(AssetLoadFailedEvent { id: .Index(key), path: move path, message: move message })
+            },
+        }
+    }
+    for key in server.loads.drain_ready() {
+        let _ = server.events.write(.LoadedWithDependencies(.Index(key)))
+    }
+    server.store.track()
+    for event in server.store.events {
+        if event is .Unused(.Index(key)) {
+            server.loads.forget(key)
+            if server.names.remove(key) is .Some(path) { let _ = server.paths.remove(path) }
+        }
+    }
+    server.store.flush_events(mut server.events, mut server.changes, tick)
+}

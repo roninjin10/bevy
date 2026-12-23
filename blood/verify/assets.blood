@@ -14,15 +14,31 @@ priv fn asset_snapshot(
     mut assets: bevy.asset.Assets<u32>, ids: [bevy.asset.AssetId<u32>],
     mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>
 ) {
-    offsets.push(bytes.len())
     assets.track()
+    let events = assets.drain_events()
+    write_snapshot(assets, ids, events, mut bytes, mut offsets)
+}
+
+priv fn server_snapshot(
+    mut server: bevy.asset.AssetServer<u32>, ids: [bevy.asset.AssetId<u32>],
+    mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>
+) {
+    server.update(bevy.ecs.Tick { value: offsets.len().to_u32() })
+    let events = server.events.drain()
+    write_snapshot(server.store, ids, events, mut bytes, mut offsets)
+}
+
+priv fn write_snapshot(
+    assets: bevy.asset.Assets<u32>, ids: [bevy.asset.AssetId<u32>], events: [bevy.asset.AssetEvent<u32>],
+    mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>
+) {
+    offsets.push(bytes.len())
     bytes.push_u32_le(assets.len().to_u32())
     for id in ids {
         bytes.push_u64_le(asset_bits(id))
         if assets.get(id) is .Some(item) { bytes.push_u32_le(item) }
         else { bytes.push_u32_le(0) }
     }
-    let events = assets.drain_events()
     bytes.push_byte(events.len().to_u8())
     for event in events {
         let (tag, id) = match event {
@@ -79,10 +95,47 @@ priv fn asset_records(mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>) {
     assert ok
 }
 
+priv fn server_records(mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>) fails { VerificationError } {
+    let .Ok(path) = try bevy.asset.AssetPath.parse("units/data.bin#Tree") else { fail .AssetMismatch }
+    let .Ok(alias) = try bevy.asset.AssetPath.parse("units/./data.bin#Tree") else { fail .AssetMismatch }
+    let server = bevy.asset.AssetServer.new<u32>()
+    let ok = true
+    for n in 1..129 {
+        let round = n.to_u32()
+        let first = server.add_with_path(path, round)
+        let other = server.add(round + 10)
+        let ids = [first.id(), other.id(), bevy.asset.AssetId.default_id<u32>()]
+        ok = ok && server.states(ids[0]) == .Some(bevy.asset.LoadStates.uniform(.NotLoaded))
+        ok = ok && server.states(ids[1]) == .Some(bevy.asset.LoadStates.uniform(.Loading))
+        server_snapshot(mut server, ids, mut bytes, mut offsets)
+        ok = ok && server.states(ids[0]) == .Some(bevy.asset.LoadStates.uniform(.Loaded))
+        let (copy, start) = server.request(alias)
+        ok = ok && !start && copy.id() == first.id()
+        first.release()
+        let keep: Option<bevy.asset.Handle<u32>> = if round % 2 == 0 { .Some(copy.share()) } else { .None }
+        copy.release()
+        let replacement = server.add_with_path(path, round + 20)
+        ok = ok && replacement.id() == ids[0]
+        other.release()
+        server_snapshot(mut server, ids, mut bytes, mut offsets)
+        replacement.release()
+        server_snapshot(mut server, ids, mut bytes, mut offsets)
+        match move keep {
+            .Some(h) => h.release(),
+            .None => {},
+        }
+        server_snapshot(mut server, ids, mut bytes, mut offsets)
+        ok = ok && server.states(ids[0]).is_none()
+    }
+    server.deinit()
+    assert ok
+}
+
 priv fn asset_lifetimes(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
     let bytes = std.bytes.Bytes.new()
     let offsets: Vec<u64> = []
     asset_records(mut bytes, mut offsets)
+    server_records(mut bytes, mut offsets)?
     let actual = bytes.view_of()
     let sample: u64 = 0
     for i in 0..std.num.min(actual.len(), data.len()) {
