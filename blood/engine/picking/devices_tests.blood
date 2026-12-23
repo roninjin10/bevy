@@ -1,0 +1,84 @@
+namespace bevy.picking
+
+priv fn touch_event(window: bevy.ecs.Entity, id: u64, phase: bevy.input.TouchPhase, pos: f32) -> bevy.input.TouchInput {
+    bevy.input.TouchInput { window, id, phase, position: bevy.math.Vec2.splat(pos) }
+}
+
+test "picking devices process mouse before touch and preserve logical coordinates and button ordering" {
+    let w = bevy.ecs.World.new<u8>()?
+    let id = w.spawn_empty()?
+    let missing = w.spawn_empty()?
+    w.insert_window(id, [.Window(bevy.window.Window {
+        resolution: bevy.window.WindowResolution.new(100, 100).with_scale_factor_override(2.0)
+    })])?
+    let events = bevy.window.WindowMessages.new()
+    let devices = PickingDevices.new(events)
+    let state = PickingState.new()
+    devices.startup(mut state)
+    let _ = events.raw.write(.TouchInput(touch_event(id, 5, .Started, 10.0)))
+    for window in [missing, id] {
+        let _ = events.raw.write(.CursorMoved(bevy.window.RawCursorMoved {
+            window, physical_position: bevy.math.DVec2.new(13.0, 14.0)
+        }))
+    }
+    for button in [bevy.input.MouseButton.Left, .Forward, .Other(9), .Right, .Middle, .Back] {
+        let _ = events.raw.write(.MouseButtonInput(bevy.input.MouseButtonInput { button, state: .Pressed, window: id }))
+    }
+    let _ = events.raw.write(.MouseWheel(bevy.input.MouseWheel { unit: .Pixel, x: 1.0, y: -2.0, window: id, phase: .Moved }))
+    devices.collect(w, events, mut state)
+    devices.collect(w, events, mut state)
+    let reader = state.input.cursor()
+    assert reader.unread(state.input) == 6
+    let move_event = reader.read_next(state.input).get()?
+    let position = bevy.math.Vec2.new(6.5, 7.0)
+    assert move_event.location.position == position && move_event.location.target == .Window(id)
+    assert move_event.action == .Move { delta: position }
+    for button in [PointerButton.Primary, .Secondary, .Middle] {
+        let e = reader.read_next(state.input).get()?
+        assert e.pointer_id == .Mouse && e.location.position == position && e.action == .Press(button)
+    }
+    let wheel = reader.read_next(state.input).get()?
+    assert wheel.action == .Scroll { unit: .Pixel, x: 1.0, y: -2.0, phase: .Moved }
+    let touch = reader.read_next(state.input).get()?
+    assert touch.pointer_id == .Touch(5) && touch.action == .Press(.Primary)
+    assert state.pointers.len() == 2 && state.pointers[1].location == .Some(touch.location.clone())
+    state.process_input(w, [])
+    assert state.pointers[0].press.middle && state.pointers[1].press.primary
+}
+
+test "picking devices retain independent cursors and deactivate ended contacts from typed messages at Last" {
+    let w = bevy.ecs.World.new<u8>()?
+    let id = w.spawn_empty()?
+    let events = bevy.window.WindowMessages.new()
+    let devices = PickingDevices.new(events)
+    let state = PickingState.new()
+    devices.startup(mut state)
+    devices.settings.is_touch_enabled = false
+    let _ = events.raw.write(.TouchInput(touch_event(id, 8, .Moved, 1.0)))
+    let _ = events.raw.write(.TouchInput(touch_event(id, 9, .Started, 5.0)))
+    devices.collect(w, events, mut state)
+    assert state.pointers.len() == 1 && state.input.len() == 0
+    devices.settings.is_touch_enabled = true
+    for i in 0..2 {
+        let _ = events.raw.write(.TouchInput(touch_event(id, 9, .Moved, 7.0)))
+    }
+    let _ = events.raw.write(.TouchInput(touch_event(id, 9, .Ended, 7.0)))
+    let _ = events.raw.write(.TouchInput(touch_event(id, 9, .Canceled, 7.0)))
+    devices.collect(w, events, mut state)
+    let batch = state.input.drain()
+    assert batch.len() == 4 && batch[1].action == .Move { delta: bevy.math.Vec2.splat(2.0) }
+    assert batch[2].action == .Release(.Primary) && batch[3].action == .Cancel
+    devices.deactivate(events, mut state)
+    assert state.pointers.len() == 2
+    events.send_typed_window_events(mut w)
+    devices.deactivate(events, mut state)
+    assert state.pointers.len() == 1 && state.pointers[0].id == .Mouse
+}
+
+test "picking devices schedule mouse startup once before input and clean up at Last" {
+    let app = bevy.app.App.new<u8>()
+    PointerInputPlugin.build(mut app, 1u8, 2u8, 3u8)?
+    let order: Vec<u8> = []
+    for _ in 0..2 { app.update(.FixedTimesteps(0), { system, _ => order.push(system); .Ok(()) })? }
+    assert order == [1, 2, 3, 2, 3]
+}

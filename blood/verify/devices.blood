@@ -1,0 +1,118 @@
+namespace parity
+
+priv fn send_device_events(mut events: bevy.window.WindowMessages, i: u64, window: bevy.ecs.Entity) {
+    let step = i % 8
+    let xy = bevy.math.Vec2.new((i % 71).to_f32(), (i % 137).to_f32())
+    let phase: bevy.input.TouchPhase = match step {
+        0 => .Started, 7 => if i & 8 == 0 { .Ended } else { .Canceled }, _ => .Moved
+    }
+    let touch = bevy.input.TouchInput { window, phase, id: i / 8 % 3, position: xy }
+    if step == 2 { let _ = events.raw.write(.TouchInput(touch.clone())) }
+    let _ = events.raw.write(.TouchInput(move touch))
+    if i % 5 != 0 {
+        let point = bevy.math.DVec2.new((i % 211).to_f64() + 0.125, (i % 173).to_f64() + 0.75)
+        let _ = events.raw.write(.CursorMoved(bevy.window.RawCursorMoved { window, physical_position: point }))
+    }
+    let buttons = [bevy.input.MouseButton.Left, .Right, .Middle, .Back, .Forward, .Other(9)]
+    let _ = events.raw.write(.MouseButtonInput(bevy.input.MouseButtonInput {
+        window, button: buttons[i / 2 % 6], state: if i % 2 == 0 { .Pressed } else { .Released }
+    }))
+    if step % 3 == 0 {
+        let _ = events.raw.write(.MouseWheel(bevy.input.MouseWheel {
+            window, unit: if i % 2 == 0 { .Line } else { .Pixel }, x: xy.x, y: -xy.y, phase: .Moved
+        }))
+    }
+}
+
+priv fn compare_device_vec(data: [u8], mut at: u64, v: bevy.math.Vec2) -> bool {
+    picking_value(data, mut at, v.x) && picking_value(data, mut at, v.y)
+}
+
+priv fn button_code(button: bevy.picking.PointerButton) -> u8 {
+    match button { .Primary => 0, .Secondary => 1, .Middle => 2 }
+}
+
+priv fn compare_device_events(
+    data: [u8], mut at: u64, events: [bevy.picking.PointerInput], primary: bevy.ecs.Entity, secondary: bevy.ecs.Entity
+) -> bool {
+    if at >= data.len() || events.len() != data[at].to_u64() { return false }
+    at += 1
+    for event in events {
+        if at + 3 > data.len() { return false }
+        let pointer: bevy.picking.PointerId = if data[at] == 0 { .Mouse } else { .Touch(data[at].to_u64() - 1) }
+        let window = if data[at + 1] == 0 { primary } else { secondary }
+        if event.pointer_id != pointer || event.location.target != .Window(window) { return false }
+        let code: u8 = match event.action {
+            .Move { .. } => 0, .Press(b) => 1 + button_code(b), .Release(b) => 4 + button_code(b),
+            .Cancel => 7, .Scroll { unit, .. } => if unit == .Line { 8 } else { 9 }
+        }
+        if data[at + 2] != code { return false }
+        at += 3
+        if !compare_device_vec(data, mut at, event.location.position) { return false }
+        if event.action is .Move { delta } && !compare_device_vec(data, mut at, delta) { return false }
+        if event.action is .Scroll { x, y, phase, .. } {
+            if phase != .Moved || !compare_device_vec(data, mut at, bevy.math.Vec2.new(x, y)) { return false }
+        }
+    }
+    true
+}
+
+priv fn compare_device_pointer(
+    data: [u8], mut at: u64, pointers: [bevy.picking.Pointer], id: bevy.picking.PointerId
+) -> bool {
+    if at >= data.len() { return false }
+    let expected = data[at]
+    at += 1
+    for p in pointers {
+        if p.id != id { continue }
+        let flags: u8 = 1
+        if p.press.primary { flags |= 2 }
+        if p.press.secondary { flags |= 4 }
+        if p.press.middle { flags |= 8 }
+        if p.location is .Some(location) {
+            flags |= 16
+            if !compare_device_vec(data, mut at, location.position) { return false }
+        }
+        return flags == expected
+    }
+    expected == 0
+}
+
+priv fn device_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .DevicesMismatch }
+    let .Ok(first) = try w.spawn_empty() else { fail .DevicesMismatch }
+    let .Ok(second) = try w.spawn_empty() else { fail .DevicesMismatch }
+    let win = bevy.window.Window {}
+    win.resolution.set_scale_factor(1.75)
+    if (try w.insert_window(first, [.Window(move win), .PrimaryWindow])) is .Err(_) { fail .DevicesMismatch }
+    if (try w.insert_window(second, [.Window(bevy.window.Window {})])) is .Err(_) { fail .DevicesMismatch }
+    let app = bevy.app.App.new<u8>()
+    if (try bevy.picking.PointerInputPlugin.build(mut app, 1u8, 2u8, 3u8)) is .Err(_) { fail .DevicesMismatch }
+    app.add_system(.PreUpdate, 4u8)
+    let events = bevy.window.WindowMessages.new()
+    let devices = bevy.picking.PickingDevices.new(events)
+    let state = bevy.picking.PickingState.new()
+    let at: u64 = 0
+    for i in 0..2048 {
+        state.begin_frame()
+        events.rotate_messages()
+        send_device_events(mut events, i, if i % 3 == 0 { second } else { first })
+        events.send_typed_window_events(mut w)
+        let ok: Option<()> = try app.update(.FixedTimesteps(0), { system, _ =>
+            match system {
+                1 => devices.startup(mut state),
+                2 => devices.collect(w, events, mut state),
+                3 => devices.deactivate(events, mut state),
+                _ => state.process_input(w, [])
+            }
+            .Ok(())
+        })
+        if ok.is_none() || !compare_device_events(data, mut at, state.input.drain(), first, second) ||
+            !compare_device_pointer(data, mut at, state.pointers, .Mouse) ||
+            !compare_device_pointer(data, mut at, state.pointers, .Touch(i / 8 % 3)) {
+            std.sys.Stdio.write_out("Pointer device mismatch at frame $i, byte $at\n")?
+            fail .DevicesMismatch
+        }
+    }
+    if at != data.len() { fail .DevicesMismatch }
+}

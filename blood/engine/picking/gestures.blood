@@ -1,0 +1,179 @@
+namespace bevy.picking
+
+@derive(Copy, Eq, Hash)
+priv struct ButtonKey { pointer: PointerId, button: PointerButton }
+
+@derive(Copy)
+priv struct Click { at: bevy.time.Duration, count: u8 }
+
+priv struct Press { at: bevy.time.Duration, start: bevy.math.Vec2, hit: HitData }
+
+@derive(Copy)
+pub struct DragEntry { pub start_pos: bevy.math.Vec2, pub latest_pos: bevy.math.Vec2 }
+
+priv struct Gestures {
+    pressing: Map<bevy.ecs.Entity, Press>
+    clicking: Map<bevy.ecs.Entity, Click>
+    dragging: Map<bevy.ecs.Entity, DragEntry>
+    over: Map<bevy.ecs.Entity, HitData>
+}
+
+priv fn Gestures.new() -> Gestures {
+    Gestures { pressing: Map.new(), clicking: Map.new(), dragging: Map.new(), over: Map.new() }
+}
+
+priv fn Gestures.clear(mut g: Gestures) {
+    g.pressing.clear()
+    g.dragging.clear()
+    g.over.clear()
+}
+
+pub struct PointerEvents {
+    pub messages: bevy.ecs.Messages<PointerEvent>
+    priv input: bevy.ecs.MessageCursor<PointerInput>
+    priv pending: bevy.ecs.MessageCursor<PointerEvent>
+    priv buttons: Map<ButtonKey, Gestures>
+    priv locations: Map<PointerId, Location>
+    priv paths: Map<bevy.ecs.Entity, Vec<bevy.ecs.Entity>>
+}
+
+pub fn PointerEvents.new() -> PointerEvents {
+    let messages = bevy.ecs.Messages.new<PointerEvent>()
+    let pending = messages.cursor()
+    PointerEvents {
+        messages: move messages, pending, input: bevy.ecs.Messages.new<PointerInput>().cursor(),
+        buttons: Map.new(), locations: Map.new(), paths: Map.new()
+    }
+}
+
+priv fn emit(
+    mut output: bevy.ecs.Messages<PointerEvent>, pointer_id: PointerId, location: Location,
+    entity: bevy.ecs.Entity, kind: PointerEventKind
+) {
+    let _ = output.write(PointerEvent { entity, pointer_id, location: location.clone(), kind })
+}
+
+priv fn press_button(
+    mut g: Gestures, mut output: bevy.ecs.Messages<PointerEvent>, key: ButtonKey, loc: Location,
+    current: Map<bevy.ecs.Entity, HitData>, now: bevy.time.Duration
+) {
+    for id in current.keys_view() {
+        let .Some(data) = current.lookup(id) else { continue }
+        let count: u8 = 1
+        if g.clicking.lookup(id) is .Some(last) { count = if last.count == 255 { 255 } else { last.count + 1 } }
+        g.clicking.insert(id, Click { at: now, count })
+        emit(mut output, key.pointer, loc, id, .Press { button: key.button, hit: data, count })
+        g.pressing.insert(id, Press { at: now, start: loc.position, hit: data })
+    }
+}
+
+priv fn release_button(
+    mut g: Gestures, mut output: bevy.ecs.Messages<PointerEvent>, key: ButtonKey, loc: Location,
+    previous: Map<bevy.ecs.Entity, HitData>, now: bevy.time.Duration
+) {
+    let button = key.button
+    for id in previous.keys_view() {
+        let .Some(data) = previous.lookup(id) else { continue }
+        if g.pressing.get_view(id) is .Some(press) {
+            let count: u8 = if g.clicking.lookup(id) is .Some(last) { last.count } else { 1 }
+            g.clicking.insert(id, Click { at: now, count })
+            emit(mut output, key.pointer, loc, id, .Click { button, hit: data, duration: now.minus(press.at), count })
+        }
+        emit(mut output, key.pointer, loc, id, .Release { button, hit: data })
+    }
+    for source in g.dragging.keys_view() {
+        let .Some(drag) = g.dragging.lookup(source) else { continue }
+        for target in g.over.keys_view() {
+            let .Some(data) = g.over.lookup(target) else { continue }
+            emit(mut output, key.pointer, loc, target, .DragDrop { button, dropped: source, hit: data })
+        }
+        emit(mut output, key.pointer, loc, source, .DragEnd { button, distance: drag.latest_pos.sub(drag.start_pos) })
+        for target in g.over.keys_view() {
+            let .Some(data) = g.over.lookup(target) else { continue }
+            emit(mut output, key.pointer, loc, target, .DragLeave { button, dragged: source, hit: data })
+        }
+    }
+    g.clear()
+}
+
+priv fn drag_button(
+    mut g: Gestures, mut output: bevy.ecs.Messages<PointerEvent>, key: ButtonKey, loc: Location,
+    current: Map<bevy.ecs.Entity, HitData>
+) {
+    let button = key.button
+    for source in g.pressing.keys_view() {
+        if g.dragging.contains(source) { continue }
+        let .Some(press) = g.pressing.get_view(source) else { continue }
+        g.dragging.insert(source, DragEntry { start_pos: press.start, latest_pos: press.start })
+        emit(mut output, key.pointer, loc, source, .DragStart { button, hit: press.hit })
+        for target in current.keys_view() {
+            if target == source { continue }
+            let .Some(data) = current.lookup(target) else { continue }
+            g.over.insert(target, data)
+            emit(mut output, key.pointer, loc, target, .DragEnter { button, dragged: source, hit: data })
+        }
+    }
+    for i in 0..g.dragging.len() {
+        let source = g.dragging.keys_view()[i]
+        let drag = g.dragging.values_view()[i]
+        let delta = loc.position.sub(drag.latest_pos)
+        if delta == bevy.math.Vec2.splat(0.0) { continue }
+        let distance = loc.position.sub(drag.start_pos)
+        emit(mut output, key.pointer, loc, source, .Drag { button, distance, delta })
+        let drags = g.dragging.values_view_mut()
+        drags[i].latest_pos = loc.position
+        for target in current.keys_view() {
+            if target == source { continue }
+            let .Some(data) = current.lookup(target) else { continue }
+            emit(mut output, key.pointer, loc, target, .DragOver { button, dragged: source, hit: data })
+        }
+    }
+}
+
+priv fn process_action(
+    mut events: PointerEvents, input: PointerInput, current: Map<bevy.ecs.Entity, HitData>,
+    previous: Map<bevy.ecs.Entity, HitData>, now: bevy.time.Duration, interval: bevy.time.Duration
+) {
+    let pointer = input.pointer_id
+    let loc = input.location
+    match input.action {
+        .Press(button) | .Release(button) => {
+            let key = ButtonKey { pointer, button }
+            let g = events.buttons.remove(key) ?? Gestures.new()
+            g.clicking.retain({ _, last => now.minus(last.at) <= interval })
+            if input.action is .Press(_) { press_button(mut g, mut events.messages, key, loc, current, now) }
+            else { release_button(mut g, mut events.messages, key, loc, previous, now) }
+            events.buttons.insert(key, move g)
+        },
+        .Move { delta } => {
+            if delta == bevy.math.Vec2.splat(0.0) { return }
+            for button in [PointerButton.Primary, .Secondary, .Middle] {
+                let key = ButtonKey { pointer, button }
+                let .Some(slot) = events.buttons.index_of_opt(key) else { continue }
+                let states = events.buttons.values_view_mut()
+                drag_button(mut states[slot], mut events.messages, key, loc, current)
+            }
+            for id in current.keys_view() {
+                let .Some(data) = current.lookup(id) else { continue }
+                emit(mut events.messages, pointer, loc, id, .Move { hit: data, delta })
+            }
+        },
+        .Scroll { unit, x, y, phase } => {
+            for id in current.keys_view() {
+                let .Some(data) = current.lookup(id) else { continue }
+                emit(mut events.messages, pointer, loc, id, .Scroll { unit, x, y, phase, hit: data })
+            }
+        },
+        .Cancel => {
+            for id in current.keys_view() {
+                let .Some(data) = current.lookup(id) else { continue }
+                emit(mut events.messages, pointer, loc, id, .Cancel(data))
+            }
+            for button in [PointerButton.Primary, .Secondary, .Middle] {
+                let .Some(slot) = events.buttons.index_of_opt(ButtonKey { pointer, button }) else { continue }
+                let states = events.buttons.values_view_mut()
+                states[slot].clear()
+            }
+        }
+    }
+}

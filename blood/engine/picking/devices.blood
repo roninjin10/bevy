@@ -1,0 +1,129 @@
+namespace bevy.picking
+
+@derive(Copy, Eq)
+pub struct PointerInputSettings {
+    pub is_mouse_enabled: bool = true
+    pub is_touch_enabled: bool = true
+}
+
+/// Input systems have independent message cursors so one device can be
+/// disabled without consuming the other device's queued events.
+pub struct PickingDevices {
+    pub settings: PointerInputSettings = PointerInputSettings {}
+    priv last_cursor: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+    priv contacts: Map<u64, bevy.input.TouchInput>
+    priv mouse: bevy.ecs.MessageCursor<bevy.window.WindowEvent>
+    priv touch: bevy.ecs.MessageCursor<bevy.window.WindowEvent>
+    priv ended: bevy.ecs.MessageCursor<bevy.input.TouchInput>
+}
+
+pub fn PickingDevices.new(events: bevy.window.WindowMessages) -> PickingDevices {
+    PickingDevices {
+        contacts: Map.new(), mouse: events.raw.cursor(), touch: events.raw.cursor(), ended: events.pointer.touch.cursor()
+    }
+}
+
+pub fn PickingDevices.startup(_devices: PickingDevices, mut state: PickingState) {
+    state.pointers.push(Pointer { id: .Mouse })
+}
+
+priv fn mouse_button(button: bevy.input.MouseButton) -> Option<PointerButton> {
+    match button {
+        .Left => .Some(.Primary), .Middle => .Some(.Middle), .Right => .Some(.Secondary),
+        .Back | .Forward | .Other(_) => .None
+    }
+}
+
+priv fn emit_mouse(mut state: PickingState, window: bevy.ecs.Entity, position: bevy.math.Vec2, action: PointerAction) {
+    let _ = state.input.write(PointerInput {
+        pointer_id: .Mouse, location: Location { target: .Window(window), position }, action
+    })
+}
+
+priv fn mouse_events<B>(
+    mut devices: PickingDevices, w: bevy.ecs.World<B>, events: bevy.window.WindowMessages, mut state: PickingState
+) {
+    while devices.mouse.next_id(events.raw) is .Some(id) {
+        let .Some(event) = events.raw.get_view(id) else { continue }
+        match event {
+            .CursorMoved(e) => {
+                let .Some(win) = w.window(e.window) else { continue }
+                if w.is_disabled(e.window) { continue }
+                let pos = e.physical_position.divide(win.scale_factor().to_f64()).as_vec2()
+                emit_mouse(mut state, e.window, pos, .Move { delta: pos.sub(devices.last_cursor) })
+                devices.last_cursor = pos
+            },
+            .MouseButtonInput(e) => {
+                let .Some(button) = mouse_button(e.button) else { continue }
+                let action: PointerAction = if e.state.is_pressed() { .Press(button) } else { .Release(button) }
+                emit_mouse(mut state, e.window, devices.last_cursor, action)
+            },
+            .MouseWheel(e) => {
+                emit_mouse(mut state, e.window, devices.last_cursor, .Scroll { unit: e.unit, x: e.x, y: e.y, phase: e.phase })
+            },
+            _ => {}
+        }
+    }
+}
+
+priv fn touch_action(mut devices: PickingDevices, e: bevy.input.TouchInput) -> Option<PointerAction> {
+    match e.phase {
+        .Started => {
+            devices.contacts.insert(e.id, e.clone())
+            .Some(.Press(.Primary))
+        },
+        .Moved => {
+            let prior = devices.contacts.remove(e.id)
+            devices.contacts.insert(e.id, e.clone())
+            let .Some(last) = prior else { return .None }
+            if last == e { return .None }
+            .Some(.Move { delta: e.position.sub(last.position) })
+        },
+        .Ended | .Canceled => {
+            let _ = devices.contacts.remove(e.id)
+            if e.phase == .Ended { .Some(.Release(.Primary)) } else { .Some(.Cancel) }
+        }
+    }
+}
+
+pub fn PickingDevices.collect<B>(
+    mut devices: PickingDevices, w: bevy.ecs.World<B>, events: bevy.window.WindowMessages, mut state: PickingState
+) {
+    if devices.settings.is_mouse_enabled { mouse_events(mut devices, w, events, mut state) }
+    if !devices.settings.is_touch_enabled { return }
+    while devices.touch.next_id(events.raw) is .Some(id) {
+        let .Some(event) = events.raw.get_view(id) else { continue }
+        let .TouchInput(e) = event else { continue }
+        let .Some(action) = touch_action(mut devices, e) else { continue }
+        let pointer_id = PointerId.Touch(e.id)
+        let location = Location { target: .Window(e.window), position: e.position }
+        if e.phase == .Started {
+            state.pointers.push(Pointer { id: pointer_id, location: .Some(location.clone()) })
+        }
+        let _ = state.input.write(PointerInput { pointer_id, location: move location, action })
+    }
+}
+
+pub fn PickingDevices.deactivate(mut devices: PickingDevices, events: bevy.window.WindowMessages, mut state: PickingState) {
+    if !devices.settings.is_touch_enabled { return }
+    let finished = Set.new<PointerId>()
+    while devices.ended.next_id(events.pointer.touch) is .Some(id) {
+        let .Some(touch) = events.pointer.touch.get_view(id) else { continue }
+        if touch.phase == .Ended || touch.phase == .Canceled { let _ = finished.insert(.Touch(touch.id)) }
+    }
+    if finished.len() != 0 { state.pointers.retain({ p => !finished.contains(p.id) }) }
+}
+
+@derive(Copy)
+pub struct PointerInputPlugin {}
+
+pub fn PointerInputPlugin.build<S>(
+    mut app: bevy.app.App<S>, move startup: S, move collect: S, move deactivate: S
+) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.picking.input", (move startup, move collect, move deactivate), { mut a, move systems =>
+        let (start, input, end) = move systems
+        a.add_system(.Startup, move start)
+        a.add_system(.Last, move end)
+        try a.add_system_in_set(.First, INPUT, move input)
+    })?
+}

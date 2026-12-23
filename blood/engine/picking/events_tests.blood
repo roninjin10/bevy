@@ -1,0 +1,148 @@
+namespace bevy.picking
+
+test "picking events bubble through parents to the window unless stopped or generated for individual ancestors" {
+    let w = bevy.ecs.World.new<u8>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window, [.Window(bevy.window.Window {})])?
+    let root = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    w.add_child(root, child)?
+    let _ = w.add_observer(bevy.reflect.TypeId.of<PointerEvent>())?
+    let e = PointerEvent {
+        entity: child, pointer_id: .Mouse,
+        location: Location { target: .Window(window), position: bevy.math.Vec2.splat(0.0) },
+        kind: .Over(hit(2.0))
+    }
+    let trace: Vec<bevy.ecs.Entity> = []
+    e.trigger(w, { mut on, mut event =>
+        assert on.original_event_target() == child
+        trace.push(event.entity)
+    })
+    assert trace == [child, root, window] && e.entity == child
+    trace.clear()
+    e.trigger(w, { mut on, mut event =>
+        trace.push(event.entity)
+        if event.entity == root { on.propagate(false) }
+    })
+    assert trace == [child, root]
+    e.kind = .Enter { hit: hit(3.0), is_in_bounds: true }
+    trace.clear()
+    e.trigger(w, { mut _on, mut event => trace.push(event.entity) })
+    assert trace == [child]
+    e.kind = .Scroll { hit: hit(1.0), unit: .Line, x: 1.0, y: -2.0, phase: .Moved }
+    let pixels = e.to_pixels(bevy.input.MouseScrollPixelsPerLine {})
+    assert pixels.kind is .Scroll { unit, x, y, .. } && unit == .Pixel && x == 100.0 && y == -200.0
+    assert pixels.to_lines(bevy.input.MouseScrollPixelsPerLine {}) == e
+}
+
+priv fn pointer_frame(
+    mut w: bevy.ecs.World<u8>, mut state: PickingState, mut events: PointerEvents, target: Option<bevy.ecs.Entity>,
+    action: PointerAction, x: f32, ms: u64
+) -> Vec<PointerEvent> from {} fails { bevy.ecs.ComponentError } {
+    state.begin_frame()
+    let location = Location { target: .Window(bevy.ecs.PLACEHOLDER), position: bevy.math.Vec2.new(x, 2.0) }
+    let _ = state.input.write(PointerInput { pointer_id: .Mouse, location, action })
+    state.process_input(w, [])
+    if target is .Some(id) {
+        let _ = state.hits.write(PointerHits { pointer: .Mouse, order: 0.0, picks: [(id, hit(4.0))] })
+    }
+    state.update_hover(mut w)?
+    events.update(w, state, bevy.time.Duration.from_nanos(ms * 1000000))
+    events.messages.drain()
+}
+
+test "picking events use previous hover for release, saturating click counts and time since press" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = w.spawn_empty()?
+    let state = PickingState.new()
+    state.pointers.push(Pointer { id: .Mouse })
+    let events = PointerEvents.new()
+    let zero = bevy.math.Vec2.splat(0.0)
+    let first = pointer_frame(mut w, mut state, mut events, .Some(a), .Move { delta: zero }, 1.0, 0)?
+    assert first.len() == 2 && first[0].kind is .Enter { is_in_bounds, .. } && is_in_bounds
+    assert first[1].kind is .Over(_)
+    for i in 0..257 {
+        let press = pointer_frame(mut w, mut state, mut events, .Some(a), .Press(.Primary), 1.0, i * 10)?
+        let expected: u8 = if i >= 254 { 255 } else { (i + 1).to_u8() }
+        assert press.len() == 1 && press[0].kind is .Press { count, .. } && count == expected
+        let click = pointer_frame(mut w, mut state, mut events, .Some(a), .Release(.Primary), 1.0, i * 10 + 3)?
+        assert click.len() == 2 && click[0].kind is .Click { duration, count, .. } && count == expected &&
+            duration == bevy.time.Duration.from_nanos(3000000)
+        assert click[1].kind is .Release { .. }
+    }
+    let press = pointer_frame(mut w, mut state, mut events, .Some(a), .Press(.Primary), 1.0, 4000)?
+    assert press[0].kind is .Press { count, .. } && count == 1
+    let last = pointer_frame(mut w, mut state, mut events, .None, .Release(.Primary), 2.0, 4010)?
+    assert last.len() == 4 && last[0].kind is .Out(_) && last[1].kind is .Leave { .. }
+    assert last[2].kind is .Click { .. } && last[3].kind is .Release { .. }
+}
+
+test "picking events drag across siblings, drop before ending and avoid duplicate ancestor transitions" {
+    let w = bevy.ecs.World.new<u8>()?
+    let parent = w.spawn_empty()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    w.add_child(parent, a)?
+    w.add_child(parent, b)?
+    let state = PickingState.new()
+    state.pointers.push(Pointer { id: .Mouse })
+    let events = PointerEvents.new()
+    let step = bevy.math.Vec2.new(3.0, 0.0)
+    let first = pointer_frame(mut w, mut state, mut events, .Some(a), .Move { delta: step }, 1.0, 0)?
+    assert first.len() == 4 && first[3].kind is .Move { .. }
+    let _ = pointer_frame(mut w, mut state, mut events, .Some(a), .Press(.Secondary), 1.0, 10)?
+    let batch = pointer_frame(mut w, mut state, mut events, .Some(b), .Move { delta: step }, 4.0, 20)?
+    assert batch.len() == 9
+    for e in batch { assert e.entity != parent }
+    assert batch[0].kind is .Out(_) && batch[1].kind is .Leave { .. }
+    assert batch[2].kind is .Enter { .. } && batch[3].kind is .Over(_)
+    assert batch[4].entity == a && batch[4].kind is .DragStart { .. }
+    assert batch[5].entity == b && batch[5].kind is .DragEnter { dragged, .. } && dragged == a
+    assert batch[6].entity == a && batch[6].kind is .Drag { distance, delta, .. } && distance == step && delta == step
+    assert batch[7].kind is .DragOver { .. } && batch[8].kind is .Move { .. }
+    let end = pointer_frame(mut w, mut state, mut events, .Some(b), .Release(.Secondary), 9.0, 30)?
+    assert end.len() == 4 && end[0].kind is .Release { .. }
+    assert end[1].kind is .DragDrop { dropped, .. } && dropped == a
+    assert end[2].kind is .DragEnd { distance, .. } && distance == step
+    assert end[3].kind is .DragLeave { .. }
+}
+
+test "picking events keep the last touch location and cached path after removal and deliver observer events once" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    w.add_child(a, b)?
+    let _ = w.add_observer(bevy.reflect.TypeId.of<PointerEvent>())?
+    let state = PickingState.new()
+    let location = Location { target: .None { width: 40, height: 50 }, position: bevy.math.Vec2.new(11.0, 12.0) }
+    state.pointers.push(Pointer { id: .Touch(99), location: .Some(location.clone()) })
+    let events = PointerEvents.new()
+    let _ = state.hits.write(PointerHits { pointer: .Touch(99), order: 0.0, picks: [(b, hit(3.0))] })
+    state.update_hover(mut w)?
+    events.update(w, state, bevy.time.Duration {})
+    let targets: Vec<bevy.ecs.Entity> = []
+    events.dispatch(w, { mut _on, mut e => targets.push(e.entity) })
+    assert targets == [b, a, b, a]
+    events.dispatch(w, { mut _on, mut _e => assert false })
+    state.pointers.clear()
+    assert w.despawn(b)
+    state.begin_frame()
+    state.update_hover(mut w)?
+    events.update(w, state, bevy.time.Duration {})
+    let left: Vec<bevy.ecs.Entity> = []
+    events.dispatch(w, { mut _on, mut e =>
+        assert e.location == location
+        if e.kind is .Leave { .. } { left.push(e.entity) }
+    })
+    assert left == [b, a]
+}
+
+test "picking events interaction plugin follows backend and precedes post hover" {
+    let app = bevy.app.App.new<u8>()
+    app.add_system_in_set(.PreUpdate, POST_HOVER, 5u8)?
+    InteractionPlugin.build(mut app, 3u8)?
+    PickingPlugin.build(mut app, 1u8, 2u8)?
+    let order: Vec<u8> = []
+    app.update(.FixedTimesteps(0), { system, _ => order.push(system); .Ok(()) })?
+    assert order == [1, 2, 3, 5]
+}

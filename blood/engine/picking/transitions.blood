@@ -1,0 +1,127 @@
+namespace bevy.picking
+
+priv fn hover_paths<B>(
+    w: bevy.ecs.World<B>, hover: HoverState, previous: Map<bevy.ecs.Entity, Vec<bevy.ecs.Entity>>
+) -> Map<bevy.ecs.Entity, Vec<bevy.ecs.Entity>> from {} {
+    let paths = Map.new<bevy.ecs.Entity, Vec<bevy.ecs.Entity>>()
+    for entries in hover.current.values_view() {
+        for id in entries.keys_view() {
+            if paths.contains(id) { continue }
+            if previous.get_view(id) is .Some(old) {
+                paths.insert(id, old.to_owned())
+                continue
+            }
+            let path: Vec<bevy.ecs.Entity> = [id]
+            let entity = id
+            while w.parent(entity) is .Some(parent) {
+                if w.is_disabled(entity) { break }
+                path.push(parent)
+                entity = parent
+            }
+            paths.insert(id, move path)
+        }
+    }
+    move paths
+}
+
+priv fn transition(
+    mut events: PointerEvents, pointer: PointerId, loc: Location, entering: bool,
+    here: Map<bevy.ecs.Entity, HitData>, other: Map<bevy.ecs.Entity, HitData>,
+    paths: Map<bevy.ecs.Entity, Vec<bevy.ecs.Entity>>, other_paths: Map<bevy.ecs.Entity, Vec<bevy.ecs.Entity>>
+) {
+    let exclude = Set.new<bevy.ecs.Entity>()
+    for id in other.keys_view() {
+        let _ = exclude.insert(id)
+        if other_paths.get_view(id) is .Some(path) {
+            for ancestor in path[..] { let _ = exclude.insert(ancestor) }
+        }
+    }
+    for id in here.keys_view() {
+        let .Some(data) = here.lookup(id) else { continue }
+        let changed = !other.contains(id)
+        if !entering && !changed { continue }
+        if !entering { emit(mut events.messages, pointer, loc, id, .Out(data)) }
+        if entering { drag_transition(mut events, pointer, loc, id, data, true) }
+        if !changed { continue }
+        if paths.get_view(id) is .Some(path) {
+            for entity in path[..] {
+                if !exclude.insert(entity) { continue }
+                let direct = here.contains(entity)
+                let kind: PointerEventKind = if entering { .Enter { hit: data, is_in_bounds: direct } }
+                    else { .Leave { hit: data, was_in_bounds: direct } }
+                emit(mut events.messages, pointer, loc, entity, kind)
+            }
+        }
+        if entering { emit(mut events.messages, pointer, loc, id, .Over(data)) }
+        else { drag_transition(mut events, pointer, loc, id, data, false) }
+    }
+}
+
+priv fn drag_transition(
+    mut events: PointerEvents, pointer: PointerId, loc: Location, id: bevy.ecs.Entity, data: HitData, entering: bool
+) {
+    for button in [PointerButton.Primary, .Secondary, .Middle] {
+        let .Some(i) = events.buttons.index_of_opt(ButtonKey { pointer, button }) else { continue }
+        let states = events.buttons.values_view_mut()
+        if states[i].dragging.is_empty() { continue }
+        if entering {
+            let seen = states[i].over.contains(id)
+            states[i].over.insert(id, data)
+            if seen { continue }
+        } else {
+            let _ = states[i].over.remove(id)
+        }
+        for dragged in states[i].dragging.keys_view() {
+            let kind: PointerEventKind = if entering { .DragEnter { button, dragged, hit: data } }
+                else { .DragLeave { button, dragged, hit: data } }
+            emit(mut events.messages, pointer, loc, id, kind)
+        }
+    }
+}
+
+priv fn hits_or_empty(
+    by_pointer: Map<PointerId, Map<bevy.ecs.Entity, HitData>>, pointer: PointerId, empty: Map<bevy.ecs.Entity, HitData>
+) -> view Map<bevy.ecs.Entity, HitData> from { by_pointer, empty } {
+    if by_pointer.get_view(pointer) is .Some(entries) { return entries }
+    empty
+}
+
+/// Call after hover resolution with one monotonic timestamp shared by the frame.
+pub fn PointerEvents.update<B>(
+    mut events: PointerEvents, w: bevy.ecs.World<B>, picking: PickingState, now: bevy.time.Duration
+) {
+    events.messages.update()
+    if !picking.settings.hover_should_run() { return }
+    let hover = picking.hover
+    events.locations.retain({ id, _ => hover.current.contains(id) || hover.previous.contains(id) })
+    for p in picking.pointers {
+        if p.location is .Some(loc) { events.locations.insert(p.id, loc.clone()) }
+    }
+    let empty = Map.new<bevy.ecs.Entity, HitData>()
+    let paths = hover_paths(w, hover, events.paths)
+    for id in hover.previous.keys_view() {
+        let .Some(loc) = events.locations.get_view(id) else { continue }
+        let .Some(old) = hover.previous.get_view(id) else { continue }
+        transition(mut events, id, loc, false, old, hits_or_empty(hover.current, id, empty), events.paths, paths)
+    }
+    for id in hover.current.keys_view() {
+        let .Some(loc) = events.locations.get_view(id) else { continue }
+        let .Some(current) = hover.current.get_view(id) else { continue }
+        transition(mut events, id, loc, true, current, hits_or_empty(hover.previous, id, empty), paths, events.paths)
+    }
+    events.paths = move paths
+    while events.input.next_id(picking.input) is .Some(id) {
+        let .Some(input) = picking.input.get_view(id) else { continue }
+        process_action(mut events, input, hits_or_empty(hover.current, input.pointer_id, empty),
+            hits_or_empty(hover.previous, input.pointer_id, empty), now, picking.settings.multi_click_interval)
+    }
+}
+
+pub fn PointerEvents.dispatch<B>(
+    mut events: PointerEvents, w: bevy.ecs.World<B>, dispatch: (mut bevy.ecs.On, mut PointerEvent) -> () from {} fails E
+) fails E {
+    while events.pending.next_id(events.messages) is .Some(id) {
+        let .Some(event) = events.messages.get_view(id) else { continue }
+        event.trigger(w, dispatch)?
+    }
+}
