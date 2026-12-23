@@ -26,6 +26,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Assets](engine/asset/assets.blood) store indexed and UUID values. Blood checks the ownership of [handles](engine/asset/handles.blood) and collections. Use `handle.share()` to retain a reference, `handle.release()` to give it up and `assets.deinit()` to close the collection. Call `assets.track()` to process final releases, then `assets.flush_events()` to publish [messages and change ticks](engine/asset/events.blood). The reference app compares 2,048 snapshots of values, ID reuse and event order, including mutable iteration over empty reservations. UUID iteration order is unspecified.
 
+- [Loader registration](engine/asset/loaders.blood) uses stable IDs. A lookup can distinguish missing names, pending reservations and ready loaders. Recheck the same ID after registration. The verifier compares 2,400 lookups by name, extension and path across six registry states. This covers loader selection. Async execution, file watching and hot reload are still outstanding.
+
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.

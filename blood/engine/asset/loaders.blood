@@ -1,0 +1,65 @@
+namespace bevy.asset
+
+@derive(Copy, Eq, Hash)
+pub struct LoaderId { priv index: u64 }
+
+/// A lookup returns a stable slot even when its loader is still pending.
+/// L can be a tagged union of the application's loader implementations.
+pub struct AssetLoaders<L> {
+    priv slots: Vec<Option<L>> = []
+    priv names: Map<str, LoaderId>
+    priv extensions: Map<str, LoaderId>
+    priv pending: Map<str, LoaderId>
+}
+
+pub fn AssetLoaders.new<L>() -> AssetLoaders<L> {
+    AssetLoaders { names: Map.new(), extensions: Map.new(), pending: Map.new() }
+}
+
+priv fn add_loader<L>(mut loaders: AssetLoaders<L>, name: str, extensions: [str], move loader: Option<L>) -> LoaderId {
+    let id = LoaderId { index: loaders.slots.len() }
+    loaders.names.insert_str_view(name, id)
+    for extension in extensions { loaders.extensions.insert_str_view(extension, id) }
+    loaders.slots.push(move loader)
+    id
+}
+
+pub fn AssetLoaders.reserve<L>(mut loaders: AssetLoaders<L>, name: str, extensions: [str]) -> LoaderId {
+    let id = add_loader(mut loaders, name, extensions, .None)
+    loaders.pending.insert_str_view(name, id)
+    id
+}
+
+pub fn AssetLoaders.register<L>(mut loaders: AssetLoaders<L>, name: str, extensions: [str], move loader: L) -> LoaderId {
+    // Fulfilling a reservation must not displace more recent registrations.
+    if loaders.pending.remove(name) is .Some(id) {
+        loaders.slots[id.index] = .Some(move loader)
+        return id
+    }
+    add_loader(mut loaders, name, extensions, .Some(move loader))
+}
+
+pub fn AssetLoaders.get<L>(loaders: AssetLoaders<L>, id: LoaderId) -> Option<view L> from { loaders } {
+    let .Some(slot) = loaders.slots.get_view(id.index) else { return .None }
+    let .Some(loader) = slot else { return .None }
+    .Some(loader)
+}
+
+pub fn AssetLoaders.by_name<L>(loaders: AssetLoaders<L>, name: str) -> Option<LoaderId> {
+    loaders.names.lookup_str(name)
+}
+
+pub fn AssetLoaders.by_extension<L>(loaders: AssetLoaders<L>, extension: str) -> Option<LoaderId> {
+    loaders.extensions.lookup_str(extension)
+}
+
+pub fn AssetLoaders.by_path<L>(loaders: AssetLoaders<L>, path: AssetPath) -> Option<LoaderId> {
+    let .Some(ext) = path.full_extension() else { return .None }
+    let start: u64 = 0
+    loop {
+        if loaders.by_extension(ext[start..ext.len()]) is .Some(id) { return .Some(id) }
+        let dot = std.text.find_byte_in(ext, start, ext.len(), 46)
+        if dot == ext.len() { return .None }
+        start = dot + 1
+    }
+}
