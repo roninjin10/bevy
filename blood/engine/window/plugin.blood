@@ -1,7 +1,7 @@
 namespace bevy.window
 
 pub const WINDOW_EVENTS: str = "bevy.window.WindowEventSystems"
-pub const INPUT_SYSTEMS: str = "bevy.input.InputSystems"
+pub const INPUT_SYSTEMS: str = bevy.input.INPUT_SYSTEMS
 pub const CLOSE_REQUESTS: str = "bevy.window.close_when_requested"
 pub const EXIT_SYSTEMS: str = "bevy.window.ExitSystems"
 pub const ON_APP_EXIT: str = "bevy.app.OnAppExitSystems"
@@ -34,22 +34,27 @@ pub struct WindowRuntime {
     priv exit_condition: ExitCondition
 }
 
-priv fn order_window_systems<S>(mut a: bevy.app.App<S>) fails { bevy.app.AppError } {
+priv fn install_window_systems<S>(
+    mut a: bevy.app.App<S>, move systems: WindowSystems<S>, condition: ExitCondition, close_enabled: bool
+) fails { bevy.app.AppError } {
     a.order_sets(.PreUpdate, WINDOW_EVENTS, INPUT_SYSTEMS)?
     a.order_sets(.Last, CLOSE_REQUESTS, EXIT_SYSTEMS)?
     a.order_sets(.Last, EXIT_SYSTEMS, ON_APP_EXIT)?
+    let WindowSystems { first, events, close, exit } = move systems
+    a.add_system(.First, move first)
+    a.add_system_in_set(.PreUpdate, WINDOW_EVENTS, move events)?
+    if condition != .DontExit { a.add_system_in_set(.Last, EXIT_SYSTEMS, move exit)? }
+    if close_enabled { a.add_system_in_set(.Last, CLOSE_REQUESTS, move close)? }
 }
 
 pub fn WindowPlugin.build<S: std.Copy, B>(
     move plugin: WindowPlugin, mut app: bevy.app.App<S>, mut w: bevy.ecs.World<B>, move systems: WindowSystems<S>
 ) -> WindowRuntime from {} fails { bevy.app.AppError, bevy.ecs.EntityError, bevy.ecs.ComponentError } {
     let WindowPlugin { primary_window, primary_cursor_options, primary_display_target, exit_condition, close_when_requested } = move plugin
-    app.add_plugin("bevy.window", { mut a => try order_window_systems(mut a) })?
-    let WindowSystems { first, events, close, exit } = move systems
-    app.add_system(.First, move first)
-    app.add_system_in_set(.PreUpdate, WINDOW_EVENTS, move events)?
-    if exit_condition != .DontExit { app.add_system_in_set(.Last, EXIT_SYSTEMS, move exit)? }
-    if close_when_requested { app.add_system_in_set(.Last, CLOSE_REQUESTS, move close)? }
+    app.add_plugin_with("bevy.window", (move systems, exit_condition, close_when_requested), { mut a, move setup =>
+        let (steps, condition, close) = move setup
+        try install_window_systems(mut a, move steps, condition, close)
+    })?
     if primary_window is .Some(win) {
         let id = w.spawn_empty()?
         let columns: Vec<bevy.ecs.WindowComponent> = [.Window(win.clone()), .PrimaryWindow]

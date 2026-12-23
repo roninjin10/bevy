@@ -1,0 +1,117 @@
+namespace bevy.input
+
+priv fn touch_input(id: u64, phase: TouchPhase, x: f32) -> TouchInput {
+    TouchInput {
+        phase, position: bevy.math.Vec2.new(x, 7.0), window: bevy.ecs.PLACEHOLDER, id,
+        force: .Some(.Normalized(x.to_f64() / 10.0))
+    }
+}
+
+test "touch updates snapshot all contacts once per nonempty batch, preserving the initial force" {
+    let events = bevy.ecs.Messages.new<TouchInput>()
+    let reader = events.cursor()
+    let touches = Touches.new()
+    let _ = events.write(touch_input(4, .Started, 1.0))
+    let _ = events.write(touch_input(5, .Started, 2.0))
+    let _ = events.write(touch_input(4, .Moved, 3.0))
+    let _ = events.write(touch_input(4, .Moved, 6.0))
+    touches.update(mut reader, events)
+    let .Some(touch) = touches.get_pressed(4) else { assert false; return }
+    assert touches.just_pressed(4) && touches.any_just_pressed()
+    assert touch.id() == 4 && touch.start_position().x == 1.0 && touch.position().x == 6.0
+    assert touch.previous_position() == touch.start_position()
+    assert touch.previous_force() == touch.start_force() && touch.force() == .Some(.Normalized(0.6))
+    assert touch.distance().x == 5.0 && touch.delta().x == 5.0
+    assert touches.iter().len() == 2 && touches.iter_just_pressed().len() == 2
+    touches.update(mut reader, events)
+    assert !touches.any_just_pressed()
+    assert touches.get_pressed(4) is .Some(still) && still.delta().x == 5.0
+    let _ = events.write(touch_input(5, .Moved, 5.0))
+    touches.update(mut reader, events)
+    assert touches.get_pressed(4) is .Some(rest) && rest.delta().x == 0.0 && rest.previous_force() == rest.force()
+    let _ = events.write(touch_input(5, .Ended, 9.0))
+    let _ = events.write(touch_input(4, .Canceled, 7.0))
+    touches.update(mut reader, events)
+    assert touches.get_released(5) is .Some(ended) && ended.position().x == 5.0
+    assert touches.iter_just_canceled()[0].position().x == 6.0
+    assert touches.just_canceled(4) && touches.just_released(5) && touches.first_pressed_position().is_none()
+}
+
+test "touch edges handle orphans, same-frame releases and explicit clearing" {
+    let events = bevy.ecs.Messages.new<TouchInput>()
+    let reader = events.cursor()
+    let touches = Touches.new()
+    let _ = events.write(touch_input(4, .Moved, 1.0))
+    let _ = events.write(touch_input(5, .Ended, 8.0))
+    let _ = events.write(touch_input(6, .Canceled, 7.0))
+    let _ = events.write(touch_input(7, .Started, 3.0))
+    let _ = events.write(touch_input(7, .Ended, 6.0))
+    touches.update(mut reader, events)
+    assert touches.get_pressed(4).is_none() && touches.iter().is_empty()
+    assert touches.first_pressed_position() == .Some(bevy.math.Vec2.new(3.0, 7.0))
+    assert touches.get_released(5) is .Some(ended) && ended.start_position().x == 8.0
+    assert touches.clear_just_canceled(6) && !touches.clear_just_canceled(6)
+    assert touches.clear_just_pressed(7) && touches.clear_just_released(7)
+    assert touches.first_pressed_position().is_none() && touches.any_just_released()
+    for i in 0..5 { let _ = events.write(touch_input(i, .Started, i.to_f32())) }
+    touches.update(mut reader, events)
+    touches.release(2)
+    touches.release(2)
+    touches.release_all()
+    assert touches.iter_just_released().len() == 5 && touches.iter().is_empty()
+    touches.reset_all()
+    assert !touches.any_just_pressed() && !touches.any_just_released() && !touches.any_just_canceled()
+}
+
+test "mouse aggregation respects edge transitions and keeps the final scroll unit" {
+    let events = PointerMessages.new()
+    let state = PointerInput.new(events)
+    for edge in [ButtonState.Pressed, ButtonState.Released, ButtonState.Pressed] {
+        let _ = events.buttons.write(MouseButtonInput { window: bevy.ecs.PLACEHOLDER, button: .Other(12), state: edge })
+    }
+    for unit in [MouseScrollUnit.Line, MouseScrollUnit.Pixel] {
+        let _ = events.wheel.write(MouseWheel { window: bevy.ecs.PLACEHOLDER, unit, x: 1.0, y: -2.0, phase: .Moved })
+        let _ = events.motion.write(MouseMotion { delta: bevy.math.Vec2.new(-1.0, 5.0) })
+    }
+    state.update(events)
+    assert state.buttons.pressed(.Other(12)) && state.buttons.just_pressed(.Other(12)) && state.buttons.just_released(.Other(12))
+    assert state.motion.delta == bevy.math.Vec2.new(-2.0, 10.0)
+    assert state.scroll.unit == .Pixel && state.scroll.delta == bevy.math.Vec2.new(2.0, -4.0)
+    let ratio = MouseScrollPixelsPerLine { value: 4.0 }
+    let lines = state.scroll.to_lines(ratio)
+    assert lines.unit == .Line && lines.delta == bevy.math.Vec2.new(0.5, -1.0)
+    assert lines.to_pixels(ratio) == state.scroll && lines.to_lines(ratio) == lines && state.scroll.to_pixels(ratio) == state.scroll
+    state.update(events)
+    assert state.buttons.pressed(.Other(12)) && !state.buttons.just_pressed(.Other(12))
+    assert state.motion.delta == bevy.math.Vec2.splat(0.0) && state.scroll == AccumulatedMouseScroll {}
+}
+
+test "input plugin consumes window pointer messages after event delivery regardless of installation order" {
+    let app = bevy.app.App.new<u8>()
+    InputPlugin.build(mut app, 3u8)?
+    let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+    let win = bevy.window.WindowPlugin {}
+    let runtime = win.build(mut app, mut w, bevy.window.WindowSystems<u8> { first: 1, events: 2, close: 4, exit: 5 })?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let input = PointerInput.new(runtime.messages.pointer)
+    let _ = runtime.messages.raw.write(.TouchInput(touch_input(5, .Started, 2.0)))
+    let _ = runtime.messages.raw.write(.MouseButtonInput(MouseButtonInput {
+        button: .Back, state: .Pressed, window: bevy.ecs.PLACEHOLDER
+    }))
+    let _ = runtime.messages.raw.write(.DoubleTapGesture(DoubleTapGesture {}))
+    let _ = runtime.messages.raw.write(.RotationGesture(RotationGesture { delta: -0.25 }))
+    for i in 0..3 {
+        game.update(.FixedTimesteps(0), { _, _ => .Ok(true) }, { call, mut world, mut _ =>
+            match call.system {
+                1 => world.update_message_group(mut runtime.messages),
+                2 => runtime.messages.send_typed_window_events(mut world),
+                3 => input.update(runtime.messages.pointer),
+                _ => {},
+            }
+            .Ok(())
+        })?
+        assert input.touches.just_pressed(5) == (i == 0)
+        assert input.buttons.just_pressed(.Back) == (i == 0) && input.buttons.pressed(.Back)
+        assert runtime.messages.pointer.double_tap.len() == (if i == 2 { 0u64 } else { 1u64 })
+    }
+}

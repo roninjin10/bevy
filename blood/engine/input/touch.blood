@@ -1,0 +1,130 @@
+namespace bevy.input
+
+@derive(Copy, Eq)
+pub enum TouchPhase { Started, Moved, Ended, Canceled }
+
+@derive(Copy, Eq)
+pub enum ForceTouch {
+    Calibrated { force: f64, max_possible_force: f64, altitude_angle: Option<f64> }
+    Normalized(f64)
+}
+
+@derive(Eq)
+pub struct TouchInput {
+    pub phase: TouchPhase
+    pub position: bevy.math.Vec2
+    pub window: bevy.ecs.Entity
+    pub force: Option<ForceTouch> = .None
+    pub id: u64
+}
+
+@derive(Copy, Eq)
+priv struct Sample { position: bevy.math.Vec2, force: Option<ForceTouch> }
+
+@derive(Eq)
+pub struct Touch {
+    priv contact: u64
+    priv start: Sample
+    priv previous: Sample
+    priv current: Sample
+}
+
+pub fn Touch.from_input(event: TouchInput) -> Touch {
+    let sample = Sample { position: event.position, force: event.force }
+    Touch { contact: event.id, start: sample, previous: sample, current: sample }
+}
+
+pub fn Touch.id(t: Touch) -> u64 { t.contact }
+pub fn Touch.position(t: Touch) -> bevy.math.Vec2 { t.current.position }
+pub fn Touch.force(t: Touch) -> Option<ForceTouch> { t.current.force }
+pub fn Touch.start_position(t: Touch) -> bevy.math.Vec2 { t.start.position }
+pub fn Touch.start_force(t: Touch) -> Option<ForceTouch> { t.start.force }
+pub fn Touch.previous_position(t: Touch) -> bevy.math.Vec2 { t.previous.position }
+pub fn Touch.previous_force(t: Touch) -> Option<ForceTouch> { t.previous.force }
+pub fn Touch.delta(t: Touch) -> bevy.math.Vec2 { t.position().sub(t.previous_position()) }
+pub fn Touch.distance(t: Touch) -> bevy.math.Vec2 { t.position().sub(t.start_position()) }
+
+pub struct Touches {
+    priv active: Map<u64, Touch>
+    priv starts: Map<u64, Touch>
+    priv ends: Map<u64, Touch>
+    priv cancels: Map<u64, Touch>
+}
+
+pub fn Touches.new() -> Touches {
+    Touches { active: Map.new(), starts: Map.new(), ends: Map.new(), cancels: Map.new() }
+}
+
+pub fn Touches.iter(t: Touches) -> [Touch] from { t } { t.active.values_view() }
+pub fn Touches.get_pressed(t: Touches, id: u64) -> Option<view Touch> from { t } { t.active.get_view(id) }
+pub fn Touches.get_released(t: Touches, id: u64) -> Option<view Touch> from { t } { t.ends.get_view(id) }
+pub fn Touches.iter_just_pressed(t: Touches) -> [Touch] from { t } { t.starts.values_view() }
+pub fn Touches.iter_just_released(t: Touches) -> [Touch] from { t } { t.ends.values_view() }
+pub fn Touches.iter_just_canceled(t: Touches) -> [Touch] from { t } { t.cancels.values_view() }
+pub fn Touches.any_just_pressed(t: Touches) -> bool { !t.starts.is_empty() }
+pub fn Touches.any_just_released(t: Touches) -> bool { !t.ends.is_empty() }
+pub fn Touches.any_just_canceled(t: Touches) -> bool { !t.cancels.is_empty() }
+pub fn Touches.just_pressed(t: Touches, id: u64) -> bool { t.starts.contains(id) }
+pub fn Touches.just_released(t: Touches, id: u64) -> bool { t.ends.contains(id) }
+pub fn Touches.just_canceled(t: Touches, id: u64) -> bool { t.cancels.contains(id) }
+pub fn Touches.clear_just_pressed(mut t: Touches, id: u64) -> bool { t.starts.remove(id).is_some() }
+pub fn Touches.clear_just_released(mut t: Touches, id: u64) -> bool { t.ends.remove(id).is_some() }
+pub fn Touches.clear_just_canceled(mut t: Touches, id: u64) -> bool { t.cancels.remove(id).is_some() }
+
+pub fn Touches.first_pressed_position(t: Touches) -> Option<bevy.math.Vec2> {
+    if !t.active.is_empty() { return .Some(t.iter()[0].position()) }
+    if !t.starts.is_empty() { return .Some(t.iter_just_pressed()[0].position()) }
+    .None
+}
+
+pub fn Touches.release(mut t: Touches, id: u64) {
+    if t.active.remove(id) is .Some(v) { t.ends.insert(id, move v) }
+}
+
+pub fn Touches.release_all(mut t: Touches) {
+    let old = std.mem.take(mut t.active)
+    for pair in move old.into_entries() {
+        let (id, value) = move pair
+        t.ends.insert(id, move value)
+    }
+}
+
+pub fn Touches.clear(mut t: Touches) {
+    t.starts.clear()
+    t.ends.clear()
+    t.cancels.clear()
+}
+
+pub fn Touches.reset_all(mut t: Touches) { t.active.clear(); t.clear() }
+
+priv fn process_contact(mut t: Touches, e: TouchInput) {
+    match e.phase {
+        .Started => {
+            let touch = Touch.from_input(e)
+            t.starts.insert(e.id, touch.clone())
+            t.active.insert(e.id, move touch)
+        },
+        .Moved => if t.active.index_of_opt(e.id) is .Some(i) {
+            let contacts = t.active.values_view_mut()
+            contacts[i].current = Sample { position: e.position, force: e.force }
+        },
+        .Ended | .Canceled => {
+            // Retain the last active sample. Only orphan events supply a new position.
+            let last = t.active.remove(e.id) ?? Touch.from_input(e)
+            if e.phase == .Ended { t.ends.insert(e.id, move last) }
+            else { t.cancels.insert(e.id, move last) }
+        },
+    }
+}
+
+/// All active contacts share the same previous batch boundary, even if
+/// a contact receives multiple moves or another contact was the only one to move.
+pub fn Touches.update(mut t: Touches, mut reader: bevy.ecs.MessageCursor<TouchInput>, events: bevy.ecs.Messages<TouchInput>) {
+    t.clear()
+    if reader.unread(events) == 0 { return }
+    let contacts = t.active.values_view_mut()
+    for touch in mut contacts { touch.previous = touch.current }
+    while reader.next_id(events) is .Some(id) {
+        if events.get_view(id) is .Some(event) { process_contact(mut t, event) }
+    }
+}

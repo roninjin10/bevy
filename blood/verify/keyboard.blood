@@ -1,0 +1,72 @@
+namespace parity
+
+priv const PHYSICAL: [bevy.input.KeyCode; 8] = [
+    .KeyO, .ShiftRight, .Space, .F35, .Unidentified(.MacOS(78)), .ArrowLeft, .Enter, .IntlYen
+]
+
+priv fn logical(id: u64) -> bevy.input.Key {
+    match id {
+        0 => .Character("ø"), 1 => .Shift, 2 => .Dead(.Some(94)), 3 => .F35,
+        4 => .Unidentified(.Web("custom")), 5 => .ArrowLeft, 6 => .Enter, _ => .Character("👋")
+    }
+}
+
+priv fn keyboard_frame(data: [u8], start: u64, session: InputApp) -> bool {
+    let events = session.runtime.messages.keyboard
+    let input = session.input.keyboard
+    if start + 50 > data.len() { return false }
+    if events.keys.len() != data[start].to_u64() || events.focus_lost.len() != data[start + 1].to_u64() { return false }
+    for i in 0..8 {
+        let code = PHYSICAL[i]
+        let key = logical(i)
+        let flags = [
+            input.codes.pressed(code), input.codes.just_pressed(code), input.codes.just_released(code),
+            input.keys.pressed(key), input.keys.just_pressed(key), input.keys.just_released(key)
+        ]
+        for j in 0..6 { if flags[j] != (data[start + 2 + i * 6 + j] != 0) { return false } }
+    }
+    true
+}
+
+priv fn run_keyboard(data: [u8], mut frame: u64) -> bool fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.app.AppError, bevy.time.TimeError
+} {
+    let session = new_input_app()?
+    let at: u64 = 0
+    for i in 0..4096 {
+        frame = i
+        if at >= data.len() { return false }
+        let count = data[at].to_u64()
+        at += 1
+        for _ in 0..count {
+            if at + 3 > data.len() || data[at + 1] > 7 || data[at + 2] > 7 { return false }
+            let action = data[at]
+            let event: bevy.window.WindowEvent = if action < 16 {
+                .KeyboardFocusLost(bevy.input.KeyboardFocusLost {})
+            } else {
+                .KeyboardInput(bevy.input.KeyboardInput {
+                    window: session.windows[(action & 1).to_u64()],
+                    key_code: PHYSICAL[data[at + 1].to_u64()],
+                    logical_key: logical(data[at + 2].to_u64()),
+                    state: if action & 2 == 0 { .Pressed } else { .Released },
+                    repeat: action & 4 != 0, text: if action & 8 != 0 { .Some("^ø") } else { .None }
+                })
+            }
+            let _ = session.runtime.messages.raw.write(move event)
+            at += 3
+        }
+        update_input_app(mut session.game, mut session.runtime, mut session.input)?
+        if !keyboard_frame(data, at, session) { return false }
+        at += 50
+    }
+    at == data.len()
+}
+
+priv fn keyboard_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let frame: u64 = 0
+    let ok: Option<bool> = try run_keyboard(data, mut frame)
+    if ok != .Some(true) {
+        std.sys.Stdio.write_out("Keyboard frame $frame differs\n")?
+        fail .KeyboardMismatch
+    }
+}

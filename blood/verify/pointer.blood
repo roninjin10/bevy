@@ -1,0 +1,100 @@
+namespace parity
+
+priv const POINTER_BUTTONS: [bevy.input.MouseButton; 4] = [.Left, .Right, .Middle, .Other(9)]
+
+priv fn pointer_event(data: [u8], at: u64, window: bevy.ecs.Entity) -> bevy.window.WindowEvent {
+    let kind = data[at]
+    let id = data[at + 1].to_u64()
+    let x = scalar(data, at + 2)
+    let y = scalar(data, at + 6)
+    let delta = bevy.math.Vec2.new(x, y)
+    if kind <= 3 {
+        return .MouseButtonInput(bevy.input.MouseButtonInput {
+            button: POINTER_BUTTONS[id], state: if kind & 1 == 0 { .Pressed } else { .Released }, window
+        })
+    }
+    if kind <= 5 { return .MouseMotion(bevy.input.MouseMotion { delta }) }
+    if kind <= 7 {
+        return .MouseWheel(bevy.input.MouseWheel { window, unit: if kind == 6 { .Line } else { .Pixel }, x, y, phase: .Moved })
+    }
+    if kind <= 13 {
+        return .TouchInput(bevy.input.TouchInput {
+            window, id, position: delta, force: .Some(.Normalized((x.to_f64() + 128.0) / 256.0)),
+            phase: match kind { 8 | 9 => .Started, 10 | 11 => .Moved, 12 => .Ended, _ => .Canceled }
+        })
+    }
+    if kind == 14 { return .PinchGesture(bevy.input.PinchGesture { delta: x }) }
+    .PanGesture(bevy.input.PanGesture { delta })
+}
+
+priv fn verify_contact(data: [u8], at: u64, touch: bevy.input.Touch) -> bool {
+    let fields = [touch.start_position().x, touch.previous_position().x, touch.position().x, touch.delta().y, touch.distance().x]
+    for i in 0..5 { if fields[i].to_bits() != scalar(data, at + i * 4).to_bits() { return false } }
+    true
+}
+
+priv fn pointer_frame(
+    data: [u8], start: u64, input: bevy.input.PointerInput, events: bevy.input.PointerMessages
+) -> Option<u64> {
+    if start + 19 > data.len() { return .None }
+    if (data[start] != 0) != (input.scroll.unit == .Pixel) { return .None }
+    if data[start + 1].to_u64() != events.pan.len() || data[start + 2].to_u64() != events.pinch.len() { return .None }
+    let deltas = [input.motion.delta.x, input.motion.delta.y, input.scroll.delta.x, input.scroll.delta.y]
+    for i in 0..4 { if deltas[i] != scalar(data, start + 3 + i * 4) { return .None } }
+    let at = start + 19
+    let t = input.touches
+    for i in 0..4 {
+        if at + 7 > data.len() { return .None }
+        let key = POINTER_BUTTONS[i]
+        let flags = [
+            input.buttons.pressed(key), input.buttons.just_pressed(key), input.buttons.just_released(key),
+            t.get_pressed(i).is_some(), t.just_pressed(i), t.just_released(i), t.just_canceled(i)
+        ]
+        for j in 0..7 { if flags[j] != (data[at + j] != 0) { return .None } }
+        at += 7
+        if !flags[3] && !flags[5] && !flags[6] { continue }
+        if at + 20 > data.len() { return .None }
+        if t.get_pressed(i) is .Some(v) {
+            if !verify_contact(data, at, v) { return .None }
+        } else if t.get_released(i) is .Some(v) {
+            if !verify_contact(data, at, v) { return .None }
+        } else {
+            for v in t.iter_just_canceled() {
+                if v.id() == i && !verify_contact(data, at, v) { return .None }
+            }
+        }
+        at += 20
+    }
+    .Some(at)
+}
+
+priv fn run_pointer(data: [u8], mut frame: u64) -> bool fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.app.AppError, bevy.time.TimeError
+} {
+    let session = new_input_app()?
+    let at: u64 = 0
+    for i in 0..4096 {
+        frame = i
+        if at >= data.len() { return false }
+        let count = data[at].to_u64()
+        at += 1
+        for _ in 0..count {
+            if at + 10 > data.len() || data[at + 1] > 3 { return false }
+            let _ = session.runtime.messages.raw.write(pointer_event(data, at, session.windows[0]))
+            at += 10
+        }
+        update_input_app(mut session.game, mut session.runtime, mut session.input)?
+        let .Some(next) = pointer_frame(data, at, session.input.pointer, session.runtime.messages.pointer) else { return false }
+        at = next
+    }
+    at == data.len()
+}
+
+priv fn pointer_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let frame: u64 = 0
+    let ok: Option<bool> = try run_pointer(data, mut frame)
+    if ok != .Some(true) {
+        std.sys.Stdio.write_out("Pointer frame $frame differs\n")?
+        fail .PointerMismatch
+    }
+}

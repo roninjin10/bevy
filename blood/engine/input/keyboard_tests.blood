@@ -1,0 +1,73 @@
+namespace bevy.input
+
+priv fn key_sample(state: ButtonState, repeated: bool) -> KeyboardInput {
+    KeyboardInput {
+        window: bevy.ecs.PLACEHOLDER, key_code: .KeyO, logical_key: .Character("ø"),
+        text: .Some("^ø"), repeat: repeated, state
+    }
+}
+
+test "keyboard repeats carry text and clear edges independently of held state" {
+    let stream = bevy.window.WindowMessages.new()
+    let w = bevy.ecs.World.new<u8>()?
+    let input = KeyboardState.new(stream.keyboard)
+    let reader = stream.keyboard.keys.cursor()
+    for i in 0..2 {
+        let _ = stream.raw.write(.KeyboardInput(key_sample(.Pressed, i == 1)))
+        stream.send_typed_window_events(mut w)
+        input.update(stream.keyboard)
+        assert reader.read_next(stream.keyboard.keys) == .Some(key_sample(.Pressed, i == 1))
+        assert input.codes.pressed(.KeyO) && input.keys.pressed(.Character("ø"))
+        assert input.codes.just_pressed(.KeyO) == (i == 0)
+        assert input.keys.just_pressed(.Character("ø")) == (i == 0)
+        assert !input.keys.pressed(.Character("^ø"))
+    }
+    let _ = stream.raw.write(.KeyboardInput(key_sample(.Released, false)))
+    stream.send_typed_window_events(mut w)
+    input.update(stream.keyboard)
+    assert input.codes.just_released(.KeyO) && input.keys.just_released(.Character("ø"))
+    input.update(stream.keyboard)
+    assert !input.codes.just_released(.KeyO) && !input.keys.just_released(.Character("ø"))
+}
+
+test "keyboard focus loss follows all presses and releases only physical keys once" {
+    let events = KeyboardMessages.new()
+    let input = KeyboardState.new(events)
+    for _ in 0..2 { let _ = events.focus_lost.write(KeyboardFocusLost {}) }
+    let _ = events.keys.write(key_sample(.Pressed, false))
+    input.update(events)
+    assert input.codes.just_pressed(.KeyO) && input.codes.just_released(.KeyO)
+    assert !input.codes.pressed(.KeyO) && input.keys.pressed(.Character("ø"))
+    let _ = events.keys.write(key_sample(.Pressed, true))
+    input.update(events)
+    assert input.codes.pressed(.KeyO) && input.codes.just_pressed(.KeyO)
+    assert !input.keys.just_pressed(.Character("ø"))
+}
+
+test "keyboard keys distinguish native platforms and high function keys" {
+    let keys = ButtonInput.new<Key>()
+    keys.press(.Unidentified(.Web("Home")))
+    keys.press(.Dead(.Some(0x0302)))
+    keys.press(.F35)
+    assert keys.pressed(.F35) && !keys.pressed(.Home)
+    assert keys.pressed(.Unidentified(.Web("Home"))) && !keys.pressed(.Unidentified(.Windows(35)))
+    assert keys.pressed(.Dead(.Some(0x0302))) && !keys.pressed(.Dead(.None))
+}
+
+test "one input system consumes both keyboard and pointer streams after raw delivery" {
+    let stream = bevy.window.WindowMessages.new()
+    let w = bevy.ecs.World.new<u8>()?
+    let input = InputState.new(stream)
+    let _ = stream.raw.write(.KeyboardInput(key_sample(.Pressed, false)))
+    let _ = stream.raw.write(.MouseButtonInput(MouseButtonInput {
+        window: bevy.ecs.PLACEHOLDER, state: .Pressed, button: .Left
+    }))
+    stream.send_typed_window_events(mut w)
+    input.update(stream)
+    assert input.keyboard.codes.just_pressed(.KeyO) && input.pointer.buttons.just_pressed(.Left)
+    let _ = stream.raw.write(.KeyboardFocusLost(KeyboardFocusLost {}))
+    stream.send_typed_window_events(mut w)
+    input.update(stream)
+    assert input.keyboard.codes.just_released(.KeyO) && input.pointer.buttons.pressed(.Left)
+    assert !input.pointer.buttons.just_pressed(.Left)
+}

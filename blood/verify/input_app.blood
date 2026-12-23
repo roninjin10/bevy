@@ -1,0 +1,41 @@
+namespace parity
+
+@derive(Copy)
+priv enum InputStep { First, Events, Input, Close, Exit }
+
+priv struct InputApp {
+    game: bevy.app.RunningApp<InputStep, bevy.app.AppExit>
+    windows: [bevy.ecs.Entity; 2]
+    runtime: bevy.window.WindowRuntime
+    input: bevy.input.InputState
+}
+
+priv fn new_input_app() -> InputApp fails { bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.app.AppError } {
+    let app = bevy.app.App.new<InputStep>()
+    bevy.input.InputPlugin.build(mut app, .Input)?
+    let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+    let plugin = bevy.window.WindowPlugin {}
+    let runtime = plugin.build(mut app, mut w, bevy.window.WindowSystems<InputStep> {
+        first: .First, events: .Events, close: .Close, exit: .Exit
+    })?
+    let windows = [w.spawn_empty()?, w.spawn_empty()?]
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let input = bevy.input.InputState.new(runtime.messages)
+    InputApp { game: move game, windows, runtime: move runtime, input: move input }
+}
+
+priv fn update_input_app(
+    mut game: bevy.app.RunningApp<InputStep, bevy.app.AppExit>,
+    mut runtime: bevy.window.WindowRuntime, mut input: bevy.input.InputState
+) fails { bevy.app.AppError, bevy.time.TimeError } {
+    game.update(.FixedTimesteps(0), { _, _ => .Ok(true) }, { call, mut world, mut _ =>
+        match call.system {
+            .First => world.update_message_group(mut runtime.messages),
+            .Events => runtime.messages.send_typed_window_events(mut world),
+            .Input => input.update(runtime.messages),
+            .Close => if (try runtime.close_when_requested(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) },
+            .Exit => runtime.exit_on_close(mut world, { status => status }),
+        }
+        .Ok(())
+    })?
+}
