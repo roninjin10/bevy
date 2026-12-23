@@ -1,0 +1,83 @@
+namespace bevy.input
+
+test "gamepad defaults include standard controls and stick access clamps each dimension" {
+    let pad = Gamepad.new(.Some(9), .None)
+    assert pad.vendor_id() == .Some(9) && pad.product_id().is_none()
+    assert pad.analog.all_axes().len() == 25
+    for axis in GamepadAxis.all() { assert pad.get(.Axis(axis)) == .Some(0.0) }
+    for button in GamepadButton.all() { assert pad.get(.Button(button)) == .Some(0.0) }
+    assert pad.get(.Axis(.Other(0))).is_none() && pad.get(.Button(.Other(0))).is_none()
+    let _ = pad.analog.set(.Axis(.LeftStickY), -2.0)
+    let _ = pad.analog.set(.Axis(.LeftStickX), 1.7)
+    let _ = pad.analog.remove(.Axis(.RightStickX))
+    assert pad.get_unclamped(.Axis(.LeftStickY)) == .Some(-2.0)
+    assert pad.left_stick() == bevy.math.Vec2.new(1.0, -1.0)
+    assert pad.right_stick() == bevy.math.Vec2.splat(0.0)
+    let _ = pad.analog.set(.Button(.DPadRight), 0.75)
+    let _ = pad.analog.set(.Button(.DPadLeft), 0.25)
+    let _ = pad.analog.set(.Button(.DPadDown), 0.5)
+    assert pad.dpad() == bevy.math.Vec2.new(0.5, -0.5)
+}
+
+test "gamepad button hysteresis produces analog changes without duplicate digital edges" {
+    let settings = GamepadSettings.new()
+    settings.button_settings.insert(.South, ButtonSettings.new(0.875, 0.25)?)
+    settings.button_axis_settings.insert(.South, ButtonAxisSettings { low: 0.25, high: 0.75 })
+    let pad = Gamepad.new(.None, .None)
+    let messages = GamepadMessages.new()
+    let id = bevy.ecs.PLACEHOLDER
+    let samples: Vec<f32> = [0.75, 0.875, 1.0, 1.0, 0.5, 0.25]
+    for v in samples {
+        let _ = pad.process_button(settings, RawGamepadButtonChangedEvent { gamepad: id, button: .South, value: v }, mut messages)
+    }
+    assert pad.just_pressed(.South) && pad.just_released(.South) && !pad.pressed(.South)
+    assert pad.get(.Button(.South)) == .Some(0.25)
+    let digital = messages.digital.drain()
+    assert digital.len() == 2 && digital[0].state == .Pressed && digital[1].state == .Released
+    let analog = messages.buttons.drain()
+    assert analog.len() == 5 && analog[0].state == .Released && analog[0].value == 1.0
+    assert analog[3].state == .Pressed && analog[3].value == 0.5 && analog[4].value == 0.0
+    assert messages.processed.len() == analog.len()
+    settings.button_settings.insert(.East, ButtonSettings.new(0.5, 0.5)?)
+    assert pad.process_button(settings, RawGamepadButtonChangedEvent { gamepad: id, button: .East, value: 0.5 }, mut messages)
+    assert !pad.pressed(.East)
+}
+
+test "gamepad axes filter per control and separate raw storage from scaled messages" {
+    let settings = GamepadSettings.new()
+    settings.axis_settings.insert(.RightStickX, AxisSettings.new(-1.0, -0.25, 0.25, 0.75, 0.1)?)
+    let pad = Gamepad.new(.None, .None)
+    let messages = GamepadMessages.new()
+    let raw = RawGamepadAxisChangedEvent { gamepad: bevy.ecs.PLACEHOLDER, axis: .RightStickX, value: 0.25 }
+    assert !pad.process_axis(settings, raw, mut messages)
+    raw.value = 0.625
+    assert pad.process_axis(settings, raw, mut messages)
+    assert pad.right_stick().x == 0.625 && messages.axes.drain()[0].value == 0.75
+    raw.axis = .Other(4)
+    raw.value = 0.0
+    assert pad.process_axis(settings, raw, mut messages)
+    assert !pad.process_axis(settings, raw, mut messages)
+    assert messages.processed.len() == 2
+}
+
+test "gamepad rumble requests retain both motors, duration and target across queue rotation" {
+    let id = bevy.ecs.PLACEHOLDER
+    let messages = GamepadMessages.new()
+    let reader = messages.rumble.cursor()
+    let weak = GamepadRumbleIntensity.weak_motor(0.4)
+    let strong = GamepadRumbleIntensity.strong_motor(0.6)
+    assert weak.weak_motor == 0.4 && weak.strong_motor == 0.0
+    assert strong.strong_motor == 0.6 && strong.weak_motor == 0.0
+    assert GamepadRumbleIntensity.weak_motor(1.0) == RUMBLE_WEAK_MAX
+    assert GamepadRumbleIntensity.strong_motor(1.0) == RUMBLE_STRONG_MAX
+    let request = GamepadRumbleRequest.Add {
+        gamepad: id, duration: bevy.time.Duration.from_nanos(15), intensity: RUMBLE_MAX
+    }
+    let _ = messages.rumble.write(request)
+    let _ = messages.rumble.write(.Stop { gamepad: id })
+    messages.rotate_messages()
+    assert reader.read_next(messages.rumble) == .Some(request) && request.gamepad() == id
+    assert reader.read_next(messages.rumble).get()?.gamepad() == id
+    messages.rotate_messages()
+    assert messages.rumble.len() == 0
+}

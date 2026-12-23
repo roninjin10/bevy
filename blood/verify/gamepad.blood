@@ -1,0 +1,116 @@
+namespace parity
+
+priv fn send_sample(mut m: bevy.input.GamepadMessages, op: u8, id: bevy.ecs.Entity, value: f32) {
+    if op < 6 {
+        let c = bevy.input.GamepadConnectionEvent {
+            gamepad: id, connection: if op < 4 {
+                .Connected { name: "USB", vendor_id: .Some(3), product_id: .None }
+            } else { .Disconnected }
+        }
+        let _ = m.connections.write(c.clone())
+        let _ = m.raw.write(.Connection(move c))
+    } else if op < 18 {
+        let _ = m.raw.write(.Axis(bevy.input.RawGamepadAxisChangedEvent { gamepad: id, axis: .LeftStickX, value }))
+    } else {
+        let _ = m.raw.write(.Button(bevy.input.RawGamepadButtonChangedEvent { gamepad: id, button: .South, value }))
+    }
+}
+
+priv fn check_pad_events(
+    data: [u8], mut at: u64, ids: [bevy.ecs.Entity], m: bevy.input.GamepadMessages,
+    mut reader: bevy.ecs.MessageCursor<bevy.input.GamepadEvent>,
+    mut edges: bevy.ecs.MessageCursor<bevy.input.GamepadButtonStateChangedEvent>
+) -> bool {
+    if at >= data.len() || reader.unread(m.processed) != data[at].to_u64() { return false }
+    at += 1
+    while reader.read_next(m.processed) is .Some(event) {
+        if at + 2 > data.len() || data[at] > 1 { return false }
+        let id = ids[data[at].to_u64()]
+        let kind = data[at + 1]
+        at += 2
+        if kind >= 2 && at + 4 > data.len() { return false }
+        match event {
+            .Connection(c) => if id != c.gamepad || kind > 1 || c.connected() != (kind == 1) { return false },
+            .Axis(a) => {
+                if id != a.entity || kind != 2 || a.axis != .LeftStickX || a.value.to_bits() != scalar(data, at).to_bits() { return false }
+                at += 4
+            },
+            .Button(b) => {
+                if id != b.entity || (kind != 3 && kind != 4) || b.button != .South || b.state.is_pressed() != (kind == 4) { return false }
+                if b.value.to_bits() != scalar(data, at).to_bits() { return false }
+                at += 4
+            }
+        }
+    }
+    if at >= data.len() || edges.unread(m.digital) != data[at].to_u64() { return false }
+    at += 1
+    while edges.read_next(m.digital) is .Some(edge) {
+        if at + 2 > data.len() || data[at] > 1 || ids[data[at].to_u64()] != edge.entity { return false }
+        if edge.button != .South || edge.state.is_pressed() != (data[at + 1] != 0) { return false }
+        at += 2
+    }
+    true
+}
+
+priv fn run_gamepad(data: [u8], mut frame: u64, mut at: u64) -> bool fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.app.AppError, bevy.time.TimeError,
+    bevy.input.ButtonSettingsError, bevy.input.AxisSettingsError
+} {
+    let app = bevy.app.App.new<u8>()
+    bevy.input.InputPlugin.build(mut app, 1u8)?
+    app.add_system(.First, 0u8)
+    let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+    let ids = [w.spawn_empty()?, w.spawn_empty()?]
+    let settings = bevy.input.GamepadSettings.new()
+    settings.axis_settings.insert(.LeftStickX, bevy.input.AxisSettings.new(-0.8, -0.15, 0.125, 0.75, 0.1)?)
+    settings.button_settings.insert(.South, bevy.input.ButtonSettings.new(0.875, 0.25)?)
+    settings.button_axis_settings.insert(.South, bevy.input.ButtonAxisSettings { low: 0.2, high: 0.8, threshold: 0.05 })
+    w.insert_input(ids[0], [.GamepadSettings(move settings)])?
+    let game = bevy.app.RunningApp.new(move app, move w)?
+    let messages = bevy.input.GamepadMessages.new()
+    let system = bevy.input.GamepadSystem.new(messages)
+    let reader = messages.processed.cursor()
+    let edges = messages.digital.cursor()
+    for i in 0..4096 {
+        frame = i
+        if at >= data.len() { return false }
+        let count = data[at].to_u64()
+        at += 1
+        for _ in 0..count {
+            if at + 5 > data.len() { return false }
+            let op = data[at]
+            send_sample(mut messages, op, ids[(op & 1).to_u64()], scalar(data, at + 1))
+            at += 5
+        }
+        game.update(.FixedTimesteps(0), { _, _ => .Ok(true) }, { call, mut world, mut _ =>
+            if call.system == 0 { world.update_message_group(mut messages) }
+            else if (try system.update(mut world, mut messages)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+            .Ok(())
+        })?
+        if !check_pad_events(data, mut at, ids, messages, mut reader, mut edges) { return false }
+        for id in ids {
+            if at >= data.len() { return false }
+            let connected = data[at] != 0
+            at += 1
+            let .Some(p) = game.world.gamepad(id) else { if connected { return false }; continue }
+            if !connected || at + 15 > data.len() { return false }
+            let flags = [p.pressed(.South), p.just_pressed(.South), p.just_released(.South)]
+            let values = [p.get_unclamped(.Button(.South)) ?? std.f32.INFINITY, p.get_unclamped(.Axis(.LeftStickX)) ?? std.f32.INFINITY, p.left_stick().x]
+            for j in 0..3 {
+                if flags[j] != (data[at + j] != 0) || values[j].to_bits() != scalar(data, at + 3 + j * 4).to_bits() { return false }
+            }
+            at += 15
+        }
+    }
+    at == data.len()
+}
+
+priv fn gamepad_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let frame: u64 = 0
+    let at: u64 = 0
+    let ok: Option<bool> = try run_gamepad(data, mut frame, mut at)
+    if ok != .Some(true) {
+        std.sys.Stdio.write_out("Gamepad frame $frame differs at byte $at\n")?
+        fail .GamepadMismatch
+    }
+}

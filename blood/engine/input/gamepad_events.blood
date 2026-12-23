@@ -1,0 +1,125 @@
+namespace bevy.input
+
+@derive(Eq)
+pub enum GamepadConnection {
+    Connected { name: str, vendor_id: Option<u16>, product_id: Option<u16> }
+    Disconnected
+}
+
+@derive(Eq)
+pub struct GamepadConnectionEvent { pub gamepad: bevy.ecs.Entity, pub connection: GamepadConnection }
+
+pub fn GamepadConnectionEvent.connected(e: GamepadConnectionEvent) -> bool { e.connection is .Connected { .. } }
+pub fn GamepadConnectionEvent.disconnected(e: GamepadConnectionEvent) -> bool { e.connection is .Disconnected }
+
+@derive(Copy, Eq)
+pub struct RawGamepadButtonChangedEvent { pub gamepad: bevy.ecs.Entity, pub button: GamepadButton, pub value: f32 }
+@derive(Copy, Eq)
+pub struct RawGamepadAxisChangedEvent { pub gamepad: bevy.ecs.Entity, pub axis: GamepadAxis, pub value: f32 }
+
+@derive(Eq)
+pub enum RawGamepadEvent {
+    Connection(GamepadConnectionEvent)
+    Button(RawGamepadButtonChangedEvent)
+    Axis(RawGamepadAxisChangedEvent)
+}
+
+@derive(Copy, Eq)
+pub struct GamepadButtonStateChangedEvent { pub entity: bevy.ecs.Entity, pub button: GamepadButton, pub state: ButtonState }
+@derive(Copy, Eq)
+pub struct GamepadButtonChangedEvent { pub entity: bevy.ecs.Entity, pub button: GamepadButton, pub state: ButtonState, pub value: f32 }
+@derive(Copy, Eq)
+pub struct GamepadAxisChangedEvent { pub entity: bevy.ecs.Entity, pub axis: GamepadAxis, pub value: f32 }
+
+@derive(Eq)
+pub enum GamepadEvent {
+    Connection(GamepadConnectionEvent)
+    Button(GamepadButtonChangedEvent)
+    Axis(GamepadAxisChangedEvent)
+}
+
+@derive(bevy.ecs.MessageGroup)
+pub struct GamepadMessages {
+    pub rumble: bevy.ecs.Messages<GamepadRumbleRequest>
+    pub raw: bevy.ecs.Messages<RawGamepadEvent>
+    pub connections: bevy.ecs.Messages<GamepadConnectionEvent>
+    pub raw_axes: bevy.ecs.Messages<RawGamepadAxisChangedEvent>
+    pub raw_buttons: bevy.ecs.Messages<RawGamepadButtonChangedEvent>
+    pub processed: bevy.ecs.Messages<GamepadEvent>
+    pub axes: bevy.ecs.Messages<GamepadAxisChangedEvent>
+    pub buttons: bevy.ecs.Messages<GamepadButtonChangedEvent>
+    pub digital: bevy.ecs.Messages<GamepadButtonStateChangedEvent>
+}
+
+pub fn GamepadMessages.new() -> GamepadMessages {
+    GamepadMessages {
+        rumble: bevy.ecs.Messages.new(), raw: bevy.ecs.Messages.new(), connections: bevy.ecs.Messages.new(),
+        raw_axes: bevy.ecs.Messages.new(), raw_buttons: bevy.ecs.Messages.new(),
+        processed: bevy.ecs.Messages.new(), axes: bevy.ecs.Messages.new(),
+        buttons: bevy.ecs.Messages.new(), digital: bevy.ecs.Messages.new()
+    }
+}
+
+pub struct GamepadSystem {
+    priv connections: bevy.ecs.MessageCursor<GamepadConnectionEvent>
+    priv raw: bevy.ecs.MessageCursor<RawGamepadEvent>
+}
+
+pub fn GamepadSystem.new(events: GamepadMessages) -> GamepadSystem {
+    GamepadSystem { connections: events.connections.cursor(), raw: events.raw.cursor() }
+}
+
+pub fn GamepadSystem.update<B>(
+    mut system: GamepadSystem, mut w: bevy.ecs.World<B>, mut events: GamepadMessages
+) fails { bevy.ecs.ComponentError } {
+    while system.connections.read_next(events.connections) is .Some(e) {
+        let id = e.gamepad
+        if !w.contains(id) { continue }
+        match move e.connection {
+            .Connected { name, vendor_id, product_id } => {
+                w.insert_input(id, [.Name(move name), .Gamepad(Gamepad.new(vendor_id, product_id))])?
+            },
+            .Disconnected => { let _ = w.remove_input_component(id, bevy.ecs.GAMEPAD) }
+        }
+    }
+    let connected = w.query(bevy.ecs.Query { filter: .All([.With(bevy.ecs.GAMEPAD), .With(bevy.ecs.GAMEPAD_SETTINGS)]) })
+    for id in connected {
+        let _ = w.update_gamepad(id, { mut pad, _ => pad.digital.clear(); false })
+    }
+    while system.raw.read_next(events.raw) is .Some(raw) {
+        match move raw {
+            .Connection(e) => { let _ = events.processed.write(.Connection(move e)) },
+            .Button(e) => {
+                let _ = w.update_gamepad(e.gamepad, { mut pad, settings => pad.process_button(settings, e, mut events) })
+            },
+            .Axis(e) => {
+                let _ = w.update_gamepad(e.gamepad, { mut pad, settings => pad.process_axis(settings, e, mut events) })
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct GamepadRumbleIntensity { pub strong_motor: f32 = 0.0, pub weak_motor: f32 = 0.0 }
+
+pub const RUMBLE_MAX: GamepadRumbleIntensity = GamepadRumbleIntensity { strong_motor: 1.0, weak_motor: 1.0 }
+pub const RUMBLE_STRONG_MAX: GamepadRumbleIntensity = GamepadRumbleIntensity { strong_motor: 1.0 }
+pub const RUMBLE_WEAK_MAX: GamepadRumbleIntensity = GamepadRumbleIntensity { weak_motor: 1.0 }
+
+pub fn GamepadRumbleIntensity.weak_motor(value: f32) -> GamepadRumbleIntensity {
+    GamepadRumbleIntensity { weak_motor: value }
+}
+
+pub fn GamepadRumbleIntensity.strong_motor(value: f32) -> GamepadRumbleIntensity {
+    GamepadRumbleIntensity { strong_motor: value }
+}
+
+@derive(Copy, Eq)
+pub enum GamepadRumbleRequest {
+    Add { duration: bevy.time.Duration, intensity: GamepadRumbleIntensity, gamepad: bevy.ecs.Entity }
+    Stop { gamepad: bevy.ecs.Entity }
+}
+
+pub fn GamepadRumbleRequest.gamepad(request: GamepadRumbleRequest) -> bevy.ecs.Entity {
+    match request { .Add { gamepad, .. } => gamepad, .Stop { gamepad } => gamepad }
+}

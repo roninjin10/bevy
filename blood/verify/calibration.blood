@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn axis_error<T>(result: Result<T, bevy.input.AxisSettingsError>) -> u8 {
+    match result {
+        .Ok(_) => 0,
+        .Err(.LiveZoneLowerBoundOutOfRange(_)) => 1,
+        .Err(.DeadZoneLowerBoundOutOfRange(_)) => 2,
+        .Err(.DeadZoneUpperBoundOutOfRange(_)) => 3,
+        .Err(.LiveZoneUpperBoundOutOfRange(_)) => 4,
+        .Err(.LiveZoneLowerBoundGreaterThanDeadZoneLowerBound { .. }) => 5,
+        .Err(.DeadZoneUpperBoundGreaterThanLiveZoneUpperBound { .. }) => 6,
+        .Err(.Threshold(_)) => 7
+    }
+}
+
+priv fn button_error<T>(result: Result<T, bevy.input.ButtonSettingsError>) -> u8 {
+    match result {
+        .Ok(_) => 0,
+        .Err(.ReleaseThresholdOutOfRange(_)) => 8,
+        .Err(.PressThresholdOutOfRange(_)) => 9,
+        .Err(.ReleaseThresholdGreaterThanPressThreshold { .. }) => 10
+    }
+}
+
+priv fn calibration_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 8192 * 45 { fail .CalibrationMismatch }
+    let a = bevy.input.AxisSettings.default()
+    let b = bevy.input.ButtonSettings.default()
+    for i in 0..8192 {
+        let at = i * 45
+        let v = scalar(data, at)
+        let x = scalar(data, at + 4)
+        let code = match i % 7 {
+            0 => axis_error<()>(try a.try_set_livezone_lowerbound(v)),
+            1 => axis_error<()>(try a.try_set_deadzone_lowerbound(v)),
+            2 => axis_error<()>(try a.try_set_deadzone_upperbound(v)),
+            3 => axis_error<()>(try a.try_set_livezone_upperbound(v)),
+            4 => axis_error<()>(try a.try_set_threshold(v)),
+            5 => button_error<()>(try b.try_set_press_threshold(v)),
+            _ => button_error<()>(try b.try_set_release_threshold(v))
+        }
+        let axis = axis_error<bevy.input.AxisSettings>(try bevy.input.AxisSettings.new(-v, -x, x, v, x))
+        let button = button_error<bevy.input.ButtonSettings>(try bevy.input.ButtonSettings.new(x, v))
+        if code != data[at + 8] || axis != data[at + 9] || button != data[at + 10] ||
+            b.is_pressed(x) != (data[at + 11] != 0) || b.is_released(x) != (data[at + 12] != 0) {
+            std.sys.Stdio.write_out("Gamepad calibration result differs at $i\n")?
+            fail .CalibrationMismatch
+        }
+        let values = [
+            a.livezone_lowerbound(), a.deadzone_lowerbound(), a.deadzone_upperbound(), a.livezone_upperbound(),
+            a.threshold(), b.press_threshold(), b.release_threshold(), a.clamp(x)
+        ]
+        for j in 0..8 {
+            if values[j].to_bits() != scalar(data, at + 13 + j * 4).to_bits() {
+                std.sys.Stdio.write_out("Gamepad calibration field $j differs at $i\n")?
+                fail .CalibrationMismatch
+            }
+        }
+    }
+}

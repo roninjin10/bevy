@@ -5,8 +5,45 @@ mkdir -p .blood/reference
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
-cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml --bins --target-dir verify/ecs/target
-for suite in world app messages input geometry transform hierarchy state dependent color spaces models curves easing splines nurbs storage queries schedule access commands executor ticks running sub_apps registry runner paths assets loaders dependencies readers memory metadata meta_loads meta_write labels path_policy reload folders folder_waits pending settings watch watch_folders watch_labels inputs guards type_paths untyped reflection type_info reflect_paths path_access convert compare reconstruct apply collections typed reflect_components patch_components typed_resources reflect_bundles reflect_executor reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron world_reader world_loader world_asset instances spawner world_plugin observers lifecycle observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling projection viewport window window_app pointer keyboard; do
-    "verify/ecs/target/debug/$suite" > ".blood/reference/$suite.bin"
+# A complete set of reference executables can take several GiB. Keep Cargo's
+# dependency cache and release just the fixture package between bounded batches.
+batch_size=${BEVY_REFERENCE_BATCH_SIZE:-0}
+case "$batch_size" in
+    *[!0-9]*) echo "Invalid BEVY_REFERENCE_BATCH_SIZE" >&2; exit 2 ;;
+esac
+
+run_reference_batch() {
+    [ "$#" -gt 0 ] || return 0
+    cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \
+        --target-dir verify/ecs/target "$@"
+    while [ "$#" -gt 0 ]; do
+        "verify/ecs/target/debug/$2" > ".blood/reference/$2.bin"
+        shift 2
+    done
+    if [ "$batch_size" -gt 0 ]; then
+        cargo clean --quiet --manifest-path verify/ecs/Cargo.toml --target-dir verify/ecs/target \
+            --package bevy-blood-reference
+    fi
+}
+
+set --
+for suite in \
+    world app messages input geometry transform hierarchy state dependent color spaces models \
+    curves easing splines nurbs storage queries schedule access commands executor ticks \
+    running sub_apps registry runner paths assets loaders dependencies readers memory metadata \
+    meta_loads meta_write labels path_policy reload folders folder_waits pending settings \
+    watch watch_folders watch_labels inputs guards type_paths untyped reflection type_info \
+    reflect_paths path_access convert compare reconstruct apply collections typed \
+    reflect_components patch_components typed_resources reflect_bundles reflect_executor \
+    reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
+    world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
+    observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
+    projection viewport window window_app pointer keyboard calibration gamepad; do
+    set -- "$@" --bin "$suite"
+    if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
+        run_reference_batch "$@"
+        set --
+    fi
 done
+run_reference_batch "$@"
 blood run parity.main

@@ -1,0 +1,125 @@
+namespace bevy.input
+
+@derive(Copy, Eq, Hash)
+pub enum GamepadButton {
+    South, East, North, West, C, Z, LeftTrigger, LeftTrigger2, RightTrigger, RightTrigger2,
+    Select, Start, Mode, LeftThumb, RightThumb, DPadUp, DPadDown, DPadLeft, DPadRight, Other(u32)
+}
+
+pub fn GamepadButton.all() -> [GamepadButton; 19] {
+    [
+        .South, .East, .North, .West, .C, .Z, .LeftTrigger, .LeftTrigger2, .RightTrigger, .RightTrigger2,
+        .Select, .Start, .Mode, .LeftThumb, .RightThumb, .DPadUp, .DPadDown, .DPadLeft, .DPadRight
+    ]
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GamepadAxis { LeftStickX, LeftStickY, LeftZ, RightStickX, RightStickY, RightZ, Other(u32) }
+
+pub fn GamepadAxis.all() -> [GamepadAxis; 6] {
+    [.LeftStickX, .LeftStickY, .LeftZ, .RightStickX, .RightStickY, .RightZ]
+}
+
+@derive(Copy, Eq, Hash)
+pub enum GamepadInput { Axis(GamepadAxis), Button(GamepadButton) }
+
+pub struct GamepadSettings {
+    pub default_button_settings: ButtonSettings
+    pub default_axis_settings: AxisSettings
+    pub default_button_axis_settings: ButtonAxisSettings
+    pub button_settings: Map<GamepadButton, ButtonSettings>
+    pub axis_settings: Map<GamepadAxis, AxisSettings>
+    pub button_axis_settings: Map<GamepadButton, ButtonAxisSettings>
+}
+
+pub fn GamepadSettings.new() -> GamepadSettings {
+    GamepadSettings {
+        default_button_settings: ButtonSettings.default(), default_axis_settings: AxisSettings.default(),
+        default_button_axis_settings: ButtonAxisSettings {},
+        button_settings: Map.new(), axis_settings: Map.new(), button_axis_settings: Map.new()
+    }
+}
+
+pub fn GamepadSettings.get_button_settings(s: GamepadSettings, b: GamepadButton) -> ButtonSettings {
+    s.button_settings.lookup(b) ?? s.default_button_settings
+}
+
+pub fn GamepadSettings.get_axis_settings(s: GamepadSettings, a: GamepadAxis) -> AxisSettings {
+    s.axis_settings.lookup(a) ?? s.default_axis_settings
+}
+
+pub fn GamepadSettings.get_button_axis_settings(s: GamepadSettings, b: GamepadButton) -> ButtonAxisSettings {
+    s.button_axis_settings.lookup(b) ?? s.default_button_axis_settings
+}
+
+pub struct Gamepad {
+    priv vendor: Option<u16>
+    priv product: Option<u16>
+    pub digital: ButtonInput<GamepadButton>
+    pub analog: Axis<GamepadInput>
+}
+
+pub fn Gamepad.new(vendor: Option<u16>, product: Option<u16>) -> Gamepad {
+    let analog = Axis.new<GamepadInput>()
+    for b in GamepadButton.all() { let _ = analog.set(.Button(b), 0.0) }
+    for a in GamepadAxis.all() { let _ = analog.set(.Axis(a), 0.0) }
+    Gamepad { vendor, product, digital: ButtonInput.new(), analog: move analog }
+}
+
+pub fn Gamepad.vendor_id(p: Gamepad) -> Option<u16> { p.vendor }
+pub fn Gamepad.product_id(p: Gamepad) -> Option<u16> { p.product }
+pub fn Gamepad.get(p: Gamepad, input: GamepadInput) -> Option<f32> { p.analog.get(input) }
+pub fn Gamepad.get_unclamped(p: Gamepad, input: GamepadInput) -> Option<f32> { p.analog.get_unclamped(input) }
+pub fn Gamepad.pressed(p: Gamepad, b: GamepadButton) -> bool { p.digital.pressed(b) }
+pub fn Gamepad.just_pressed(p: Gamepad, b: GamepadButton) -> bool { p.digital.just_pressed(b) }
+pub fn Gamepad.just_released(p: Gamepad, b: GamepadButton) -> bool { p.digital.just_released(b) }
+
+pub fn Gamepad.left_stick(p: Gamepad) -> bevy.math.Vec2 {
+    bevy.math.Vec2.new(p.get(.Axis(.LeftStickX)) ?? 0.0, p.get(.Axis(.LeftStickY)) ?? 0.0)
+}
+
+pub fn Gamepad.right_stick(p: Gamepad) -> bevy.math.Vec2 {
+    bevy.math.Vec2.new(p.get(.Axis(.RightStickX)) ?? 0.0, p.get(.Axis(.RightStickY)) ?? 0.0)
+}
+
+pub fn Gamepad.dpad(p: Gamepad) -> bevy.math.Vec2 {
+    bevy.math.Vec2.new(
+        (p.get(.Button(.DPadRight)) ?? 0.0) - (p.get(.Button(.DPadLeft)) ?? 0.0),
+        (p.get(.Button(.DPadUp)) ?? 0.0) - (p.get(.Button(.DPadDown)) ?? 0.0)
+    )
+}
+
+/// Returns whether the sample changed the component, for ECS tick tracking.
+pub fn Gamepad.process_axis(
+    mut pad: Gamepad, settings: GamepadSettings, raw: RawGamepadAxisChangedEvent, mut output: GamepadMessages
+) -> bool {
+    let key = GamepadInput.Axis(raw.axis)
+    let .Some(v) = settings.get_axis_settings(raw.axis).filter(raw.value, pad.get(key)) else { return false }
+    let _ = pad.analog.set(key, v.raw)
+    let event = GamepadAxisChangedEvent { entity: raw.gamepad, axis: raw.axis, value: v.scaled }
+    let _ = output.axes.write(event)
+    let _ = output.processed.write(.Axis(event))
+    true
+}
+
+pub fn Gamepad.process_button(
+    mut pad: Gamepad, settings: GamepadSettings, raw: RawGamepadButtonChangedEvent, mut output: GamepadMessages
+) -> bool {
+    let button = raw.button
+    let key = GamepadInput.Button(button)
+    let .Some(v) = settings.get_button_axis_settings(button).filter(raw.value, pad.get(key)) else { return false }
+    let _ = pad.analog.set(key, v.raw)
+    let thresholds = settings.get_button_settings(button)
+    let before = pad.pressed(button)
+    if thresholds.is_released(v.raw) { pad.digital.release(button) }
+    else if thresholds.is_pressed(v.raw) { pad.digital.press(button) }
+    let pressed = pad.pressed(button)
+    let state: ButtonState = if pressed { .Pressed } else { .Released }
+    if before != pressed {
+        let _ = output.digital.write(GamepadButtonStateChangedEvent { entity: raw.gamepad, button, state })
+    }
+    let event = GamepadButtonChangedEvent { entity: raw.gamepad, button, state, value: v.scaled }
+    let _ = output.buttons.write(event)
+    let _ = output.processed.write(.Button(event))
+    true
+}

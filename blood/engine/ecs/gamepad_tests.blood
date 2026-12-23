@@ -1,0 +1,83 @@
+namespace bevy.ecs
+
+priv fn connect_pad(mut m: bevy.input.GamepadMessages, id: Entity) {
+    let _ = m.connections.write(bevy.input.GamepadConnectionEvent {
+        gamepad: id, connection: .Connected { name: "Pad", vendor_id: .Some(13), product_id: .Some(7) }
+    })
+}
+
+test "gamepad connections run before samples and preserve settings across reconnection" {
+    let w = World.new<u8>()?
+    let id = w.spawn_empty()?
+    let events = bevy.input.GamepadMessages.new()
+    let system = bevy.input.GamepadSystem.new(events)
+    let settings = bevy.input.GamepadSettings.new()
+    settings.default_button_settings = bevy.input.ButtonSettings.new(0.5, 0.25)?
+    w.insert_input(id, [.GamepadSettings(move settings)])?
+    let sample = bevy.input.RawGamepadButtonChangedEvent { gamepad: id, button: .West, value: 0.625 }
+    let _ = events.raw.write(.Button(sample))
+    connect_pad(mut events, id)
+    system.update(mut w, mut events)?
+    assert w.name(id) is .Some(label) && label == "Pad"
+    assert w.gamepad(id) is .Some(pad) && pad.just_pressed(.West) && pad.vendor_id() == .Some(13)
+    assert w.is_added(id, GAMEPAD) && events.processed.len() == 1
+    w.clear_trackers()
+    let _ = events.raw.write(.Button(sample))
+    system.update(mut w, mut events)?
+    assert w.gamepad(id) is .Some(held) && held.pressed(.West) && !held.just_pressed(.West)
+    assert !w.is_changed(id, GAMEPAD) && events.processed.len() == 1
+    let disconnect = bevy.input.GamepadConnectionEvent { gamepad: id, connection: .Disconnected }
+    let _ = events.connections.write(disconnect.clone())
+    let _ = events.raw.write(.Connection(move disconnect))
+    let _ = events.raw.write(.Button(sample))
+    system.update(mut w, mut events)?
+    assert w.gamepad(id).is_none() && w.removed(GAMEPAD) == [id]
+    assert w.name(id).is_some() && w.gamepad_settings(id).is_some() && events.processed.len() == 2
+    connect_pad(mut events, id)
+    system.update(mut w, mut events)?
+    assert w.gamepad(id) is .Some(fresh) && !fresh.pressed(.West)
+    assert w.gamepad_settings(id) is .Some(saved) && saved.default_button_settings.press_threshold() == 0.5
+    assert w.despawn(id)
+    connect_pad(mut events, id)
+    system.update(mut w, mut events)?
+    assert w.gamepad(id).is_none() && w.gamepad_settings(id).is_none() && w.name(id).is_none()
+}
+
+test "gamepad processing requires settings and ignores standalone raw queues" {
+    let w = World.new<u8>()?
+    let id = w.spawn_empty()?
+    let events = bevy.input.GamepadMessages.new()
+    let system = bevy.input.GamepadSystem.new(events)
+    connect_pad(mut events, id)
+    let raw = bevy.input.RawGamepadAxisChangedEvent { gamepad: id, axis: .LeftStickX, value: 0.6 }
+    let _ = events.raw_axes.write(raw)
+    system.update(mut w, mut events)?
+    assert w.is_added(id, GAMEPAD_SETTINGS) && events.axes.len() == 0
+    w.clear_trackers()
+    let _ = events.raw.write(.Axis(raw))
+    system.update(mut w, mut events)?
+    assert events.axes.len() == 1 && w.is_changed(id, GAMEPAD)
+    assert w.remove_input_component(id, GAMEPAD_SETTINGS)
+    let _ = events.raw.write(.Axis(bevy.input.RawGamepadAxisChangedEvent { gamepad: id, axis: .LeftStickX, value: 1.0 }))
+    system.update(mut w, mut events)?
+    assert w.gamepad(id) is .Some(pad) && pad.left_stick().x == 0.6 && events.axes.len() == 1
+}
+
+test "disabled gamepad query skips both edge clearing and raw input" {
+    let w = World.new<u8>()?
+    let id = w.spawn_empty()?
+    let events = bevy.input.GamepadMessages.new()
+    let system = bevy.input.GamepadSystem.new(events)
+    connect_pad(mut events, id)
+    let e = bevy.input.RawGamepadButtonChangedEvent { gamepad: id, button: .South, value: 1.0 }
+    let _ = events.raw.write(.Button(e))
+    system.update(mut w, mut events)?
+    assert w.set_disabled(id, true)
+    e.value = 0.0
+    let _ = events.raw.write(.Button(e))
+    system.update(mut w, mut events)?
+    assert w.gamepad(id) is .Some(pad) && pad.pressed(.South) && pad.just_pressed(.South)
+    assert w.set_disabled(id, false)
+    system.update(mut w, mut events)?
+    assert w.gamepad(id) is .Some(held) && held.pressed(.South) && !held.just_pressed(.South)
+}
