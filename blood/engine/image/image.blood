@@ -1,0 +1,153 @@
+namespace bevy.image
+
+@derive(Eq)
+pub struct Image {
+    pub data: Option<Vec<u8>> = .None
+    pub data_order: TextureDataOrder = .LayerMajor
+    pub texture_descriptor: TextureDescriptor
+    pub sampler: ImageSampler = .Default
+    pub texture_view_descriptor: Option<TextureViewDescriptor> = .None
+    pub asset_usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+    pub copy_on_resize: bool = false
+}
+
+pub fn Image.new_uninit(
+    size: Extent3d, dimension: TextureDimension, format: TextureFormat, asset_usage: bevy.asset.RenderAssetUsages
+) -> Image {
+    Image { texture_descriptor: TextureDescriptor { size, dimension, format }, asset_usage }
+}
+
+pub fn Image.default_uninit() -> Image {
+    Image.new_uninit(Extent3d {}, .D2, .Rgba8UnormSrgb, bevy.asset.RenderAssetUsages {})
+}
+
+pub fn Image.default() -> Image {
+    let image = Image.default_uninit()
+    image.data = .Some([255, 255, 255, 255])
+    image
+}
+
+pub fn Image.transparent() -> Image {
+    let image = Image.default_uninit()
+    image.data = .Some([255, 255, 255, 0])
+    image
+}
+
+pub fn Image.new(
+    size: Extent3d, dimension: TextureDimension, move data: Vec<u8>,
+    format: TextureFormat, usage: bevy.asset.RenderAssetUsages
+) -> Image fails { TextureAccessError } {
+    if (try format.pixel_size()) is .Ok(stride) && size.pixel_count()? * stride != data.len() {
+        fail .InvalidDataLength
+    }
+    let image = Image.new_uninit(size, dimension, format, usage)
+    image.data = .Some(move data)
+    image
+}
+
+priv fn repeat_bytes(mut data: Vec<u8>, pattern: [u8]) {
+    if pattern.len() == 0 { return }
+    data.copy_from_slice(0, pattern, 0, pattern.len())
+    let filled = pattern.len()
+    while filled < data.len() {
+        let remaining = data.len() - filled
+        let n = if filled < remaining { filled } else { remaining }
+        data.copy_within(filled, 0, n)
+        filled += n
+    }
+}
+
+pub fn Image.new_fill(
+    size: Extent3d, dimension: TextureDimension, pixel: [u8],
+    format: TextureFormat, usage: bevy.asset.RenderAssetUsages
+) -> Image fails { TextureAccessError } {
+    let image = Image.new_uninit(size, dimension, format, usage)
+    let .Ok(stride) = try format.pixel_size() else { return image }
+    let count = size.pixel_count()? * stride
+    if pixel.len() % stride != 0 || pixel.len() > count { fail .InvalidDataLength }
+    let data = Vec.zeroed_u8(if pixel.len() == 0 { 0u64 } else { count })
+    repeat_bytes(mut data, pixel)
+    image.data = .Some(move data)
+    image
+}
+
+pub fn Image.new_target_texture(
+    width: u32, height: u32, format: TextureFormat, view_format: Option<TextureFormat>
+) -> Image fails { TextureAccessError } {
+    let size = Extent3d.new(width, height, 1)
+    let image = Image.new_uninit(size, .D2, format, bevy.asset.RenderAssetUsages {})
+    image.data = .Some(Vec.zeroed_u8(size.pixel_count()? * format.pixel_size()?))
+    image.copy_on_resize = true
+    image.texture_descriptor.usage = TextureUsages { copy_dst: true, texture_binding: true, render_attachment: true }
+    if view_format.is_some() {
+        image.texture_descriptor.view_formats = format.srgb_view_formats()
+        image.texture_view_descriptor = .Some(TextureViewDescriptor { format: view_format })
+    }
+    image
+}
+
+pub fn Image.width(image: Image) -> u32 { image.texture_descriptor.size.width }
+pub fn Image.height(image: Image) -> u32 { image.texture_descriptor.size.height }
+pub fn Image.size(image: Image) -> bevy.math.UVec2 { bevy.math.UVec2 { x: image.width(), y: image.height() } }
+pub fn Image.size_f32(image: Image) -> bevy.math.Vec2 { image.size().as_vec2() }
+pub fn Image.aspect_ratio(image: Image) -> bevy.math.AspectRatio fails { bevy.math.AspectRatioError } {
+    bevy.math.AspectRatio.try_from_pixels(image.width(), image.height())?
+}
+pub fn Image.is_compressed(image: Image) -> bool {
+    let none = CompressedImageFormats {}
+    !none.supports(image.texture_descriptor.format)
+}
+
+pub fn Image.pixel_data_offset(image: Image, coords: bevy.math.UVec3) -> u64 fails { TextureAccessError } {
+    let size = image.texture_descriptor.size
+    let stride = image.texture_descriptor.format.pixel_size()?
+    let linear = image.texture_descriptor.dimension == .D1
+    if coords.x >= size.width || (!linear && (coords.y >= size.height || coords.z >= size.depth_or_array_layers)) {
+        fail .OutOfBounds { x: coords.x, y: coords.y, z: coords.z }
+    }
+    if linear { return coords.x.to_u64() * stride }
+    let _ = size.pixel_count()?
+    ((coords.z.to_u64() * size.height.to_u64() + coords.y.to_u64()) * size.width.to_u64() + coords.x.to_u64()) * stride
+}
+
+priv fn pixel_range(image: Image, coords: bevy.math.UVec3) -> (u64, u64) fails { TextureAccessError } {
+    let at = image.pixel_data_offset(coords)?
+    let end = at + image.texture_descriptor.format.pixel_size()?
+    let .Some(data) = image.data else { fail .Uninitialized }
+    if end > data.len() { fail .InvalidDataLength }
+    (at, end)
+}
+
+pub fn Image.pixel_bytes(image: Image, coords: bevy.math.UVec3) -> [u8] from { image } fails { TextureAccessError } {
+    let (at, end) = pixel_range(image, coords)?
+    let .Some(data) = image.data else { fail .Uninitialized }
+    data.view_of()[at..end]
+}
+
+priv fn edit_pixel(mut image: Image, span: (u64, u64), edit: (mut [u8]) -> () from {}) {
+    let .Some(data) = image.data.take() else { assert false; return }
+    let pixel = data.slice_mut(span.0, span.1)
+    edit(mut pixel)
+    image.data = .Some(move data)
+}
+
+pub fn Image.modify_pixel(
+    mut image: Image, coords: bevy.math.UVec3, edit: (mut [u8]) -> () from {}
+) fails { TextureAccessError } {
+    let span = pixel_range(image, coords)?
+    edit_pixel(mut image, span, edit)
+}
+
+pub fn Image.set_pixel_bytes(mut image: Image, coords: bevy.math.UVec3, bytes: [u8]) fails { TextureAccessError } {
+    let span = pixel_range(image, coords)?
+    if span.1 - span.0 != bytes.len() { fail .InvalidDataLength }
+    edit_pixel(mut image, span, { mut pixel => let _ = std.slice.copy_bytes(mut pixel, bytes) })
+}
+
+pub fn Image.clear(mut image: Image, pixel: [u8]) fails { TextureAccessError } {
+    let .Ok(stride) = try image.texture_descriptor.format.pixel_size() else { return }
+    let .Some(data) = image.data.take() else { return }
+    defer { image.data = .Some(move data) }
+    if pixel.len() != stride || data.len() < stride || data.len() % stride != 0 { fail .InvalidDataLength }
+    repeat_bytes(mut data, pixel)
+}

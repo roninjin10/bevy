@@ -1,0 +1,78 @@
+namespace bevy.image
+
+priv fn numbered_image() -> Image fails { TextureAccessError } {
+    Image.new(Extent3d.new(4, 4, 1), .D2, [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+    ], .R8Uint, bevy.asset.RenderAssetUsages {})?
+}
+
+test "image resize preserves a byte prefix while in-place resizing clips or pads every layer" {
+    let image = numbered_image()?
+    image.reinterpret_stacked_2d_as_array(2)?
+    assert image.texture_descriptor.size == Extent3d.new(4, 2, 2)
+    let flat = image.clone()
+    let new_size = Extent3d.new(2, 3, 3)
+    flat.resize(new_size)?
+    assert flat.data == .Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 0])
+    image.resize_in_place(new_size)?
+    assert image.data == .Some([0, 1, 4, 5, 0, 0, 8, 9, 12, 13, 0, 0, 0, 0, 0, 0, 0, 0])
+    image.resize_in_place(Extent3d.new(4, 2, 1))?
+    assert image.data == .Some([0, 1, 0, 0, 4, 5, 0, 0])
+    image.resize(Extent3d.new(0, 1, 1))?
+    assert image.data == .Some([])
+}
+
+test "image resize handles GPU-only and block-compressed textures separately" {
+    let image = Image.default_uninit()
+    image.resize(Extent3d.new(3, 4, 1))?
+    assert image.width() == 3 && image.data.is_none() && !image.copy_on_resize
+    image.resize_in_place(Extent3d.new(4, 4, 1))?
+    assert image.width() == 4 && image.data.is_none() && image.copy_on_resize
+    let compressed = Image.new(Extent3d.new(4, 4, 1), .D2, Vec.zeroed_u8(8), .Bc1RgbaUnorm, bevy.asset.RenderAssetUsages {})?
+    compressed.resize_in_place(Extent3d.new(8, 8, 1))?
+    assert compressed.width() == 4
+    compressed.resize(Extent3d.new(8, 8, 1))?
+    assert compressed.width() == 8 && compressed.data == .Some(Vec.zeroed_u8(8))
+    assert (try compressed.create_stacked_array_from_2d_grid(2, 2)) is .Err(.InvalidTextureFormat)
+}
+
+test "image grid conversion orders layers left to right and preserves sampler and source" {
+    let src = numbered_image()?
+    src.sampler = ImageSampler.linear()
+    src.copy_on_resize = true
+    src.texture_descriptor.label = .Some("tiles")
+    let tiled = src.create_stacked_array_from_2d_grid(2, 2)?
+    assert tiled.texture_descriptor.size == Extent3d.new(2, 2, 4)
+    assert tiled.data == .Some([0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15])
+    assert tiled.sampler == src.sampler && tiled.copy_on_resize && tiled.texture_descriptor.label == .Some("tiles")
+    assert src.width() == 4 && src.pixel_bytes(bevy.math.UVec3.new(2, 0, 0))? == [2u8]
+    src.data = .None
+    assert src.create_stacked_array_from_2d_grid(1, 2)?.data.is_none()
+}
+
+test "image reinterpretation validates dimensions, layer count, divisibility and volume before changes" {
+    let src = numbered_image()?
+    let original = src.clone()
+    assert (try src.reinterpret_size(Extent3d.new(1, 4, 1))) is .Err(.IncompatibleSizes { .. })
+    assert (try src.create_stacked_array_from_2d_grid(0, 10)) is .Err(.NotEnoughLayers)
+    assert (try src.reinterpret_stacked_2d_as_array(1)) is .Err(.NotEnoughLayers)
+    assert (try src.reinterpret_stacked_2d_as_array(3)) is .Err(.HeightNotDivisibleByLayers { .. })
+    assert (try src.create_stacked_array_from_2d_grid(3, 3)) is .Err(.GridHeightNotDivisibleByTileHeight { .. })
+    assert (try src.create_stacked_array_from_2d_grid(2, 3)) is .Err(.GridWidthNotDivisibleByTileWidth { .. })
+    assert src == original
+    src.reinterpret_size(Extent3d.new(2, 2, 4))?
+    assert (try src.reinterpret_stacked_2d_as_array(2)) is .Err(.InvalidLayerCount)
+    src.texture_descriptor.dimension = .D3
+    assert (try src.create_stacked_array_from_2d_grid(1, 2)) is .Err(.WrongDimension)
+    assert src.data == original.data
+}
+
+test "invalid texture buffers fail before any resize or grid copy mutates the source" {
+    let image = numbered_image()?
+    image.data = .Some([1, 2])
+    let old = image.clone()
+    assert (try image.resize_in_place(Extent3d.new(2, 2, 1))) is .Err(.InvalidDataLength)
+    assert (try image.create_stacked_array_from_2d_grid(2, 2)) is .Err(.InvalidDataLength)
+    assert (try image.resize(Extent3d.new(0xffffffff, 2, 1))) is .Err(.SizeOverflow)
+    assert image == old
+}

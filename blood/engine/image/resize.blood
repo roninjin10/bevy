@@ -1,0 +1,124 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum TextureReinterpretationError {
+    IncompatibleSizes { old: Extent3d, new: Extent3d }
+    WrongDimension
+    NotEnoughLayers
+    InvalidLayerCount
+    HeightNotDivisibleByLayers { height: u32, layers: u32 }
+    GridHeightNotDivisibleByTileHeight { height: u32, tile_count_y: u32 }
+    GridWidthNotDivisibleByTileWidth { width: u32, tile_count_x: u32 }
+    InvalidTextureFormat
+    InvalidDataLength
+    SizeOverflow
+}
+
+pub fn Image.resize(mut image: Image, size: Extent3d) fails { TextureAccessError } {
+    if image.data.is_some() && (try image.texture_descriptor.format.pixel_size()) is .Ok(stride) {
+        let count = size.pixel_count()? * stride
+        if image.data.take() is .Some(data) {
+            data.resize_u8(count, 0)
+            image.data = .Some(move data)
+        }
+    }
+    image.texture_descriptor.size = size
+}
+
+priv fn smaller(a: u32, b: u32) -> u64 { if a < b { a.to_u64() } else { b.to_u64() } }
+
+/// Preserve the top-left intersection of each layer. Flat resize instead
+/// retains the prefix even across a change of row stride.
+pub fn Image.resize_in_place(mut image: Image, size: Extent3d) fails { TextureAccessError } {
+    let .Ok(stride) = try image.texture_descriptor.format.pixel_size() else { return }
+    let count = size.pixel_count()? * stride
+    let old = image.texture_descriptor.size
+    let .Some(src) = image.data else {
+        image.texture_descriptor.size = size
+        image.copy_on_resize = true
+        return
+    }
+    if src.len() < old.pixel_count()? * stride { fail .InvalidDataLength }
+    let data = Vec.zeroed_u8(count)
+    let row_bytes = smaller(old.width, size.width) * stride
+    let rows = smaller(old.height, size.height)
+    let depth = smaller(old.depth_or_array_layers, size.depth_or_array_layers)
+    let src_pitch = old.width.to_u64() * stride
+    let dst_pitch = size.width.to_u64() * stride
+    if row_bytes > 0 && rows > 0 {
+        for z in 0..depth {
+            for y in 0..rows {
+                let from = (z * old.height.to_u64() + y) * src_pitch
+                let dest = (z * size.height.to_u64() + y) * dst_pitch
+                data.copy_from_slice(dest, src, from, row_bytes)
+            }
+        }
+    }
+    image.texture_descriptor.size = size
+    image.data = .Some(move data)
+}
+
+priv fn volume(size: Extent3d) -> u64 fails { TextureReinterpretationError } {
+    let .Ok(count) = try size.pixel_count() else { fail .SizeOverflow }
+    count
+}
+
+pub fn Image.reinterpret_size(mut image: Image, size: Extent3d) fails { TextureReinterpretationError } {
+    let old = image.texture_descriptor.size
+    if volume(old)? != volume(size)? { fail .IncompatibleSizes { old, new: size } }
+    image.texture_descriptor.size = size
+}
+
+priv fn check_layers(image: Image, layers: u32) fails { TextureReinterpretationError } {
+    if layers < 2 { fail .NotEnoughLayers }
+    if image.texture_descriptor.dimension != .D2 { fail .WrongDimension }
+    if image.texture_descriptor.size.depth_or_array_layers != 1 { fail .InvalidLayerCount }
+}
+
+pub fn Image.reinterpret_stacked_2d_as_array(mut image: Image, layers: u32) fails { TextureReinterpretationError } {
+    check_layers(image, layers)?
+    let height = image.height()
+    if height % layers != 0 { fail .HeightNotDivisibleByLayers { height, layers } }
+    let size = Extent3d.new(image.width(), height / layers, layers)
+    image.reinterpret_size(size)?
+}
+
+pub fn Image.create_stacked_array_from_2d_grid(
+    image: Image, rows: u32, columns: u32
+) -> Image fails { TextureReinterpretationError } {
+    let layers = rows.checked_mul(columns) catch { std.Overflow { .. } => fail .SizeOverflow }
+    check_layers(image, layers)?
+    let width = image.width()
+    let height = image.height()
+    if height % rows != 0 { fail .GridHeightNotDivisibleByTileHeight { height, tile_count_y: rows } }
+    if width % columns != 0 { fail .GridWidthNotDivisibleByTileWidth { width, tile_count_x: columns } }
+    let size = Extent3d.new(width / columns, height / rows, layers)
+    let result = Image {
+        texture_descriptor: image.texture_descriptor.clone(), data_order: image.data_order,
+        sampler: image.sampler.clone(), texture_view_descriptor: image.texture_view_descriptor.clone(),
+        asset_usage: image.asset_usage, copy_on_resize: image.copy_on_resize
+    }
+    result.texture_descriptor.size = size
+    let .Some(src) = image.data else { return result }
+    let .Ok(stride) = try image.texture_descriptor.format.pixel_size() else { fail .InvalidTextureFormat }
+    let count = volume(size)? * stride
+    if src.len() < count { fail .InvalidDataLength }
+    let data = Vec.zeroed_u8(count)
+    let tile_pitch = size.width.to_u64() * stride
+    let tile_height = size.height.to_u64()
+    let pitch = width.to_u64() * stride
+    let dest: u64 = 0
+    if count != 0 {
+        for ty in 0..rows.to_u64() {
+            for tx in 0..columns.to_u64() {
+                for y in 0..tile_height {
+                    let start = (ty * tile_height + y) * pitch + tx * tile_pitch
+                    data.copy_from_slice(dest, src, start, tile_pitch)
+                    dest += tile_pitch
+                }
+            }
+        }
+    }
+    result.data = .Some(move data)
+    result
+}

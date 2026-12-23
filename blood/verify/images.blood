@@ -1,0 +1,147 @@
+namespace parity
+
+priv fn texture_formats() -> Vec<bevy.image.TextureFormat> {
+    let formats: Vec<bevy.image.TextureFormat> = [
+        .R8Unorm, .R8Snorm, .R8Uint, .R8Sint, .R16Uint, .R16Sint, .R16Unorm, .R16Snorm, .R16Float,
+        .Rg8Unorm, .Rg8Snorm, .Rg8Uint, .Rg8Sint, .R32Uint, .R32Sint, .R32Float, .Rg16Uint, .Rg16Sint,
+        .Rg16Unorm, .Rg16Snorm, .Rg16Float, .Rgba8Unorm, .Rgba8UnormSrgb, .Rgba8Snorm, .Rgba8Uint,
+        .Rgba8Sint, .Bgra8Unorm, .Bgra8UnormSrgb, .Rgb9e5Ufloat, .Rgb10a2Uint, .Rgb10a2Unorm,
+        .Rg11b10Ufloat, .R64Uint, .Rg32Uint, .Rg32Sint, .Rg32Float, .Rgba16Uint, .Rgba16Sint,
+        .Rgba16Unorm, .Rgba16Snorm, .Rgba16Float, .Rgba32Uint, .Rgba32Sint, .Rgba32Float, .Stencil8,
+        .Depth16Unorm, .Depth24Plus, .Depth24PlusStencil8, .Depth32Float, .Depth32FloatStencil8,
+        .NV12, .P010, .Bc1RgbaUnorm, .Bc1RgbaUnormSrgb, .Bc2RgbaUnorm, .Bc2RgbaUnormSrgb,
+        .Bc3RgbaUnorm, .Bc3RgbaUnormSrgb, .Bc4RUnorm, .Bc4RSnorm, .Bc5RgUnorm, .Bc5RgSnorm,
+        .Bc6hRgbUfloat, .Bc6hRgbFloat, .Bc7RgbaUnorm, .Bc7RgbaUnormSrgb, .Etc2Rgb8Unorm,
+        .Etc2Rgb8UnormSrgb, .Etc2Rgb8A1Unorm, .Etc2Rgb8A1UnormSrgb, .Etc2Rgba8Unorm,
+        .Etc2Rgba8UnormSrgb, .EacR11Unorm, .EacR11Snorm, .EacRg11Unorm, .EacRg11Snorm
+    ]
+    let blocks: Vec<bevy.image.AstcBlock> = [
+        .B4x4, .B5x4, .B5x5, .B6x5, .B6x6, .B8x5, .B8x6, .B8x8, .B10x5, .B10x6, .B10x8, .B10x10,
+        .B12x10, .B12x12
+    ]
+    for block in blocks {
+        for channel in [bevy.image.AstcChannel.Unorm, bevy.image.AstcChannel.UnormSrgb, bevy.image.AstcChannel.Hdr] {
+            formats.push(.Astc { block, channel })
+        }
+    }
+    formats
+}
+
+priv fn format_matches(data: [u8], at: u64, formats: [bevy.image.TextureFormat], index: u64) -> bool {
+    let format = formats[index]
+    let img = bevy.image.Image.new_uninit(bevy.image.Extent3d {}, .D2, format, bevy.asset.RenderAssetUsages {})
+    let stride: Option<u64> = try format.pixel_size()
+    if (stride ?? 0) != data[at].to_u64() || img.is_compressed() != (data[at + 1] != 0) { return false }
+    let view = data[at + 2].to_u64()
+    let views = format.srgb_view_formats()
+    if view == 255 {
+        if !views.is_empty() { return false }
+    } else if view >= formats.len() || views.len() != 1 || views[0] != formats[view] { return false }
+    for bits in 0..16 {
+        let features = bevy.image.CompressedImageFormats {
+            astc_ldr: bits & 1 != 0, astc_hdr: bits & 2 != 0, bc: bits & 4 != 0, etc2: bits & 8 != 0
+        }
+        if features.supports(format) != (data[at + 3 + bits] != 0) { return false }
+    }
+    true
+}
+
+priv fn image_buffer(
+    data: [u8], mut at: u64, format: bevy.image.TextureFormat, i: u64
+) -> bool fails { bevy.image.TextureAccessError, bevy.image.TextureReinterpretationError } {
+    let stride = format.pixel_size()?
+    let rows = (i % 3 + 1).to_u32()
+    let columns = ((i / 3) % 3 + 2).to_u32()
+    let size = bevy.image.Extent3d.new(columns * (i % 4 + 1).to_u32(), rows * ((i / 4) % 3 + 1).to_u32(), 1)
+    let pixel: Vec<u8> = []
+    for j in 0..(stride * 2) { pixel.push(((j * 13 + i) & 255).to_u8()) }
+    let src = bevy.image.Image.new_fill(size, .D2, pixel, format, bevy.asset.RenderAssetUsages {})?
+    let point = bevy.math.UVec3.new(i.to_u32() % size.width, (i / 7).to_u32() % size.height, 0)
+    let patch: Vec<u8> = []
+    patch.resize_u8(stride, (i >> 3).to_u8())
+    src.set_pixel_bytes(point, patch)?
+    let img = src.create_stacked_array_from_2d_grid(rows, columns)?
+    let extent = bevy.image.Extent3d.new((1 + i / 9 % 5).to_u32(), (1 + i / 11 % 4).to_u32(), (1 + i / 13 % 6).to_u32())
+    match i % 4 {
+        0 => img.resize(extent)?,
+        1 => img.resize_in_place(extent)?,
+        2 => img.clear(pixel.view_of()[..stride])?,
+        _ => {}
+    }
+    let s = img.texture_descriptor.size
+    let last = bevy.math.UVec3.new(s.width - 1, s.height - 1, s.depth_or_array_layers - 1)
+    if at + 7 > data.len() || s.width != data[at].to_u32() || s.height != data[at + 1].to_u32() ||
+        s.depth_or_array_layers != data[at + 2].to_u32() || img.pixel_data_offset(last)? != std.bytes.load_u32_le(data, at + 3).to_u64() {
+        return false
+    }
+    at += 7
+    let .Some(bytes) = img.data else { return false }
+    if at + bytes.len() + 3 > data.len() || bytes.view_of() != data[at..at + bytes.len()] { return false }
+    at += bytes.len()
+    let target = bevy.image.Image.new_target_texture(1, 2, format, .Some(format.srgb_view_formats().get_cloned(0) ?? format))?
+    if target.copy_on_resize != (data[at] != 0) || target.texture_descriptor.usage.copy_src != (data[at + 1] != 0) ||
+        target.texture_descriptor.view_formats.len() != data[at + 2].to_u64() { return false }
+    at += 3
+    true
+}
+
+priv fn image_cases(data: [u8]) needs { std.sys.Stdio, bevy.color.ColorMath } fails { VerificationError, std.sys.IoError } {
+    let formats = texture_formats()
+    let raw: Vec<bevy.image.TextureFormat> = []
+    let at: u64 = 0
+    if formats.len() != 118 || data.len() < formats.len() * 19 { fail .ImageBufferMismatch }
+    for index in 0..formats.len() {
+        if !format_matches(data, at, formats, index) {
+            std.sys.Stdio.write_out("Texture format $index differs\n")?
+            fail .ImageBufferMismatch
+        }
+        if data[at] != 0 { raw.push(formats[index]) }
+        at += 19
+    }
+    if raw.len() != 47 { fail .ImageBufferMismatch }
+    for i in 0..2048 {
+        let result: Option<bool> = try image_buffer(data, mut at, raw[(i * 17) % raw.len()], i)
+        if result != .Some(true) {
+            std.sys.Stdio.write_out("Image $i differs at byte $at\n")?
+            fail .ImageBufferMismatch
+        }
+    }
+    for f in 0..raw.len() {
+        let .Ok(target) = try bevy.image.Image.new_target_texture(1, 1, raw[f], .None) else { fail .ImageBufferMismatch }
+        for i in 0..256 {
+            if !pixel_case(data, mut at, mut target, i) {
+                std.sys.Stdio.write_out("Color format $f sample $i differs at byte $at\n")?
+                fail .ImageBufferMismatch
+            }
+        }
+    }
+    if at != data.len() { fail .ImageBufferMismatch }
+}
+
+priv fn pixel_case(
+    data: [u8], mut at: u64, mut target: bevy.image.Image, i: u64
+) -> bool needs { bevy.color.ColorMath } {
+    let rgba = [
+        i.to_f32() / 255.0, (i.to_f32() - 12.0) / 192.0,
+        ((i * 107) % 256).to_f32() / 255.0, (255 - i).to_f32() / 255.0
+    ]
+    let c = bevy.color.Color.from_components(if i & 1 == 0 { .LinearRgba } else { .Srgba }, rgba)
+    let wrote = try target.set_color_at(0, 0, c)
+    let read = try target.get_color_at(0, 0)
+    if at + 2 > data.len() || wrote.is_ok() != (data[at] != 0) || read.is_ok() != (data[at + 1] != 0) { return false }
+    at += 2
+    let .Some(bytes) = target.data else { return false }
+    for b in bytes {
+        if at >= data.len() || data[at] != b { return false }
+        at += 1
+    }
+    if read is .Ok(color) {
+        if at + 17 > data.len() || (color.space() == .Srgba) != (data[at] == 1) { return false }
+        at += 1
+        for value in color.components() {
+            if value.to_bits() != std.bytes.load_u32_le(data, at) { return false }
+            at += 4
+        }
+    }
+    true
+}

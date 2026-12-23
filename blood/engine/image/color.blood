@@ -1,0 +1,129 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+priv enum Encoding { Byte, Short, Int, Half, Float }
+
+@derive(Copy)
+priv struct Layout {
+    channels: u64
+    encoding: Encoding
+    srgb: bool = false
+    bgra: bool = false
+}
+
+priv fn layout(format: TextureFormat) -> Layout fails { TextureAccessError } {
+    match format {
+        .R8Unorm | .R8Uint => Layout { channels: 1, encoding: .Byte },
+        .Rg8Unorm | .Rg8Uint => Layout { channels: 2, encoding: .Byte },
+        .Rgba8Unorm | .Rgba8Uint => Layout { channels: 4, encoding: .Byte },
+        .Bgra8Unorm => Layout { channels: 4, encoding: .Byte, bgra: true },
+        .Rgba8UnormSrgb => Layout { channels: 4, encoding: .Byte, srgb: true },
+        .Bgra8UnormSrgb => Layout { channels: 4, encoding: .Byte, bgra: true, srgb: true },
+        .R16Unorm | .R16Uint => Layout { channels: 1, encoding: .Short },
+        .Rg16Unorm | .Rg16Uint => Layout { channels: 2, encoding: .Short },
+        .Rgba16Unorm | .Rgba16Uint => Layout { channels: 4, encoding: .Short },
+        .R32Uint => Layout { channels: 1, encoding: .Int },
+        .Rg32Uint => Layout { channels: 2, encoding: .Int },
+        .Rgba32Uint => Layout { channels: 4, encoding: .Int },
+        .R16Float => Layout { channels: 1, encoding: .Half },
+        .Rg16Float => Layout { channels: 2, encoding: .Half },
+        .Rgba16Float => Layout { channels: 4, encoding: .Half },
+        .R32Float => Layout { channels: 1, encoding: .Float },
+        .Rg32Float => Layout { channels: 2, encoding: .Float },
+        .Rgba32Float => Layout { channels: 4, encoding: .Float },
+        _ => fail .UnsupportedTextureFormat(format)
+    }
+}
+
+priv fn component(bytes: [u8], i: u64, encoding: Encoding) -> f32 {
+    match encoding {
+        .Byte => bytes[i].to_f32() / 255.0,
+        .Short => (std.bytes.load_u16_le(bytes, i * 2).to_f64() / 65535.0).to_f32(),
+        .Int => (std.bytes.load_u32_le(bytes, i * 4).to_f64() / 4294967295.0).to_f32(),
+        .Half => std.f16.from_bits(std.bytes.load_u16_le(bytes, i * 2)).to_f32(),
+        .Float => std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+    }
+}
+
+priv fn write_component(mut bytes: [u8], i: u64, encoding: Encoding, v: f32) {
+    let normalized: f32 = if v.is_nan() { 0.0 } else { v.clamp(0.0, 1.0) }
+    let bits: u32 = match encoding {
+        .Byte => (normalized * 255.0).round().to_u32(),
+        .Short => (normalized * 65535.0).round().to_u32(),
+        .Int => (normalized.to_f64() * 4294967295.0).round().to_u32(),
+        .Half => v.to_f16().to_bits().to_u32(),
+        .Float => v.to_bits()
+    }
+    let width: u64 = match encoding { .Byte => 1, .Short | .Half => 2, .Int | .Float => 4 }
+    for j in 0..width { bytes[i * width + j] = ((bits >> (8 * j).to_u32()) & 255).to_u8() }
+}
+
+priv fn channel(index: u64, bgra: bool) -> u64 {
+    if bgra && index < 3 { 2 - index } else { index }
+}
+
+priv fn read_color(image: Image, pos: bevy.math.UVec3) -> bevy.color.Color fails { TextureAccessError } {
+    let bytes = image.pixel_bytes(pos)?
+    let l = layout(image.texture_descriptor.format)?
+    let rgba: [f32; 4] = [0.0, 0.0, 0.0, 1.0]
+    for i in 0..l.channels { rgba[channel(i, l.bgra)] = component(bytes, i, l.encoding) }
+    if l.channels == 1 { rgba[1] = rgba[0]; rgba[2] = rgba[0] }
+    bevy.color.Color.from_components(if l.srgb { .Srgba } else { .LinearRgba }, rgba)
+}
+
+priv fn write_color(
+    mut image: Image, pos: bevy.math.UVec3, color: bevy.color.Color
+) needs { bevy.color.ColorMath } fails { TextureAccessError } {
+    let span = pixel_range(image, pos)?
+    let l = layout(image.texture_descriptor.format)?
+    let rgba = if l.srgb { color.to_srgba().to_f32_array() } else { color.to_linear().to_f32_array() }
+    if l.channels == 1 {
+        let y = bevy.color.LinearRgba.from_f32_array(rgba).to_xyza().y
+        rgba[0] = bevy.color.LinearRgba.gray(y).red
+    }
+    edit_pixel(mut image, span, { mut bytes =>
+        for i in 0..l.channels { write_component(mut bytes, i, l.encoding, rgba[channel(i, l.bgra)]) }
+    })
+}
+
+priv fn check_dimension(image: Image, dim: TextureDimension) fails { TextureAccessError } {
+    let d = image.texture_descriptor.dimension
+    if d == dim || (dim == .D3 && d == .D2 && image.texture_descriptor.size.depth_or_array_layers > 1) { return }
+    fail .WrongDimension
+}
+
+pub fn Image.get_color_at_1d(image: Image, x: u32) -> bevy.color.Color fails { TextureAccessError } {
+    check_dimension(image, .D1)?
+    read_color(image, bevy.math.UVec3.new(x, 0, 0))?
+}
+
+pub fn Image.set_color_at_1d(
+    mut image: Image, x: u32, color: bevy.color.Color
+) needs { bevy.color.ColorMath } fails { TextureAccessError } {
+    check_dimension(image, .D1)?
+    write_color(mut image, bevy.math.UVec3.new(x, 0, 0), color)?
+}
+
+pub fn Image.get_color_at(image: Image, x: u32, y: u32) -> bevy.color.Color fails { TextureAccessError } {
+    check_dimension(image, .D2)?
+    read_color(image, bevy.math.UVec3.new(x, y, 0))?
+}
+
+pub fn Image.set_color_at(
+    mut image: Image, x: u32, y: u32, color: bevy.color.Color
+) needs { bevy.color.ColorMath } fails { TextureAccessError } {
+    check_dimension(image, .D2)?
+    write_color(mut image, bevy.math.UVec3.new(x, y, 0), color)?
+}
+
+pub fn Image.get_color_at_3d(image: Image, x: u32, y: u32, z: u32) -> bevy.color.Color fails { TextureAccessError } {
+    check_dimension(image, .D3)?
+    read_color(image, bevy.math.UVec3.new(x, y, z))?
+}
+
+pub fn Image.set_color_at_3d(
+    mut image: Image, x: u32, y: u32, z: u32, color: bevy.color.Color
+) needs { bevy.color.ColorMath } fails { TextureAccessError } {
+    check_dimension(image, .D3)?
+    write_color(mut image, bevy.math.UVec3.new(x, y, z), color)?
+}

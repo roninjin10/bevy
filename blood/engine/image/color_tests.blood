@@ -1,0 +1,65 @@
+namespace bevy.image
+
+test "image colors preserve sRGB and BGRA order while linear bytes are rounded and saturated" {
+    provide { bevy.color.PortableMath } {
+        let srgb = bevy.color.Color.Srgba(bevy.color.Srgba.rgba_u8(5, 8, 253, 157))
+        let target = Image.new_target_texture(2, 1, .Bgra8UnormSrgb, .None)?
+        target.set_color_at(1, 0, srgb)?
+        assert target.data == .Some([0, 0, 0, 0, 253, 8, 5, 157])
+        assert target.get_color_at(1, 0)? == srgb
+        let linear = bevy.color.Color.from_components(.LinearRgba, [-0.1, 0.5, 2.0, std.f32.from_bits(0x7fc00000)])
+        target.texture_descriptor.format = .Rgba8Uint
+        target.set_color_at(0, 0, linear)?
+        assert target.pixel_bytes(bevy.math.UVec3.new(0, 0, 0))? == [0u8, 128, 255, 0]
+        assert target.get_color_at(0, 0)?.space() == .LinearRgba
+    }
+}
+
+test "image colors use linear luminance for one channel and zero blue for two" {
+    provide { bevy.color.PortableMath } {
+        let red = bevy.color.Color.from_components(.LinearRgba, [1.0, 0.0, 0.0, 0.25])
+        let image = Image.new_target_texture(1, 1, .R32Float, .None)?
+        image.set_color_at(0, 0, red)?
+        let level = red.to_linear().to_xyza().y
+        assert image.get_color_at(0, 0)?.components() == [level, level, level, 1.0]
+        image.texture_descriptor.format = .Rg16Float
+        image.set_color_at(0, 0, red)?
+        assert image.data == .Some([0, 60, 0, 0])
+        assert image.get_color_at(0, 0)?.components() == [1.0f32, 0.0, 0.0, 1.0]
+    }
+}
+
+test "image colors check dimension before coordinates and allow layered 2d as 3d" {
+    provide { bevy.color.PortableMath } {
+        let color = bevy.color.Color.from_components(.LinearRgba, [-1.0, 0.125, 65504.0, 0.5])
+        let image = Image.new_target_texture(1, 2, .Rgba16Float, .None)?
+        assert (try image.get_color_at_3d(1, 1, 1)) is .Err(.WrongDimension)
+        assert (try image.set_color_at_1d(0, color)) is .Err(.WrongDimension)
+        image.reinterpret_stacked_2d_as_array(2)?
+        image.set_color_at_3d(0, 0, 1, color)?
+        assert image.get_color_at_3d(0, 0, 1)? == color
+        assert image.get_color_at(0, 0)?.alpha() == 0.0
+        image.texture_descriptor.dimension = .D3
+        assert (try image.get_color_at(0, 0)) is .Err(.WrongDimension)
+        assert (try image.set_color_at(0, 0, color)) is .Err(.WrongDimension)
+        assert (try image.set_color_at_3d(0, 0, 2, color)) is .Err(.OutOfBounds { .. })
+        let line = Image.new_fill(Extent3d.new(2, 1, 1), .D1, [0, 0, 0, 0], .Rg16Uint, bevy.asset.RenderAssetUsages {})?
+        line.set_color_at_1d(1, color)?
+        assert line.get_color_at_1d(1)?.components() == [0.0f32, 8192.0 / 65535.0, 0.0, 1.0]
+    }
+}
+
+test "image pixel mutation is scoped and unsupported formats return access errors without overwriting data" {
+    provide { bevy.color.PortableMath } {
+        let image = Image.new_target_texture(1, 1, .Rgba8Snorm, .None)?
+        let origin = bevy.math.UVec3.new(0, 0, 0)
+        image.modify_pixel(origin, { mut bytes => bytes[2] = 37 })?
+        let white = bevy.color.Color.Srgba(bevy.color.Srgba {})
+        assert (try image.set_color_at(0, 0, white)) is .Err(.UnsupportedTextureFormat(.Rgba8Snorm))
+        assert image.data == .Some([0, 0, 37, 0])
+        assert (try image.get_color_at(1, 0)) is .Err(.OutOfBounds { .. })
+        assert (try image.get_color_at(0, 0)) is .Err(.UnsupportedTextureFormat(_))
+        image.data = .None
+        assert (try image.set_color_at(0, 0, white)) is .Err(.Uninitialized)
+    }
+}

@@ -1,0 +1,67 @@
+namespace bevy.image
+
+test "default images and target textures have distinct data, views and copy policies" {
+    let white = Image.default()
+    let clear = Image.transparent()
+    assert white.data == .Some([255, 255, 255, 255]) && clear.data == .Some([255, 255, 255, 0])
+    assert white.asset_usage.main_world && white.asset_usage.render_world
+    assert !white.copy_on_resize && white.texture_descriptor.usage.copy_src
+    let target = Image.new_target_texture(3, 2, .Rgba8Unorm, .Some(.Rgba8UnormSrgb))?
+    assert target.size_f32() == bevy.math.Vec2.new(3.0, 2.0)
+    assert target.aspect_ratio()?.ratio() == 1.5
+    assert target.copy_on_resize && target.texture_descriptor.usage.render_attachment && !target.texture_descriptor.usage.copy_src
+    assert target.texture_descriptor.view_formats == [.Rgba8UnormSrgb]
+    assert target.texture_view_descriptor is .Some(d) && d.format == .Some(.Rgba8UnormSrgb)
+    assert target.data == .Some(Vec.zeroed_u8(24))
+    let plain = Image.new_target_texture(1, 1, .Rgba16Float, .None)?
+    assert plain.texture_view_descriptor.is_none() && plain.texture_descriptor.view_formats.is_empty()
+    assert (try Image.new_target_texture(0xffffffff, 2, .R8Uint, .None)) is .Err(.SizeOverflow)
+}
+
+test "image fill repeats complete texels and 3d byte reads address each layer independently" {
+    let size = Extent3d.new(3, 2, 2)
+    let image = Image.new_fill(size, .D3, [4, 5, 6, 7, 8, 9, 10, 11, 12, 13], .Rg8Unorm, bevy.asset.RenderAssetUsages {})?
+    let pos = bevy.math.UVec3.new(2, 1, 1)
+    assert image.pixel_data_offset(pos)? == 22
+    assert image.pixel_bytes(pos)? == [6u8, 7]
+    image.set_pixel_bytes(pos, [42, 9])?
+    assert image.pixel_bytes(pos)? == [42u8, 9]
+    assert (try image.set_pixel_bytes(pos, [1])) is .Err(.InvalidDataLength)
+    assert (try image.pixel_bytes(bevy.math.UVec3.new(3, 1, 1))) is .Err(.OutOfBounds { x: 3, .. })
+    assert (try image.pixel_bytes(bevy.math.UVec3.new(2, 2, 1))) is .Err(.OutOfBounds { y: 2, .. })
+    assert (try image.pixel_bytes(bevy.math.UVec3.new(2, 1, 2))) is .Err(.OutOfBounds { z: 2, .. })
+    image.clear([17, 18])?
+    assert image.pixel_bytes(pos)? == [17u8, 18] && image.pixel_bytes(bevy.math.UVec3.new(0, 0, 0))? == [17u8, 18]
+    let line = Image.new(Extent3d.new(2, 1, 1), .D1, [9, 10], .R8Uint, bevy.asset.RenderAssetUsages {})?
+    assert line.pixel_bytes(bevy.math.UVec3.new(1, 30, 90))? == [10u8]
+}
+
+test "image access distinguishes missing data and unsupported layouts from size errors" {
+    let usage = bevy.asset.RenderAssetUsages {}
+    let pos = bevy.math.UVec3.new(0, 0, 0)
+    let empty = Image.default_uninit()
+    assert (try empty.pixel_bytes(pos)) is .Err(.Uninitialized)
+    assert (try empty.set_pixel_bytes(pos, [1, 2, 3, 4])) is .Err(.Uninitialized)
+    empty.clear([1, 2, 3, 4])?
+    assert empty.data.is_none()
+    let compressed = Image.new_fill(Extent3d {}, .D2, [], .Bc1RgbaUnorm, usage)?
+    assert compressed.data.is_none() && compressed.is_compressed()
+    assert (try compressed.pixel_bytes(pos)) is .Err(.UnsupportedTextureFormat(.Bc1RgbaUnorm))
+    assert (try Image.new(Extent3d {}, .D2, [1, 2, 3], .Rgba8Unorm, usage)) is .Err(.InvalidDataLength)
+    assert (try Image.new_fill(Extent3d {}, .D2, [1], .Rg8Uint, usage)) is .Err(.InvalidDataLength)
+    assert (try Image.new_fill(Extent3d {}, .D2, [1, 2], .R8Uint, usage)) is .Err(.InvalidDataLength)
+    let zero = Image.new_target_texture(0, 8, .Rgba8Unorm, .None)?
+    assert (try zero.aspect_ratio()) is .Err(.Zero)
+}
+
+test "aspect ratio checks zero before infinity and retains valid negative ratios" {
+    let inf = std.f32.INFINITY
+    let nan = std.f32.from_bits(0x7fc00000)
+    assert (try bevy.math.AspectRatio.try_new(inf, 0.0)) is .Err(.Zero)
+    assert (try bevy.math.AspectRatio.try_new(nan, inf)) is .Err(.Infinite)
+    assert (try bevy.math.AspectRatio.try_new(nan, 1.0)) is .Err(.NaN)
+    assert bevy.math.AspectRatio.try_new(-3.0, 2.0)?.ratio() == -1.5
+    let ratio = bevy.math.AspectRatio.try_from_pixels(8, 4)?
+    assert ratio.is_landscape() && ratio.inverse().is_portrait()
+    assert bevy.math.AspectRatio.try_from_pixels(1, 1)?.is_square()
+}
