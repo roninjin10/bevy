@@ -91,3 +91,32 @@ test "animation samples paused keyframes and skips unselected properties" {
     assert sub.evaluate(graph, clips, p, mut evaluator, { _, _, mut _ => }) == .None
     clips.deinit()
 }
+
+@derive(Copy, Eq)
+priv enum SampleFailure { Rejected(BlendNodeIndex) }
+
+priv fn reject_curve(mut _: CurveEvaluator<f32>, _: ConstantCurve<f32>, id: BlendNodeIndex, _: f32, _: f32) fails { SampleFailure } {
+    fail .Rejected(id)
+}
+
+test "animation traversal forwards a custom evaluator failure from the first matching curve" {
+    let target = AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    let clip = AnimationClip.new<ConstantCurve<f32>, u32>()
+    clip.add_curve_to_target(target, ConstantCurve { domain: bevy.curve.UNIT, value: 2.0 })
+    let graph = BlendGraph.new<AnimationClip<ConstantCurve<f32>, u32>>()
+    let root = graph.root()
+    let id = bevy.asset.AssetId.default_id<AnimationClip<ConstantCurve<f32>, u32>>()
+    let first = graph.add_clip(id, 1.0, root)
+    let second = graph.add_clip(id, 1.0, root)
+    let order = graph.thread()?
+    let p = AnimationPlayer.new()
+    p.play(first)
+    p.play(second)
+    let clips = bevy.asset.Assets.new<AnimationClip<ConstantCurve<f32>, u32>>()
+    defer { clips.deinit() }
+    clips.insert(id, move clip)?
+    let sub = order.for_target(graph, clips, target)
+    let evaluator = CurveEvaluator.new<f32>()
+    assert (try sub.evaluate_with(graph, clips, p, mut evaluator, reject_curve)) is .Err(.Rejected(node)) && node == second
+    assert evaluator.commit().is_none()
+}

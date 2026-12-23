@@ -1,0 +1,62 @@
+namespace bevy.animation
+
+test "animation morph evaluation preserves the destination tail and skips zero weight groups" {
+    let sibling = BlendNodeIndex { index: 1 }
+    let blend = BlendNodeIndex { index: 2 }
+    let child = BlendNodeIndex { index: 3 }
+    let root = BlendNodeIndex { index: 0 }
+    let e = WeightsCurveEvaluator.new()
+    e.apply(sibling, 1.0, [3.0, 3.0])?
+    e.apply(child, 0.0, [2.0, 2.0])?
+    e.blend_child(child)
+    e.push_blend_register(1.0, blend)
+    e.blend_child(blend)
+    e.blend_child(sibling)
+    e.push_blend_register(1.0, root)
+    let pose = bevy.mesh.MorphWeights.new([1.0, 1.0, -1.0], .None)?
+    assert e.commit(mut pose)
+    assert pose.weights() == [3.0, 3.0, -1.0]
+    assert !e.commit(mut pose)
+}
+
+test "animation morph evaluation truncates to the pose and resets width after an inconsistent clip" {
+    let a = BlendNodeIndex { index: 1 }
+    let b = BlendNodeIndex { index: 2 }
+    let root = BlendNodeIndex { index: 0 }
+    let e = WeightsCurveEvaluator.new()
+    let pose = bevy.mesh.MorphWeights.new([1.0, 1.0], .None)?
+    e.apply(a, 1.0, [2.0])?
+    assert (try e.apply(b, 0.5, [1.0, 2.0])) is .Err(.MismatchedWidth(1, 2))
+    assert !e.commit(mut pose)
+    assert pose.weights() == [1.0, 1.0]
+    e.apply(b, 0.25, [2.0, 4.0, 20.0])?
+    e.apply(a, 0.5, [6.0, 8.0, 40.0])?
+    e.add(a)
+    e.add(b)
+    e.push_blend_register(0.0, root)
+    assert e.commit(mut pose)
+    assert pose.weights() == [3.5, 5.0]
+}
+
+test "animation morph commit updates the actor through a primitive reference only when sampled" {
+    let w = bevy.ecs.World.new<u8>()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let actor = w.spawn_empty()?
+    let primitive = w.spawn_empty()?
+    meshes.insert_morph_weights(mut w, actor, [0.25, 0.75], .None)?
+    w.insert_mesh_morph_weights(primitive, .Reference(actor))?
+    w.clear_trackers()
+    let e = WeightsCurveEvaluator.new()
+    let node = BlendNodeIndex { index: 0 }
+    assert !e.commit_to(mut w, actor)?
+    assert !w.is_changed(actor, bevy.ecs.MORPH_WEIGHTS)
+    e.apply(node, 1.0, [9.0])?
+    assert (try e.commit_to(mut w, primitive)) is .Err(.MissingMorphWeights(id)) && id == primitive
+    assert !e.commit_to(mut w, actor)?
+    e.apply(node, 1.0, [0.5])?
+    assert e.commit_to(mut w, actor)?
+    assert w.is_changed(actor, bevy.ecs.MORPH_WEIGHTS)
+    assert !w.is_changed(primitive, bevy.ecs.MESH_MORPH_WEIGHTS)
+    assert w.resolve_morph_weights(primitive) is .Some(values) && values[0] == 0.5 && values[1] == 0.75
+}

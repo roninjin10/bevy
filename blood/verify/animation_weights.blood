@@ -1,0 +1,79 @@
+namespace parity
+
+priv fn weight_samples(i: u64, j: u64, n: u64) -> Vec<f32> {
+    let values: Vec<f32> = []
+    for k in 0..n { values.push(((i * 13 + j * 17 + k * 31) % 127).to_f32() / 64.0 - 0.5) }
+    move values
+}
+
+priv fn weight_curve(i: u64, j: u64, width: u64) -> bevy.animation.WideKeyframeCurve<f32> fails { VerificationError } {
+    let times: Vec<f32> = [0.0, 0.5, 1.25]
+    let result: Option<bevy.animation.WideKeyframeCurve<f32>> = match j % 3 {
+        0 => try bevy.animation.WideKeyframeCurve.linear(move times, weight_samples(i, j, 3 * width)),
+        1 => try bevy.animation.WideKeyframeCurve.stepped(move times, weight_samples(i, j, 3 * width)),
+        _ => try bevy.animation.WideKeyframeCurve.cubic(move times, weight_samples(i, j, 9 * width))
+    }
+    let .Some(curve) = move result else { fail .AnimationWeightsMismatch }
+    move curve
+}
+
+priv fn weight_graph(
+    mut clips: bevy.asset.Assets<bevy.animation.AnimationClip<bevy.animation.WideKeyframeCurve<f32>, u8>>,
+    data: [u8], mut at: u64, i: u64
+) fails { VerificationError } {
+    let width = 1 + i % 12
+    let size = match i % 3 { 0 => width + 2, 1 => width - 1, _ => width }
+    let target = bevy.animation.AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID }
+    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.WideKeyframeCurve<f32>, u8>>()
+    let root = graph.root()
+    let a = graph.add_additive_blend((i % 5).to_f32() * 0.25, root)
+    let b = graph.add_blend(0.75, root)
+    let p = bevy.animation.AnimationPlayer.new()
+    for j in 0..6 {
+        let clip = bevy.animation.AnimationClip.new<bevy.animation.WideKeyframeCurve<f32>, u8>()
+        clip.add_curve_to_target(target, weight_curve(i, j, width)?)
+        let id: bevy.asset.AssetId<bevy.animation.AnimationClip<bevy.animation.WideKeyframeCurve<f32>, u8>> =
+            .Uuid(bevy.asset.Uuid { high: 0, low: j + 1 })
+        if (try clips.insert(id, move clip)) is .Err(_) { fail .AnimationWeightsMismatch }
+        let node = graph.add_clip(id, ((i + j) % 6).to_f32() * 0.25, if j % 2 == 0 { a } else { b })
+        if i % 17 != 0 {
+            p.play(node)
+            assert p.edit(node, { mut active =>
+                active.repeat()
+                active.weight = ((i + 3 * j) % 5).to_f32() * 0.25
+                if (i + j) % 7 == 0 { active.pause() }
+            })
+        }
+    }
+    let initial: Vec<f32> = []
+    for _ in 0..size { initial.push(-1.0) }
+    let .Ok(pose) = try bevy.mesh.MorphWeights.new(move initial, .None) else { fail .AnimationWeightsMismatch }
+    let .Ok(order) = try graph.thread() else { fail .AnimationWeightsMismatch }
+    let sub = order.for_target(graph, clips, target)
+    let evaluator = bevy.animation.WeightsCurveEvaluator.new()
+    for _ in 0..16 {
+        graph.advance(mut p, clips, 0.125)
+        if (try sub.evaluate_weights(graph, clips, p, mut evaluator)) is .Err(_) { fail .AnimationWeightsMismatch }
+        let _ = evaluator.commit(mut pose)
+        for j in 0..size {
+            if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != pose.weights()[j].to_bits() {
+                fail .AnimationWeightsMismatch
+            }
+            at += 4
+        }
+    }
+}
+
+priv fn animation_weights(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let clips = bevy.asset.Assets.new<bevy.animation.AnimationClip<bevy.animation.WideKeyframeCurve<f32>, u8>>()
+    let at: u64 = 0
+    for i in 0..128 {
+        if (try weight_graph(mut clips, data, mut at, i)) is .Err(_) {
+            clips.deinit()
+            std.sys.Stdio.write_out("Animation weights $i at byte $at\n")?
+            fail .AnimationWeightsMismatch
+        }
+    }
+    clips.deinit()
+    if at != data.len() { fail .AnimationWeightsMismatch }
+}

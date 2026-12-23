@@ -1,0 +1,125 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+pub enum WeightsError { MismatchedWidth(u64, u64), MissingMorphWeights(bevy.ecs.Entity) }
+
+/// Keep channel values contiguous across the whole evaluation stack.
+/// Scratch storage is reused for every clip and frame.
+pub struct WeightsCurveEvaluator {
+    priv nodes: Vec<(BlendNodeIndex, f32)> = []
+    priv stack: Vec<f32> = []
+    priv width: Option<u64> = .None
+    priv current: Option<f32> = .None
+    priv blended: Vec<f32> = []
+    priv scratch: Vec<f32> = []
+}
+
+pub fn WeightsCurveEvaluator.new() -> WeightsCurveEvaluator { WeightsCurveEvaluator {} }
+
+priv fn reset_weights(mut e: WeightsCurveEvaluator) {
+    e.nodes.clear()
+    e.stack.clear()
+    e.width = .None
+    e.current = .None
+    e.blended.clear()
+}
+
+pub fn WeightsCurveEvaluator.apply(
+    mut e: WeightsCurveEvaluator, node: BlendNodeIndex, weight: f32, values: [f32]
+) fails { WeightsError } {
+    if e.width is .Some(expected) {
+        if expected != values.len() {
+            reset_weights(mut e)
+            fail .MismatchedWidth(expected, values.len())
+        }
+    }
+    e.width = .Some(values.len())
+    e.nodes.push((node, weight))
+    for value in values { e.stack.push(value) }
+}
+
+priv fn combine_weights(mut e: WeightsCurveEvaluator, node: BlendNodeIndex, additive: bool) {
+    let .Some(n) = e.width else { return }
+    if e.nodes.is_empty() || e.nodes[e.nodes.len() - 1].0 != node { return }
+    let .Ok(entry) = try e.nodes.pop() else { return }
+    let weight = entry.1
+    let start = e.stack.len() - n
+    if e.current is .Some(previous) {
+        let total = previous + weight
+        e.current = .Some(total)
+        for i in 0..n {
+            let value = e.stack[start + i]
+            if additive { e.blended[i] += value * weight }
+            else if total != 0.0 { e.blended[i] = e.blended[i].interpolate(value, weight / total) }
+        }
+    } else {
+        e.current = .Some(weight)
+        for i in start..e.stack.len() {
+            e.blended.push(if additive { e.stack[i] * weight } else { e.stack[i] })
+        }
+    }
+    e.stack.truncate(start)
+}
+
+impl AnimationCurveEvaluator for WeightsCurveEvaluator {
+    fn blend_child(mut e: Self, node: BlendNodeIndex) {
+        combine_weights(mut e, node, false)
+    }
+
+    fn add(mut e: Self, node: BlendNodeIndex) {
+        combine_weights(mut e, node, true)
+    }
+
+    fn push_blend_register(mut e: Self, weight: f32, node: BlendNodeIndex) {
+        if e.current is .Some(total) && total != 0.0 {
+            e.nodes.push((node, weight))
+            for value in e.blended { e.stack.push(value) }
+        }
+        e.blended.clear()
+        e.current = .None
+    }
+}
+
+pub fn WeightsCurveEvaluator.commit_into(mut e: WeightsCurveEvaluator, mut output: [f32]) -> bool {
+    let changed = !e.stack.is_empty()
+    if changed {
+        let n = e.width ?? 0
+        let start = e.stack.len() - n
+        for i in 0..std.num.min(n, output.len()) { output[i] = e.stack[start + i] }
+    }
+    reset_weights(mut e)
+    changed
+}
+
+pub fn WeightsCurveEvaluator.commit(mut e: WeightsCurveEvaluator, mut pose: bevy.mesh.MorphWeights) -> bool {
+    let changed = false
+    pose.weights_mut({ mut weights => changed = e.commit_into(mut weights) })
+    changed
+}
+
+pub fn ThreadedBlendSubgraph.evaluate_weights<E>(
+    t: ThreadedBlendSubgraph, graph: BlendGraph<AnimationClip<WideKeyframeCurve<f32>, E>>,
+    clips: bevy.asset.Assets<AnimationClip<WideKeyframeCurve<f32>, E>>, player: AnimationPlayer,
+    mut evaluator: WeightsCurveEvaluator
+) fails { WeightsError } {
+    t.evaluate_with(graph, clips, player, mut evaluator, { mut e, curve, id, weight, time =>
+        let buffer = std.mem.take(mut e.scratch)
+        curve.sample_into(time, mut buffer)
+        e.apply(id, weight, buffer)?
+        e.scratch = std.mem.take(mut buffer)
+    })?
+}
+
+pub fn WeightsCurveEvaluator.commit_to<B>(
+    mut e: WeightsCurveEvaluator, mut world: bevy.ecs.World<B>, actor: bevy.ecs.Entity
+) -> bool fails { WeightsError } {
+    if e.stack.is_empty() {
+        reset_weights(mut e)
+        return false
+    }
+    if !world.edit_morph_weights(actor, { mut values => let _ = e.commit_into(mut values) }) {
+        reset_weights(mut e)
+        fail .MissingMorphWeights(actor)
+    }
+    true
+}
