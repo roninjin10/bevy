@@ -1,0 +1,159 @@
+namespace bevy.mesh
+
+test "cylinder shares no vertices across the UV seam or between sides and caps" {
+    provide { bevy.math.PortableTrig } {
+        let builder = CylinderMeshBuilder {
+            cylinder: bevy.shape.Cylinder.new(2.0, 6.0), resolution: 4, segments: 2, anchor: .Bottom
+        }
+        let mesh = builder.build()?
+        assert mesh.count_vertices()? == 23 && mesh.try_indices()?.len() == 60
+        let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+        let n = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+        let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+        assert p.get<bevy.math.Vec3>(0) == .Some(bevy.math.X.scale(2.0))
+        assert p.get<bevy.math.Vec3>(10) == .Some(bevy.math.Vec3.new(2.0, 6.0, 0.0))
+        assert p.get<bevy.math.Vec3>(10) == p.get<bevy.math.Vec3>(15)
+        assert n.get<bevy.math.Vec3>(10) == .Some(bevy.math.X)
+        assert n.get<bevy.math.Vec3>(15) == .Some(bevy.math.Y)
+        assert n.get<bevy.math.Vec3>(19) == .Some(bevy.math.Y.neg())
+        assert uv.get<bevy.math.Vec2>(0) == .Some(bevy.math.ZERO.xy())
+        assert uv.get<bevy.math.Vec2>(4) == .Some(bevy.math.X.xy())
+        let triangles = mesh.triangles()?
+        for i in 16..20 {
+            let v = triangles[i].vertices
+            let y = triangle_area_normal(v[0], v[1], v[2]).y
+            assert if i < 18 { y > 0.0 } else { y < 0.0 }
+        }
+        builder.caps = false
+        builder.anchor = .Top
+        let open = builder.build()?
+        assert open.count_vertices()? == 15 && open.try_indices()?.len() == 48
+        assert open.get_aabb().get()?.min().y == -6.0 && open.get_aabb().get()?.max().y == 0.0
+    }
+}
+
+test "cylinder validates resolution and checks vertex addressability before allocating" {
+    provide { bevy.math.PortableTrig } {
+        let builder = CylinderMeshBuilder { resolution: 2 }
+        assert (try builder.build()) is .Err(.InvalidLength)
+        builder.resolution = 8
+        builder.segments = 0
+        assert (try builder.build()) is .Err(.InvalidLength)
+        builder.resolution = 0xffffffff
+        builder.segments = 0xffffffff
+        assert (try builder.build()) is .Err(.InvalidLength)
+    }
+}
+
+test "frustum interpolates radii per ring and tilts normals with side slope" {
+    provide { bevy.math.PortableTrig } {
+        let builder = ConicalFrustumMeshBuilder {
+            frustum: bevy.shape.ConicalFrustum { radius_top: 1.0, radius_bottom: 3.0, height: 4.0 },
+            resolution: 6, segments: 2
+        }
+        let mesh = builder.build()?
+        assert mesh.count_vertices()? == 33 && mesh.try_indices()?.len() == 96
+        let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+        assert p.get<bevy.math.Vec3>(0) == .Some(bevy.math.Vec3.new(3.0, -2.0, 0.0))
+        assert p.get<bevy.math.Vec3>(7) == .Some(bevy.math.Vec3.new(2.0, 0.0, 0.0))
+        assert p.get<bevy.math.Vec3>(14) == .Some(bevy.math.Vec3.new(1.0, 2.0, 0.0))
+        let n = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(7).get()?
+        assert (n.length() - 1.0).abs() < 0.000001 && n.x == 2.0 * n.y
+        assert (try ConicalFrustumMeshBuilder { segments: 0 }.build()) is .Err(.InvalidLength)
+    }
+}
+
+test "cone tip has a zero normal and the base has a separate fan" {
+    provide { bevy.math.PortableTrig } {
+        let builder = ConeMeshBuilder { cone: bevy.shape.Cone.new(2.0, 3.0), resolution: 4, anchor: .Base }
+        let mesh = builder.build()?
+        assert mesh.count_vertices()? == 9
+        assert mesh.try_indices()? == .U32([0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4, 5, 6, 7, 5, 7, 8])
+        assert mesh.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.Y.scale(3.0))
+        let normals = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+        assert normals.get<bevy.math.Vec3>(0) == .Some(bevy.math.ZERO)
+        assert normals.get<bevy.math.Vec3>(5) == .Some(bevy.math.Y.neg())
+        builder.anchor = .Tip
+        let tip = builder.build()?
+        assert tip.get_aabb().get()?.min().y == -3.0
+        assert tip.get_aabb().get()?.max().y == 0.0
+        assert (try ConeMeshBuilder { resolution: 0 }.build()) is .Err(.InvalidLength)
+    }
+}
+
+test "torus keeps independent texture seams and supports a reversed angular interval" {
+    provide { bevy.math.PortableTrig } {
+        let builder = TorusMeshBuilder {
+            torus: bevy.shape.Torus.new(1.0, 3.0),
+            major_resolution: 4, minor_resolution: 3,
+            angle_range: (0.0, -std.f32.PI * 0.5)
+        }
+        assert builder.torus.major_radius == 2.0 && builder.torus.minor_radius == 1.0
+        let mesh = builder.build()?
+        assert mesh.count_vertices()? == 20 && mesh.try_indices()?.len() == 72
+        let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+        let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+        assert p.get<bevy.math.Vec3>(0) == .Some(bevy.math.X.scale(3.0))
+        assert p.get<bevy.math.Vec3>(16).get()?.z == -3.0
+        assert uv.get<bevy.math.Vec2>(0) == .Some(bevy.math.ZERO.xy())
+        assert uv.get<bevy.math.Vec2>(3) == .Some(bevy.math.Y.xy())
+        assert uv.get<bevy.math.Vec2>(16) == .Some(bevy.math.X.xy())
+        assert uv.get<bevy.math.Vec2>(19) == .Some(bevy.math.ONE.xy())
+        assert mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.X)
+        builder.major_resolution = 0
+        assert (try builder.build()) is .Err(.InvalidLength)
+    }
+}
+
+test "UV sphere omits degenerate pole triangles and keeps both texture endpoints" {
+    provide { bevy.math.PortableTrig } {
+        let builder = SphereMeshBuilder { sphere: bevy.shape.Sphere.new(2.0) }
+        let mesh = builder.uv(4, 2)?
+        assert mesh.count_vertices()? == 15
+        assert mesh.try_indices()? == .U32([
+            1, 5, 6, 2, 6, 7, 3, 7, 8, 4, 8, 9,
+            5, 10, 6, 6, 11, 7, 7, 12, 8, 8, 13, 9
+        ])
+        let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+        assert p.get<bevy.math.Vec3>(0).get()?.z == 2.0
+        assert p.get<bevy.math.Vec3>(5) == .Some(bevy.math.X.scale(2.0))
+        assert p.get<bevy.math.Vec3>(14).get()?.z == -2.0
+        let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+        assert uv.get<bevy.math.Vec2>(5) == .Some(bevy.math.Vec2.new(0.0, 0.5))
+        assert uv.get<bevy.math.Vec2>(9) == .Some(bevy.math.Vec2.new(1.0, 0.5))
+        assert (try builder.uv(0, 1)) is .Err(.InvalidLength)
+        assert (try builder.uv(3, 0xffffffff)) is .Err(.InvalidLength)
+    }
+}
+
+test "plane subdivisions use independent strides and map UV corners to local X and Z" {
+    let builder = PlaneMeshBuilder {
+        plane: bevy.shape.Plane3d { half_size: bevy.math.Vec2.new(2.0, 3.0) },
+        subdivisions_x: 1, subdivisions_z: 2
+    }
+    let mesh = builder.build()?
+    assert mesh.count_vertices()? == 12 && mesh.try_indices()?.len() == 36
+    let p = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+    assert p.get<bevy.math.Vec3>(0) == .Some(bevy.math.Vec3.new(-2.0, 0.0, -3.0))
+    assert p.get<bevy.math.Vec3>(11) == .Some(bevy.math.Vec3.new(2.0, 0.0, 3.0))
+    let uv = mesh.try_attribute(ATTRIBUTE_UV_0.id)?
+    assert uv.get<bevy.math.Vec2>(1) == .Some(bevy.math.Vec2.new(0.5, 0.0))
+    assert uv.get<bevy.math.Vec2>(11) == .Some(bevy.math.ONE.xy())
+    builder.subdivisions_x = 0xffffffff
+    assert (try builder.build()) is .Err(.InvalidLength)
+}
+
+test "plane uses shortest arc rotation for perpendicular and antiparallel unit normals" {
+    let builder = PlaneMeshBuilder {}
+    for axis in [bevy.math.Y, bevy.math.Y.neg(), bevy.math.Z, bevy.math.X.neg()] {
+        builder.plane.normal = axis
+        let mesh = builder.build()?
+        assert mesh.try_indices()? == .U32([3, 1, 2, 0, 2, 1])
+        assert mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0) == .Some(axis)
+        for triangle in mesh.triangles()? {
+            let v = triangle.vertices
+            assert triangle_normal(v[0], v[1], v[2]).dot(axis) > 0.99999
+            for vertex in v { assert vertex.dot(axis).abs() < 0.000001 }
+        }
+    }
+}

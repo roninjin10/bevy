@@ -1,0 +1,60 @@
+namespace bevy.mesh
+
+test "icosphere base and first subdivision share edge vertices in Bevy order" {
+    provide { bevy.math.PortableTrig } {
+        let builder = SphereMeshBuilder { sphere: bevy.shape.Sphere.new(2.0) }
+        let base = builder.ico(0)?
+        assert base.count_vertices()? == 12 && base.try_indices()?.len() == 60
+        assert base.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(0) == .Some(bevy.math.Y.scale(2.0))
+        assert base.try_attribute(ATTRIBUTE_UV_0.id)?.get<bevy.math.Vec2>(0) == .Some(bevy.math.Vec2.new(0.5, 0.0))
+        assert base.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(11) == .Some(bevy.math.Y.neg())
+        let sub = builder.ico(1)?
+        assert sub.count_vertices()? == 42 && sub.try_indices()?.len() == 240
+        let indices = sub.try_indices()?
+        let start: [u32; 15] = [0, 12, 16, 2, 17, 12, 1, 16, 17, 12, 17, 16, 0, 13, 12]
+        for i in 0..start.len() { assert indices.get(i) == .Some(start[i]) }
+    }
+}
+
+test "sphere builder defaults to five subdivisions and supports UV configuration" {
+    provide { bevy.math.PortableTrig } {
+        let builder = SphereMeshBuilder {}
+        let mesh = builder.build()?
+        assert mesh.count_vertices()? == 362 && mesh.try_indices()?.len() == 2160
+        builder.kind = .Uv { sectors: 6, stacks: 4 }
+        let uv = builder.build()?
+        assert uv.create_packed_vertex_buffer_data()? == builder.uv(6, 4)?.create_packed_vertex_buffer_data()?
+        assert (try builder.ico(80)) is .Err(.TooManyVertices { subdivisions: 80, number_of_resulting_points: 65612 })
+        builder.kind = .Ico { subdivisions: 80 }
+        assert (try builder.build()) is .Err(.InvalidLength)
+    }
+}
+
+test "icosphere nested faces are outward and cover the sphere without unmatched edges" {
+    provide { bevy.math.PortableTrig } {
+        for level in [2u32, 3u32, 4u32, 5u32, 6u32, 7u32, 10u32] {
+            let mesh = SphereMeshBuilder {}.ico(level)?
+            let stride = level.to_u64() + 1
+            assert mesh.count_vertices()? == 10 * stride * stride + 2
+            let ids = mesh.try_indices()?
+            assert ids.len() == 60 * stride * stride
+            let open = Set.new<u64>()
+            let points = mesh.try_attribute(ATTRIBUTE_POSITION.id)?
+            for j in 0..(ids.len() / 3) {
+                let a = ids.get(j * 3).get()?.to_u64()
+                let b = ids.get(j * 3 + 1).get()?.to_u64()
+                let c = ids.get(j * 3 + 2).get()?.to_u64()
+                let p = points.get<bevy.math.Vec3>(a).get()?
+                let q = points.get<bevy.math.Vec3>(b).get()?
+                let r = points.get<bevy.math.Vec3>(c).get()?
+                assert triangle_area_normal(p, q, r).dot(p) > 0.0
+                assert (p.length() - 0.5).abs() < 0.00001
+                for edge in [(a, b), (b, c), (c, a)] {
+                    let reverse = edge.1 * 65536 + edge.0
+                    if !open.remove(reverse) { assert open.insert(edge.0 * 65536 + edge.1) }
+                }
+            }
+            assert open.is_empty()
+        }
+    }
+}

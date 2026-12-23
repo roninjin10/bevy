@@ -1,0 +1,105 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq)
+pub enum CapsuleUvProfile { Aspect, Uniform, Fixed }
+
+@derive(Copy, Eq)
+pub struct Capsule3dMeshBuilder {
+    pub capsule: bevy.shape.Capsule3d = bevy.shape.Capsule3d {}
+    pub rings: u32 = 0
+    pub longitudes: u32 = 32
+    pub latitudes: u32 = 16
+    pub uv_profile: CapsuleUvProfile = .Aspect
+}
+
+@derive(Copy)
+priv struct Latitude {
+    radius: f32
+    height: f32
+    horizontal: f32
+    vertical: f32
+    v: f32
+}
+
+priv fn latitude(b: Capsule3dMeshBuilder, i: u64, ratio: f32) -> Latitude needs { bevy.math.Trigonometry } {
+    let half = b.capsule.half_length
+    let radius = b.capsule.radius
+    let north = (b.latitudes / 2).to_u64() - 1
+    let south = north + b.rings.to_u64() + 1
+    if i >= north && i <= south {
+        let fraction = (i - north).to_f32() * (1.0 / (b.rings + 1).to_f32())
+        let y = if i == north { half } else if i == south { -half } else { half - 2.0 * half * fraction }
+        let v = if i == north { 1.0 - ratio } else if i == south { ratio }
+            else { (1.0 - fraction) * (1.0 - ratio) + fraction * ratio }
+        return Latitude { radius, height: y, horizontal: 1.0, vertical: 0.0, v }
+    }
+    let step = if i < north { i + 1 } else { i - south }
+    let (sin, cos) = bevy.math.Trigonometry.sin_cos(step.to_f32() * (std.f32.PI / b.latitudes.to_f32()))
+    let t = step.to_f32() * (1.0 / (b.latitudes / 2).to_f32())
+    if i < north {
+        Latitude {
+            radius: radius * sin, height: half - radius * -cos, horizontal: sin, vertical: cos,
+            v: (1.0 - t) + (1.0 - ratio) * t
+        }
+    } else {
+        Latitude {
+            radius: radius * cos, height: -half - radius * sin, horizontal: cos, vertical: -sin,
+            v: (1.0 - t) * ratio
+        }
+    }
+}
+
+priv fn capsule_pole(mut s: Surface, b: Capsule3dMeshBuilder, top: bool) {
+    let summit = b.capsule.half_length + b.capsule.radius
+    let pole = bevy.math.Vec3.new(0.0, if top { summit } else { -summit }, 0.0)
+    let normal = bevy.math.Vec3.new(0.0, if top { 1.0 } else { -1.0 }, 0.0)
+    let width = 1.0 / b.longitudes.to_f32()
+    let offset = s.positions.len().to_u32()
+    for j in 0..b.longitudes.to_u64() {
+        surface_vertex(mut s, pole, normal, 1.0 - (j.to_f32() + 0.5) * width, if top { 1.0 } else { 0.0 })
+        let index = offset + j.to_u32()
+        if top {
+            let below = index + b.longitudes
+            surface_triangle(mut s, index, below, below + 1)
+        } else {
+            let above = index - b.longitudes - 1
+            surface_triangle(mut s, index, above + 1, above)
+        }
+    }
+}
+
+/// Build rows in final vertex order. Both hemispheres and the optional
+/// cylinder use the same triangulation between adjacent latitude rows.
+pub fn Capsule3dMeshBuilder.build(b: Capsule3dMeshBuilder) -> Mesh from {}
+    needs { bevy.math.Trigonometry } fails { MeshAccessError } {
+    if b.latitudes < 4 || b.longitudes == 0 { fail .InvalidLength }
+    let rows = (b.latitudes / 2).to_u64() * 2 + b.rings.to_u64()
+    let n = b.longitudes.to_u64()
+    check_grid(rows, n + 1, 2 * n)?
+    let radius = b.capsule.radius
+    let ratio = match b.uv_profile {
+        .Aspect => radius / (2.0 * b.capsule.half_length + radius + radius),
+        .Uniform => (b.latitudes / 2).to_f32() / (b.rings + 1 + b.latitudes).to_f32(),
+        .Fixed => 1.0 / 3.0
+    }
+    let directions = circle_directions(b.longitudes)
+    let width = 1.0 / b.longitudes.to_f32()
+    let s = Surface {}
+    capsule_pole(mut s, b, true)
+    for i in 0..rows {
+        let row = latitude(b, i, ratio)
+        for j in 0..(n + 1) {
+            let d = directions[j % n]
+            let p = bevy.math.Vec3.new(row.radius * d.x, row.height, -row.radius * d.y)
+            let normal = bevy.math.Vec3.new(row.horizontal * d.x, row.vertical, -row.horizontal * d.y)
+            let a = s.positions.len().to_u32()
+            surface_vertex(mut s, p, normal, 1.0 - j.to_f32() * width, row.v)
+            if i + 1 == rows || j == n { continue }
+            let next = a + b.longitudes + 1
+            surface_triangle(mut s, a, next + 1, a + 1)
+            surface_triangle(mut s, a, next, next + 1)
+        }
+    }
+    capsule_pole(mut s, b, false)
+    finish_surface(move s)?
+}

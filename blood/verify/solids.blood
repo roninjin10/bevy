@@ -1,0 +1,66 @@
+namespace parity
+
+priv fn generated_solid(i: u64) -> bevy.mesh.Mesh needs { bevy.math.Trigonometry } fails { bevy.mesh.MeshAccessError } {
+    let k = i / 6
+    let radius = (k % 13 + 1).to_f32() * 0.125
+    let height = (k % 17 + 1).to_f32() * 0.25
+    let resolution = (k % 16 + 3).to_u32()
+    let segments = (k % 5 + 1).to_u32()
+    match i % 6 {
+        0 => bevy.mesh.CylinderMeshBuilder {
+            cylinder: bevy.shape.Cylinder.new(radius, height), resolution, segments, caps: k & 16 != 0,
+            anchor: match k % 3 { 0 => .MidPoint, 1 => .Bottom, _ => .Top }
+        }.build()?,
+        1 => bevy.mesh.ConicalFrustumMeshBuilder {
+            frustum: bevy.shape.ConicalFrustum {
+                radius_top: (k % 11).to_f32() * 0.125, radius_bottom: radius, height
+            }, resolution, segments
+        }.build()?,
+        2 => bevy.mesh.ConeMeshBuilder {
+            cone: bevy.shape.Cone.new(radius, height), resolution,
+            anchor: match k % 3 { 0 => .MidPoint, 1 => .Base, _ => .Tip }
+        }.build()?,
+        3 => bevy.mesh.TorusMeshBuilder {
+            torus: bevy.shape.Torus { major_radius: height, minor_radius: radius },
+            minor_resolution: segments + 2, major_resolution: resolution,
+            angle_range: match k % 4 {
+                0 => (0.0, std.f32.TAU), 1 => (-0.5, 2.75), 2 => (2.0, 0.25), _ => (-1.5, 1.5)
+            }
+        }.build()?,
+        4 => bevy.mesh.SphereMeshBuilder { sphere: bevy.shape.Sphere.new(radius) }.uv(resolution, segments + 1)?,
+        _ => bevy.mesh.PlaneMeshBuilder {
+            plane: bevy.shape.Plane3d {
+                normal: match k % 5 {
+                    0 => bevy.math.Y, 1 => bevy.math.Vec3.new(0.0, -1.0, 0.0),
+                    2 => bevy.math.X, 3 => bevy.math.Z,
+                    _ => bevy.math.Vec3.new(2.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0)
+                },
+                half_size: bevy.math.Vec2.new(radius, height)
+            }, subdivisions_x: (k % 4).to_u32(), subdivisions_z: (k % 7).to_u32()
+        }.build()?
+    }
+}
+
+priv fn compare_solid(mesh: bevy.mesh.Mesh, data: [u8], mut at: u64, i: u64, suite: str, mismatch: VerificationError)
+    needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let .Ok(indices) = try mesh.try_indices() else { fail mismatch }
+    let .Ok(n) = try mesh.count_vertices() else { fail mismatch }
+    if mesh.primitive_topology() != .TriangleList || indices.format() != .Uint32 || at + 8 > data.len() ||
+        std.bytes.load_u32_le(data, at).to_u64() != n || std.bytes.load_u32_le(data, at + 4).to_u64() != indices.len() {
+        std.sys.Stdio.write_out("$suite case $i differs in topology, index or vertex counts at byte $at\n")?
+        fail mismatch
+    }
+    at += 8
+    primitive_bytes(data, mut at, indices.bytes(), i, "index", suite, mismatch)?
+    let .Ok(packed) = try mesh.create_packed_vertex_buffer_data() else { fail mismatch }
+    primitive_bytes(data, mut at, packed, i, "vertex", suite, mismatch)?
+}
+
+priv fn solid_cases(data: [u8]) needs { std.sys.Stdio, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..1536 {
+        let .Ok(mesh) = try generated_solid(i) else { fail .SolidMismatch }
+        compare_solid(mesh, data, mut at, i, "solid", .SolidMismatch)?
+    }
+    if at != data.len() { fail .SolidMismatch }
+}
