@@ -1,0 +1,99 @@
+namespace parity
+
+priv fn asset_bits(id: bevy.asset.AssetId<u32>) -> u64 {
+    match id {
+        .Index(index) => index.to_bits(),
+        .Uuid(key) => {
+            assert key == bevy.asset.DEFAULT_UUID
+            std.u64.MAX
+        },
+    }
+}
+
+priv fn asset_snapshot(
+    mut assets: bevy.asset.Assets<u32>, ids: [bevy.asset.AssetId<u32>],
+    mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>
+) {
+    offsets.push(bytes.len())
+    assets.track()
+    bytes.push_u32_le(assets.len().to_u32())
+    for id in ids {
+        bytes.push_u64_le(asset_bits(id))
+        if assets.get(id) is .Some(item) { bytes.push_u32_le(item) }
+        else { bytes.push_u32_le(0) }
+    }
+    let events = assets.drain_events()
+    bytes.push_byte(events.len().to_u8())
+    for event in events {
+        let (tag, id) = match event {
+            .Added(key) => (0u8, key),
+            .Modified(key) => (1u8, key),
+            .Removed(key) => (2u8, key),
+            .Unused(key) => (3u8, key),
+            .LoadedWithDependencies(key) => (4u8, key),
+        }
+        bytes.push_byte(tag)
+        bytes.push_u64_le(asset_bits(id))
+    }
+}
+
+priv fn asset_records(mut bytes: std.bytes.Bytes, mut offsets: Vec<u64>) {
+    let ok = true
+    let assets = bevy.asset.Assets.new<u32>()
+    let uuid = bevy.asset.AssetId.default_id<u32>()
+    for n in 1..513 {
+        let round = n.to_u32()
+        let first = assets.add(round)
+        let other = assets.reserve_handle()
+        let ids = [first.id(), other.id(), uuid]
+        let copy = first.share()
+        if round % 3 != 0 { ok = (try assets.insert(ids[1], round + 10)) is .Ok(_) && ok }
+        ok = (try assets.insert(uuid, round + 20)) is .Ok(_) && ok
+        let extra = assets.strong_handle(ids[0])
+        if round % 2 == 0 { assets.each_mut({ _, mut v => v += 3 }) }
+        first.release()
+        asset_snapshot(mut assets, ids, mut bytes, mut offsets)
+        if round % 2 == 0 { ok = assets.modify(ids[0], { mut v => v += 100 }) && ok }
+        else { ok = assets.modify_untracked(ids[0], { mut v => v += 100 }) && ok }
+        if round % 4 == 0 { let _ = assets.remove(ids[0]) }
+        if round % 5 == 0 { ok = (try assets.insert(ids[0], round + 200)) is .Ok(_) && ok }
+        if round % 3 == 1 { let _ = assets.remove_untracked(ids[1]) }
+        ok = (try assets.get_or_insert_with(ids[1], { => round + 300 })) is .Ok(_) && ok
+        if round % 7 == 0 { let _ = assets.remove(uuid) }
+        if round % 4 == 0 { assets.each_mut({ _, mut v => v += 5 }) }
+        match move extra {
+            .Some(h) => h.release(),
+            .None => { ok = false },
+        }
+        other.release()
+        asset_snapshot(mut assets, ids, mut bytes, mut offsets)
+        copy.release()
+        asset_snapshot(mut assets, ids, mut bytes, mut offsets)
+        ok = (try assets.insert(ids[0], 1)) is .Err(.Removed(_)) && ok
+        let newer = assets.reserve_handle()
+        ok = (try assets.insert(ids[1], 1)) is .Err(.Occupied(_, _)) && ok
+        newer.release()
+        asset_snapshot(mut assets, ids, mut bytes, mut offsets)
+    }
+    assets.deinit()
+    assert ok
+}
+
+priv fn asset_lifetimes(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let bytes = std.bytes.Bytes.new()
+    let offsets: Vec<u64> = []
+    asset_records(mut bytes, mut offsets)
+    let actual = bytes.view_of()
+    let sample: u64 = 0
+    for i in 0..std.num.min(actual.len(), data.len()) {
+        if sample + 1 < offsets.len() && offsets[sample + 1] == i { sample += 1 }
+        if actual[i] != data[i] {
+            std.sys.Stdio.eprintln("asset snapshot $sample byte ${i - offsets[sample]} expected ${data[i]} got ${actual[i]}")
+            fail .AssetMismatch
+        }
+    }
+    if actual.len() != data.len() {
+        std.sys.Stdio.eprintln("asset snapshots expected ${data.len()} bytes got ${actual.len()}")
+        fail .AssetMismatch
+    }
+}

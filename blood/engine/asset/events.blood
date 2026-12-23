@@ -1,0 +1,82 @@
+namespace bevy.asset
+
+@derive(Copy, Eq)
+pub enum AssetEvent<A> {
+    Added(AssetId<A>), Modified(AssetId<A>), Removed(AssetId<A>),
+    Unused(AssetId<A>), LoadedWithDependencies(AssetId<A>)
+}
+
+pub struct AssetChanges<A> {
+    priv ticks: Map<AssetId<A>, bevy.ecs.Tick>
+}
+
+pub fn AssetChanges.new<A>() -> AssetChanges<A> { AssetChanges { ticks: Map.new() } }
+
+pub fn AssetChanges.changed<A>(changes: AssetChanges<A>, id: AssetId<A>, last: bevy.ecs.Tick, now: bevy.ecs.Tick) -> bool {
+    let .Some(tick) = changes.ticks.lookup(id) else { return false }
+    tick.newer_than(last, now)
+}
+
+pub fn Assets.drain_events<A: std.Storable>(mut a: Assets<A>) -> Vec<AssetEvent<A>> {
+    std.mem.take(mut a.events)
+}
+
+pub fn Assets.flush_events<A: std.Storable>(
+    mut a: Assets<A>, mut messages: bevy.ecs.Messages<AssetEvent<A>>,
+    mut changes: AssetChanges<A>, tick: bevy.ecs.Tick
+) {
+    for event in a.events {
+        match event {
+            .Removed(id) | .Unused(id) => { let _ = changes.ticks.remove(id) },
+            .Added(id) | .Modified(id) | .LoadedWithDependencies(id) => changes.ticks.insert(id, tick),
+        }
+    }
+    let _ = messages.write_batch(a.drain_events())
+}
+
+pub fn Assets.get_or_insert_with<A: std.Storable>(
+    mut a: Assets<A>, id: AssetId<A>, create: () -> A from {}
+) -> view A from { a } fails { InvalidGenerationError } {
+    match id {
+        .Uuid(key) => {
+            let old_len = a.stable.len()
+            let i = a.stable.update_or_insert(key, create, { mut _ => })
+            if old_len != a.stable.len() { a.events.push(.Added(id)) }
+            let values = a.stable.values_view()
+            values[i]
+        },
+        .Index(index) => {
+            if !a.contains(id) { a.insert(id, create())? }
+            let .Some(value) = a.get(id) else { fail .Removed(index) }
+            value
+        },
+    }
+}
+
+pub fn Assets.modify_untracked<A: std.Storable>(
+    mut a: Assets<A>, id: AssetId<A>, edit: (mut A) -> () from {} fails E
+) -> bool fails E {
+    match id {
+        .Uuid(key) => {
+            let .Some(i) = a.stable.index_of_opt(key) else { return false }
+            let items = a.stable.values_view_mut()
+            edit(mut items[i])?
+        },
+        .Index(index) => {
+            if !current_slot(a, index) { return false }
+            let i = index.index.to_u64()
+            let .Some(value) = a.slots[i].value.take() else { return false }
+            defer { a.slots[i].value = .Some(move value) }
+            edit(mut value)?
+        },
+    }
+    true
+}
+
+pub fn Assets.modify<A: std.Storable>(
+    mut a: Assets<A>, id: AssetId<A>, edit: (mut A) -> () from {} fails E
+) -> bool fails E {
+    if !a.contains(id) { return false }
+    a.events.push(.Modified(id))
+    a.modify_untracked(id, edit)?
+}

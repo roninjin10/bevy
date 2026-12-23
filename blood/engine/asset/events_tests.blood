@@ -1,0 +1,102 @@
+namespace bevy.asset
+
+test "asset events distinguish writes, untracked edits and final releases" {
+    let assets = Assets.new<str>()
+    let h = assets.add("a")
+    let id = h.id()
+    let reserved = assets.reserve_handle()
+    let absent = reserved.id()
+    assert (try assets.insert(id, "b")) is .Ok(_)
+    assert assets.modify(id, { mut value => value = "c" })
+    assert assets.modify_untracked(id, { mut value => value = "d" })
+    assert assets.remove_untracked(id) == .Some("d")
+    assert !assets.modify(id, { mut _ => assert false })
+    assert (try assets.insert(id, "e")) is .Ok(_)
+    h.release()
+    reserved.release()
+    assets.track()
+    let events = assets.drain_events()
+    assert events == [AssetEvent.Added(id), .Modified(id), .Modified(id), .Added(id),
+        .Unused(id), .Removed(id), .Unused(absent)]
+    assert assets.drain_events().is_empty()
+    assets.deinit()
+}
+
+test "UUID edits and lazy insertion emit only actual mutations" {
+    let assets = Assets.new<u32>()
+    let id = AssetId.default_id<u32>()
+    assert (try assets.get_or_insert_with(id, { => 7u32 })) is .Ok(_)
+    assert (try assets.get_or_insert_with(id, { => assert false; 8u32 })) is .Ok(_)
+    assert assets.modify(id, { mut value => value += 1 })
+    assert assets.modify_untracked(id, { mut value => value *= 2 })
+    assert assets.remove(id) == .Some(16)
+    assert assets.remove(id).is_none()
+    assert assets.drain_events() == [AssetEvent.Added(id), .Modified(id), .Removed(id)]
+    assets.deinit()
+}
+
+test "asset change ticks become visible only at event flush and expire with removal" {
+    let assets = Assets.new<u32>()
+    let h = assets.add(7)
+    let id = h.id()
+    let changes = AssetChanges.new<u32>()
+    let log = bevy.ecs.Messages.new<AssetEvent<u32>>()
+    let last = bevy.ecs.Tick { value: 4294967294 }
+    let now = bevy.ecs.Tick { value: 1 }
+    assert !changes.changed(id, last, now)
+    assets.flush_events(mut log, mut changes, now)
+    assert changes.changed(id, last, now)
+    assert !changes.changed(id, now, now)
+    assert log.len() == 1
+    h.release()
+    assets.track()
+    assets.flush_events(mut log, mut changes, now)
+    assert !changes.changed(id, last, now)
+    assert log.len() == 3
+    assets.deinit()
+}
+
+@derive(Copy)
+priv enum EditError { Stopped }
+
+priv fn edit_then_stop(mut text: str) fails { EditError } {
+    text = "written"
+    fail .Stopped
+}
+
+test "fallible asset edits keep the updated asset and notification on failure" {
+    let assets = Assets.new<str>()
+    let h = assets.add("original")
+    let id = h.id()
+    let result = try assets.modify(id, { mut text => edit_then_stop(mut text)? })
+    assert result is .Err(.Stopped)
+    assert assets.remove(id) == .Some("written")
+    assert assets.drain_events() == [AssetEvent.Added(id), .Modified(id), .Removed(id)]
+    h.release()
+    assets.deinit()
+}
+
+test "asset iteration yields indexed values then UUIDs and tracks flushed empty slots" {
+    let assets = Assets.new<u32>()
+    let empty = assets.reserve_handle()
+    let full = assets.add(20)
+    let pending = assets.reserve_handle()
+    let uuid = AssetId.default_id<u32>()
+    assert (try assets.insert(uuid, 30)) is .Ok(_)
+    let _ = assets.drain_events()
+    let ids: Vec<AssetId<u32>> = []
+    assets.each({ id, value => ids.push(id); assert value > 10 })
+    assert ids == [full.id(), uuid]
+    assert assets.drain_events().is_empty()
+    assets.each_mut({ id, mut value => value += 1; assert id != empty.id() })
+    assert assets.drain_events() == [AssetEvent.Modified(empty.id()), .Modified(full.id()), .Modified(uuid)]
+    assert assets.remove(full.id()) == .Some(21)
+    assert assets.remove(uuid) == .Some(31)
+    let _ = assets.drain_events()
+    assets.each_mut({ _, mut _ => assert false })
+    assert assets.drain_events() == [AssetEvent.Modified(empty.id()), .Modified(full.id()), .Modified(pending.id())]
+    full.release()
+    empty.release()
+    pending.release()
+    assets.deinit()
+}

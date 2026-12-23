@@ -1,0 +1,90 @@
+namespace bevy.asset
+
+test "removing a value keeps a live reservation until tracking the last release" {
+    let assets = Assets.new<str>()
+    let h = assets.reserve_handle()
+    let id = h.id()
+    assert !assets.contains(id) && assets.is_empty()
+    assert (try assets.insert(id, "first")) is .Ok(_)
+    assert assets.len() == 1
+    assert assets.remove(id) == .Some("first")
+    assert !assets.contains(id)
+    assert (try assets.insert(id, "second")) is .Ok(_)
+    let copy = h.share()
+    h.release()
+    assets.track()
+    if assets.get(id) is .Some(value) { assert value == "second" } else { assert false }
+    copy.release()
+    assert assets.contains(id)
+    assets.track()
+    assert assets.is_empty()
+    assert (try assets.insert(id, "stale")) is .Err(.Removed(_))
+    let fresh = assets.add("third")
+    assert fresh.id() == .Index(AssetIndex.from_bits(0x100000000))
+    assert (try assets.insert(id, "stale")) is .Err(.Occupied(_, 1))
+    if assets.get(fresh.id()) is .Some(value) { assert value == "third" } else { assert false }
+    fresh.release()
+    assets.deinit()
+}
+
+test "recycling follows final release order including never filled reservations" {
+    let assets = Assets.new<u32>()
+    let a = assets.add(1)
+    let b = assets.reserve_handle()
+    let c = assets.add(3)
+    let first = b.id()
+    b.release()
+    a.release()
+    assets.track()
+    let d = assets.add(4)
+    let e = assets.add(5)
+    assert d.id() == .Index(AssetIndex.from_bits(0x100000001))
+    assert e.id() == .Index(AssetIndex.from_bits(0x100000000))
+    assert assets.len() == 3 && !assets.contains(first)
+    assert assets.ids() == [e.id(), d.id(), c.id()]
+    d.release()
+    e.release()
+    c.release()
+    assets.deinit()
+}
+
+test "UUID values are independent from indexed assets and never acquire a strong handle" {
+    let assets = Assets.new<Vec<u8>>()
+    let uuid = AssetId.default_id<Vec<u8>>()
+    assert (try assets.insert(uuid, [1, 2])) is .Ok(_)
+    assert (try assets.insert(uuid, [3, 4])) is .Ok(_)
+    let h = assets.add([8])
+    assert assets.len() == 2 && assets.contains(uuid)
+    match assets.strong_handle(uuid) {
+        .Some(unexpected) => { unexpected.release(); assert false },
+        .None => {},
+    }
+    assert assets.remove(uuid) == .Some([3, 4])
+    assert assets.len() == 1
+    h.release()
+    assets.track()
+    assert assets.is_empty()
+    assets.deinit()
+}
+
+test "upgrading an id before tracking keeps it alive until all families release" {
+    let assets = Assets.new<u8>()
+    let h = assets.add(5)
+    let id = h.id()
+    h.release()
+    match assets.strong_handle(id) {
+        .Some(second) => {
+            assets.track()
+            assert assets.contains(id)
+            let copy = second.share()
+            second.release()
+            assets.track()
+            assert assets.contains(id)
+            copy.release()
+        },
+        .None => { assert false },
+    }
+    assets.track()
+    assert !assets.contains(id)
+    assets.deinit()
+}

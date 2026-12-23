@@ -1,0 +1,193 @@
+namespace bevy.asset
+
+@derive(Copy, Eq)
+pub enum InvalidGenerationError { Removed(AssetIndex), Occupied(AssetIndex, u32) }
+
+@derive(Copy)
+priv struct Slot<A> {
+    generation: u32 = 0
+    reserved: bool = true
+    visible: bool = true
+    families: u64 = 1
+    value: Option<A> = .None
+}
+
+/// Index reservations outlive their values. The two recycle lists implement
+/// a FIFO with a constant amortized cost for returning and reusing indices.
+pub linear struct Assets<A> {
+    priv slots: Vec<Slot<A>>
+    priv available: Vec<u32>
+    priv returned: Vec<u32>
+    priv pending: Vec<u32> = []
+    priv dense_count: u64 = 0
+    priv stable: Map<Uuid, A>
+    priv drops: DropQueue
+    priv events: Vec<AssetEvent<A>> = []
+}
+
+pub fn Assets.new<A>() -> Assets<A> {
+    Assets { slots: [], available: [], returned: [], stable: Map.new(), drops: new_drops() }
+}
+
+pub fn Assets.deinit<A>(move assets: Assets<A>) {
+    let Assets { drops, .. } = move assets
+    close_drops(move drops)
+}
+
+pub fn Assets.len<A>(a: Assets<A>) -> u64 { a.dense_count + a.stable.len() }
+pub fn Assets.is_empty<A>(a: Assets<A>) -> bool { a.len() == 0 }
+
+priv fn reserve_index<A>(mut a: Assets<A>) -> AssetIndex {
+    if a.available.is_empty() {
+        std.mem.swap(mut a.available, mut a.returned)
+        a.available.reverse()
+    }
+    if a.available.try_pop() is .Some(index) {
+        let i = index.to_u64()
+        let generation = a.slots[i].generation + 1
+        a.slots[i] = Slot { generation }
+        return AssetIndex { index, generation }
+    }
+    let index = a.slots.len().to_u32()
+    a.slots.push(Slot {})
+    AssetIndex { index, generation: 0 }
+}
+
+pub fn Assets.reserve_handle<A>(mut a: Assets<A>) -> Handle<A> {
+    let index = reserve_index(mut a)
+    a.slots[index.index.to_u64()].visible = false
+    a.pending.push(index.index)
+    make_strong<A>(a.drops, index, .None)
+}
+
+// The upstream dense store materializes reservations on indexed writes.
+priv fn flush_slots<A>(mut a: Assets<A>) {
+    for index in a.pending { a.slots[index.to_u64()].visible = true }
+    a.pending.clear()
+}
+
+pub fn Assets.add<A>(mut a: Assets<A>, move value: A) -> Handle<A> {
+    let index = reserve_index(mut a)
+    flush_slots(mut a)
+    a.slots[index.index.to_u64()].value = .Some(move value)
+    a.dense_count += 1
+    a.events.push(.Added(.Index(index)))
+    make_strong<A>(a.drops, index, .None)
+}
+
+priv fn current_slot<A>(a: Assets<A>, index: AssetIndex) -> bool {
+    let .Some(slot) = a.slots.get_view(index.index.to_u64()) else { return false }
+    slot.reserved && slot.generation == index.generation
+}
+
+pub fn Assets.get<A>(a: Assets<A>, id: AssetId<A>) -> Option<view A> from { a } {
+    match id {
+        .Uuid(key) => a.stable.get_view(key),
+        .Index(index) => {
+            if !current_slot(a, index) { return .None }
+            let .Some(value) = a.slots[index.index.to_u64()].value else { return .None }
+            .Some(value)
+        },
+    }
+}
+
+pub fn Assets.contains<A>(a: Assets<A>, id: AssetId<A>) -> bool { a.get(id).is_some() }
+
+pub fn Assets.strong_handle<A>(mut a: Assets<A>, id: AssetId<A>) -> Option<Handle<A>> {
+    let .Index(index) = id else { return .None }
+    if !a.contains(id) { return .None }
+    a.slots[index.index.to_u64()].families += 1
+    .Some(make_strong<A>(a.drops, index, .None))
+}
+
+pub fn Assets.insert<A>(mut a: Assets<A>, id: AssetId<A>, move value: A) fails { InvalidGenerationError } {
+    let replaced = false
+    match id {
+        .Uuid(key) => {
+            replaced = a.stable.contains(key)
+            a.stable.insert(key, move value)
+        },
+        .Index(index) => {
+            flush_slots(mut a)
+            let i = index.index.to_u64()
+            if i >= a.slots.len() || !a.slots[i].reserved { fail .Removed(index) }
+            if index.generation != a.slots[i].generation { fail .Occupied(index, a.slots[i].generation) }
+            replaced = a.slots[i].value.is_some()
+            if !replaced { a.dense_count += 1 }
+            a.slots[i].value = .Some(move value)
+        },
+    }
+    if replaced { a.events.push(.Modified(id)) } else { a.events.push(.Added(id)) }
+}
+
+pub fn Assets.remove<A: std.Storable>(mut a: Assets<A>, id: AssetId<A>) -> Option<A> {
+    let old = a.remove_untracked(id)
+    if old.is_some() { a.events.push(.Removed(id)) }
+    move old
+}
+
+pub fn Assets.remove_untracked<A: std.Storable>(mut a: Assets<A>, id: AssetId<A>) -> Option<A> {
+    match id {
+        .Uuid(key) => a.stable.remove(key),
+        .Index(index) => {
+            flush_slots(mut a)
+            if !current_slot(a, index) { return .None }
+            let old = a.slots[index.index.to_u64()].value.take()
+            if old.is_some() { a.dense_count -= 1 }
+            move old
+        },
+    }
+}
+
+pub fn Assets.ids<A>(a: Assets<A>) -> Vec<AssetId<A>> {
+    let ids: Vec<AssetId<A>> = []
+    ids.reserve(a.len())
+    a.each({ id, _ => ids.push(id) })
+    move ids
+}
+
+pub fn Assets.track<A>(mut a: Assets<A>) {
+    for index in drain_drops(a.drops) {
+        if !current_slot(a, index) { continue }
+        let i = index.index.to_u64()
+        a.slots[i].families -= 1
+        if a.slots[i].families != 0 { continue }
+        flush_slots(mut a)
+        a.events.push(.Unused(.Index(index)))
+        if a.slots[i].value.is_some() {
+            a.events.push(.Removed(.Index(index)))
+            a.dense_count -= 1
+        }
+        a.slots[i].value = .None
+        a.slots[i].reserved = false
+        a.returned.push(index.index)
+    }
+}
+
+pub fn Assets.each<A>(a: Assets<A>, visit: (AssetId<A>, A) -> () fails E) fails E {
+    for i in 0..a.slots.len() {
+        if a.slots[i].value is .Some(value) {
+            visit(.Index(AssetIndex { index: i.to_u32(), generation: a.slots[i].generation }), value)?
+        }
+    }
+    let keys = a.stable.keys_view()
+    let values = a.stable.values_view()
+    for i in 0..keys.len() { visit(.Uuid(keys[i]), values[i])? }
+}
+
+pub fn Assets.each_mut<A: std.Storable>(mut a: Assets<A>, edit: (AssetId<A>, mut A) -> () fails E) fails E {
+    for i in 0..a.slots.len() {
+        if !a.slots[i].reserved || !a.slots[i].visible { continue }
+        let id = AssetId.Index<A>(AssetIndex { index: i.to_u32(), generation: a.slots[i].generation })
+        a.events.push(.Modified(id))
+        let .Some(value) = a.slots[i].value.take() else { continue }
+        defer { a.slots[i].value = .Some(move value) }
+        edit(id, mut value)?
+    }
+    for i in 0..a.stable.len() {
+        let key = a.stable.keys_view()[i]
+        a.events.push(.Modified(.Uuid(key)))
+        let values = a.stable.values_view_mut()
+        edit(.Uuid(key), mut values[i])?
+    }
+}

@@ -1,0 +1,93 @@
+namespace bevy.asset
+
+@derive(Copy, Eq, Hash)
+pub struct AssetIndex {
+    priv index: u32
+    priv generation: u32
+}
+
+pub fn AssetIndex.from_bits(bits: u64) -> AssetIndex {
+    AssetIndex { index: (bits & 0xffffffff).to_u32(), generation: (bits >> 32).to_u32() }
+}
+
+pub fn AssetIndex.to_bits(id: AssetIndex) -> u64 {
+    (id.generation.to_u64() << 32) | id.index.to_u64()
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Uuid { pub high: u64, pub low: u64 }
+
+pub const DEFAULT_UUID: Uuid = Uuid { high: 0x97128bb12588480b, low: 0xbdc687b4adbec477 }
+
+@derive(Copy, Eq, Hash)
+pub enum AssetId<A> { Index(AssetIndex), Uuid(Uuid) }
+
+pub fn AssetId.default_id<A>() -> AssetId<A> { .Uuid(DEFAULT_UUID) }
+
+priv linear struct DropQueue {
+    events: std.sync.Shared<std.sync.Mutex<Vec<AssetIndex>>>
+}
+
+priv fn new_drops() -> DropQueue {
+    DropQueue { events: std.sync.Shared.new_mutex<Vec<AssetIndex>>([]) }
+}
+
+priv fn drain_drops(drops: DropQueue) -> Vec<AssetIndex> {
+    std.sync.Shared.with_mutex(drops.events, { mut events => std.mem.take(mut events) })
+}
+
+priv fn close_drops(move drops: DropQueue) {
+    let DropQueue { events } = move drops
+    std.sync.Shared.release_mutex(move events)
+}
+
+priv linear struct Strong {
+    index: AssetIndex
+    path: Option<AssetPath>
+    drops: DropQueue
+}
+
+/// A shared reference is linear. Sharing creates a new owner. The last
+/// release sends a single notification to the original asset collection.
+pub linear struct Handle<A> {
+    priv key: AssetId<A>
+    priv owner: Option<std.sync.Shared<std.sync.Mutex<Strong>>>
+}
+
+priv fn make_strong<A>(queue: DropQueue, index: AssetIndex, move path: Option<AssetPath>) -> Handle<A> {
+    let drops = DropQueue { events: queue.events.share() }
+    let owner = std.sync.Shared.new_mutex(Strong { index, path: move path, drops: move drops })
+    Handle { key: .Index(index), owner: .Some(move owner) }
+}
+
+pub fn Handle.uuid<A>(uuid: Uuid) -> Handle<A> {
+    Handle { key: .Uuid(uuid), owner: .None }
+}
+
+pub fn Handle.id<A>(h: Handle<A>) -> AssetId<A> { h.key }
+pub fn Handle.is_strong<A>(h: Handle<A>) -> bool { h.owner.is_some() }
+pub fn Handle.is_uuid<A>(h: Handle<A>) -> bool { h.key is .Uuid(_) }
+
+pub fn Handle.path<A>(h: Handle<A>) -> Option<AssetPath> {
+    let .Some(owner) = h.owner else { return .None }
+    std.sync.Shared.with_mutex(owner, { mut value => value.path.clone() })
+}
+
+pub fn Handle.share<A>(h: Handle<A>) -> Handle<A> {
+    let owner: Option<std.sync.Shared<std.sync.Mutex<Strong>>> = if h.owner is .Some(value) { .Some(value.share()) } else { .None }
+    Handle { key: h.key, owner: move owner }
+}
+
+priv fn notify_drop(move value: Strong) {
+    let Strong { index, drops, .. } = move value
+    std.sync.Shared.with_mutex(drops.events, { mut events => events.push(index) })
+    close_drops(move drops)
+}
+
+pub fn Handle.release<A>(move h: Handle<A>) {
+    let Handle { owner, .. } = move h
+    match move owner {
+        .Some(shared) => std.sync.Shared.release_mutex_with(move shared, { move value => notify_drop(move value) }),
+        .None => {},
+    }
+}
