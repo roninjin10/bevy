@@ -374,3 +374,28 @@ pub fn World.modify_component<B>(mut w: World<B>, id: Entity, key: ComponentId, 
         f(mut cell.value, tick)?
     })?
 }
+
+// Move an owned payload through a non-failing transform and put it back
+// in its exact row. The transform cannot access the world during this
+// operation. No removal event, archetype transition or added tick changes.
+priv fn map_component<B: std.Storable>(
+    mut w: World<B>, id: Entity, key: ComponentId, transform: (move B) -> B
+) -> bool {
+    let .Some(loc) = w.location(id) else { return false }
+    let .Some(kind) = w.storage_type(key) else { return false }
+    if kind == .SparseSet {
+        let .Some(cell) = w.storage.registry[key.index].sparse.remove(id) else { return false }
+        let Stored { value, added, .. } = move cell
+        let next = transform(move value)
+        w.storage.registry[key.index].sparse.insert(id, Stored { value: move next, added, changed: w.tick })
+    } else {
+        let .Some(i) = column_index(w.storage.tables[loc.table], key) else { return false }
+        let .Some(cell) = pop_row(mut w.storage.tables[loc.table].columns[i].cells, loc.table_row) else { return false }
+        let Stored { value, added, .. } = move cell
+        let next = transform(move value)
+        let last = w.storage.tables[loc.table].columns[i].cells.len()
+        w.storage.tables[loc.table].columns[i].cells.push(Stored { value: move next, added, changed: w.tick })
+        if last != loc.table_row { w.storage.tables[loc.table].columns[i].cells.swap(last, loc.table_row) }
+    }
+    true
+}

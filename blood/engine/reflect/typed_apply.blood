@@ -1,0 +1,145 @@
+namespace bevy.reflect
+
+@derive(Copy)
+pub struct ApplyAttrs { pub ignore: bool = false, pub tuple_struct: bool = false }
+
+@deriver(bevy.reflect.derive_apply, attrs: bevy.reflect.ApplyAttrs, uses: [
+    bevy.reflect.patch_length, bevy.reflect.patch_name, bevy.reflect.patch_at
+])
+pub trait Apply {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError }
+}
+
+pub fn apply<T: Apply>(mut dest: T, patch: DynamicValue) fails { ApplyError } {
+    Apply.try_apply<T>(mut dest, patch)?
+}
+
+priv fn check_patch(patch: DynamicValue, expected: ReflectKind) fails { ApplyError } {
+    if patch.kind() != expected { fail .MismatchedKinds { from_kind: patch.kind(), to_kind: expected } }
+}
+
+pub fn patch_length(patch: DynamicValue, tuple: bool) -> u64 fails { ApplyError } {
+    check_patch(patch, if tuple { .TupleStruct } else { .Struct })?
+    patch.len()
+}
+
+pub fn patch_name(patch: DynamicValue, index: u64) -> view str from { patch } {
+    let .Some(name) = patch.name_at(index) else { assert false; return "" }
+    name
+}
+
+pub fn patch_at<T: Apply>(mut dest: T, patch: DynamicValue, index: u64) fails { ApplyError }
+    requires index < patch.len()
+{
+    apply(mut dest, patch.children[index])?
+}
+
+priv fn new_payload<T: TypePath + FromReflect>(patch: DynamicValue) -> T from {} fails { ApplyError } {
+    let .Some(v) = from_reflect<T>(patch) else {
+        fail .MismatchedTypes { from_type: patch.reflect_type_path(), to_type: type_path<T>() }
+    }
+    move v
+}
+
+impl<T: TypePath + FromReflect + Apply> Apply for Vec<T> {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } {
+        check_patch(patch, .List)?
+        for i in 0..patch.len() {
+            if i < dest.len() { apply(mut dest[i], patch.children[i])? }
+            else { dest.push(new_payload<T>(patch.children[i])?) }
+        }
+    }
+}
+
+impl Apply for () {
+    fn try_apply(mut _: Self, patch: DynamicValue) fails { ApplyError } { check_patch(patch, .Tuple)? }
+}
+
+impl Apply for str {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<str>(patch)? }
+}
+
+impl Apply for bool {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<bool>(patch)? }
+}
+
+impl Apply for u8 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<u8>(patch)? }
+}
+
+impl Apply for u16 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<u16>(patch)? }
+}
+
+impl Apply for u32 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<u32>(patch)? }
+}
+
+impl Apply for u64 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<u64>(patch)? }
+}
+
+impl Apply for i8 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<i8>(patch)? }
+}
+
+impl Apply for i16 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<i16>(patch)? }
+}
+
+impl Apply for i32 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<i32>(patch)? }
+}
+
+impl Apply for i64 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<i64>(patch)? }
+}
+
+impl Apply for f32 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<f32>(patch)? }
+}
+
+impl Apply for f64 {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } { dest = new_payload<f64>(patch)? }
+}
+
+impl<T: Apply + FromReflect + std.Storable> Apply for Option<T> {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } {
+        let .Enum(v) = patch.shape else { fail .MismatchedKinds { from_kind: patch.kind(), to_kind: .Enum } }
+        if v.name == "Some" && dest.is_some() {
+            if v.kind != .Tuple || patch.len() == 0 { return }
+            let .Some(item) = dest.take() else { assert false; return }
+            let result = try apply(mut item, patch.children[0])
+            dest = .Some(move item)
+            if result is .Err(err) { fail move err }
+            return
+        }
+        let .Some(value) = from_reflect<Option<T>>(patch) else { fail .InvalidEnumVariant(v.name.clone()) }
+        dest = move value
+    }
+}
+
+impl<K: std.Eq + std.Hash + TypePath + FromReflect + ReflectKey, V: TypePath + FromReflect + Apply> Apply for Map<K, V> {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } {
+        let .Map(incoming) = patch.shape else { fail .MismatchedKinds { from_kind: patch.kind(), to_kind: .Map } }
+        let keys = incoming.indices.keys_view()
+        for i in 0..keys.len() {
+            let key = new_payload<K>(keys[i].value())?
+            if dest.index_of_opt(key) is .Some(j) {
+                let values = dest.values_view_mut()
+                apply(mut values[j], patch.children[i])?
+            } else {
+                dest.insert(move key, new_payload<V>(patch.children[i])?)
+            }
+        }
+        dest.retain { key, _ => incoming.indices.contains(ReflectKey.encode_key<K>(key)) }
+    }
+}
+
+impl<K: std.Eq + std.Hash + TypePath + FromReflect + ReflectKey> Apply for Set<K> {
+    fn try_apply(mut dest: Self, patch: DynamicValue) fails { ApplyError } {
+        let .Set(incoming) = patch.shape else { fail .MismatchedKinds { from_kind: patch.kind(), to_kind: .Set } }
+        for item in patch.children { let _ = dest.insert(new_payload<K>(item)?) }
+        dest.retain { key => incoming.indices.contains(ReflectKey.encode_key<K>(key)) }
+    }
+}

@@ -1,16 +1,19 @@
 namespace bevy.ecs
 
 pub enum ReflectComponentError {
+    Immutable
     MissingComponent
     UnknownType
     Construction(bevy.reflect.FromReflectError)
     CloneFailed(bevy.reflect.ReflectCloneError)
     Storage(ComponentError)
+    Patch(bevy.reflect.ApplyError)
 }
 
 pub struct ReflectComponent<B> {
     pub id: bevy.reflect.TypeId
     priv slot: u64
+    pub immutable: bool
 }
 
 pub struct ComponentRegistry<B> {
@@ -22,10 +25,12 @@ pub fn ComponentRegistry.new<B: ComponentSet + ReflectComponents>() -> Component
     let types = bevy.reflect.TypeRegistry.empty()
     let components = Map.new<bevy.reflect.TypeId, ReflectComponent<B>>()
     let descriptors = ComponentSet.descriptors<B>()
+    let immutable = ReflectComponents.immutable_slots<B>()
+    if immutable.len() != descriptors.len() { fail .UnknownComponent }
     for i in 0..descriptors.len() {
         let id = descriptors[i].id
         if components.contains(id) { fail .DuplicateType }
-        components.insert(id.clone(), ReflectComponent { id: id.clone(), slot: i })
+        components.insert(id.clone(), ReflectComponent { id: id.clone(), slot: i, immutable: immutable[i] })
     }
     ReflectComponents.register_types<B>(mut types)
     ComponentRegistry { types: move types, components: move components }
@@ -94,4 +99,26 @@ pub fn ReflectComponent.copy_to<B: ComponentSet + ReflectComponents>(
 ) fails { ReflectComponentError } {
     let .Some(data) = c.reflect(source, from_id)? else { fail .MissingComponent }
     let _ = c.insert(mut dest, to_id, data)?
+}
+
+pub fn ReflectComponent.apply<B: ComponentSet + ReflectComponents + std.Storable>(
+    c: ReflectComponent<B>, mut w: World<B>, id: Entity, patch: bevy.reflect.DynamicValue
+) fails { ReflectComponentError } {
+    if c.immutable { fail .Immutable }
+    let .Some(key) = w.typed_id(c.id) else { fail .MissingComponent }
+    if !c.contains(w, id) { fail .MissingComponent }
+    let failure: Option<bevy.reflect.ApplyError> = .None
+    let found = map_component(mut w, id, key, { move value =>
+        ReflectComponents.patched<B>(move value, patch, mut failure)
+    })
+    if !found { fail .MissingComponent }
+    if move failure is .Some(err) { fail .Patch(move err) }
+}
+
+pub fn ReflectComponent.apply_or_insert<B: ComponentSet + ReflectComponents + std.Storable>(
+    c: ReflectComponent<B>, mut w: World<B>, id: Entity, patch: bevy.reflect.DynamicValue
+) -> bool fails { ReflectComponentError } {
+    if c.immutable || !c.contains(w, id) { return c.insert(mut w, id, patch)? }
+    c.apply(mut w, id, patch)?
+    false
 }

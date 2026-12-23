@@ -1,16 +1,17 @@
 namespace bevy.ecs
 
-@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
 @bevy.reflect.TypePath(module: "scene")
 priv struct Player {
     name: str
     scores: Vec<u32>
     @bevy.reflect.GetTypeRegistration(ignore)
     @bevy.reflect.FromReflect(ignore)
+    @bevy.reflect.Apply(ignore)
     cache: u32
 }
 
-@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect)
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
 priv struct Rank { level: u32 }
 
 @derive(ComponentSet, ReflectComponents)
@@ -99,4 +100,85 @@ test "reflected ECS registration allocates only the requested type and honors re
     let _ = right.insert_typed(x, .Actor(Player { name: "M", scores: [], cache: 7 }))?
     assert rank.get(right, x) is .Some(.Level(r)) && r.level == 4
     assert player.get(right, x) is .Some(.Actor(actor)) && actor.cache == 7
+}
+
+test "reflected ECS applies partial fields without losing ignored state or resetting ticks" {
+    let registry = ComponentRegistry.new<SceneData>()?
+    let .Some(player) = registry.by_path("scene.Player") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let e = w.spawn_typed([.Actor(Player { name: "first", scores: [1, 2], cache: 81 })])?
+    let other = w.spawn_typed([.Actor(Player { name: "other", scores: [], cache: 72 })])?
+    let key = w.typed_id(player.id).get()?
+    let loc = w.location(e).get()?
+    let swapped = w.location(other).get()?
+    w.clear_trackers()
+    let patch = bevy.reflect.DynamicValue.structure()
+    patch.insert_field("scores", bevy.reflect.DynamicValue.list([bevy.reflect.DynamicValue.scalar(.U32(9))]))
+    patch.insert_field("cache", bevy.reflect.DynamicValue.scalar(.U32(5)))
+    player.apply(mut w, e, patch)?
+    let .Some(.Actor(p)) = player.get(w, e) else { assert false; return }
+    assert p.name == "first" && p.cache == 81 && p.scores[0] == 9 && p.scores[1] == 2
+    assert w.is_changed(e, key) && !w.is_added(e, key)
+    assert w.location(e).get()? == loc && w.location(other).get()? == swapped
+    assert !w.is_changed(other, key)
+    assert player.get(w, other) is .Some(.Actor(q)) && q.name == "other"
+}
+
+test "reflected ECS retains a successful prefix and keeps the row usable after a bad edit" {
+    let registry = ComponentRegistry.new<SceneData>()?
+    let .Some(player) = registry.by_path("scene.Player") else { assert false; return }
+    let w = World.new<SceneData>()?
+    let e = w.spawn_empty()?
+    let patch = bevy.reflect.DynamicValue.structure()
+    patch.insert_field("name", bevy.reflect.DynamicValue.scalar(.Text("updated")))
+    patch.insert_field("scores", bevy.reflect.DynamicValue.scalar(.U32(3)))
+    assert (try player.apply(mut w, e, patch)) is .Err(.MissingComponent)
+    let _ = w.insert_typed(e, .Actor(Player { name: "old", scores: [6], cache: 42 }))?
+    w.clear_trackers()
+    assert (try player.apply(mut w, e, patch)) is .Err(.Patch(.MismatchedKinds { .. }))
+    assert player.get(w, e) is .Some(.Actor(s)) && s.name == "updated" && s.scores[0] == 6 && s.cache == 42
+    assert w.is_changed(e, w.typed_id(player.id).get()?)
+    patch.insert_field("scores", bevy.reflect.DynamicValue.list([bevy.reflect.DynamicValue.scalar(.U32(22))]))
+    player.apply(mut w, e, patch)?
+    assert player.take(mut w, e) is .Some(.Actor(v)) && v.scores[0] == 22
+}
+
+test "reflected ECS applies or inserts sparse values and leaves unrelated sparse rows intact" {
+    let r = ComponentRegistry.new<SceneData>()?
+    let .Some(rank) = r.get(bevy.reflect.TypeId.of<Rank>()) else { assert false; return }
+    let w = World.new<SceneData>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    assert rank.apply_or_insert(mut w, a, bevy.reflect.to_dynamic(Rank { level: 9 })?)?
+    assert rank.apply_or_insert(mut w, b, bevy.reflect.to_dynamic(Rank { level: 4 })?)?
+    w.clear_trackers()
+    assert !rank.apply_or_insert(mut w, a, bevy.reflect.to_dynamic(Rank { level: 2 })?)?
+    let key = w.typed_id(rank.id).get()?
+    assert rank.get(w, a) is .Some(.Level(x)) && x.level == 2
+    assert rank.get(w, b) is .Some(.Level(y)) && y.level == 4
+    assert w.is_changed(a, key) && !w.is_changed(b, key) && w.removed(key).is_empty()
+}
+
+@derive(ComponentSet, ReflectComponents)
+priv enum FixedData {
+    @ReflectComponents(immutable)
+    Fixed(Player)
+}
+
+test "reflected ECS immutable components reject apply and use replacement for apply or insert" {
+    let registry = ComponentRegistry.new<FixedData>()?
+    let .Some(fixed) = registry.by_path("scene.Player") else { assert false; return }
+    let w = World.new<FixedData>()?
+    let a = w.spawn_empty()?
+    let data = bevy.reflect.to_dynamic(Player { name: "second", scores: [1], cache: 19 })?
+    assert (try fixed.apply(mut w, a, data)) is .Err(.Immutable)
+    let _ = w.insert_typed(a, .Fixed(Player { name: "first", scores: [8, 9], cache: 11 }))?
+    w.clear_trackers()
+    assert (try fixed.apply(mut w, a, data)) is .Err(.Immutable)
+    let key = w.typed_id(fixed.id).get()?
+    assert !w.is_changed(a, key)
+    assert !fixed.apply_or_insert(mut w, a, data)?
+    let .Some(.Fixed(p)) = fixed.get(w, a) else { assert false; return }
+    assert p.name == "second" && p.scores.len() == 1 && p.cache == 0
+    assert w.is_changed(a, key) && !w.is_added(a, key)
 }

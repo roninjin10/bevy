@@ -1,0 +1,45 @@
+namespace bevy.reflect
+
+/// Visit fields in patch order so writes before the first error survive.
+pub fn derive_apply(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let body = try {
+        if !(std.meta.def_info(s, s.target).shape is .Struct { .. }) {
+            fail std.meta.Refused { field: "", reason: "expected a struct" }
+        }
+        let positional = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "tuple_struct")?
+        let patch = std.meta.param(mut b, 1)
+        let flag = std.meta.bool_lit(mut b, positional)
+        let length = std.meta.fn_call(mut b, s.uses[0], [std.meta.read_arg(patch), std.meta.read_arg(flag)])
+        let end = std.meta.push_expr(mut b, .Propagate { value: length })
+        let i = std.meta.local(mut b, "index")
+        let key = if positional { i } else {
+            std.meta.fn_call(mut b, s.uses[1], [std.meta.read_arg(patch), std.meta.read_arg(i)])
+        }
+        let dest = std.meta.param(mut b, 0)
+        let arms: Vec<std.meta.MatchArm> = []
+        for field in s.fields() {
+            if std.meta.attr_bool(field.attrs, "ignore")? { continue }
+            let pat = if positional { std.meta.push_pat(mut b, .U64 { value: arms.len() }) }
+                      else { std.meta.str_pat(mut b, field.name) }
+            let target = std.meta.field_expr(mut b, dest, field.name)
+            let call = std.meta.fn_call(mut b, s.uses[2], [
+                std.meta.inout_arg(target), std.meta.read_arg(patch), std.meta.read_arg(i)
+            ])
+            let write = std.meta.push_expr(mut b, .Propagate { value: call })
+            arms.push(std.meta.arm(mut b, pat, write))
+        }
+        let wild = std.meta.wild_pat(mut b)
+        let skip = std.meta.unit(mut b)
+        arms.push(std.meta.arm(mut b, wild, skip))
+        let dispatch = std.meta.match_expr(mut b, key, arms)
+        let ty = std.meta.push_ty(mut b, .Scalar { kind: .U64 })
+        let binder = std.meta.bind_pat(mut b, "index")
+        let start = std.meta.u64_lit(mut b, 0)
+        let each = std.meta.ForExpr { ty, binder, source: .Range { start, end }, body: dispatch, else_body: .None }
+        std.meta.push_expr(mut b, .For { each })
+    } catch {
+        std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+    }
+    std.meta.emit_one(b, "try_apply", .Default, body)
+}

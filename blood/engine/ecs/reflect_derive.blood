@@ -1,14 +1,19 @@
 namespace bevy.ecs
 
+@derive(Copy)
+pub struct ReflectComponentAttrs { pub immutable: bool = false }
+
 /// Generate per-payload operations on the same enum slots as ComponentSet.
 /// Reflection exposes the component itself, without the storage enum tag.
-@deriver(bevy.ecs.derive_reflect_components, uses: [
+@deriver(bevy.ecs.derive_reflect_components, attrs: bevy.ecs.ReflectComponentAttrs, uses: [
     bevy.reflect.TypeRegistry.register, bevy.reflect.to_dynamic,
-    bevy.ecs.component_value, bevy.ecs.invalid_component_slot
+    bevy.ecs.component_value, bevy.ecs.invalid_component_slot, bevy.ecs.patch_component
 ])
 pub trait ReflectComponents {
+    fn immutable_slots() -> Vec<bool> from {}
     fn register_types(mut types: bevy.reflect.TypeRegistry)
     fn snapshot(value: Self) -> bevy.reflect.DynamicValue from {} fails { bevy.reflect.ReflectCloneError }
+    fn patched(move value: Self, patch: bevy.reflect.DynamicValue, mut error_out: Option<bevy.reflect.ApplyError>) -> Self from { value }
     fn build(slot: u64, source: bevy.reflect.DynamicValue) -> Self from {} fails { ReflectComponentError }
 }
 
@@ -19,19 +24,32 @@ pub fn component_value<T: bevy.reflect.FromReflect>(source: bevy.reflect.Dynamic
     }
 }
 
+pub fn patch_component<T: bevy.reflect.Apply>(
+    move value: T, patch: bevy.reflect.DynamicValue, mut error_out: Option<bevy.reflect.ApplyError>
+) -> T from { value } {
+    if (try bevy.reflect.apply(mut value, patch)) is .Err(err) { error_out = .Some(move err) }
+    move value
+}
+
 pub fn invalid_component_slot() -> ReflectComponentError { .UnknownType }
 
 pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
     let b = std.meta.builder(s)
+    let flags: Vec<std.meta.ListItem> = []
     let register: Vec<std.meta.Expr> = []
     let read: Vec<std.meta.MatchArm> = []
     let build: Vec<std.meta.MatchArm> = []
+    let update: Vec<std.meta.MatchArm> = []
     let variants = s.variants()
     if variants.is_empty() { return .Refuse { field: "", reason: "expected an enum of component types" } }
     for v in variants {
         if !v.positional || v.fields.len() != 1 {
             return .Refuse { field: v.name.clone(), reason: "a component variant takes one positional payload" }
         }
+        let immutable = std.meta.attr_bool(v.attrs, "immutable") catch {
+            std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+        }
+        flags.push(.Value { expr: std.meta.bool_lit(mut b, immutable) })
         let field = v.fields[0]
         let registry = std.meta.param(mut b, 0)
         register.push(std.meta.push_expr(mut b, .Call {
@@ -49,6 +67,14 @@ pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
         let value = component_call(mut b, s.uses[2], field.ty, source)
         let variant = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: field.name.clone(), value }])
         build.push(std.meta.arm(mut b, slot, variant))
+
+        let error_out = std.meta.param(mut b, 2)
+        let next = std.meta.push_expr(mut b, .Call {
+            callee: s.uses[4], has_member: false, member: "", type_args: [field.ty],
+            args: [std.meta.CallArg { convention: .Move, value: payload }, std.meta.read_arg(source), std.meta.inout_arg(error_out)]
+        })
+        let updated = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: field.name.clone(), value: next }])
+        update.push(std.meta.arm(mut b, pattern, updated))
     }
     let unknown = std.meta.wild_pat(mut b)
     let error_value = std.meta.fn_call(mut b, s.uses[3], [])
@@ -58,7 +84,12 @@ pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
     let init = std.meta.block_stmts(mut b, register)
     let snapshot = std.meta.match_expr(mut b, param, read)
     let factory = std.meta.match_expr(mut b, param, build)
+    let owned = std.meta.push_expr(mut b, .Move { value: param })
+    let patched = std.meta.match_expr(mut b, owned, update)
+    let immutable_slots = std.meta.push_expr(mut b, .List { items: move flags, clause: .None })
     std.meta.emit(b, [
+        std.meta.ImplFn { name: "immutable_slots", overflow: .Default, body: immutable_slots },
+        std.meta.ImplFn { name: "patched", overflow: .Default, body: patched },
         std.meta.ImplFn { name: "register_types", overflow: .Default, body: init },
         std.meta.ImplFn { name: "snapshot", overflow: .Default, body: snapshot },
         std.meta.ImplFn { name: "build", overflow: .Default, body: factory }

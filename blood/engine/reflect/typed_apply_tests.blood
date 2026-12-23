@@ -1,0 +1,94 @@
+namespace bevy.reflect
+
+@derive(Apply)
+priv struct PatchTarget<T: Apply> {
+    title: str
+    @Apply(ignore)
+    cache: u32
+    data: T
+}
+
+@derive(Copy, Apply)
+@Apply(tuple_struct)
+priv struct PairTarget { x: i32, @Apply(ignore) cache: u32, y: i32 }
+
+test "typed patch retains ignored fields while descending into an existing record" {
+    let dest = PatchTarget<PairTarget> { title: "old", cache: 11, data: PairTarget { x: 2, cache: 99, y: 3 } }
+    let patch = DynamicValue.structure()
+    patch.insert_field("data", DynamicValue.tuple_struct([int_leaf(9), int_leaf(4), int_leaf(0)]))
+    patch.insert_field("unknown", int_leaf(5))
+    patch.insert_field("cache", DynamicValue.scalar(.U32(44)))
+    apply(mut dest, patch)?
+    assert dest.data.x == 9 && dest.data.y == 4 && dest.data.cache == 99
+    assert dest.cache == 11 && dest.title == "old"
+    let wrong = try apply(mut dest, DynamicValue.tuple_struct([]))
+    assert wrong is .Err(.MismatchedKinds { from_kind: .TupleStruct, to_kind: .Struct })
+}
+
+test "typed patch follows incoming order and stops at an incompatible leaf" {
+    let dest = PatchTarget<i32> { title: "old", cache: 17, data: 3 }
+    let patch = DynamicValue.structure()
+    patch.insert_field("data", int_leaf(41))
+    patch.insert_field("title", int_leaf(14))
+    let .Err(.MismatchedTypes { from_type, to_type }) = try apply(mut dest, patch) else { assert false; return }
+    assert from_type == "i32" && to_type == "str"
+    assert dest.data == 41 && dest.title == "old" && dest.cache == 17
+    let reversed = DynamicValue.structure()
+    reversed.insert_field("title", int_leaf(1))
+    reversed.insert_field("data", int_leaf(42))
+    assert (try apply(mut dest, reversed)) is .Err(.MismatchedTypes { .. })
+    assert dest.data == 41
+}
+
+test "typed patch grows lists by reconstruction and applies existing elements in place" {
+    let dest: Vec<Vec<i32>> = [[2, 4]]
+    let patch = DynamicValue.list([DynamicValue.list([int_leaf(7)]), DynamicValue.list([int_leaf(8)])])
+    apply(mut dest, patch)?
+    assert dest.len() == 2 && dest[0][0] == 7 && dest[0][1] == 4 && dest[1][0] == 8
+    apply(mut dest, DynamicValue.list([]))?
+    assert dest.len() == 2
+    assert (try apply(mut dest, DynamicValue.array([]))) is .Err(.MismatchedKinds { from_kind: .Array, to_kind: .List })
+}
+
+test "typed patch merges Some payloads and rejects unconstructable option switches" {
+    let slot: Option<Vec<i32>> = .Some([2, 5])
+    let edit = DynamicValue.tuple_variant("Some", 9, [DynamicValue.list([int_leaf(10)])])
+    apply(mut slot, edit)?
+    assert slot is .Some(values) && values[0] == 10 && values[1] == 5
+    let wrong = DynamicValue.tuple_variant("Some", 1, [DynamicValue.list([int_leaf(3), DynamicValue.scalar(.U32(2))])])
+    assert (try apply(mut slot, wrong)) is .Err(.MismatchedTypes { .. })
+    assert slot is .Some(remaining) && remaining[0] == 3 && remaining[1] == 5
+    apply(mut slot, DynamicValue.unit_variant("None", 0))?
+    assert slot.is_none()
+    let .Err(.InvalidEnumVariant(name)) = try apply(mut slot, wrong) else { assert false; return }
+    assert name == "Some" && slot.is_none()
+    apply(mut slot, edit)?
+    assert slot is .Some(inserted) && inserted.len() == 1 && inserted[0] == 10
+}
+
+test "typed patch reconciles map keys after all overlapping values have merged" {
+    let dest = Map.new<str, Vec<i32>>()
+    dest.insert("replace", [7, 9])
+    dest.insert("drop", [4])
+    let patch = DynamicValue.map(.Text)
+    patch.insert_key("add", DynamicValue.list([int_leaf(6)]))?
+    patch.insert_key("replace", DynamicValue.list([int_leaf(3)]))?
+    apply(mut dest, patch)?
+    assert dest.len() == 2 && !dest.contains("drop")
+    assert dest.get_view("replace") is .Some(items) && items[0] == 3 && items[1] == 9
+    assert dest.get_view("add") is .Some(new) && new[0] == 6
+    let invalid = DynamicValue.map(.Text)
+    invalid.insert_key("add", int_leaf(3))?
+    assert (try apply(mut dest, invalid)) is .Err(.MismatchedKinds { .. })
+    assert dest.len() == 2
+}
+
+test "typed patch reconciles set membership and checks the patch kind" {
+    let dest = Set.new<str>()
+    let _ = dest.insert("remove")
+    let patch = DynamicValue.set(.Text)
+    patch.insert_member("keep")?
+    apply(mut dest, patch)?
+    assert dest.contains("keep") && dest.len() == 1
+    assert (try apply(mut dest, DynamicValue.list([]))) is .Err(.MismatchedKinds { .. })
+}
