@@ -1,0 +1,57 @@
+namespace parity
+
+@derive(Copy)
+priv struct Gate { code: u32, count: u32 = 0 }
+
+priv fn condition_trace(
+    mut out: std.text.Builder, gate: Gate, world: bevy.ecs.World<u32>, row: bevy.ecs.Entity, key: bevy.ecs.ComponentId
+) {
+    let t = tick_record(world, row, key)
+    out.push_str(" ${gate.code}:${gate.count}:${t[0]}:${t[1]}:${t[2]}:${t[4]}:${t[5]}")
+}
+
+priv fn condition_samples(mut out: Vec<str>) fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError, bevy.ecs.ObserverError
+} {
+    let w = bevy.ecs.World.new<u32>()?
+    let root = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    w.add_child(root, child)?
+    let row = w.spawn_empty()?
+    let key = w.register_component("Counter", .Table)?
+    let _ = w.insert_component(row, key, 1)?
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    let global = w.add_observer(ty)?
+    let local = w.observe(ty, [root, child])?
+    let executor = bevy.ecs.ObserverExecutor.new<Gate>()
+    for i in 0..4 {
+        executor.run_if(w, if i < 2 { global } else { local }, Gate { code: i.to_u32() })?
+    }
+    let runs = [Gate { code: 4 }, Gate { code: 5 }]
+    for i in 0..512 {
+        if i % 7 < 3 { let _ = w.modify_component(row, key, { mut v, _ => v += 1 }) }
+        if i % 5 != 2 { w.clear_trackers() }
+        let event = Pulse { entity: if i & 32 == 0 { child } else { root }, value: 0 }
+        let log = std.text.Builder.new()
+        let bodies = std.text.Builder.new()
+        executor.trigger_entity(mut w, mut event, { _, mut gate, world =>
+            gate.count += 1
+            condition_trace(mut log, gate, world, row, key)
+            i & (1u64 << gate.code.to_u64()) == 0 && (gate.code != 2 || gate.count % 3 != 2)
+        }, { mut on, mut e, world =>
+            let index: u64 = if on.observer() == global { 0 } else { 1 }
+            runs[index].count += 1
+            condition_trace(mut bodies, runs[index], world, row, key)
+            e.value = e.value * 10 + runs[index].code
+            if index == 1 && i & 16 != 0 { on.propagate(false) }
+        })
+        out.push("${event.value} ${event.entity == root} ${w.last_change_tick.value} ${w.tick.value}${log.finish()}${bodies.finish()}")
+    }
+}
+
+priv fn observer_conditions(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "observer conditions", 512, .ObserverConditionMismatch, { mut out =>
+        let result: Option<()> = try condition_samples(mut out)
+        result
+    })?
+}

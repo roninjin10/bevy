@@ -63,28 +63,53 @@ pub fn On.propagate(mut on: On, enabled: bool) { on.bubbling = enabled }
 pub fn World.trigger_entity<B, T: EntityEvent + bevy.reflect.TypePath + std.Storable>(
     w: World<B>, mut event: T, dispatch: (mut On, mut T) -> () from {} fails E
 ) fails E {
-    let key = bevy.reflect.TypeId.of<T>()
+    let cursor = entity_trigger(event)
+    while next_observer(mut cursor, w, mut event) {
+        dispatch(mut cursor.on, mut event)?
+    }
+}
+
+// Store indices instead of borrowing observer lists across dispatch. This
+// lets a conditional trigger enter a different change window per system.
+priv struct EntityTrigger {
+    key: bevy.reflect.TypeId
+    current: Entity
+    on: On
+    global: u64 = 0
+    targeted: u64 = 0
+}
+
+priv fn entity_trigger<T: EntityEvent + bevy.reflect.TypePath>(event: T) -> EntityTrigger from {} {
     let current = EntityEvent.event_target<T>(event)
-    let on = On { system: PLACEHOLDER, original: current, bubbling: EntityEvent.auto_propagates<T>() }
+    EntityTrigger {
+        key: bevy.reflect.TypeId.of<T>(), current,
+        on: On { system: PLACEHOLDER, original: current, bubbling: EntityEvent.auto_propagates<T>() }
+    }
+}
+
+priv fn next_observer<B, T: EntityEvent>(mut cursor: EntityTrigger, w: World<B>, mut event: T) -> bool {
     loop {
-        if w.observers.global.get_view(key) is .Some(ids) {
-            for id in ids[..] {
-                on.system = id
-                dispatch(mut on, mut event)?
-            }
+        if w.observers.global.get_view(cursor.key) is .Some(ids) && cursor.global < ids.len() {
+            cursor.on.system = ids[cursor.global]
+            cursor.global += 1
+            return true
         }
-        if w.observers.targeted.get_view(current) is .Some(ids) {
-            for id in ids[..] {
+        if w.observers.targeted.get_view(cursor.current) is .Some(ids) {
+            while cursor.targeted < ids.len() {
+                let id = ids[cursor.targeted]
+                cursor.targeted += 1
                 let .Some(system) = w.observers.systems.get_view(id) else { continue }
                 let .Event(ty) = system.route else { continue }
-                if ty != key { continue }
-                on.system = id
-                dispatch(mut on, mut event)?
+                if ty != cursor.key { continue }
+                cursor.on.system = id
+                return true
             }
         }
-        if !on.bubbling || !EntityEvent.propagates<T>() { break }
-        let .Some(parent) = w.parent(current) else { break }
-        current = parent
-        EntityEvent.set_event_target<T>(mut event, current)
+        if !cursor.on.bubbling || !EntityEvent.propagates<T>() { return false }
+        let .Some(parent) = w.parent(cursor.current) else { return false }
+        cursor.current = parent
+        cursor.global = 0
+        cursor.targeted = 0
+        EntityEvent.set_event_target<T>(mut event, parent)
     }
 }

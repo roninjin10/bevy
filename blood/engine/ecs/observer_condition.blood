@@ -1,0 +1,108 @@
+namespace bevy.ecs
+
+@derive(Copy, Eq)
+pub enum ObserverError { NotObserver }
+
+@derive(Copy)
+priv struct ObserverPredicate<C> {
+    state: C
+    last: Tick
+}
+
+priv struct ObserverRun<C> {
+    conditions: Vec<ObserverPredicate<C>> = []
+    last: Tick
+}
+
+/// Each instance owns its condition state. Keep one executor alongside its
+/// world. A predicate may mutate its own state but only reads the world.
+pub struct ObserverExecutor<C> {
+    priv runs: Map<Entity, ObserverRun<C>>
+    priv removals: u64 = 0
+}
+
+pub fn ObserverExecutor.new<C>() -> ObserverExecutor<C> {
+    ObserverExecutor { runs: Map.new() }
+}
+
+pub fn ObserverExecutor.len<C>(executor: ObserverExecutor<C>) -> u64 { executor.runs.len() }
+
+pub fn ObserverExecutor.prune<C, B>(mut executor: ObserverExecutor<C>, w: World<B>) {
+    if executor.removals == w.observers.removals { return }
+    executor.runs.retain({ id, _ => w.observers.systems.contains(id) })
+    executor.removals = w.observers.removals
+}
+
+pub fn ObserverExecutor.run_if<C, B>(
+    mut executor: ObserverExecutor<C>, w: World<B>, observer: Entity, move condition: C
+) fails { ObserverError } {
+    executor.prune(w)
+    let .Some(system) = w.observers.systems.get_view(observer) else { fail .NotObserver }
+    let last = system.initial
+    let i = executor.runs.ensure(observer, ObserverRun { last })
+    let runs = executor.runs.values_view_mut()
+    runs[i].conditions.push(ObserverPredicate { state: move condition, last })
+}
+
+// All predicates run, even after one returns false. Only the body of a
+// skipped observer retains its old change tick.
+priv fn enter_observer<C: std.Storable, B>(
+    mut executor: ObserverExecutor<C>, mut w: World<B>, observer: Entity,
+    check: (Entity, mut C, World<B>) -> bool from {}
+) -> Option<u64> {
+    let saved = w.last_change_tick
+    let .Some(system) = w.observers.systems.get_view(observer) else { return .None }
+    let i = executor.runs.ensure(observer, ObserverRun { last: system.initial })
+    let runs = executor.runs.values_view_mut()
+    let enabled = true
+    for condition in mut runs[i].conditions {
+        w.last_change_tick = condition.last
+        let passed = check(observer, mut condition.state, w)
+        condition.last = w.advance_tick()
+        enabled = enabled && passed
+    }
+    if !enabled { w.last_change_tick = saved; return .None }
+    w.last_change_tick = runs[i].last
+    .Some(i)
+}
+
+priv fn leave_observer<C, B>(mut executor: ObserverExecutor<C>, mut w: World<B>, i: u64, outer: Tick) {
+    w.last_change_tick = outer
+    let runs = executor.runs.values_view_mut()
+    runs[i].last = w.advance_tick()
+}
+
+pub fn ObserverExecutor.trigger<C: std.Storable, B, T: bevy.reflect.TypePath + std.Storable>(
+    mut executor: ObserverExecutor<C>, mut w: World<B>, mut event: T,
+    check: (Entity, mut C, World<B>) -> bool from {},
+    dispatch: (Entity, mut T, World<B>) -> () from {} fails E
+) fails E {
+    executor.prune(w)
+    let outer = w.last_change_tick
+    let key = bevy.reflect.TypeId.of<T>()
+    let index: u64 = 0
+    loop {
+        let .Some(ids) = w.observers.global.get_view(key) else { break }
+        if index >= ids.len() { break }
+        let id = ids[index]
+        index += 1
+        let .Some(slot) = enter_observer(mut executor, mut w, id, check) else { continue }
+        defer { leave_observer(mut executor, mut w, slot, outer) }
+        dispatch(id, mut event, w)?
+    }
+}
+
+pub fn ObserverExecutor.trigger_entity<C: std.Storable, B, T: EntityEvent + bevy.reflect.TypePath + std.Storable>(
+    mut executor: ObserverExecutor<C>, mut w: World<B>, mut event: T,
+    check: (Entity, mut C, World<B>) -> bool from {},
+    dispatch: (mut On, mut T, World<B>) -> () from {} fails E
+) fails E {
+    executor.prune(w)
+    let outer = w.last_change_tick
+    let cursor = entity_trigger(event)
+    while next_observer(mut cursor, w, mut event) {
+        let .Some(slot) = enter_observer(mut executor, mut w, cursor.on.system, check) else { continue }
+        defer { leave_observer(mut executor, mut w, slot, outer) }
+        dispatch(mut cursor.on, mut event, w)?
+    }
+}

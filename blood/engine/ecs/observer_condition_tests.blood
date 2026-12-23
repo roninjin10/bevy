@@ -1,0 +1,142 @@
+namespace bevy.ecs
+
+@derive(Copy)
+priv enum Predicate { Enabled, Dirty, Count(u32) }
+
+test "observer conditions advance independently even on skipped calls and preserve the caller's ticks" {
+    let w = World.new<u32>()?
+    let key = w.register_component("counter", .Table)?
+    let row = w.spawn_empty()?
+    let _ = w.insert_component(row, key, 1)?
+    let observer = w.add_observer(bevy.reflect.TypeId.of<Pulse>())?
+    let executor = ObserverExecutor.new<Predicate>()
+    executor.run_if(w, observer, .Enabled)?
+    executor.run_if(w, observer, .Dirty)?
+    executor.run_if(w, observer, .Count(0))?
+    let dirty: Vec<bool> = []
+    let ran: Vec<bool> = []
+    let pulse = Pulse { count: 0 }
+    for frame in 0..5 {
+        if frame == 2 || frame == 4 { let _ = w.insert_component(row, key, 2)? }
+        w.clear_trackers()
+        let saved = w.last_change_tick
+        executor.trigger(mut w, mut pulse, { id, mut condition, world =>
+            assert id == observer
+            match condition {
+                .Enabled => frame != 0 && frame != 2,
+                .Dirty => {
+                    dirty.push(world.is_changed(row, key))
+                    true
+                },
+                .Count(n) => {
+                    assert n.to_u64() == frame
+                    condition = .Count(n + 1)
+                    true
+                },
+            }
+        }, { id, mut event, world =>
+            assert id == observer
+            event.count += 1
+            ran.push(world.is_changed(row, key))
+        })
+        assert w.last_change_tick == saved
+    }
+    assert pulse.count == 3
+    assert dirty == [true, false, true, false, true]
+    assert ran == [true, true, true]
+}
+
+test "observer conditions run once per propagation step and skip unrelated event types" {
+    let w = World.new<()>()?
+    let parent = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    w.add_child(parent, child)?
+    let ty = bevy.reflect.TypeId.of<Bubble>()
+    let global = w.add_observer(ty)?
+    let targeted = w.observe(ty, [child, parent])?
+    let unrelated = w.observe(bevy.reflect.TypeId.of<DirectHit>(), [parent])?
+    let executor = ObserverExecutor.new<u32>()
+    assert (try executor.run_if(w, child, 1)) is .Err(.NotObserver)
+    executor.run_if(w, global, 0)?
+    executor.run_if(w, targeted, 0)?
+    executor.run_if(w, unrelated, 0)?
+    let event = Bubble { entity: child }
+    let checked: Vec<Entity> = []
+    let fired: Vec<Entity> = []
+    executor.trigger_entity(mut w, mut event, { id, mut count, _ =>
+        checked.push(id)
+        count += 1
+        count == 2 || id == targeted
+    }, { mut on, mut e, _ =>
+        fired.push(on.observer())
+        e.value += 1
+    })
+    assert checked == [global, targeted, global, targeted]
+    assert fired == [targeted, global, targeted]
+    assert event.entity == parent && event.value == 3
+    assert w.despawn(parent)
+    executor.prune(w)
+    assert executor.len() == 1
+    assert (try executor.run_if(w, targeted, 1)) is .Err(.NotObserver)
+}
+
+test "observer conditions share the observer registration tick until their first execution" {
+    let w = World.new<u8>()?
+    let ty = bevy.reflect.TypeId.of<Pulse>()
+    let first = w.add_observer(ty)?
+    let second = w.add_observer(ty)?
+    let start = w.tick.value.wrapping_sub(MAX_AGE)
+    let executor = ObserverExecutor.new<u8>()
+    executor.run_if(w, first, 1)?
+    executor.run_if(w, first, 2)?
+    for _ in 0..7 { w.clear_trackers() }
+    let pulse = Pulse { count: 0 }
+    executor.trigger(mut w, mut pulse, { _, mut _, world =>
+        assert world.last_change_tick.value == start
+        true
+    }, { id, mut e, world =>
+        assert id == first || id == second
+        assert world.last_change_tick.value == start
+        e.count += 1
+    })
+    assert pulse.count == 2
+}
+
+@derive(Copy)
+priv enum ObserverFailure { Rejected }
+
+priv fn reject_observation(mut event: Pulse) fails { ObserverFailure } {
+    event.count += 1
+    fail .Rejected
+}
+
+test "observer condition dispatch restores the caller window on failure through tick wrap" {
+    let w = World.new<u8>()?
+    w.tick.value = std.u32.MAX
+    let key = w.register_component("marker", .SparseSet)?
+    let id = w.spawn_empty()?
+    let _ = w.insert_component(id, key, 2)?
+    let observer = w.add_observer(bevy.reflect.TypeId.of<Pulse>())?
+    let executor = ObserverExecutor.new<u8>()
+    executor.run_if(w, observer, 0)?
+    let pulse = Pulse { count: 0 }
+    let saved = w.last_change_tick
+    let result = try executor.trigger(mut w, mut pulse, { _, mut n, world =>
+        assert world.is_added(id, key)
+        n += 1
+        true
+    }, { _, mut e, world =>
+        assert world.tick.value == 0 && world.is_changed(id, key)
+        reject_observation(mut e)?
+    })
+    assert result is .Err(.Rejected) && pulse.count == 1
+    assert w.last_change_tick == saved && w.tick.value == 1
+    executor.trigger(mut w, mut pulse, { _, mut n, world =>
+        assert !world.is_changed(id, key) && n == 1
+        true
+    }, { _, mut e, world =>
+        assert !world.is_changed(id, key)
+        e.count += 1
+    })
+    assert pulse.count == 2 && w.last_change_tick == saved
+}

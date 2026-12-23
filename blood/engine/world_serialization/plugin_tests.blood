@@ -153,3 +153,34 @@ test "world plugin sends ready events to observers after all spawns and permits 
         assets.deinit()
     }
 }
+
+test "world ready observer conditions can query the completed hierarchy before dispatch" {
+    let registry = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let parent = w.spawn_empty()?
+    let id = w.add_observer(bevy.reflect.TypeId.of<WorldInstanceReady>())?
+    let executor = bevy.ecs.ObserverExecutor.new<u8>()
+    executor.run_if(w, id, 0)?
+    let app = bevy.app.App.new<SceneSystem>()
+    provide { std.sys.Random.Live } {
+        let assets = WorldSerializationPlugin.build<Objects, SceneSystem>(mut app, .Load, .Spawn, bevy.asset.MemorySource.new())?
+        let scene = DynamicWorld { entities: [DynamicEntity { entity: parent }] }
+        let handle = assets.dynamic.server.add(move scene)
+        let first = try assets.spawner.spawn_dynamic_as_child(handle.share(), parent)
+        let second = try assets.spawner.spawn_dynamic_as_child(move handle, parent)
+        assets.update_assets(w.advance_tick(), registry.types)
+        let calls: Vec<InstanceId> = []
+        let result = try assets.spawn_scene_conditional(mut w, registry, mut executor, { observer, mut count, world =>
+            assert observer == id && world.children(parent).len() == 2
+            count += 1
+            count == 2
+        }, { on, mut event, _, mut spawner =>
+            assert on.observer() == id && event.entity == parent && spawner.instance_is_ready(event.instance_id)
+            calls.push(event.instance_id)
+        })
+        assert result is .Ok(()) && calls.len() == 1
+        assert second is .Ok(b) && b == calls[0]
+        assert first is .Ok(a) && assets.spawner.instance_is_ready(a)
+        assets.deinit()
+    }
+}
