@@ -7,12 +7,14 @@ pub struct ComponentId { priv index: u64 }
 pub enum StorageType { Table, SparseSet }
 
 @derive(Copy, Eq)
-pub enum ComponentError { StorageConflict, UnknownComponent, NotSpawned, MissingComponent, DuplicateType }
+pub enum ComponentError { StorageConflict, UnknownComponent, NotSpawned, MissingComponent, DuplicateType, NotResource }
 
 // Reserved keys occupy a separate namespace from application registrations.
 priv const BUNDLE: ComponentId = ComponentId { index: 0 }
 priv const DISABLED: ComponentId = ComponentId { index: 1 }
 priv const FILTERS: ComponentId = ComponentId { index: 2 }
+pub const IS_RESOURCE: ComponentId = ComponentId { index: 3 }
+priv const RESERVED_KEYS: u64 = 4
 
 @derive(Copy, Eq)
 pub struct EntityLocation {
@@ -31,6 +33,8 @@ pub struct Stored<B> {
 
 priv struct Registration<B> {
     kind: StorageType
+    resource: bool = false
+    owner: Option<Entity> = .None
     sparse: Map<Entity, Stored<B>>
     removed: Messages<Entity>
 }
@@ -56,6 +60,7 @@ priv struct Archetype {
 priv struct Storage<B> {
     names: Map<str, ComponentId>
     typed: Map<bevy.reflect.TypeId, ComponentBinding>
+    resource_markers: Map<Entity, Stored<ComponentId>>
     fully_registered: bool = false
     registry: Vec<Registration<B>>
     archetypes: Vec<Archetype>
@@ -67,10 +72,10 @@ priv struct Storage<B> {
 
 priv fn new_storage<B>() -> Storage<B> {
     let s = Storage<B> {
-        names: Map.new(), typed: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
+        names: Map.new(), typed: Map.new(), resource_markers: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
         tables: [], by_dense: Map.new(), locations: []
     }
-    for _ in 0..3 { s.registry.push(Registration { kind: .Table, sparse: Map.new(), removed: Messages.new() }) }
+    for _ in 0..RESERVED_KEYS { s.registry.push(Registration { kind: .Table, sparse: Map.new(), removed: Messages.new() }) }
     s.tables.push(Table { ids: [], columns: [] })
     s.by_dense.insert([], 0)
     s.archetypes.push(Archetype { keys: [], ids: [], table: 0, edges: Map.new() })
@@ -113,7 +118,7 @@ priv fn Storage.intern<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u64
     if table == s.tables.len() {
         let columns: Vec<Column<B>> = []
         for key in dense {
-            if key != DISABLED && key != FILTERS {
+            if key != DISABLED && key != FILTERS && key != IS_RESOURCE {
                 columns.push(Column { key, cells: [] })
             }
         }
@@ -247,8 +252,9 @@ priv fn migrate_row<B>(mut s: Storage<B>, id: Entity, dest: u64, removing: Optio
     move removed
 }
 
-priv fn drop_row<B>(mut s: Storage<B>, id: Entity) {
+priv fn drop_row<B>(mut s: Storage<B>, id: Entity) -> bool {
     let loc = s.locations[id.index.to_u64()]
+    let marker = forget_resource(mut s, id)
     s.unlink_archetype(loc)
     s.unlink_table(loc)
     for col in mut s.tables[loc.table].columns { let _ = pop_row(mut col.cells, loc.table_row) }
@@ -256,6 +262,7 @@ priv fn drop_row<B>(mut s: Storage<B>, id: Entity) {
         let _ = s.registry[key.index].removed.write(id)
         if s.registry[key.index].kind == .SparseSet { let _ = s.registry[key.index].sparse.remove(id) }
     }
+    marker.is_some()
 }
 
 pub fn World.has_component<B>(w: World<B>, id: Entity, key: ComponentId) -> bool {
@@ -311,8 +318,13 @@ priv fn write_cell<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move valu
 priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(ComponentId, B)>) {
     let old = w.storage.locations[id.index.to_u64()].archetype
     let keys = w.storage.archetypes[old].keys.clone()
+    let marker: Option<ComponentId> = .None
     for item in prepared {
         let (key, _) = item
+        if w.storage.registry[key.index].resource && !keys.contains(IS_RESOURCE) {
+            insert_sorted_key(mut keys, IS_RESOURCE)
+            marker = .Some(key)
+        }
         if !keys.contains(key) { insert_sorted_key(mut keys, key) }
     }
     if keys.len() != w.storage.archetypes[old].keys.len() {
@@ -324,12 +336,17 @@ priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(Component
         let added = !w.storage.archetypes[old].keys.contains(key)
         write_cell(mut w.storage, id, key, move value, w.tick, added)
     }
+    if marker is .Some(key) { claim_resource(mut w.storage, id, key, w.tick) }
 }
 
 /// Returns true for a new component and false for a replacement.
 pub fn World.insert_component<B>(mut w: World<B>, id: Entity, key: ComponentId, move value: B) -> bool fails { ComponentError } {
     if !w.contains(id) { fail .NotSpawned }
-    if key.index < 3 || key.index >= w.storage.registry.len() { fail .UnknownComponent }
+    if key.index < RESERVED_KEYS || key.index >= w.storage.registry.len() { fail .UnknownComponent }
+    if w.storage.registry[key.index].resource && !w.has_component(id, IS_RESOURCE) {
+        put_bundle(mut w, id, [(key, move value)])
+        return true
+    }
     put_component(mut w.storage, id, key, move value, w.tick)
 }
 
@@ -343,7 +360,8 @@ priv fn remove_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> 
 }
 
 pub fn World.take_component<B>(mut w: World<B>, id: Entity, key: ComponentId) -> Option<B> {
-    if key.index < 3 || !w.contains(id) { return .None }
+    if key == IS_RESOURCE { let _ = w.remove_typed_resource_marker(id); return .None }
+    if key.index < RESERVED_KEYS || !w.contains(id) { return .None }
     remove_component(mut w.storage, id, key)
 }
 

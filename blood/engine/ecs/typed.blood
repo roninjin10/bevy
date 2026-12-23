@@ -3,18 +3,27 @@ namespace bevy.ecs
 pub struct ComponentDescriptor {
     pub id: bevy.reflect.TypeId
     pub storage: StorageType
+    pub resource: bool = false
 }
 
 pub fn ComponentDescriptor.of<T: bevy.reflect.TypePath>(sparse: bool) -> ComponentDescriptor {
     ComponentDescriptor { id: bevy.reflect.TypeId.of<T>(), storage: if sparse { .SparseSet } else { .Table } }
 }
 
+pub fn ComponentDescriptor.resource_of<T: bevy.reflect.TypePath>(sparse: bool) -> ComponentDescriptor {
+    let descriptor = ComponentDescriptor.of<T>(sparse)
+    descriptor.resource = true
+    move descriptor
+}
+
 @derive(Copy)
-pub struct ComponentAttrs { pub sparse: bool = false }
+pub struct ComponentAttrs { pub sparse: bool = false, pub resource: bool = false }
 
 /// Each variant owns a single concrete component. A world can store
 /// several variants on one entity, one per registered payload type.
-@deriver(bevy.ecs.derive_component_set, attrs: bevy.ecs.ComponentAttrs, uses: [bevy.ecs.ComponentDescriptor.of])
+@deriver(bevy.ecs.derive_component_set, attrs: bevy.ecs.ComponentAttrs, uses: [
+    bevy.ecs.ComponentDescriptor.of, bevy.ecs.ComponentDescriptor.resource_of
+])
 pub trait ComponentSet {
     fn descriptors() -> Vec<ComponentDescriptor> from {}
     fn slot(value: Self) -> u64
@@ -34,9 +43,13 @@ pub fn derive_component_set(s: std.meta.Schema) -> std.meta.DerivePlan {
         let sparse = std.meta.attr_bool(v.attrs, "sparse") catch {
             std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
         }
+        let resource = std.meta.attr_bool(v.attrs, "resource") catch {
+            std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+        }
+        let constructor = if resource { s.uses[1] } else { s.uses[0] }
         let flag = std.meta.bool_lit(mut b, sparse)
         let expr = std.meta.push_expr(mut b, .Call {
-            callee: s.uses[0], has_member: false, member: "", type_args: [v.fields[0].ty],
+            callee: constructor, has_member: false, member: "", type_args: [v.fields[0].ty],
             args: [std.meta.read_arg(flag)]
         })
         let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "payload", v.fields)
@@ -55,6 +68,7 @@ pub fn derive_component_set(s: std.meta.Schema) -> std.meta.DerivePlan {
 @derive(Copy)
 priv struct ComponentBinding {
     storage: StorageType
+    resource: bool
     key: Option<ComponentId> = .None
 }
 
@@ -65,9 +79,9 @@ priv fn ensure_bindings<B: ComponentSet>(mut w: World<B>) fails { ComponentError
     let types = ComponentSet.descriptors<B>()
     let bindings = Map.new<bevy.reflect.TypeId, ComponentBinding>()
     for desc in move types {
-        let ComponentDescriptor { id, storage } = move desc
+        let ComponentDescriptor { id, storage, resource } = move desc
         if bindings.contains(id) { fail .DuplicateType }
-        bindings.insert(move id, ComponentBinding { storage })
+        bindings.insert(move id, ComponentBinding { storage, resource })
     }
     w.storage.typed = move bindings
 }
@@ -77,7 +91,9 @@ priv fn register_slot<B>(mut w: World<B>, slot: u64) -> ComponentId fails { Comp
     if slot >= slots.len() { fail .UnknownComponent }
     if slots[slot].key is .Some(key) { return key }
     let kind = slots[slot].storage
+    let resource = slots[slot].resource
     let key = register_column(mut w.storage, kind)
+    w.storage.registry[key.index].resource = resource
     let bindings = w.storage.typed.values_view_mut()
     bindings[slot].key = .Some(key)
     key

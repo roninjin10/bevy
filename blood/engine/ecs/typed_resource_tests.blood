@@ -1,0 +1,123 @@
+namespace bevy.ecs
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Scoreboard { points: u32 }
+
+@derive(ComponentSet, ReflectComponents)
+priv enum GameStore {
+    @ComponentSet(resource)
+    Score(Scoreboard)
+    Label(str)
+    @ComponentSet(resource, sparse)
+    Lives(u32)
+}
+
+test "typed resource metadata implies reflected component access without allocating an entity" {
+    let registry = ComponentRegistry.new<GameStore>()?
+    let .Some(score) = registry.get(bevy.reflect.TypeId.of<Scoreboard>()) else { assert false; return }
+    let .Some(label) = registry.get(bevy.reflect.TypeId.of<str>()) else { assert false; return }
+    assert score.resource && !label.resource
+    let w = World.new<GameStore>()?
+    let key = score.register_component(mut w)?
+    assert w.resource_entity_by_id(key).is_none()
+    assert w.spawn_empty()?.index == 1
+}
+
+test "typed resource value removal keeps the marker and reuses the entity" {
+    let w = World.new<GameStore>()?
+    let e = w.insert_typed_resource(.Score(Scoreboard { points: 11 }))?
+    let ty = bevy.reflect.TypeId.of<Scoreboard>()
+    let .Some(key) = w.typed_id(ty) else { assert false; return }
+    assert w.resource_entity_by_id(key) == .Some(e)
+    assert w.has_component(e, IS_RESOURCE)
+    assert w.resource_component_id(e) == .Some(key)
+    assert w.get_typed_resource(ty) is .Some(.Score(s)) && s.points == 11
+    w.clear_trackers()
+    assert w.insert_typed_resource(.Score(Scoreboard { points: 22 }))? == e
+    assert w.is_changed(e, key) && !w.is_added(e, key)
+    assert w.take_typed_resource(ty) is .Some(.Score(t)) && t.points == 22
+    assert w.resource_entity_by_id(key) == .Some(e) && w.get_typed_resource(ty).is_none()
+    assert w.has_component(e, IS_RESOURCE)
+    assert w.insert_typed_resource(.Score(Scoreboard { points: 33 }))? == e
+    assert w.is_added(e, key) && w.removed(key).len() == 1
+}
+
+test "typed resource marker removal releases ownership and preserves adjacent components" {
+    let w = World.new<GameStore>()?
+    let id = w.spawn_typed([.Label("guard"), .Lives(3)])?
+    let ty = bevy.reflect.TypeId.of<u32>()
+    let .Some(key) = w.typed_id(ty) else { assert false; return }
+    assert w.resource_entity_by_id(key) == .Some(id)
+    assert w.remove_typed_resource_marker(id)
+    assert !w.remove_typed_resource_marker(id)
+    assert !w.has_component(id, key) && !w.has_component(id, IS_RESOURCE)
+    assert w.resource_component_id(id).is_none() && w.resource_entity_by_id(key).is_none()
+    assert w.get_typed(id, bevy.reflect.TypeId.of<str>()) is .Some(.Label("guard"))
+    let next = w.insert_typed_resource(.Lives(4))?
+    assert next != id
+    for _ in 0..127 { let temp = w.spawn_empty()?; assert w.despawn(temp) }
+    let errors: Vec<CommandError> = []
+    assert w.despawn_handled(next, { move err => errors.push(err) })
+    assert errors == [CommandError.EntityDespawned(next)]
+    assert w.resource_entity_by_id(key).is_none()
+    let flush = w.spawn_empty()?
+    assert w.despawn(flush)
+    let last = w.insert_typed_resource(.Lives(8))?
+    assert last.index == next.index && last != next
+    assert w.resource_component_id(next).is_none() && w.resource_component_id(last) == .Some(key)
+}
+
+test "typed resource duplicate commands discard the duplicate value and preserve its siblings" {
+    let w = World.new<GameStore>()?
+    let queue = Commands.new<GameStore>()
+    let first = queue.spawn_typed(mut w, [.Lives(3)])?
+    let extra = queue.spawn_typed(mut w, [.Label("x"), .Lives(4)])?
+    let ty = bevy.reflect.TypeId.of<u32>()
+    let .Some(key) = w.typed_id(ty) else { assert false; return }
+    assert w.resource_entity_by_id(key).is_none()
+    queue.apply(mut w)?
+    assert w.resource_entity_by_id(key) == .Some(first)
+    assert !w.has_component(extra, IS_RESOURCE) && !w.has_component(extra, key)
+    assert w.get_typed(extra, bevy.reflect.TypeId.of<str>()) is .Some(.Label("x"))
+    assert w.get_typed_resource(ty) is .Some(.Lives(3))
+    assert w.removed(key).len() == 1 && w.removed(key)[0] == extra
+    assert w.removed(IS_RESOURCE).len() == 1 && w.removed(IS_RESOURCE)[0] == extra
+    let _ = w.take_typed_resource(ty)
+    let _ = w.insert_typed(extra, .Lives(99))?
+    assert w.resource_entity_by_id(key) == .Some(first) && w.get_typed_resource(ty).is_none()
+    assert !w.has_component(extra, key)
+}
+
+test "typed resource checks eligibility before allocating and does not alias a string key" {
+    let w = World.new<GameStore>()?
+    let invalid = try { let _ = w.insert_typed_resource(.Label("wrong"))?; false } catch {
+        ComponentError.NotResource => { true },
+        _ => ?
+    }
+    assert invalid
+    let named = w.insert_resource("bevy.ecs.Scoreboard", .Label("local"))?
+    assert named.index == 1
+    let typed = w.insert_typed_resource(.Score(Scoreboard { points: 5 }))?
+    assert typed != named
+    assert w.resource("bevy.ecs.Scoreboard")? is .Label("local")
+}
+
+test "typed resource query tracks the marker independently of value changes" {
+    let w = World.new<GameStore>()?
+    let id = w.insert_typed_resource(.Lives(4))?
+    let ty = bevy.reflect.TypeId.of<u32>()
+    let .Some(key) = w.typed_id(ty) else { assert false; return }
+    assert w.single(Query { filter: .With(IS_RESOURCE) })? == id
+    assert w.is_added(id, IS_RESOURCE) && w.is_changed(id, IS_RESOURCE)
+    assert w.single(Query { filter: .Added(IS_RESOURCE) })? == id
+    w.clear_trackers()
+    let _ = w.take_typed_resource(ty)
+    let _ = w.insert_typed_resource(.Lives(3))?
+    assert w.single(Query { filter: .All([.With(IS_RESOURCE), .Added(key)]) })? == id
+    assert !w.is_added(id, IS_RESOURCE) && !w.is_changed(id, IS_RESOURCE)
+    assert (try w.single(Query { filter: .Changed(IS_RESOURCE) })) is .Err(.NoEntities)
+    assert w.single(Query { filter: .Changed(IS_RESOURCE), since: .Some(Tick { value: 0 }) })? == id
+    let _ = w.take_component(id, IS_RESOURCE)
+    assert (try w.single(Query { filter: .With(IS_RESOURCE) })) is .Err(.NoEntities)
+    assert w.removed(key).len() == 2 && w.removed(IS_RESOURCE).len() == 1
+}

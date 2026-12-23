@@ -1,0 +1,68 @@
+namespace bevy.ecs
+
+/// Resource identity is the component ID in this world. Removing its
+/// value leaves the marker and cache entry alive for a later insertion.
+pub fn World.resource_entity_by_id<B>(w: World<B>, key: ComponentId) -> Option<Entity> {
+    let .Some(entry) = w.storage.registry.get_view(key.index) else { return .None }
+    entry.owner
+}
+
+pub fn World.resource_component_id<B>(w: World<B>, id: Entity) -> Option<ComponentId> {
+    let .Some(cell) = w.resource_marker(id) else { return .None }
+    .Some(cell.value)
+}
+
+pub fn World.resource_marker<B>(w: World<B>, id: Entity) -> Option<view Stored<ComponentId>> from { w } {
+    w.storage.resource_markers.get_view(id)
+}
+
+pub fn World.insert_typed_resource<B: ComponentSet>(mut w: World<B>, move value: B) -> Entity fails { ComponentError, EntityError } {
+    ensure_bindings(mut w)?
+    let key = register_slot(mut w, ComponentSet.slot<B>(value))?
+    if !w.storage.registry[key.index].resource { fail .NotResource }
+    let id = match w.resource_entity_by_id(key) {
+        .Some(e) => e,
+        .None => w.spawn_empty()?,
+    }
+    let _ = w.insert_component(id, key, move value)?
+    id
+}
+
+pub fn World.get_typed_resource<B: ComponentSet>(w: World<B>, ty: bevy.reflect.TypeId) -> Option<view B> from { w } {
+    let .Some(key) = w.typed_id(ty) else { return .None }
+    let .Some(id) = w.resource_entity_by_id(key) else { return .None }
+    w.get_typed(id, ty)
+}
+
+pub fn World.take_typed_resource<B: ComponentSet>(mut w: World<B>, ty: bevy.reflect.TypeId) -> Option<B> {
+    let .Some(key) = w.typed_id(ty) else { return .None }
+    let .Some(id) = w.resource_entity_by_id(key) else { return .None }
+    w.take_component(id, key)
+}
+
+priv fn forget_resource<B>(mut s: Storage<B>, id: Entity) -> Option<ComponentId> {
+    let .Some(cell) = s.resource_markers.remove(id) else { return .None }
+    let key = cell.value
+    s.registry[key.index].owner = .None
+    .Some(key)
+}
+
+pub fn World.remove_typed_resource_marker<B>(mut w: World<B>, id: Entity) -> bool {
+    let .Some(key) = forget_resource(mut w.storage, id) else { return false }
+    toggle_marker(mut w.storage, id, IS_RESOURCE)
+    let _ = remove_component(mut w.storage, id, key)
+    true
+}
+
+/// The required marker runs its insertion hook once the entire bundle is
+/// present. Bevy removes conflicting values and their markers after insertion,
+/// so removal readers can still observe both components on the rejected row.
+priv fn claim_resource<B>(mut s: Storage<B>, id: Entity, key: ComponentId, tick: Tick) {
+    if s.registry[key.index].owner.is_some() {
+        let _ = remove_component(mut s, id, key)
+        toggle_marker(mut s, id, IS_RESOURCE)
+        return
+    }
+    s.registry[key.index].owner = .Some(id)
+    s.resource_markers.insert(id, Stored { value: key, added: tick, changed: tick })
+}

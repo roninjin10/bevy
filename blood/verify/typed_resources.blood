@@ -1,0 +1,102 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Score { points: u32 }
+
+@derive(bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum ResourceData {
+    @bevy.ecs.ComponentSet(resource)
+    Points(Score)
+    Label(str)
+}
+
+priv fn resource_row(w: bevy.ecs.World<ResourceData>, id: bevy.ecs.Entity, key: bevy.ecs.ComponentId) -> str {
+    let owner = if w.resource_entity_by_id(key) is .Some(e) { e.to_bits() } else { 0u64 }
+    let value = if w.get_typed_resource(bevy.reflect.TypeId.of<Score>()) is .Some(.Points(s)) { s.points } else { 0u32 }
+    let marker = if w.resource_marker(id) is .Some(m) {
+        assert m.value == key
+        let inserted = m.added.value
+        let changed = m.changed.value
+        "$inserted:$changed"
+    } else { "-" }
+    let label = if w.get_typed(id, bevy.reflect.TypeId.of<str>()).is_some() { "1" } else { "0" }
+    let row = if w.find_component(id, key) is .Some(cell) && cell.value is .Points(points) {
+        let added = cell.added.value
+        let changed = cell.changed.value
+        let current = points.points
+        "$current $added $changed"
+    } else { "-" }
+    "$owner $value $marker $label|$row"
+}
+
+priv fn resource_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.ReflectComponentError
+} {
+    let reg = bevy.ecs.ComponentRegistry.new<ResourceData>()?
+    let .Some(desc) = reg.by_path("parity.Score") else { fail .TypedResourceMismatch }
+    assert desc.resource
+    for i: u32 in 0..64 {
+        let w = bevy.ecs.World.new<ResourceData>()?
+        let key = desc.register_component(mut w)?
+        let a = w.spawn_typed([.Label("a")])?
+        let b = w.spawn_empty()?
+        let patch = bevy.reflect.DynamicValue.structure()
+        patch.insert_field("points", number_node(i + 1))
+        for stage in 0..8 {
+            if stage != 0 { w.clear_trackers() }
+            match stage {
+                0 => {},
+                1 => { assert desc.insert(mut w, a, patch)? },
+                2 => {
+                    w.insert_bundle(b, [.Label("b"), .Points(Score { points: i + 2 })])?
+                    assert w.removed(key) == [b]
+                    assert w.removed(bevy.ecs.IS_RESOURCE) == [b]
+                },
+                3 => {
+                    if i & 1 != 0 { let _ = w.take_typed_resource(desc.id) }
+                    else { desc.remove(mut w, a) }
+                },
+                4 => {
+                    if i & 2 != 0 { let _ = desc.insert(mut w, b, patch)? }
+                    let _ = w.insert_typed_resource(.Points(Score { points: i + 3 }))?
+                },
+                5 => {
+                    if i & 4 != 0 {
+                        let errors: Vec<bevy.ecs.CommandError> = []
+                        assert w.despawn_handled(a, { move err => errors.push(err) })
+                        assert errors == [bevy.ecs.CommandError.EntityDespawned(a)]
+                    } else { assert w.remove_typed_resource_marker(a) }
+                },
+                6 => { let _ = w.insert_typed(b, .Points(Score { points: i + 4 }))? },
+                7 => {
+                    if i & 8 != 0 { let _ = w.insert_typed_resource(.Points(Score { points: i + 5 }))? }
+                    else { desc.apply(mut w, b, patch)? }
+                },
+                _ => { fail .TypedResourceMismatch },
+            }
+            let left = resource_row(w, a, key)
+            let right = resource_row(w, b, key)
+            out.push("$left;$right")
+        }
+    }
+}
+
+priv fn typed_resources(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .TypedResourceMismatch }
+    let rows = text.split("\n")
+    let out: Vec<str> = []
+    let result: Option<()> = try resource_samples(mut out)
+    if result.is_none() {
+        let offset = out.len()
+        std.sys.Stdio.eprintln("typed resource failed at snapshot $offset")
+        fail .TypedResourceMismatch
+    }
+    assert out.len() == 512 && rows.len() == 513
+    for i in 0..out.len() {
+        let want = rows[i]
+        let got = out[i]
+        if got == want { continue }
+        std.sys.Stdio.eprintln("typed resource row $i expected '$want' got '$got'")
+        fail .TypedResourceMismatch
+    }
+}
