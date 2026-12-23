@@ -23,7 +23,7 @@ priv struct StandardDraw {
     uv: u32
     uv1: u32
     tangent: u32
-    orientation: f32
+    flags: u32
 }
 
 @derive(bevy.render.ShaderType)
@@ -137,7 +137,8 @@ pub fn Device.draw_standard(
     )?
     {
         errdefer { Metal.end(encoder) }
-        encode_standard(d, target, depth, pipeline, gpu, transform, scene, material, images, encoder, clip_from_world)?
+        encode_standard(d, target, depth, pipeline, gpu, transform, scene, material, images, encoder,
+            clip_from_world, bevy.pbr.MeshFlags.from_transform(transform, .None))?
     }
     submit(encoder, commands)?
     true
@@ -146,7 +147,7 @@ pub fn Device.draw_standard(
 priv fn encode_standard(
     d: Device, target: GpuImage, depth: ViewDepthTexture, pipeline: MeshPipeline, gpu: GpuMesh,
     transform: bevy.transform.GlobalTransform, scene: PbrView, material: bevy.pbr.StandardMaterial,
-    images: GpuImages, encoder: Object, clip_from_world: bevy.math.Mat4
+    images: GpuImages, encoder: Object, clip_from_world: bevy.math.Mat4, flags: bevy.pbr.MeshFlags
 ) needs { Metal, bevy.color.ColorMath, bevy.math.Trigonometry } fails { MetalError } {
     let camera: view bevy.camera.Camera = scene.scene.camera
     let view_transform = scene.scene.world_from_view
@@ -179,14 +180,12 @@ priv fn encode_standard(
         // Bevy uses the other UV set if only one is present.
         uv: if gpu.uv == std.u32.MAX { gpu.uv1 } else { gpu.uv },
         uv1: if gpu.uv1 == std.u32.MAX { gpu.uv } else { gpu.uv1 },
-        tangent: gpu.tangent, orientation: if transform.x.dot(transform.y.cross_fused(transform.z)) > 0.0 { 1.0 } else { -1.0 }
+        tangent: gpu.tangent, flags: flags.bits
     }
     let .Ok(words) = try bevy.render.shader_words(params, .Uniform) else { fail .InvalidLayout }
     Metal.bind_pipeline(encoder, pipeline.state)
     Metal.bind_depth(encoder, depth.state)
-    Metal.winding(encoder, 1)
-    Metal.cull(encoder, match p.cull_mode { .None => 0, .Some(.Front) => 1, .Some(.Back) => 2 })
-    Metal.depth_bias(encoder, material.depth_bias().to_f32(), 0.0, 0.0)
+    bind_raster_state(encoder, material)
     Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
     Metal.bind_params(encoder, words, words.len() * 4, 1)
     Metal.bind_fragment(encoder, m, m.len() * 4, 0)
@@ -198,4 +197,10 @@ priv fn encode_standard(
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
     bind_local_lights(d, encoder, scene.local_lights, lighting.local_count)?
     issue_mesh(encoder, gpu)
+}
+
+priv fn bind_raster_state(encoder: Object, material: bevy.pbr.StandardMaterial) needs { Metal } {
+    Metal.winding(encoder, 1)
+    Metal.cull(encoder, match material.properties.cull_mode { .None => 0, .Some(.Front) => 1, .Some(.Back) => 2 })
+    Metal.depth_bias(encoder, material.depth_bias().to_f32(), 0.0, 0.0)
 }

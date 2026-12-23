@@ -61,27 +61,8 @@ test "offscreen 3d shadow faces follow ECS caster lists, moving lights and empty
         let app = bevy.app.App.new<u8>()
         let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_linear())?
         defer { scene.release() }
-        scene.settings.point_map.size = 128
-        scene.ambient.brightness = 0.0
         let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
-        let camera = world.spawn_empty()?
-        world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
-        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
-        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
-        let lamp = world.spawn_empty()?
-        world.insert_lighting(lamp, .Point(bevy.light.PointLight { shadow_maps_enabled: true }))?
-        world.insert_spatial(lamp, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(1.5, 0.0, -1.0) })])?
-        let receiver = world.spawn_empty()?
-        let blocker = world.spawn_empty()?
-        for entity in [receiver, blocker] {
-            let size = if entity == receiver { 2.0f32 } else { 0.32f32 }
-            let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(size, size))?
-            scene.meshes.insert(mut world, entity, .Mesh3d, scene.geometry.add(move mesh))?
-            let _ = scene.assignments.insert(mut world, entity, scene.materials.add(bevy.pbr.StandardMaterial.default()))?
-        }
-        world.insert_spatial(receiver, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-3.0) })])?
-        world.set_not_shadow_caster(receiver, true)?
-        world.insert_spatial(blocker, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(0.75, 0.0, -2.0) })])?
+        let (camera, lamp, blocker) = shadow_fixture(mut scene, mut world)?
         let first = scene.frame(d, mut world, camera)?
         assert first.shadow_draws == 1 && first.draws == 2
         let dark = scene.read()?
@@ -109,5 +90,116 @@ test "offscreen 3d shadow faces follow ECS caster lists, moving lights and empty
         assert world.despawn(lamp)
         assert scene.frame(d, mut world, camera)?.shadow_draws == 0
         assert scene.read()?[2176] == 0
+    }
+}
+
+priv fn shadow_fixture(
+    mut scene: Offscreen3d, mut world: bevy.ecs.World<bevy.gltf.SceneComponent>
+) -> (bevy.ecs.Entity, bevy.ecs.Entity, bevy.ecs.Entity)
+    fails { bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.mesh.MeshAccessError } {
+    scene.settings.point_map.size = 128
+    scene.ambient.brightness = 0.0
+    let camera = world.spawn_empty()?
+    world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+    world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+    world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+    let lamp = world.spawn_empty()?
+    world.insert_lighting(lamp, .Point(bevy.light.PointLight { shadow_maps_enabled: true }))?
+    world.insert_spatial(lamp, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(1.5, 0.0, -1.0) })])?
+    let receiver = world.spawn_empty()?
+    let blocker = world.spawn_empty()?
+    for entity in [receiver, blocker] {
+        let size = if entity == receiver { 2.0f32 } else { 0.32f32 }
+        let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(size, size))?
+        scene.meshes.insert(mut world, entity, .Mesh3d, scene.geometry.add(move mesh))?
+        let _ = scene.assignments.insert(mut world, entity, scene.materials.add(bevy.pbr.StandardMaterial.default()))?
+    }
+    world.insert_spatial(receiver, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-3.0) })])?
+    world.set_not_shadow_caster(receiver, true)?
+    world.insert_spatial(blocker, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(0.75, 0.0, -2.0) })])?
+    (camera, lamp, blocker)
+}
+
+@target(os: "macos")
+test "offscreen 3d masked shadows use transformed texture alpha times base opacity and preserve equality" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, blocker) = shadow_fixture(mut scene, mut world)?
+        let data = bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [255, 255, 255, 0, 255, 255, 255, 255], .Rgba8UnormSrgb, bevy.asset.RenderAssetUsages {})?
+        let material = bevy.pbr.StandardMaterial.from_texture(scene.images.add(move data))
+        material.properties.base_color = .Srgba(bevy.color.Srgba { alpha: 0.5 })
+        material.properties.alpha_mode = .Mask(0.5)
+        material.properties.uv_transform.translation.x = -0.35
+        let handle = scene.materials.add(move material)
+        let id = handle.id()
+        let _ = scene.assignments.insert(mut world, blocker, move handle)?
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 1
+        assert scene.read()?[2176] > 60
+        assert scene.materials.modify(id, { mut m => m.properties.uv_transform.translation.x = 0.35 })
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] < 5
+        assert scene.materials.modify(id, { mut m => m.properties.alpha_mode = .Mask(0.501) })
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+        assert scene.materials.modify(id, { mut m => m.properties.alpha_mode = .Opaque })
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] < 5
+    }
+}
+
+@target(os: "macos")
+test "offscreen 3d shadow draws apply the material face mode and untextured mask" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, blocker) = shadow_fixture(mut scene, mut world)?
+        let key = scene.assignments.get(world, blocker).get()?
+        assert scene.materials.modify(key.id, { mut m => m.properties.cull_mode = .Some(.Front) })
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+        assert scene.materials.modify(key.id, { mut m =>
+            m.properties.cull_mode = .None
+            m.properties.alpha_mode = .Mask(0.5)
+            m.properties.base_color = .Srgba(bevy.color.Srgba { alpha: 0.25 })
+        })
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+        assert scene.materials.modify(key.id, { mut m => m.properties.alpha_mode = .Mask(0.25) })
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] < 5
+    }
+}
+
+@target(os: "macos")
+test "offscreen 3d opts out of receiving shadows independently of caster selection" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, _, blocker) = shadow_fixture(mut scene, mut world)?
+        let receivers = world.query(bevy.ecs.Query { filter: .With(bevy.ecs.NOT_SHADOW_CASTER) })
+        let receiver = receivers[0]
+        world.set_not_shadow_receiver(blocker, true)?
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 1
+        assert scene.read()?[2176] < 5
+        world.set_not_shadow_receiver(receiver, true)?
+        assert scene.frame(d, mut world, camera)?.shadow_draws == 1
+        assert scene.read()?[2176] > 60
+        world.set_not_shadow_receiver(receiver, false)?
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] < 5
     }
 }
