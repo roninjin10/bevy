@@ -1,0 +1,88 @@
+namespace bevy.pbr
+
+/// Direct lighting from pbr_lighting.wesl, using the analytic DFG approximation.
+@derive(Copy, Eq)
+pub struct DirectSurface {
+    pub normal: bevy.math.Vec3
+    pub view: bevy.math.Vec3
+}
+
+pub fn range_falloff(distance_squared: f32, inverse_range_squared: f32) -> f32 {
+    let x = distance_squared * inverse_range_squared
+    let smooth = (1.0f32 - x * x).max(0.0)
+    smooth * smooth
+}
+
+pub fn distance_attenuation(distance_squared: f32, inverse_range_squared: f32) -> f32 {
+    range_falloff(distance_squared, inverse_range_squared) / distance_squared.max(0.0001)
+}
+
+pub fn roughness(perceptual: f32) -> f32 {
+    let value = perceptual.max(0.089).min(1.0)
+    value * value
+}
+
+priv fn distribution(alpha: f32, nh: f32) -> f32 {
+    let a = nh * alpha
+    let k = alpha / (1.0 - nh * nh + a * a)
+    k * k / std.f32.PI
+}
+
+priv fn smith(alpha: f32, nv: f32, nl: f32) -> f32 {
+    let a2 = alpha * alpha
+    let v = nl * ((nv - a2 * nv) * nv + a2).sqrt()
+    let l = nv * ((nl - a2 * nl) * nl + a2).sqrt()
+    0.5 / (v + l)
+}
+
+priv fn pow5(x: f32) -> f32 {
+    let x2 = x * x
+    x2 * x2 * x
+}
+
+pub fn schlick(f0: f32, f90: f32, cosine: f32) -> f32 {
+    f0 + (f90 - f0) * pow5(1.0 - cosine)
+}
+
+pub fn f_ab(perceptual: f32, nv: f32) -> bevy.math.Vec2 {
+    let x = 1.0f32 - perceptual
+    let y = 0.0425f32 - 0.0275 * perceptual
+    let z = 1.04f32 - 0.572 * perceptual
+    let w = 0.022f32 * perceptual - 0.04
+    let a = (x * x).min((-9.28f32 * nv).exp2()) * x + y
+    bevy.math.Vec2.new((z - 1.04 * a).max(0.00005), (w + 1.04 * a).max(0.00005))
+}
+
+/// Given normalized directions, evaluate direct diffuse and specular
+/// reflection. Clearcoat shares the surface normal. Emission and ambient
+/// contributions are applied separately, once per fragment.
+pub fn DirectSurface.evaluate(
+    s: DirectSurface, material: StandardMaterialUniform,
+    direction: bevy.math.Vec3, radiance: bevy.math.Vec3
+) -> bevy.math.Vec3 {
+    let nl = s.normal.dot(direction).max(0.0).min(1.0)
+    if nl == 0.0 { return bevy.math.ZERO }
+    let .Some(h) = direction.add(s.view).try_normalize() else { return bevy.math.ZERO }
+    let nv = s.normal.dot(s.view).max(0.0001).min(1.0)
+    let nh = s.normal.dot(h).max(0.0).min(1.0)
+    let lh = direction.dot(h).max(0.0).min(1.0)
+    let alpha = roughness(material.roughness)
+    let albedo = material.base_color.xyz()
+    let diffuse_color = albedo.scale(1.0 - material.metallic).scale(1.0 - material.specular_transmission)
+        .scale(1.0 - material.diffuse_transmission)
+    let scatter = 0.5f32 + 2.0 * alpha * lh * lh
+    let diffuse = diffuse_color.scale(schlick(1.0, scatter, nl) * schlick(1.0, scatter, nv) / std.f32.PI)
+    let dielectric = material.reflectance.scale(0.16).mul(material.reflectance)
+    let f0 = dielectric.scale(1.0 - material.metallic).add(albedo.scale(material.metallic))
+    let f90 = bevy.math.ONE.scale(f0.dot(bevy.math.ONE.scale(16.5)).max(0.0).min(1.0))
+    let fresnel = f0.add(f90.sub(f0).scale(pow5(1.0 - lh)))
+    let ab = f_ab(material.roughness, nv)
+    let compensation = bevy.math.ONE.add(f0.scale(1.0 / (ab.x + ab.y) - 1.0))
+    let specular = fresnel.scale(distribution(alpha, nh) * smith(alpha, nv, nl)).mul(compensation)
+    if material.clearcoat <= 0.0 { return diffuse.add(specular).scale(nl).mul(radiance) }
+    let fc = schlick(0.04, 1.0, lh) * material.clearcoat
+    let inv = 1.0f32 - fc
+    let clamped_lh = lh.max(0.0001)
+    let coat = distribution(roughness(material.clearcoat_perceptual_roughness), nh) * (0.25 / (clamped_lh * clamped_lh)) * fc
+    diffuse.add(specular.scale(inv)).scale(inv * nl).add(bevy.math.ONE.scale(coat * nl)).mul(radiance)
+}

@@ -1,0 +1,117 @@
+namespace bevy_metal
+
+priv fn pbr_view(size: bevy.math.UVec2) -> PbrView {
+    let projection = bevy.camera.PerspectiveProjection {}
+    let camera = bevy.camera.Camera {
+        clear_color: .Custom(.LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 0.0, blue: 0.0 }))
+    }
+    camera.update_target(mut projection, bevy.camera.RenderTargetInfo { physical_size: size }, false)
+    PbrView {
+        scene: View3d { camera, world_from_view: bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(2.0) } },
+        lights: [bevy.pbr.GpuSun { color: bevy.math.ONE.extend(1.0), dir_to_light: bevy.math.Z, flags: 0 }]
+    }
+}
+
+@target(os: "macos")
+test "Metal PBR direct lighting matches the Blood BRDF across materials and light angles" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let source = d.create_image(bevy.image.Image.default(), plugin)?
+        defer { source.release() }
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let pipeline = d.standard_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let mesh = upload_quad(d)?
+        defer { mesh.release() }
+        let scene = pbr_view(image.size())
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        m.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 0.8, green: 0.5, blue: 0.2 })
+        let t = bevy.transform.GlobalTransform {}
+        let surface = bevy.pbr.DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        for i in 0..48 {
+            let dir = bevy.math.Vec3.new((i % 4).to_f32() * 0.4, 0.0, 1.0).try_normalize().get()?
+            scene.lights[0].dir_to_light = dir
+            m.properties.metallic = if (i & 4) != 0 { 0.9 } else { 0.0 }
+            m.properties.clearcoat = if (i & 8) != 0 { 0.75 } else { 0.0 }
+            m.properties.perceptual_roughness = 0.25 + (i / 16).to_f32() * 0.35
+            let uniform = m.uniform({ _ => .None })
+            let reference = surface.evaluate(uniform, dir, bevy.math.ONE)
+            let expected = bevy.color.LinearRgba { red: reference.x, green: reference.y, blue: reference.z }.to_u8_array()
+            assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+            let rgba = target.read(0, 0)?
+            for channel in 0..4 {
+                let got = rgba[576 + channel]
+                assert (got.to_i64() - expected[channel].to_i64()).abs() <= 1
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "Metal PBR applies texture alpha cutoff, flipped UVs, culling, emission and exposure" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let sample = bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [255, 0, 0, 0, 0, 255, 0, 255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+        let source = d.create_image(sample, plugin)?
+        defer { source.release() }
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let pipeline = d.standard_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let mesh = upload_quad(d)?
+        defer { mesh.release() }
+        let scene = pbr_view(image.size())
+        let m = bevy.pbr.StandardMaterial.from_texture(bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+        defer { m.release() }
+        let t = bevy.transform.GlobalTransform {}
+        m.properties.unlit = true
+        m.properties.alpha_mode = .Mask(0.5)
+        let _ = d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+        let masked = target.read(0, 0)?
+        assert masked[560..564] == [0u8, 0, 0, 255] && masked[592..596] == [0u8, 255, 0, 255]
+        m.properties.alpha_mode = .Opaque
+        m.flip(bevy.pbr.UvFlip { horizontal: true })
+        let _ = d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+        let flipped = target.read(0, 0)?
+        assert flipped[560..564] == [0u8, 255, 0, 255] && flipped[592..596] == [255u8, 0, 0, 255]
+        m.properties.cull_mode = .Some(.Front)
+        let _ = d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+        assert target.read(0, 0)?[560..564] == [0u8, 0, 0, 255]
+        m.properties.cull_mode = .None
+        m.properties.unlit = false
+        m.properties.emissive = bevy.color.LinearRgba { red: 0.8, green: 0.4, blue: 0.0 }
+        m.properties.emissive_exposure_weight = 0.5
+        scene.exposure = 0.5
+        scene.lights.clear()
+        let _ = d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+        let lit = target.read(0, 0)?
+        assert lit[576..580] == [153u8, 77, 0, 255]
+        m.properties.alpha_mode = .Blend
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.UnsupportedMaterial)
+        m.properties.alpha_mode = .Opaque
+        assert m.set_channel(.BaseColor, .Uv1)
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.InvalidLayout)
+        assert m.set_channel(.BaseColor, .Uv0)
+        m.set_texture(.SpecularTransmission, bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID))
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.UnsupportedMaterial)
+        assert m.remove_texture(.SpecularTransmission)
+        for _ in 0..11 {
+            scene.lights.push(bevy.pbr.GpuSun { color: bevy.math.ONE.extend(1.0), dir_to_light: bevy.math.Z, flags: 0 })
+        }
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.OutOfBounds)
+        assert target.read(0, 0)? == lit
+    }
+}

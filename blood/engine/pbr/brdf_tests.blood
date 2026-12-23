@@ -1,0 +1,57 @@
+namespace bevy.pbr
+
+test "direct BRDF matches diffuse at normal incidence, grazing falloff and roughness bounds" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        m.properties.reflectance = 0.0
+        m.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 1.0, green: 0.25, blue: 0.0 })
+        let u = m.uniform({ _ => .None })
+        let surface = DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let radiance = bevy.math.ONE.scale(std.f32.PI)
+        let diffuse = surface.evaluate(u, bevy.math.Z, radiance)
+        assert diffuse.sub(bevy.math.Vec3.new(1.0, 0.25, 0.0)).length() < 0.000001
+        assert surface.evaluate(u, bevy.math.Z.neg(), radiance) == bevy.math.ZERO
+        assert surface.evaluate(u, bevy.math.X, radiance) == bevy.math.ZERO
+        assert roughness(-1.0) == 0.089f32 * 0.089f32 && roughness(2.0) == 1.0
+        assert distance_attenuation(0.0, 0.25) == 10000.0
+        assert distance_attenuation(1.0, 0.25) == 0.87890625
+        assert distance_attenuation(4.0, 0.25) == 0.0 && distance_attenuation(5.0, 0.25) == 0.0
+    }
+}
+
+test "direct BRDF metallic and clearcoat terms remain finite below the roughness clamp" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        m.properties.metallic = 1.0
+        m.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 1.0, green: 0.0, blue: 0.0 })
+        m.properties.perceptual_roughness = 0.0
+        let s = DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let raw = s.evaluate(m.uniform({ _ => .None }), bevy.math.Z, bevy.math.ONE)
+        assert raw.is_finite() && raw.x > 1000.0 && raw.y == 0.0 && raw.z == 0.0
+        m.properties.clearcoat = 1.0
+        m.properties.clearcoat_perceptual_roughness = 0.5
+        let u = m.uniform({ _ => .None })
+        let coated = s.evaluate(u, bevy.math.Z, bevy.math.ONE)
+        assert coated.x < raw.x && coated.y == coated.z
+        assert (coated.y - 0.16 / std.f32.PI).abs() < 0.000001
+        let edge = DirectSurface { normal: bevy.math.Z, view: bevy.math.X }
+        assert edge.evaluate(u, bevy.math.Z, bevy.math.ONE).is_finite()
+    }
+}
+
+test "direct BRDF clearcoat at grazing angles clamps L dot H before squaring" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        m.properties.reflectance = 0.0
+        m.properties.clearcoat = 1.0
+        m.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 0.0, blue: 0.0 })
+        let surface = DirectSurface { normal: bevy.math.Z, view: bevy.math.X.neg() }
+        let dir = bevy.math.Vec3.new(1.0, 0.0, 0.0003)
+        let result = surface.evaluate(m.uniform({ _ => .None }), dir, bevy.math.ONE)
+        let expected = (4.0f32 / std.f32.PI) * schlick(0.04, 1.0, dir.z) / dir.z
+        assert (result.x - expected).abs() < 0.001
+    }
+}
