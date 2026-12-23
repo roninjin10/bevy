@@ -7,10 +7,14 @@ pub struct RegistrationAttrs { pub ignore: bool = false, pub opaque: bool = fals
     bevy.reflect.TypeRegistry.register, bevy.reflect.FieldInfo.of,
     bevy.reflect.TypeInfo.structure, bevy.reflect.TypeInfo.enumeration,
     bevy.reflect.VariantInfo.unit, bevy.reflect.VariantInfo.tuple, bevy.reflect.VariantInfo.structure,
-    bevy.reflect.TypeInfo.opaque, bevy.reflect.TypeInfo.tuple_struct
+    bevy.reflect.TypeInfo.opaque, bevy.reflect.TypeInfo.tuple_struct,
+    bevy.reflect.to_dynamic, bevy.reflect.opaque_value, bevy.reflect.record_value,
+    bevy.reflect.DynamicValue.tuple_struct, bevy.reflect.DynamicValue.unit_variant,
+    bevy.reflect.DynamicValue.tuple_variant, bevy.reflect.DynamicValue.struct_variant
 ])
 pub trait GetTypeRegistration {
     fn type_info() -> TypeInfo from {}
+    fn reflect_value(source: Self) -> DynamicValue from {} fails { ReflectCloneError }
     fn register_type_dependencies(mut registry: TypeRegistry)
 }
 
@@ -21,10 +25,10 @@ pub fn derive_registration(s: std.meta.Schema) -> std.meta.DerivePlan {
     let calls: Vec<std.meta.Expr> = []
     let info = try {
         if std.meta.attr_bool(std.meta.def_attrs(s, s.target), "opaque")? {
-            std.meta.fn_call(mut b, s.uses[7], [])
+            std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.TypeInfo.opaque")?, [])
         } else if std.meta.def_info(s, s.target).shape is .Struct { .. } {
             let tuple = std.meta.attr_bool(std.meta.def_attrs(s, s.target), "tuple_struct")?
-            let constructor = if tuple { s.uses[8] } else { s.uses[2] }
+            let constructor = if tuple { std.meta.declared_use(s, "bevy.reflect.TypeInfo.tuple_struct")? } else { std.meta.declared_use(s, "bevy.reflect.TypeInfo.structure")? }
             let items = field_list(mut b, s, s.fields(), tuple, mut calls)?
             std.meta.fn_call(mut b, constructor, [std.meta.CallArg { convention: .Move, value: items }])
         } else {
@@ -34,27 +38,31 @@ pub fn derive_registration(s: std.meta.Schema) -> std.meta.DerivePlan {
                 variants.push(.Value { expr })
             }
             let items = std.meta.push_expr(mut b, .List { items: move variants, clause: .None })
-            std.meta.fn_call(mut b, s.uses[3], [std.meta.CallArg { convention: .Move, value: items }])
+            std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.TypeInfo.enumeration")?, [std.meta.CallArg { convention: .Move, value: items }])
         }
     } catch {
+        std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+    }
+    let convert = conversion(mut b, s) catch {
         std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
     }
     let body = std.meta.block_stmts(mut b, calls)
     std.meta.emit(b, [
         std.meta.ImplFn { name: "register_type_dependencies", overflow: .Default, body },
+        std.meta.ImplFn { name: "reflect_value", overflow: .Default, body: convert },
         std.meta.ImplFn { name: "type_info", overflow: .Default, body: info }
     ])
 }
 
 priv fn variant_info(mut b: std.meta.Builder, s: std.meta.Schema, variant: std.meta.Variant, mut calls: Vec<std.meta.Expr>) -> std.meta.Expr fails { std.meta.Refused } {
     let name = std.meta.str_lit(mut b, variant.name)
-    if variant.fields.is_empty() { return std.meta.fn_call(mut b, s.uses[4], [std.meta.read_arg(name)]) }
+    if variant.fields.is_empty() { return std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.VariantInfo.unit")?, [std.meta.read_arg(name)]) }
     let fields = field_list(mut b, s, variant.fields, variant.positional, mut calls)?
-    let constructor = if variant.positional { s.uses[5] } else { s.uses[6] }
+    let constructor = if variant.positional { std.meta.declared_use(s, "bevy.reflect.VariantInfo.tuple")? } else { std.meta.declared_use(s, "bevy.reflect.VariantInfo.structure")? }
     std.meta.fn_call(mut b, constructor, [std.meta.read_arg(name), std.meta.CallArg { convention: .Move, value: fields }])
 }
 
-// Keep indices dense and exclude ignored types from both generated methods.
+// Keep indices dense and exclude ignored types from all generated methods.
 priv fn field_list(
     mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>,
     positional: bool, mut calls: Vec<std.meta.Expr>
@@ -64,13 +72,13 @@ priv fn field_list(
         if std.meta.attr_bool(field.attrs, "ignore")? { continue }
         let registry = std.meta.param(mut b, 0)
         calls.push(std.meta.push_expr(mut b, .Call {
-            callee: s.uses[0], has_member: false, member: "", type_args: [field.ty],
+            callee: std.meta.declared_use(s, "bevy.reflect.TypeRegistry.register")?, has_member: false, member: "", type_args: [field.ty],
             args: [std.meta.inout_arg(registry)]
         }))
         let name = std.meta.str_lit(mut b, if positional { "" } else { field.name.clone() })
         let index = std.meta.u64_lit(mut b, items.len())
         let expr = std.meta.push_expr(mut b, .Call {
-            callee: s.uses[1], has_member: false, member: "", type_args: [field.ty],
+            callee: std.meta.declared_use(s, "bevy.reflect.FieldInfo.of")?, has_member: false, member: "", type_args: [field.ty],
             args: [std.meta.read_arg(name), std.meta.read_arg(index)]
         })
         items.push(.Value { expr })
@@ -79,11 +87,22 @@ priv fn field_list(
 }
 
 impl<A: TypePath + GetTypeRegistration> GetTypeRegistration for Vec<A> {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } {
+        let items: Vec<DynamicValue> = []
+        for item in source { items.push(to_dynamic(item)?) }
+        DynamicValue.list(move items)
+    }
     fn type_info() -> TypeInfo { .List(Type.of<A>()) }
     fn register_type_dependencies(mut registry: TypeRegistry) { TypeRegistry.register<A>(mut registry) }
 }
 
 impl<A: TypePath + GetTypeRegistration> GetTypeRegistration for Option<A> {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } {
+        match source {
+            .Some(item) => DynamicValue.tuple_variant("Some", 1, [to_dynamic(item)?]),
+            .None => DynamicValue.unit_variant("None", 0),
+        }
+    }
     fn type_info() -> TypeInfo {
         TypeInfo.enumeration([VariantInfo.unit("None"), VariantInfo.tuple("Some", [FieldInfo.of<A>("", 0)])])
     }
@@ -91,66 +110,79 @@ impl<A: TypePath + GetTypeRegistration> GetTypeRegistration for Option<A> {
 }
 
 impl GetTypeRegistration for () {
+    fn reflect_value(_: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.tuple([]) }
     fn type_info() -> TypeInfo { .Tuple(Fields.new([])) }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for bool {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.Bool(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for str {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.Text(source.clone())) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for u8 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.U8(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for u16 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.U16(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for u32 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.U32(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for u64 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.U64(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for i8 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.I8(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for i16 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.I16(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for i32 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.I32(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for i64 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.I64(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for f32 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.F32(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }
 
 impl GetTypeRegistration for f64 {
+    fn reflect_value(source: Self) -> DynamicValue fails { ReflectCloneError } { DynamicValue.scalar(.F64(source)) }
     fn type_info() -> TypeInfo { .Opaque }
     fn register_type_dependencies(mut _: TypeRegistry) {}
 }

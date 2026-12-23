@@ -1,36 +1,7 @@
 use bevy_reflect::{enums::VariantInfo, Reflect, TypeInfo, Typed};
 use std::io::{self, Write};
 
-#[derive(Reflect)]
-struct Panel<T> {
-    visible: bool,
-    #[reflect(ignore)]
-    _stamp: i16,
-    content: T,
-    padding: f32,
-}
-#[derive(Reflect)]
-struct Point(f32, #[reflect(ignore)] (), f32);
-
-#[derive(Reflect)]
-enum Action<T> {
-    Idle,
-    Move(f32, f32),
-    Set(T),
-    Tint {
-        alpha: u8,
-    },
-    Change {
-        x: u32,
-        #[reflect(ignore)]
-        _cache: i16,
-        y: i64,
-    },
-    Hidden {
-        #[reflect(ignore)]
-        _cache: u64,
-    },
-}
+include!("reflected_types.rs");
 
 fn describe<T: Typed>(out: &mut impl Write) -> io::Result<()> {
     let info = T::type_info();

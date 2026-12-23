@@ -1,0 +1,67 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.GetTypeRegistration(opaque)
+priv struct Blob {}
+
+priv fn describe_converted(value: bevy.reflect.DynamicValue) -> str fails { VerificationError } {
+    let .Some(ty) = value.represented_type() else { fail .ConversionMismatch }
+    let name = ty.paths.short_path
+    let shape = std.Name.name(value.kind())
+    let dynamic = value.is_dynamic()
+    let len = value.len()
+    let payload = if value.variant() is .Some(v) {
+        let index = v.index
+        let variant = v.name
+        let kind = std.Name.name(v.kind)
+        "$len $index $variant $kind"
+    } else if value.as_scalar() is .Some(scalar) {
+        match scalar {
+            .Bool(b) => "$b",
+            .U8(n) => "$n",
+            .U32(n) => "$n",
+            .I64(n) => "$n",
+            .F32(n) => { let bits = n.to_bits(); "$bits" },
+            _ => { fail .ConversionMismatch },
+        }
+    } else { "$len" }
+    "$name $shape $dynamic $payload"
+}
+
+priv fn converted_values(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .ConversionMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 202
+    for i: u64 in 0..8 {
+        let source = Panel<Vec<Option<Action<Point>>>> {
+            visible: i % 2 == 0, stamp: 999, padding: 0.5,
+            content: [
+                .None, .Some(.Idle), .Some(.Move(-0.0, i.to_f32())),
+                .Some(.Set(Point { x: -2.25, cache: (), y: 3.75 })),
+                .Some(.Tint { alpha: 255 - i.to_u8() }),
+                .Some(.Change { x: 900 + i.to_u32(), cache: -2, y: std.i64.MIN + i.to_i64() }),
+                .Some(.Hidden { cache: 42 })
+            ]
+        }
+        let .Ok(root) = try bevy.reflect.to_dynamic(source) else { fail .ConversionMismatch }
+        for j in 0..25 {
+            let row = rows[i * 25 + j].split("|")
+            let path = row[0]
+            let .Ok(value) = try root.reflect_path(path) else {
+                std.sys.Stdio.eprintln("conversion sample $i could not read '$path'")
+                fail .ConversionMismatch
+            }
+            let got = describe_converted(value)?
+            let want = row[1]
+            if got != want {
+                std.sys.Stdio.eprintln("conversion sample $i path '$path' expected $want got $got")
+                fail .ConversionMismatch
+            }
+        }
+    }
+    let blobs: Vec<Blob> = [Blob {}]
+    let .Err(.NotImplemented { type_path: path }) = try bevy.reflect.to_dynamic(blobs) else { fail .ConversionMismatch }
+    let ty = bevy.reflect.TypePathTable.of<Blob>()
+    let short = ty.short_path
+    assert path == ty.path && rows[200] == "NotImplemented|$short"
+}

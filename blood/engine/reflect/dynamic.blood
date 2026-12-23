@@ -12,11 +12,31 @@ priv enum Shape {
 /// All composite shapes own their children in reflection order. Named
 /// fields keep a side index, so a replacement never changes a field index.
 pub struct DynamicValue {
+    priv represented: Option<Type> = .None
     priv shape: Shape
     priv children: Vec<DynamicValue> = []
 }
 
-pub fn DynamicValue.scalar(move value: Scalar) -> DynamicValue { DynamicValue { shape: .Opaque(move value) } }
+pub fn DynamicValue.scalar(move value: Scalar) -> DynamicValue {
+    let ty = match value {
+        .Bool(_) => Type.of<bool>(),
+        .Text(_) => Type.of<str>(),
+        .U8(_) => Type.of<u8>(),
+        .U16(_) => Type.of<u16>(),
+        .U32(_) => Type.of<u32>(),
+        .U64(_) => Type.of<u64>(),
+        .I8(_) => Type.of<i8>(),
+        .I16(_) => Type.of<i16>(),
+        .I32(_) => Type.of<i32>(),
+        .I64(_) => Type.of<i64>(),
+        .F32(_) => Type.of<f32>(),
+        .F64(_) => Type.of<f64>(),
+    }
+    DynamicValue { represented: .Some(move ty), shape: .Opaque(move value) }
+}
+
+pub fn DynamicValue.is_dynamic(value: DynamicValue) -> bool { value.kind() != .Opaque }
+
 pub fn DynamicValue.structure() -> DynamicValue { DynamicValue { shape: .Struct(Map.new()) } }
 pub fn DynamicValue.tuple_struct(move values: Vec<DynamicValue>) -> DynamicValue {
     DynamicValue { shape: .TupleStruct, children: move values }
@@ -89,8 +109,42 @@ pub fn DynamicValue.tuple_variant(move name: str, index: u64, move fields: Vec<D
 pub fn DynamicValue.struct_variant(move name: str, index: u64, move fields: DynamicValue) -> DynamicValue
     requires fields.kind() == .Struct
 {
-    let DynamicValue { shape, children } = move fields
+    let DynamicValue { shape, children, .. } = move fields
     let .Struct(names) = move shape else { assert false; return DynamicValue.structure() }
     let variant = DynamicVariant { name: move name, index, kind: .Struct, names: move names }
     DynamicValue { shape: .Enum(move variant), children: move children }
+}
+
+pub enum ReflectCloneError { NotImplemented { type_path: str } }
+
+/// Preserve the source type at every level, including concrete leaves.
+pub fn to_dynamic<A: TypePath + GetTypeRegistration>(source: A) -> DynamicValue from {} fails { ReflectCloneError } {
+    let value = GetTypeRegistration.reflect_value<A>(source)?
+    if value.is_dynamic() { value.represented = .Some(Type.of<A>()) }
+    move value
+}
+
+pub fn DynamicValue.represented_type(value: DynamicValue) -> Option<view Type> from { value } {
+    if value.represented is .Some(ty) { return .Some(ty) }
+    .None
+}
+
+pub fn DynamicValue.represents<A: TypePath>(value: DynamicValue) -> bool {
+    if value.represented is .Some(ty) { return ty.id == TypeId.of<A>() }
+    false
+}
+
+pub fn opaque_value<A: TypePath>(_: A) -> DynamicValue from {} fails { ReflectCloneError } {
+    fail ReflectCloneError.NotImplemented { type_path: type_path<A>() }
+}
+
+pub fn record_value(move names: Vec<str>, move fields: Vec<DynamicValue>) -> DynamicValue
+    requires names.len() == fields.len()
+{
+    let indices = Map.new<str, u64>()
+    for name in move names {
+        let index = indices.len()
+        indices.insert(move name, index)
+    }
+    DynamicValue { shape: .Struct(move indices), children: move fields }
 }

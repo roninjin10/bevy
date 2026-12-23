@@ -125,3 +125,54 @@ test "reflection names follow Bevy kind display and variant debug names" {
     assert std.Name.name(VariantType.Tuple) == "Tuple"
     assert std.Name.name(VariantType.Struct) == "Struct"
 }
+
+test "dynamic conversion preserves concrete generic types through nested containers" {
+    let source = Layout<Vec<Option<Choice>>> { width: 31, content: [.None, .Some(.Delta(-7, 12))], hidden: false }
+    let root = to_dynamic(source)?
+    assert root.represents<Layout<Vec<Option<Choice>>>>()
+    assert root.reflect_path("content")?.represents<Vec<Option<Choice>>>()
+    assert root.reflect_path("content[0]")?.variant() is .Some(none) && none.name == "None"
+    let some = root.reflect_path("content[1]")?
+    assert some.represents<Option<Choice>>()
+    assert some.variant() is .Some(v) && v.index == 1 && v.name == "Some"
+    let delta = some.reflect_path(".0")?
+    assert delta.variant() is .Some(d) && d.name == "Delta" && d.kind == .Tuple
+    assert delta.reflect_path(".0")?.as_scalar() is .Some(.I32(-7))
+    assert delta.reflect_path(".1")?.represents<i32>()
+    assert !delta.reflect_path(".1")?.represents<u32>()
+    assert root.reflect_path("width")?.as_scalar() is .Some(.U32(31))
+    assert !DynamicValue.structure().represents<Layout<Vec<Option<Choice>>>>()
+}
+
+test "dynamic conversion keeps opaque leaves concrete and owns cloned text" {
+    let leaf = DynamicValue.scalar(.I32(3))
+    assert !leaf.is_dynamic() && leaf.represents<i32>()
+    let words: Vec<str> = ["before"]
+    let list = to_dynamic(words)?
+    words[0] = "after"
+    assert list.is_dynamic()
+    let child = list.reflect_path("[0]")?
+    assert !child.is_dynamic() && child.represents<str>()
+    assert child.as_scalar() is .Some(.Text(word)) && word == "before"
+    let empty = to_dynamic(())?
+    assert empty.is_dynamic() && empty.represents<()>() && empty.len() == 0
+}
+
+test "dynamic conversion skips ignored fields in structs, tuple structs and variants" {
+    let record = to_dynamic(Record { first: 9, cache: PrivateData { bytes: [4] }, last: 14 })?
+    assert record.len() == 2 && record.reflect_path("#1")?.as_scalar() is .Some(.U32(14))
+    let pair = to_dynamic(Positional { x: 1.5, cache: PrivateData { bytes: [] }, y: 2.5 })?
+    assert pair.kind() == .TupleStruct && pair.len() == 2
+    assert pair.reflect_path(".1")?.as_scalar() is .Some(.F32(y)) && y == 2.5
+    let settings = to_dynamic(Mode.Settings { cache: PrivateData { bytes: [] }, visible: true })?
+    assert settings.len() == 1 && settings.reflect_path("visible")?.as_scalar() is .Some(.Bool(true))
+    let hidden = to_dynamic(Mode.Hidden { cache: PrivateData { bytes: [] } })?
+    assert hidden.len() == 0 && hidden.variant() is .Some(v) && v.kind == .Struct
+}
+
+test "dynamic conversion propagates a nested opaque failure without consuming its input" {
+    let values: Vec<Option<Blob>> = [.None, .Some(Blob { payload: PrivateData { bytes: [9] } })]
+    let .Err(.NotImplemented { type_path: path }) = try to_dynamic(values) else { assert false; return }
+    assert path == type_path<Blob>()
+    assert values[1] is .Some(blob) && blob.payload.bytes[0] == 9
+}

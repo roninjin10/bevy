@@ -1,0 +1,57 @@
+namespace bevy.reflect
+
+priv fn conversion(mut b: std.meta.Builder, s: std.meta.Schema) -> std.meta.Expr fails { std.meta.Refused } {
+    let source = std.meta.param(mut b, 0)
+    let attrs = std.meta.def_attrs(s, s.target)
+    if std.meta.attr_bool(attrs, "opaque")? {
+        let value = std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.opaque_value")?, [std.meta.read_arg(source)])
+        return std.meta.push_expr(mut b, .Propagate { value })
+    }
+    if std.meta.def_info(s, s.target).shape is .Struct { .. } {
+        let tuple = std.meta.attr_bool(attrs, "tuple_struct")?
+        let fields = convert_fields(mut b, s, s.fields(), tuple, false)?
+        if !tuple { return fields }
+        return std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.DynamicValue.tuple_struct")?, [std.meta.CallArg { convention: .Move, value: fields }])
+    }
+    let arms: Vec<std.meta.MatchArm> = []
+    for v in s.variants() {
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "v", v.fields)
+        let name = std.meta.str_lit(mut b, v.name)
+        let index = std.meta.u64_lit(mut b, arms.len())
+        let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: name }, std.meta.read_arg(index)]
+        let constructor = if v.fields.is_empty() { std.meta.declared_use(s, "bevy.reflect.DynamicValue.unit_variant")? } else {
+            let fields = convert_fields(mut b, s, v.fields, v.positional, true)?
+            args.push(std.meta.CallArg { convention: .Move, value: fields })
+            if v.positional { std.meta.declared_use(s, "bevy.reflect.DynamicValue.tuple_variant")? } else { std.meta.declared_use(s, "bevy.reflect.DynamicValue.struct_variant")? }
+        }
+        let body = std.meta.fn_call(mut b, constructor, args)
+        arms.push(std.meta.arm(mut b, pat, body))
+    }
+    std.meta.match_expr(mut b, source, arms)
+}
+
+priv fn convert_fields(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, positional: bool, variant: bool) -> std.meta.Expr fails { std.meta.Refused } {
+    let names: Vec<std.meta.ListItem> = []
+    let items: Vec<std.meta.ListItem> = []
+    for field in fields {
+        if std.meta.attr_bool(field.attrs, "ignore")? { continue }
+        let input = if variant { std.meta.local(mut b, "v".concat(field.name)) } else {
+            let source = std.meta.param(mut b, 0)
+            std.meta.field_expr(mut b, source, field.name)
+        }
+        let value = std.meta.push_expr(mut b, .Call {
+            callee: std.meta.declared_use(s, "bevy.reflect.to_dynamic")?, has_member: false, member: "", type_args: [field.ty],
+            args: [std.meta.read_arg(input)]
+        })
+        let expr = std.meta.push_expr(mut b, .Propagate { value })
+        items.push(.Value { expr })
+        if !positional { names.push(.Value { expr: std.meta.str_lit(mut b, field.name) }) }
+    }
+    let values = std.meta.push_expr(mut b, .List { items: move items, clause: .None })
+    if positional { return values }
+    let keys = std.meta.push_expr(mut b, .List { items: move names, clause: .None })
+    std.meta.fn_call(mut b, std.meta.declared_use(s, "bevy.reflect.record_value")?, [
+        std.meta.CallArg { convention: .Move, value: keys },
+        std.meta.CallArg { convention: .Move, value: values }
+    ])
+}
