@@ -1,0 +1,92 @@
+namespace bevy.reflect
+
+/// Dynamic comparison follows structure, including the active variant.
+/// Every scalar we can store implements partial equality.
+pub fn DynamicValue.reflect_partial_eq(a: DynamicValue, b: DynamicValue) -> Option<bool> {
+    .Some(structural_eq(a, b))
+}
+
+priv fn structural_eq(a: DynamicValue, b: DynamicValue) -> bool {
+    if a.kind() != b.kind() || a.len() != b.len() { return false }
+    match a.shape {
+        .Opaque(x) => { return b.shape is .Opaque(y) && x == y },
+        .Struct(x) => { return b.shape is .Struct(y) && keyed_eq(a, b, x, y) },
+        .Map(x) => { return b.shape is .Map(y) && keyed_eq(a, b, x.indices, y.indices) },
+        .Set(x) => { return b.shape is .Set(y) && keyed_eq(a, b, x.indices, y.indices) },
+        .Enum(x) => {
+            let .Enum(y) = b.shape else { return false }
+            if x.kind != y.kind || x.name != y.name { return false }
+            if x.kind == .Struct { return keyed_eq(a, b, x.names, y.names) }
+        },
+        _ => {},
+    }
+    for i in 0..a.len() {
+        if !structural_eq(a.children[i], b.children[i]) { return false }
+    }
+    true
+}
+
+priv fn keyed_eq<K: std.Eq + std.Hash>(a: DynamicValue, b: DynamicValue, left: Map<K, u64>, right: Map<K, u64>) -> bool {
+    let names = left.keys_view()
+    for i in 0..names.len() {
+        let .Some(j) = right.lookup(names[i]) else { return false }
+        if !structural_eq(a.children[i], b.children[j]) { return false }
+    }
+    true
+}
+
+pub fn DynamicValue.reflect_partial_cmp(a: DynamicValue, b: DynamicValue) -> Option<Ordering> {
+    if a.kind() != b.kind() { return .None }
+    if a.len() != b.len() && a.kind() != .List && a.kind() != .Array { return .None }
+    match a.shape {
+        .Opaque(x) => {
+            let .Opaque(y) = b.shape else { return .None }
+            let .Some(left) = a.represented else { return .None }
+            let .Some(right) = b.represented else { return .None }
+            if left.id != right.id || std.Ord.unordered(x) || std.Ord.unordered(y) { return .None }
+            return .Some(std.Ord.cmp(x, y))
+        },
+        .Map(_) | .Set(_) => { return .None },
+        .Struct(x) => {
+            let .Struct(y) = b.shape else { return .None }
+            return compare_named(a, b, x, y)
+        },
+        .Enum(x) => {
+            let .Enum(y) = b.shape else { return .None }
+            if x.name != y.name || x.kind != y.kind { return .None }
+            if x.kind == .Struct { return compare_named(a, b, x.names, y.names) }
+        },
+        _ => {},
+    }
+    compare_positions(a, b)
+}
+
+priv fn compare_positions(a: DynamicValue, b: DynamicValue) -> Option<Ordering> {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let order = a.children[i].reflect_partial_cmp(b.children[i])
+        if !(order is .Some(.Equal)) { return order }
+    }
+    .Some(std.Ord.cmp(a.len(), b.len()))
+}
+
+// When field order differs, neither declaration gets priority. All
+// unequal field pairs must agree on the same direction.
+priv fn compare_named(a: DynamicValue, b: DynamicValue, left: Map<str, u64>, right: Map<str, u64>) -> Option<Ordering> {
+    let names = left.keys_view()
+    let other = right.keys_view()
+    let aligned = for i in 0..names.len() {
+        if names[i] != other[i] { break false }
+    } else { true }
+    if aligned { return compare_positions(a, b) }
+    let order: Ordering = .Equal
+    for i in 0..names.len() {
+        let .Some(j) = right.lookup(names[i]) else { return .None }
+        match a.children[i].reflect_partial_cmp(b.children[j]) {
+            .None => { return .None },
+            .Some(.Equal) => {},
+            .Some(.Less) => { if order is .Greater { return .None }; order = .Less },
+            .Some(.Greater) => { if order is .Less { return .None }; order = .Greater },
+        }
+    }
+    .Some(order)
+}

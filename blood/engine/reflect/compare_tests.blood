@@ -1,0 +1,80 @@
+namespace bevy.reflect
+
+priv fn int_leaf(n: i32) -> DynamicValue { DynamicValue.scalar(.I32(n)) }
+
+priv fn ordered_pair(x: i32, y: i32, reverse: bool) -> DynamicValue {
+    let pair = DynamicValue.structure()
+    if reverse { pair.insert_field("y", int_leaf(y)) }
+    pair.insert_field("x", int_leaf(x))
+    if !reverse { pair.insert_field("y", int_leaf(y)) }
+    move pair
+}
+
+test "reflected scalars compare only within a type and keep IEEE partial order" {
+    let nan = to_dynamic(std.f32.NAN)?
+    assert nan.reflect_partial_eq(nan) == .Some(false)
+    assert nan.reflect_partial_cmp(nan).is_none()
+    let zero = DynamicValue.scalar(.F32(0.0))
+    let neg = DynamicValue.scalar(.F32(-0.0))
+    assert zero.reflect_partial_eq(neg) == .Some(true)
+    assert zero.reflect_partial_cmp(neg) is .Some(.Equal)
+    assert zero.reflect_partial_eq(int_leaf(0)) == .Some(false)
+    assert zero.reflect_partial_cmp(int_leaf(0)).is_none()
+    assert int_leaf(-5).reflect_partial_cmp(int_leaf(2)) is .Some(.Less)
+}
+
+test "reflected structs compare lexicographically in matching order and by dominance otherwise" {
+    let a = ordered_pair(1, 10, false)
+    let b = ordered_pair(2, 5, false)
+    let c = ordered_pair(2, 5, true)
+    assert a.reflect_partial_cmp(b) is .Some(.Less)
+    assert b.reflect_partial_eq(c) == .Some(true)
+    assert c.reflect_partial_cmp(b) is .Some(.Equal)
+    assert a.reflect_partial_cmp(c).is_none() && c.reflect_partial_cmp(a).is_none()
+    assert a.reflect_partial_cmp(ordered_pair(1, 20, true)) is .Some(.Less)
+    let renamed = DynamicValue.structure()
+    renamed.insert_field("x", int_leaf(1))
+    renamed.insert_field("z", int_leaf(10))
+    assert a.reflect_partial_eq(renamed) == .Some(false)
+    assert a.reflect_partial_cmp(renamed).is_none()
+}
+
+test "reflected enum comparisons use variant name and shape independently of index" {
+    let a = DynamicValue.struct_variant("Point", 0, ordered_pair(1, 2, false))
+    let b = DynamicValue.struct_variant("Point", 9, ordered_pair(1, 2, true))
+    let c = DynamicValue.tuple_variant("Point", 0, [int_leaf(1), int_leaf(2)])
+    assert a.reflect_partial_eq(b) == .Some(true)
+    assert a.reflect_partial_cmp(b) is .Some(.Equal)
+    assert a.reflect_partial_eq(c) == .Some(false)
+    assert a.reflect_partial_cmp(c).is_none()
+    let other = DynamicValue.struct_variant("Other", 0, ordered_pair(1, 2, false))
+    assert a.reflect_partial_cmp(other).is_none()
+    assert a.reflect_partial_eq(other) == .Some(false)
+}
+
+test "reflected lists and arrays order common prefixes while tuples require matching arity" {
+    assert DynamicValue.list([]).reflect_partial_cmp(DynamicValue.list([int_leaf(1)])) is .Some(.Less)
+    assert DynamicValue.array([int_leaf(2)]).reflect_partial_cmp(DynamicValue.array([])) is .Some(.Greater)
+    assert DynamicValue.tuple([]).reflect_partial_cmp(DynamicValue.tuple([int_leaf(1)])).is_none()
+    assert DynamicValue.tuple([]).reflect_partial_eq(DynamicValue.list([])) == .Some(false)
+    let a = DynamicValue.tuple_struct([int_leaf(2)])
+    let b = DynamicValue.tuple_struct([int_leaf(1)])
+    assert a.reflect_partial_cmp(b) is .Some(.Greater)
+}
+
+test "reflected dynamic maps and sets have structural equality without ordering" {
+    let a = DynamicValue.map(.I32)
+    let b = DynamicValue.map(.I32)
+    a.insert_key("-2", int_leaf(1))?
+    a.insert_key("7", int_leaf(2))?
+    b.insert_key("7", int_leaf(2))?
+    b.insert_key("-2", int_leaf(1))?
+    assert a.reflect_partial_eq(b) == .Some(true)
+    assert a.reflect_partial_cmp(b).is_none()
+    b.insert_key("-2", int_leaf(4))?
+    assert a.reflect_partial_eq(b) == .Some(false)
+    let set = DynamicValue.set(.Text)
+    set.insert_member("key")?
+    assert set.reflect_partial_eq(set) == .Some(true)
+    assert set.reflect_partial_cmp(set).is_none()
+}

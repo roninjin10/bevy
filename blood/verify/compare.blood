@@ -1,0 +1,80 @@
+namespace parity
+
+priv fn comparison_int(n: i32) -> bevy.reflect.DynamicValue {
+    bevy.reflect.DynamicValue.scalar(.I32(n))
+}
+
+priv fn comparison_point(x: i32, y: i32, reverse: bool) -> bevy.reflect.DynamicValue {
+    let point = bevy.reflect.DynamicValue.structure()
+    if reverse { point.insert_field("y", comparison_int(y)) }
+    point.insert_field("x", comparison_int(x))
+    if !reverse { point.insert_field("y", comparison_int(y)) }
+    move point
+}
+
+priv fn comparison_inputs() -> Vec<bevy.reflect.DynamicValue> fails { bevy.reflect.AccessErrorKind, bevy.reflect.ReflectCloneError } {
+    let values: Vec<bevy.reflect.DynamicValue> = [
+        bevy.reflect.to_dynamic(false)?, bevy.reflect.to_dynamic(true)?,
+        bevy.reflect.to_dynamic(0u8)?, comparison_int(0), comparison_int(-1),
+        bevy.reflect.to_dynamic(-0.0f32)?, bevy.reflect.to_dynamic(0.0f32)?,
+        bevy.reflect.to_dynamic(std.f32.NAN)?, bevy.reflect.to_dynamic(std.f32.INFINITY)?,
+        bevy.reflect.to_dynamic("abc")?, bevy.reflect.to_dynamic("λ")?,
+        bevy.reflect.to_dynamic(())?, bevy.reflect.DynamicValue.tuple([comparison_int(1)])
+    ]
+    for y: i32 in [2i32, 3] {
+        values.push(bevy.reflect.DynamicValue.tuple([comparison_int(1), comparison_int(y)]))
+    }
+    for y: i32 in [2i32, 3] {
+        values.push(bevy.reflect.DynamicValue.tuple_struct([comparison_int(1), comparison_int(y)]))
+    }
+    let options: Vec<Option<i32>> = [.None, .Some(1), .Some(2)]
+    for option in options { values.push(bevy.reflect.to_dynamic(option)?) }
+    let pairs: Vec<(i32, i32)> = [(1, 2), (2, 1), (1, 3), (1, 2)]
+    for i in 0..pairs.len() {
+        let (x, y) = pairs[i]
+        for reverse in [false, true] {
+            values.push(comparison_point(x, y, reverse))
+            values.push(bevy.reflect.DynamicValue.struct_variant("Point", i, comparison_point(x, y, reverse)))
+        }
+    }
+    let lists: Vec<Vec<i32>> = [[], [1], [1, 2], [2, 1], [1, 2, 3]]
+    for items in lists { values.push(bevy.reflect.to_dynamic(items)?) }
+    values.push(bevy.reflect.DynamicValue.array([comparison_int(1)]))
+    values.push(bevy.reflect.DynamicValue.array([comparison_int(1), comparison_int(2)]))
+    values.push(bevy.reflect.DynamicValue.array([comparison_int(2), comparison_int(1)]))
+    for i in 0..3 {
+        let (x, y) = pairs[i]
+        let map = bevy.reflect.DynamicValue.map(.I32)
+        map.insert_key("1", comparison_int(x))?
+        map.insert_key("2", comparison_int(y))?
+        values.push(move map)
+        let set = bevy.reflect.DynamicValue.set(.I32)
+        set.insert_member("$x")?
+        set.insert_member("$y")?
+        values.push(move set)
+    }
+    move values
+}
+
+priv fn compare_values(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let result: Option<Vec<bevy.reflect.DynamicValue>> = try comparison_inputs()
+    let .Some(values) = move result else { fail .ComparisonMismatch }
+    assert values.len() == 50 && data.len() == 5000
+    for i in 0..values.len() {
+        for j in 0..values.len() {
+            let offset = (i * values.len() + j) * 2
+            let eq: u8 = match values[i].reflect_partial_eq(values[j]) {
+                .Some(true) => 1, .Some(false) => 0, .None => 2,
+            }
+            let order: u8 = match values[i].reflect_partial_cmp(values[j]) {
+                .None => 0, .Some(.Equal) => 1, .Some(.Less) => 2, .Some(.Greater) => 3,
+            }
+            let expected_eq = data[offset]
+            let expected_order = data[offset + 1]
+            if eq != expected_eq || order != expected_order {
+                std.sys.Stdio.eprintln("comparison ($i, $j) expected ($expected_eq, $expected_order) got ($eq, $order)")
+                fail .ComparisonMismatch
+            }
+        }
+    }
+}
