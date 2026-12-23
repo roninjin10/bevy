@@ -1,0 +1,75 @@
+namespace bevy.ron
+
+priv fn special(name: str, negative: bool) -> Option<Value> {
+    if name == "NaN" || name == "NaNf32" || name == "NaNf64" { return .Some(.Float(std.f64.NAN)) }
+    if name == "inf" || name == "inff32" || name == "inff64" {
+        return .Some(.Float(if negative { std.f64.NEG_INFINITY } else { std.f64.INFINITY }))
+    }
+    .None
+}
+
+priv fn integer(magnitude: u64, negative: bool, suffix: str, start: u64) -> Value fails { ParseError } {
+    let signed = negative || suffix.starts_with("i")
+    if negative && suffix.starts_with("u") { fail .Syntax(start) }
+    let width: u64 = match suffix {
+        "u8" | "i8" => 8, "u16" | "i16" => 16, "u32" | "i32" => 32,
+        "u64" | "i64" | "" => 64,
+        _ => { fail .Syntax(start) },
+    }
+    if !signed {
+        if width != 64 && magnitude >= (1u64 << width) { fail .Syntax(start) }
+        return .Unsigned(magnitude)
+    }
+    let bound = 1u64 << (width - 1)
+    if magnitude > bound || (magnitude == bound && !negative) { fail .Syntax(start) }
+    if magnitude == 0x8000000000000000 { return .Signed(std.i64.MIN) }
+    .Signed(if negative { -magnitude.to_i64() } else { magnitude.to_i64() })
+}
+
+priv fn digits(mut c: Cursor, radix: u8) -> u64 {
+    let start = c.at
+    while c.at < c.input.len() {
+        let b = peek(c)
+        if b == 95 && c.at != start { c.at += 1; continue }
+        if radix == 16 {
+            if !std.text.is_ascii_hexdigit(b) { break }
+        } else if b < 48 || b >= 48 + radix { break }
+        c.at += 1
+    }
+    c.at - start
+}
+
+priv fn number(mut c: Cursor) -> Value fails { ParseError } {
+    let start = c.at
+    let negative = eat(mut c, "-")
+    if !negative { let _ = eat(mut c, "+") }
+    if std.text.is_ascii_alpha(peek(c)) {
+        let .Some(value) = special(identifier(mut c)?, negative) else { fail .Syntax(start) }
+        return move value
+    }
+    let radix: u8 = if eat(mut c, "0x") { 16 } else if eat(mut c, "0b") { 2 } else if eat(mut c, "0o") { 8 } else { 10 }
+    let head = c.at
+    let count = digits(mut c, radix)
+    let floating = false
+    if radix == 10 && eat(mut c, ".") {
+        floating = true
+        if digits(mut c, 10) == 0 && count == 0 { fail .Syntax(start) }
+    } else if count == 0 { fail .Syntax(start) }
+    if radix == 10 && (eat(mut c, "e") || eat(mut c, "E")) {
+        floating = true
+        if !eat(mut c, "+") { let _ = eat(mut c, "-") }
+        if digits(mut c, 10) == 0 { fail .Syntax(c.at) }
+    }
+    let end = c.at
+    let suffix = if std.text.is_ascii_alpha(peek(c)) { identifier(mut c)? } else { "" }
+    let text = c.input[head..end].clone().replace("_", "")
+    if floating || suffix == "f32" || suffix == "f64" {
+        if radix != 10 || (!suffix.is_empty() && suffix != "f32" && suffix != "f64") { fail .Syntax(start) }
+        let .Ok(value) = try std.num.parse_f64(text) else { fail .Syntax(start) }
+        let rounded = if suffix == "f32" { value.to_f32().to_f64() } else { value }
+        return .Float(if negative { -rounded } else { rounded })
+    }
+    let parsed: Option<u64> = try std.num.parse_u64_radix(text, radix)
+    let .Some(magnitude) = parsed else { fail .Syntax(start) }
+    integer(magnitude, negative, suffix, start)?
+}

@@ -1,0 +1,111 @@
+namespace bevy.asset
+
+pub const META_FORMAT_VERSION: str = "1.0"
+
+@derive(Copy, Eq)
+pub enum MetaError {
+    InvalidRon(bevy.ron.ParseError), InvalidAction, MissingVersion, MissingSettings, InvalidProcessedInfo
+}
+
+pub enum AssetActionMinimal { Load(str), Process(str), Ignore }
+
+pub enum AssetAction {
+    Load(str, bevy.ron.Value), Process(str, bevy.ron.Value), Ignore
+}
+
+pub struct ProcessDependencyInfo {
+    pub full_hash: [u8; 32]
+    pub path: AssetPath
+}
+
+pub struct ProcessedInfo {
+    pub hash: [u8; 32]
+    pub full_hash: [u8; 32]
+    pub dependencies: Vec<ProcessDependencyInfo>
+}
+
+pub struct AssetMeta {
+    pub meta_format_version: str
+    pub processed_info: Option<ProcessedInfo> = .None
+    pub asset: AssetAction
+}
+
+priv fn meta_document(move input: str) -> bevy.ron.Value fails { MetaError } {
+    match (try bevy.ron.Value.parse(move input)) {
+        .Ok(value) => move value,
+        .Err(reason) => { fail .InvalidRon(reason) },
+    }
+}
+
+priv fn minimal_action(root: bevy.ron.Value) -> AssetActionMinimal fails { MetaError } {
+    let .Some(action) = root.field("asset") else { fail .InvalidAction }
+    match action {
+        .Ident("Ignore") => .Ignore,
+        .Record("Load", _) => {
+            let .Some(.Text(name)) = action.field("loader") else { fail .InvalidAction }
+            .Load(name.clone())
+        },
+        .Record("Process", _) => {
+            let .Some(.Text(name)) = action.field("processor") else { fail .InvalidAction }
+            .Process(name.clone())
+        },
+        _ => { fail .InvalidAction },
+    }
+}
+
+pub fn AssetActionMinimal.parse(input: str) -> AssetActionMinimal fails { MetaError } {
+    minimal_action(meta_document(input.clone())?)?
+}
+
+priv fn hash_field(record: bevy.ron.Value, name: str) -> [u8; 32] fails { MetaError } {
+    let .Some(.Tuple("", bytes)) = record.field(name) else { fail .InvalidProcessedInfo }
+    if bytes.len() != 32 { fail .InvalidProcessedInfo }
+    let result: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        let .Unsigned(b) = bytes[i] else { fail .InvalidProcessedInfo }
+        if b > 255 { fail .InvalidProcessedInfo }
+        result[i] = b.to_u8()
+    }
+    result
+}
+
+priv fn processed(root: bevy.ron.Value) -> Option<ProcessedInfo> fails { MetaError } {
+    let .Some(value) = root.field("processed_info") else { return .None }
+    if value is .Ident("None") { return .None }
+    let .Tuple("Some", args) = value else { fail .InvalidProcessedInfo }
+    if args.len() != 1 { fail .InvalidProcessedInfo }
+    let info = args[0]
+    let hash = hash_field(info, "hash")?
+    let full_hash = hash_field(info, "full_hash")?
+    let .Some(.List(items)) = info.field("process_dependencies") else { fail .InvalidProcessedInfo }
+    let dependencies: Vec<ProcessDependencyInfo> = []
+    for item in items {
+        let .Some(.Text(text)) = item.field("path") else { fail .InvalidProcessedInfo }
+        let .Ok(path) = try AssetPath.parse(text) else { fail .InvalidProcessedInfo }
+        dependencies.push(ProcessDependencyInfo { full_hash: hash_field(item, "full_hash")?, path: move path })
+    }
+    .Some(ProcessedInfo { hash, full_hash, dependencies: move dependencies })
+}
+
+priv fn read_meta(move root: bevy.ron.Value, move action: AssetActionMinimal) -> AssetMeta fails { MetaError } {
+    let info = processed(root)?
+    let .Record(_, fields) = move root else { fail .InvalidAction }
+    let .Some(.Text(version)) = fields.remove("meta_format_version") else { fail .MissingVersion }
+    if action is .Ignore {
+        return AssetMeta { meta_format_version: move version, processed_info: move info, asset: .Ignore }
+    }
+    let .Some(.Record(_, options)) = fields.remove("asset") else { fail .InvalidAction }
+    let .Some(settings) = options.remove("settings") else { fail .MissingSettings }
+    let asset: AssetAction = match move action {
+        .Load(name) => .Load(move name, move settings),
+        .Process(name) => .Process(move name, move settings),
+        .Ignore => .Ignore,
+    }
+    AssetMeta { meta_format_version: move version, processed_info: move info, asset: move asset }
+}
+
+pub fn AssetMeta.parse(input: str) -> AssetMeta fails { MetaError } {
+    let root = meta_document(input.clone())?
+    let action = minimal_action(root)?
+    read_meta(move root, move action)?
+}

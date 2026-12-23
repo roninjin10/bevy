@@ -1,0 +1,111 @@
+namespace bevy.ron
+
+/// Names on tuples and records distinguish tagged variants from anonymous data.
+pub enum Value {
+    Unsigned(u64), Signed(i64), Float(f64),
+    Ident(str), Text(str), Character(u32),
+    Tuple(str, Vec<Value>), Record(str, Map<str, Value>),
+    List(Vec<Value>), Entries(Vec<(Value, Value)>)
+}
+
+pub fn Value.field(v: Value, name: str) -> Option<view Value> from { v } {
+    let .Record(_, fields) = v else { return .None }
+    fields.get_view(name)
+}
+
+pub fn Value.parse(move input: str) -> Value fails { ParseError } {
+    let c = Cursor { input: move input }
+    ws(mut c)?
+    let result = parse_value(mut c, 0)?
+    ws(mut c)?
+    if c.at != c.input.len() { fail .Syntax(c.at) }
+    move result
+}
+
+priv fn separator(mut c: Cursor, closing: str) -> bool fails { ParseError } {
+    ws(mut c)?
+    if eat(mut c, closing) { return false }
+    if !eat(mut c, ",") { fail .Syntax(c.at) }
+    ws(mut c)?
+    !eat(mut c, closing)
+}
+
+priv fn sequence(mut c: Cursor, depth: u64, closing: str) -> Vec<Value> fails { ParseError } {
+    let items: Vec<Value> = []
+    if !eat(mut c, closing) {
+        loop {
+            items.push(parse_value(mut c, depth)?)
+            if !separator(mut c, closing)? { break }
+        }
+    }
+    move items
+}
+
+priv fn group(mut c: Cursor, depth: u64, move name: str) -> Value fails { ParseError } {
+    ws(mut c)?
+    let start = c.at
+    if (try identifier(mut c)) is .Ok(_) {
+        ws(mut c)?
+        if eat(mut c, ":") {
+            c.at = start
+            let fields = Map.new<str, Value>()
+            loop {
+                let at = c.at
+                let key = identifier(mut c)?
+                if fields.contains(key) { fail .DuplicateField(at) }
+                ws(mut c)?
+                if !eat(mut c, ":") { fail .Syntax(c.at) }
+                ws(mut c)?
+                fields.insert(move key, parse_value(mut c, depth)?)
+                if !separator(mut c, ")")? { break }
+            }
+            return .Record(move name, move fields)
+        }
+    }
+    c.at = start
+    .Tuple(move name, sequence(mut c, depth, ")")?)
+}
+
+priv fn parse_value(mut c: Cursor, depth: u64) -> Value fails { ParseError } {
+    if depth >= 128 { fail .DepthLimit(c.at) }
+    if eat(mut c, "(") { return group(mut c, depth + 1, "")? }
+    if eat(mut c, "[") {
+        ws(mut c)?
+        return .List(sequence(mut c, depth + 1, "]")?)
+    }
+    if eat(mut c, "{") {
+        ws(mut c)?
+        let entries: Vec<(Value, Value)> = []
+        if !eat(mut c, "}") {
+            loop {
+                let key = parse_value(mut c, depth + 1)?
+                ws(mut c)?
+                if !eat(mut c, ":") { fail .Syntax(c.at) }
+                ws(mut c)?
+                entries.push((move key, parse_value(mut c, depth + 1)?))
+                if !separator(mut c, "}")? { break }
+            }
+        }
+        return .Entries(move entries)
+    }
+    if peek(c) == 34 { return .Text(quoted(mut c, 34)?) }
+    if peek(c) == 39 {
+        let start = c.at
+        let text = quoted(mut c, 39)?
+        if text.is_empty() || std.text.scalar_len(text.byte(0)) != text.len() { fail .Syntax(start) }
+        return .Character(std.text.scalar_at(text, 0))
+    }
+    if raw_string(mut c)? is .Some(raw) { return .Text(move raw) }
+    let b = peek(c)
+    if std.text.is_ascii_digit(b) || b == 43 || b == 45 || b == 46 { return number(mut c)? }
+    let name = identifier(mut c)?
+    if special(name, false) is .Some(n) { return move n }
+    ws(mut c)?
+    if eat(mut c, "(") { return group(mut c, depth + 1, move name)? }
+    .Ident(move name)
+}
+
+pub fn Value.is_unit(v: Value) -> bool {
+    let .Tuple("", values) = v else { return false }
+    values.is_empty()
+}

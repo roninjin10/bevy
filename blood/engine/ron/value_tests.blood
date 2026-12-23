@@ -1,0 +1,62 @@
+namespace bevy.ron
+
+test "RON named records preserve nested settings and skip nested comments" {
+    let root = Value.parse(" /* outer /*inner*/ */ (asset: Load(settings:(mode: Fast, values: [true, false,],), loader: \"example::Loader\"), //end\n)")?
+    let .Some(action) = root.field("asset") else { assert false; return }
+    assert action is .Record("Load", _)
+    assert action.field("loader") is .Some(.Text("example::Loader"))
+    let .Some(settings) = action.field("settings") else { assert false; return }
+    assert settings.field("mode") is .Some(.Ident("Fast"))
+    let .Some(.List(items)) = settings.field("values") else { assert false; return }
+    assert items.len() == 2 && items[1] is .Ident("false")
+    assert root.field("loader").is_none()
+}
+
+test "RON strings decode Unicode and byte escapes and leave raw strings unchanged" {
+    assert Value.parse("\"a\\\"b\\\\c\\n\\u{1f332}\\xC3\\xA9\"")? is .Text("a\"b\\c\n🌲é")
+    assert Value.parse("r##\"a\"#b\\n🌳)\"##")? is .Text("a\"#b\\n🌳)")
+    assert Value.parse("'λ'")? is .Character(955)
+    assert Value.parse("r#type")? is .Ident("type")
+    assert Value.parse("Some(())")? is .Tuple("Some", _)
+    assert Value.parse("{\"a\": Some(true), \"b\": None}")? is .Entries(_)
+}
+
+test "RON failures point to the invalid input instead of accepting partial records" {
+    assert (try Value.parse("(a: true b:false)")) is .Err(.Syntax(9))
+    assert (try Value.parse("true false")) is .Err(.Syntax(5))
+    assert (try Value.parse("(a: true, a: false)")) is .Err(.DuplicateField(10))
+    for input in ["", "(", "/*", "[true)", "Foo(a:)", "(a: b, c)", "r#\"x\"", "\"\\u{d800}\"", "\"\\xFF\"", "'ab'", "Some(,)", "{a}", "]"] {
+        assert (try Value.parse(input.clone())) is .Err(_)
+    }
+    let nested = std.text.Builder.new()
+    for _ in 0..140 { nested.push_str("[") }
+    assert (try Value.parse(nested.finish())) is .Err(.DepthLimit(_))
+}
+
+test "RON integer settings retain full precision and enforce suffix bounds" {
+    let values = Value.parse("[0xffu8, 0b10_10, +0o17, 18_446_744_073_709_551_615, -9223372036854775808, -128i8, 12i32]")?
+    let .List(items) = values else { assert false; return }
+    assert items.len() == 7
+    assert items[0] is .Unsigned(255) && items[1] is .Unsigned(10) && items[2] is .Unsigned(15)
+    assert items[3] is .Unsigned(max) && max == std.u64.MAX
+    assert items[4] is .Signed(min) && min == std.i64.MIN
+    assert items[5] is .Signed(tiny) && tiny == -128
+    assert items[6] is .Signed(12)
+    for s in ["-1u8", "256u8", "128i8", "0b12", "0x", "9e", "1u3", "+", "18446744073709551616"] {
+        assert (try Value.parse(s.clone())) is .Err(_)
+    }
+}
+
+test "RON floating point settings include exponents and nonfinite values" {
+    assert Value.parse("-1.25e+2")? is .Float(x) && x == -125.0
+    assert Value.parse("1_000.5f32")? is .Float(y) && y == 1000.5
+    assert Value.parse("3f64")? is .Float(z) && z == 3.0
+    assert Value.parse("-inf")? is .Float(m) && m == std.f64.NEG_INFINITY
+    assert Value.parse("NaN")? is .Float(n) && n.is_nan()
+}
+
+test "only the empty anonymous tuple represents unit settings" {
+    assert Value.parse("()")?.is_unit()
+    assert !Value.parse("Ignore()")?.is_unit()
+    assert !Value.parse("(true,)")?.is_unit()
+}
