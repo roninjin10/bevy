@@ -22,6 +22,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 ## Verified behavior
 
+- [Type paths](engine/reflect/type_path.blood) use Blood’s compile-time schema to derive `bevy.reflect.TypePath` on structs and enums. `TypePathTable.of<T>()` reports the full path, short path, identifier, module and crate. The [examples](verify/type_paths.blood) exercise custom modules and names, type parameters used out of declaration order, and a phantom parameter. For trailing phantom parameters, specify the full `arity` and a `TypePath` bound because Blood omits unused parameters from field schemas. The verifier compares 50 fields against Bevy, translating Rust’s namespace separator to Blood’s dot.
+
 - [Asset paths](engine/asset/path.blood) parse sources, paths and labels and compare keys by Unix path components. [Resolution](engine/asset/resolve.blood) supports directory and embedded references, label-only strings, parent paths, compound extensions and unapproved traversal checks. Paths use UTF-8 and Unix separators. The verifier compares 3,024 combinations against Bevy, including malformed references and paths that leave their source.
 
 - [Assets](engine/asset/assets.blood) store indexed and UUID values. Blood checks the ownership of [handles](engine/asset/handles.blood) and collections. Use `handle.share()` to retain a reference, `handle.release()` to give it up and `assets.deinit()` to close the collection. Call `assets.track()` to process final releases, then `assets.flush_events()` to publish [messages and change ticks](engine/asset/events.blood). The reference app compares 2,048 snapshots of values, ID reuse and event order, including mutable iteration over empty reservations. UUID iteration order is unspecified.

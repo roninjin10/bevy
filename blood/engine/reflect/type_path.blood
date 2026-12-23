@@ -1,0 +1,136 @@
+namespace bevy.reflect
+
+/// Specify the full arity when trailing parameters occur in no field.
+pub struct TypePathAttrs { pub arity: i64 = 0, pub module: str = "", pub name: str = "" }
+
+@deriver(bevy.reflect.derive_type_path, attrs: bevy.reflect.TypePathAttrs, uses: [bevy.reflect.append_type_arg])
+pub trait TypePath {
+    fn type_path() -> str from {}
+}
+
+pub fn type_path<A: TypePath>() -> str {
+    TypePath.type_path<A>()
+}
+
+pub fn append_type_arg(prefix: str, index: u64, argument: str, count: u64) -> str {
+    let separator = if index == 0 { "<" } else { ", " }
+    let suffix = if index + 1 == count { ">" } else { "" }
+    "$prefix$separator$argument$suffix"
+}
+
+priv fn type_base(info: std.meta.DefInfo, attrs: Vec<std.meta.AttrArg>) -> str fails { std.meta.Refused } {
+    let end = info.path.rfind(".") catch { NotFound { .. } => 0 }
+    let module = std.meta.attr_str(attrs, "module", info.path[0..end].clone())?
+    let name = std.meta.attr_str(attrs, "name", info.name)?
+    if name.is_empty() || name.contains(".") { fail std.meta.Refused { field: "name", reason: "expected a type identifier" } }
+    if module.is_empty() { return move name }
+    "$module.$name"
+}
+
+pub fn derive_type_path(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    let attrs = std.meta.def_attrs(s, s.target)
+    let base = type_base(info, attrs) catch {
+        std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+    }
+    let path = std.meta.str_lit(mut b, base)
+    let count: u64 = 0
+    let pending: Vec<std.meta.Ty> = []
+    for field in s.fields() { pending.push(field.ty) }
+    for variant in s.variants() {
+        for field in variant.fields { pending.push(field.ty) }
+    }
+    while pending.try_pop() is .Some(ty) {
+        match std.meta.ty_node(s, ty) {
+            .Param { index } => { if count <= index.to_u64() { count = index.to_u64() + 1 } },
+            .Named { args, .. } => { for arg in args { pending.push(arg) } },
+            .Tuple { items } => { for item in items { pending.push(item) } },
+            .Array { elem, .. } | .Slice { elem } | .Buf { elem } | .View { elem } | .Mut { elem } => pending.push(elem),
+            _ => {},
+        }
+    }
+    let arity = std.meta.attr_int(attrs, "arity", count.to_i64()) catch {
+        std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+    }
+    if arity < count.to_i64() { return .Refuse { field: "", reason: "arity omits a field type parameter" } }
+    for i in 0..arity.to_u64() {
+        let arg = std.meta.push_ty(mut b, .Param { index: i.to_u32() })
+        let name = std.meta.trait_call_typed(mut b, s.trait_def, "type_path", [arg], [])
+        let index = std.meta.u64_lit(mut b, i)
+        let total = std.meta.u64_lit(mut b, arity.to_u64())
+        path = std.meta.fn_call(mut b, s.uses[0], [
+            std.meta.read_arg(path), std.meta.read_arg(index), std.meta.read_arg(name), std.meta.read_arg(total)
+        ])
+    }
+    std.meta.emit_one(b, "type_path", .Default, path)
+}
+
+/// Store a path once for dynamic lookup. Only the outermost name determines
+/// the identifier and module. Shortening applies to every nested argument.
+pub struct TypePathTable {
+    pub path: str
+    pub short_path: str
+    pub ident: Option<str> = .None
+    pub module_path: Option<str> = .None
+    pub crate_name: Option<str> = .None
+}
+
+pub fn TypePathTable.of<A: TypePath>() -> TypePathTable {
+    let path = type_path<A>()
+    let short = shorten(path)
+    if path.starts_with("(") || path.starts_with("[") {
+        return TypePathTable { path: move path, short_path: move short }
+    }
+    let end = path.find("<") catch { NotFound { .. } => path.len() }
+    let base = path[0..end]
+    let dot = base.rfind(".") catch { NotFound { .. } => {
+        let ident = base.clone()
+        return TypePathTable { path: move path, short_path: move short, ident: .Some(move ident) }
+    } }
+    let ident = base[dot + 1..end].clone()
+    let module = base[0..dot].clone()
+    let first = module.find(".") catch { NotFound { .. } => module.len() }
+    let root = module[0..first].clone()
+    TypePathTable {
+        path: move path, short_path: move short, ident: .Some(move ident),
+        module_path: .Some(move module), crate_name: .Some(move root)
+    }
+}
+
+priv fn shorten(path: str) -> str {
+    let out = std.text.Builder.new()
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        if byte == ".".byte(0) { start = i + 1 }
+        else if byte < 128 && !std.text.is_ascii_alnum(byte) && byte != "_".byte(0) {
+            out.push_str(path[start..i + 1])
+            start = i + 1
+        }
+    }
+    out.push_str(path[start..path.len()])
+    out.finish()
+}
+
+impl TypePath for () { fn type_path() -> str { "()" } }
+impl TypePath for bool { fn type_path() -> str { "bool" } }
+impl TypePath for str { fn type_path() -> str { "str" } }
+impl TypePath for u8 { fn type_path() -> str { "u8" } }
+impl TypePath for u16 { fn type_path() -> str { "u16" } }
+impl TypePath for u32 { fn type_path() -> str { "u32" } }
+impl TypePath for u64 { fn type_path() -> str { "u64" } }
+impl TypePath for i8 { fn type_path() -> str { "i8" } }
+impl TypePath for i16 { fn type_path() -> str { "i16" } }
+impl TypePath for i32 { fn type_path() -> str { "i32" } }
+impl TypePath for i64 { fn type_path() -> str { "i64" } }
+impl TypePath for f32 { fn type_path() -> str { "f32" } }
+impl TypePath for f64 { fn type_path() -> str { "f64" } }
+
+impl<A: TypePath> TypePath for Vec<A> {
+    fn type_path() -> str { "std.Vec<${TypePath.type_path<A>()}>" }
+}
+
+impl<A: TypePath> TypePath for Option<A> {
+    fn type_path() -> str { "std.Option<${TypePath.type_path<A>()}>" }
+}
