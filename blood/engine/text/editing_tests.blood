@@ -1,0 +1,92 @@
+namespace bevy.text
+
+priv fn editor_letters(code: u32) -> bool { code >= 65 }
+
+test "editable text applies filtered edits atomically with scalar limits and reversed UTF-8 selection" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let input = EditableText.new("AéB")
+        input.max_characters = .Some(3)
+        input.queue_edit(.Left(true))
+        input.queue_edit(.Left(true))
+        input.queue_edit(.Insert("Q1"))
+        input.queue_edit(.Insert("abc"))
+        let block = input.apply_pending_edits(face, settings, editor_letters)?
+        assert input.value() == "AéB" && input.selected_text() == "éB"
+        assert block.text_len == 4 && input.selection().anchor.index == 4 && input.selection().focus.index == 1
+        input.queue_edit(.SelectAllIfCollapsed)
+        input.queue_edit(.Insert("éø"))
+        input.queue_edit(.Backspace)
+        input.queue_edit(.TextStart(false))
+        input.queue_edit(.Delete)
+        let final_block = input.apply_pending_edits(face, settings, editor_letters)?
+        assert final_block.text_len == 2 && input.value() == "é" && input.selection().focus.index == 0
+        input.queue_edit(.Insert("ignored"))
+        input.clear()
+        let empty = input.apply_pending_edits(face, settings, editor_letters)?
+        assert input.value().is_empty() && empty.text_len == 0 && input.pending_edits.is_empty()
+    }
+}
+
+test "editable text tracks IME preedit independently of entered text and rejects invalid commits" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let input = EditableText.new("ab")
+        input.max_characters = .Some(3)
+        input.queue_edit(.Left(false))
+        input.queue_edit(.ImeSetCompose("e", .None))
+        let pre = input.apply_pending_edits(face, settings, editor_letters)?
+        assert input.value() == "ab" && input.raw_text() == "aeb" && input.selection().cursor_hidden
+        assert pre.text_len == 3 && input.is_composing()
+        input.queue_edit(.ImeSetCompose("éé", .Some(ImeCursor { anchor: 4, focus: 0 })))
+        let update = input.apply_pending_edits(face, settings, editor_letters)?
+        assert input.value() == "ab" && input.raw_text() == "aééb" && !input.selection().cursor_hidden
+        assert update.text_len == 6 && input.selected_text() == "éé"
+        input.queue_edit(.ImeCommit("é"))
+        let result = input.apply_pending_edits(face, settings, editor_letters)?
+        assert !input.is_composing() && input.value() == "aéb" && result.text_len == 4
+        input.queue_edit(.ImeSetCompose("1", .None))
+        input.queue_edit(.ImeCommit("1"))
+        let done = input.apply_pending_edits(face, settings, editor_letters)?
+        assert done.text_len == 4 && input.value() == "aéb" && input.selection().focus.index == 3
+    }
+}
+
+test "editable text scroll includes the final caret and explicit scroll persists until navigation" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?
+        let face = FontFace.parse(bytes)?
+        let settings = SimpleText { font: FontAtlasKey.new(1, RasterSettings { size: 20.0 }) }
+        let input = EditableText.new("A long line of text that can be scrolled horizontally.")
+        input.viewport.size = bevy.math.Vec2.splat(40.0)
+        let first = input.apply_pending_edits(face, settings, editor_letters)?
+        let reveal = input.viewport.offset.x
+        assert reveal > first.full_size.x - 40.0
+        input.queue_edit(.ScrollBy(bevy.math.Vec2.new(-1000.0, 0.0)))
+        let left = input.apply_pending_edits(face, settings, editor_letters)?
+        assert left.size == first.size && input.viewport.offset.x == 0.0
+        input.queue_edit(.ScrollBy(bevy.math.Vec2.new(1000.0, 0.0)))
+        let right = input.apply_pending_edits(face, settings, editor_letters)?
+        assert right.size == first.size && input.viewport.offset.x == reveal
+        input.queue_edit(.TextStart(false))
+        input.queue_edit(.ScrollTo(bevy.math.Vec2.new(54.0, 0.0)))
+        let scrolled = input.apply_pending_edits(face, settings, editor_letters)?
+        assert scrolled.size == first.size && input.viewport.offset.x == 14.0
+        input.queue_edit(.TextStart(false))
+        input.max_characters = .Some(18446744073709551615u64)
+        input.queue_edit(.Right(true))
+        input.queue_edit(.Insert("B"))
+        let changed = input.apply_pending_edits(face, settings, editor_letters)?
+        assert changed.size == first.size && input.viewport.offset.x == 0.0 && input.value().starts_with("B")
+        input.clear()
+        input.queue_edit(.Insert("a\nb\nc\nd"))
+        input.queue_edit(.TextStart(false))
+        input.queue_edit(.ScrollByLines(1.5))
+        let lines = input.apply_pending_edits(face, settings, accept_all)?
+        assert lines.lines.len() == 4 && input.viewport.offset.y == 36.0
+    }
+}

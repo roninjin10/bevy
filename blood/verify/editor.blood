@@ -1,0 +1,65 @@
+namespace parity
+
+priv fn editor_cases(data: [u8]) needs { std.sys.Stdio, std.sys.Fs } fails { VerificationError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
+    let .Ok(face) = try bevy.text.FontFace.parse(bytes) else { fail .EditorMismatch }
+    let widths: Vec<Option<f32>> = [.None, .Some(32.0), .Some(48.0)]
+    let at = 0u64
+    for text in ["", "fi", "AéB", "a b c", "abc defgh", "one\ntwo\n", "\n\n", "a\n\nb", "We fix it.\nOK"] {
+        let count = 1u64
+        for _ in text.chars() { count += 1 }
+        for w in 0..3 {
+            let settings = bevy.text.SimpleText {
+                font: bevy.text.FontAtlasKey.new(0, bevy.text.RasterSettings { size: 20.0 }),
+                bounds: bevy.text.TextBounds { width: widths[w] }
+            }
+            for start in 0..count {
+                for batch in 0..4 {
+                    let input = bevy.text.EditableText.new(text.clone())
+                    input.queue_edit(.TextStart(false))
+                    for _ in 0..start { input.queue_edit(.Right(false)) }
+                    let edits: Vec<bevy.text.TextEdit> = match batch {
+                        0 => [.Left(false), .Right(true), .Insert("é"), .Backspace, .Delete, .TextEnd(true),
+                            .Left(false), .TextStart(true), .Right(false), .SelectAll, .Insert("fi")],
+                        1 => [.Left(true), .ImeSetCompose("ab", .None),
+                            .ImeSetCompose("éé", .Some(bevy.text.ImeCursor { anchor: 4, focus: 0 })),
+                            .ImeSetCompose("", .None), .ImeSetCompose("e", .Some(bevy.text.ImeCursor { anchor: 1, focus: 1 })),
+                            .ImeCommit("é"), .Right(true), .CollapseSelection, .Insert("\n"), .Left(true), .Backspace],
+                        2 => [.LineEnd(false), .LineStart(true), .HardLineEnd(false), .HardLineStart(true),
+                            .Down(false), .Down(true), .Up(false), .Up(true), .MoveToPoint(bevy.math.Vec2.new(12.0, 25.0)),
+                            .ExtendSelectionToPoint(bevy.math.Vec2.new(4.0, 45.0)), .HardLineEnd(true)],
+                        _ => [.Right(false), .Down(false), .Down(false), .Up(false), .LineEnd(true), .Left(false),
+                            .LineStart(false), .LineEnd(true), .HardLineStart(false), .HardLineEnd(true), .Delete]
+                    }
+                    let op = batch * 11
+                    for edit in edits {
+                        input.queue_edit(edit.clone())
+                        let .Ok(block) = try input.apply_pending_edits(face, settings, bevy.text.accept_all) else { fail .EditorMismatch }
+                        let state = input.selection()
+                        let compose = state.compose ?? bevy.text.ByteRange { start: 255, end: 255 }
+                        let fields = [block.text_len, state.anchor.index, state.focus.index,
+                            if state.anchor.affinity == .Upstream { 1u64 } else { 0u64 },
+                            if state.focus.affinity == .Upstream { 1u64 } else { 0u64 }, compose.start, compose.end]
+                        if at + 7 + block.text_len > data.len() { fail .EditorMismatch }
+                        for i in 0..7 {
+                            if fields[i] != data[at + i].to_u64() {
+                                std.sys.Stdio.write_out("Editor '$text' width $w start $start op $op field $i expected ${data[at+i]} got ${fields[i]} at $at\n")?
+                                fail .EditorMismatch
+                            }
+                        }
+                        at += 7
+                        for i in 0..block.text_len {
+                            if data[at + i] != input.raw_text().byte(i) {
+                                std.sys.Stdio.write_out("Editor '$text' width $w start $start op $op byte $i differs at $at\n")?
+                                fail .EditorMismatch
+                            }
+                        }
+                        at += block.text_len
+                        op += 1
+                    }
+                }
+            }
+        }
+    }
+    if at != data.len() { fail .EditorMismatch }
+}

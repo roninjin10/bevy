@@ -19,6 +19,7 @@ cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir 
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin layout > .blood/reference/text_layout.bin
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin pairs > .blood/reference/pairs.bin
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin cursor > .blood/reference/cursor.bin
+cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin editor > .blood/reference/editor.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target
 fi

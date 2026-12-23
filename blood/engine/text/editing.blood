@@ -1,0 +1,291 @@
+namespace bevy.text
+
+@derive(Copy, Eq)
+pub struct ImeCursor { pub anchor: u64, pub focus: u64 }
+
+pub fn accept_all(_: u32) -> bool { true }
+
+pub enum TextEdit {
+    Insert(str), Backspace, Delete,
+    Left(bool), Right(bool), TextStart(bool), TextEnd(bool),
+    Up(bool), Down(bool), LineStart(bool), LineEnd(bool), HardLineStart(bool), HardLineEnd(bool),
+    MoveToPoint(bevy.math.Vec2), ExtendSelectionToPoint(bevy.math.Vec2),
+    ScrollByLines(f32), ScrollTo(bevy.math.Vec2), ScrollBy(bevy.math.Vec2),
+    CollapseSelection, SelectAll, SelectAllIfCollapsed,
+    ImeSetCompose(str, Option<ImeCursor>), ImeCommit(str)
+}
+
+pub struct EditableText {
+    priv preferred_x: Option<f32> = .None
+    priv buffer: str = ""
+    priv state: SelectionState = SelectionState { anchor: TextCursor { index: 0 }, focus: TextCursor { index: 0 } }
+    pub viewport: TextViewport = TextViewport {}
+    pub cursor_margin: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.2, y: 0.2 }
+    pub max_characters: Option<u64> = .None
+    pub visible_lines: Option<f32> = .Some(1.0)
+    pub visible_width: Option<f32> = .None
+    pub allow_newlines: bool = false
+    pub pending_edits: Vec<TextEdit> = []
+}
+
+pub fn EditableText.new(move text: str) -> EditableText {
+    EditableText { buffer: text, pending_edits: [.TextEnd(false)] }
+}
+
+pub fn EditableText.queue_edit(mut input: EditableText, move edit: TextEdit) { input.pending_edits.push(edit) }
+
+pub fn EditableText.raw_text(input: EditableText) -> view str from { input } { input.buffer }
+
+pub fn EditableText.is_composing(input: EditableText) -> bool { input.state.compose.is_some() }
+
+pub fn EditableText.selection(input: EditableText) -> view SelectionState from { input } { input.state }
+
+pub fn EditableText.clear(mut input: EditableText) {
+    input.buffer = ""
+    input.pending_edits.clear()
+    input.state.compose = .None
+    input.state.cursor_hidden = false
+    input.state.focus = TextCursor { index: 0 }
+    input.state.anchor = input.state.focus
+    input.queue_edit(.TextStart(false))
+}
+
+priv fn SelectionState.range(state: SelectionState) -> ByteRange {
+    let a = state.anchor.index
+    let b = state.focus.index
+    ByteRange { start: std.num.min(a, b), end: std.num.max(a, b) }
+}
+
+pub fn EditableText.selected_text(input: EditableText) -> view str from { input } {
+    let range = input.state.range()
+    input.buffer[range.start..range.end]
+}
+
+priv fn splice(text: str, range: ByteRange, replacement: str) -> str from {} {
+    let out = text[0..range.start].clone()
+    out.push(replacement)
+    out.push(text[range.end..text.len()])
+    out
+}
+
+pub fn EditableText.value(input: EditableText) -> str from {} {
+    if input.state.compose is .Some(range) { return splice(input.buffer, range, "") }
+    input.buffer.clone()
+}
+
+priv fn scalar_count(text: str) -> u64 {
+    let n = 0u64
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+priv fn EditableText.accepts(input: EditableText, text: str, filter: (u32) -> bool, commit: bool) -> bool {
+    let n = 0u64
+    for code in text.chars() {
+        if !filter(code) { return false }
+        n += 1
+    }
+    let .Some(limit) = input.max_characters else { return true }
+    let removed = if commit { 0u64 } else { scalar_count(input.selected_text()) }
+    let current = scalar_count(input.buffer)
+    if input.state.compose is .Some(preedit) {
+        current -= scalar_count(input.buffer[preedit.start..preedit.end])
+    }
+    let retained = current - std.num.min(current, removed)
+    retained <= limit && n <= limit - retained
+}
+
+priv fn SelectionState.go(mut state: SelectionState, cursor: TextCursor, extend: bool) {
+    state.focus = cursor
+    if !extend { state.anchor = cursor }
+}
+
+priv fn horizontal(input: EditableText, block: ShapedText, right: bool, extend: bool) -> TextCursor {
+    let focus = input.state.focus
+    let anchor = input.state.anchor
+    if !extend && focus.index != anchor.index {
+        if (focus.index > anchor.index) == right { return focus }
+        return anchor
+    }
+    let i = focus.index
+    let row = cursor_line(block, focus)
+    if right {
+        if i == block.text_len { return focus }
+        if row + 1 < block.lines.len() && block.lines[row + 1].start == i {
+            return TextCursor { index: i }
+        }
+        return block.cursor_at_byte(next_scalar(input.buffer, i), .Upstream)
+    }
+    if i == 0 { return focus }
+    if row > 0 && block.lines[row - 1].end == i { return TextCursor { index: i, affinity: .Upstream } }
+    block.cursor_at_byte(input.buffer.floor_char_boundary(i - 1), .Downstream)
+}
+
+priv fn line_boundary(block: ShapedText, row: u64, end: bool, hard: bool) -> TextCursor {
+    let target = row
+    if end {
+        if hard {
+            while target + 1 < block.lines.len() && block.lines[target].end == block.lines[target + 1].start {
+                target += 1
+            }
+        }
+        let index = block.lines[target].end
+        let explicit = target + 1 < block.lines.len() && block.lines[target + 1].start > index
+        return block.cursor_at_byte(index, if explicit { .Downstream } else { .Upstream })
+    }
+    if hard {
+        while target > 0 && block.lines[target].start == block.lines[target - 1].end { target -= 1 }
+    }
+    block.cursor_at_byte(block.lines[target].start, .Downstream)
+}
+
+priv fn EditableText.vertical(
+    mut input: EditableText, block: ShapedText, down: bool, extend: bool, previous: Option<f32>
+) {
+    let row = cursor_line(block, input.state.focus)
+    if (down && row + 1 == block.lines.len()) || (!down && row == 0) {
+        input.state.go(line_boundary(block, row, down, false), extend)
+        return
+    }
+    let x = previous ?? block.cursor_rect(input.state.focus, 0.0).min.x
+    let target = if down { row + 1 } else { row - 1 }
+    let line: view VisualLine = block.lines[target]
+    let y = (line.min_y + line.max_y) * 0.5
+    input.state.go(block.cursor_at_point(bevy.math.Vec2.new(x, y)), extend)
+    input.preferred_x = .Some(x)
+}
+
+priv fn SelectionState.replaced(mut state: SelectionState, range: ByteRange, n: u64) {
+    let .Some(old) = state.compose else { return }
+    let removed = range.end - range.start
+    if removed == n || old.end <= range.start { return }
+    if old.start >= range.end {
+        state.compose = .Some(ByteRange { start: old.start - removed + n, end: old.end - removed + n })
+    } else if n < removed {
+        let end = range.start + n
+        state.compose = if old.start >= end { .None } else { .Some(ByteRange { start: old.start, end: std.num.min(old.end, end) }) }
+    }
+}
+
+priv fn EditableText.replace_range(
+    mut input: EditableText, range: ByteRange, text: str, affinity: Affinity
+) {
+    input.buffer = splice(input.buffer, range, text)
+    input.state.replaced(range, text.len())
+    input.state.go(TextCursor { index: range.start + text.len(), affinity }, false)
+}
+
+priv fn EditableText.clear_compose(mut input: EditableText) -> bool {
+    let .Some(range) = input.state.compose.take() else { return false }
+    input.state.cursor_hidden = false
+    input.replace_range(range, "", .Downstream)
+    true
+}
+
+@derive(Copy)
+priv enum EditEffect { Reveal, Reshape, KeepViewport }
+
+priv fn EditableText.apply(
+    mut input: EditableText, edit: TextEdit, block: ShapedText, filter: (u32) -> bool
+) -> EditEffect {
+    let range = input.state.range()
+    let previous = input.preferred_x.take()
+    match edit {
+        .ScrollByLines(_) | .ScrollTo(_) | .ScrollBy(_) => {
+            input.preferred_x = previous
+            let extent = block.full_size.max(block.cursor_rect(input.state.focus, block.reveal_advance).max)
+            match edit {
+                .ScrollByLines(n) => input.viewport.scroll_by_lines(n, extent, block.line_bounds()),
+                .ScrollBy(delta) => input.viewport.scroll_by(delta, extent),
+                .ScrollTo(point) => input.viewport.scroll_to(point, extent),
+                _ => {}
+            }
+            return .KeepViewport
+        },
+        .LineStart(extend) | .LineEnd(extend) | .HardLineStart(extend) | .HardLineEnd(extend) => {
+            let end = edit is .LineEnd(_) || edit is .HardLineEnd(_)
+            let hard = edit is .HardLineStart(_) || edit is .HardLineEnd(_)
+            let row = cursor_line(block, input.state.focus)
+            input.state.go(line_boundary(block, row, end, hard), extend)
+        },
+        .Up(extend) | .Down(extend) => input.vertical(block, edit is .Down(_), extend, previous),
+        .MoveToPoint(point) | .ExtendSelectionToPoint(point) => {
+            input.state.go(block.cursor_at_point(point), edit is .ExtendSelectionToPoint(_))
+            return .KeepViewport
+        },
+        .Left(extend) => {
+            let cursor = horizontal(input, block, false, extend)
+            input.state.go(cursor, extend)
+        },
+        .Right(extend) => {
+            let cursor = horizontal(input, block, true, extend)
+            input.state.go(cursor, extend)
+        },
+        .TextStart(extend) => input.state.go(block.cursor_at_byte(0, .Downstream), extend),
+        .TextEnd(extend) => input.state.go(block.cursor_at_byte(block.text_len, .Upstream), extend),
+        .CollapseSelection => { input.state.anchor = input.state.focus },
+        .SelectAll | .SelectAllIfCollapsed => {
+            if range.start == range.end || edit is .SelectAll {
+                input.state.anchor = block.cursor_at_byte(0, .Downstream)
+                input.state.focus = block.cursor_at_byte(block.text_len, .Upstream)
+            }
+        },
+        .Backspace | .Delete => {
+            let affinity = Affinity.Upstream
+            if range.start == range.end {
+                affinity = .Downstream
+                if edit is .Backspace {
+                    if range.start == 0 { return .Reveal }
+                    range.start = input.buffer.floor_char_boundary(range.start - 1)
+                } else {
+                    if range.end >= input.buffer.len() { return .Reveal }
+                    range.end = next_scalar(input.buffer, range.end)
+                    affinity = input.state.focus.affinity
+                }
+            }
+            input.replace_range(range, "", affinity)
+            return .Reshape
+        },
+        .ImeSetCompose(text, cursor) => {
+            if text.is_empty() { return if input.clear_compose() { .Reshape } else { .Reveal } }
+            let old = input.state.compose ?? range
+            input.buffer = splice(input.buffer, old, text)
+            input.state.compose = .Some(ByteRange { start: old.start, end: old.start + text.len() })
+            input.state.cursor_hidden = cursor.is_none()
+            let pos = cursor ?? ImeCursor { anchor: 0, focus: 0 }
+            input.state.anchor = TextCursor { index: old.start + std.num.min(pos.anchor, text.len()) }
+            input.state.focus = TextCursor { index: old.start + std.num.min(pos.focus, text.len()) }
+            return .Reshape
+        },
+        .Insert(text) | .ImeCommit(text) => {
+            let commit = edit is .ImeCommit(_)
+            let cleared = commit && input.clear_compose()
+            if !input.accepts(text, filter, commit) { return if cleared { .Reshape } else { .Reveal } }
+            let selection = input.state.range()
+            let newline = text.ends_with("\n") || text.ends_with("\r") || text.ends_with("\u{2028}") || text.ends_with("\u{2029}")
+            input.replace_range(selection, text, if newline { .Downstream } else { .Upstream })
+            return .Reshape
+        }
+    }
+    .Reveal
+}
+
+pub fn EditableText.apply_pending_edits(
+    mut input: EditableText, face: FontFace, settings: SimpleText, filter: (u32) -> bool
+) -> ShapedText from {} fails { RasterError } {
+    let block = face.layout_simple(input.buffer, settings)?
+    let edits = std.mem.take(mut input.pending_edits)
+    for edit in edits {
+        let effect = input.apply(edit, block, filter)
+        if effect is .KeepViewport { continue }
+        if effect is .Reshape {
+            block = face.layout_simple(input.buffer, settings)?
+            input.state.anchor = block.cursor_at_byte(input.state.anchor.index, input.state.anchor.affinity)
+            input.state.focus = block.cursor_at_byte(input.state.focus.index, input.state.focus.affinity)
+        }
+        let focus = input.state.focus
+        let margin = input.cursor_margin
+        block.reveal_cursor(mut input.viewport, focus, margin)
+    }
+    block
+}
