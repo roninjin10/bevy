@@ -1,0 +1,154 @@
+namespace bevy.ecs
+
+test "animation bindings keep graph handles until replacement, removal or despawn" {
+    let w = World.new<u8>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let rig = PoseAnimations.new<u8>()
+    defer { rig.deinit() }
+    let first = rig.assets.graphs.add(bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>())
+    let key = first.id()
+    rig.bind(mut w, a, move first)?
+    assert w.has_component(a, BLEND_GRAPH_HANDLE) && rig.graph_id(a) == .Some(key)
+    assert w.is_added(a, BLEND_GRAPH_HANDLE)
+    w.clear_trackers()
+    let second = rig.assets.graphs.add(bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>())
+    let other = second.id()
+    {
+        errdefer { second.release() }
+        rig.bind(mut w, b, second.share())?
+    }
+    rig.bind(mut w, a, move second)?
+    assert w.is_changed(a, BLEND_GRAPH_HANDLE) && !w.is_added(a, BLEND_GRAPH_HANDLE)
+    let _ = rig.prepare(w)?
+    assert !rig.assets.graphs.contains(key) && rig.assets.graphs.contains(other)
+    assert rig.unbind(mut w, b)
+    assert !rig.unbind(mut w, b)
+    assert rig.graph_id(a) == .Some(other) && rig.graph_id(b).is_none()
+    assert w.despawn(a)
+    let replacement = w.spawn_empty()?
+    let _ = rig.prepare(w)?
+    assert rig.graph_id(a).is_none() && !rig.assets.graphs.contains(other)
+    assert !w.has_component(replacement, BLEND_GRAPH_HANDLE)
+    let missing = rig.assets.graphs.add(bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>())
+    let dead = missing.id()
+    assert (try rig.bind(mut w, a, move missing)) is .Err(.NotSpawned)
+    let _ = rig.prepare(w)?
+    assert !rig.assets.graphs.contains(dead)
+}
+
+priv fn add_actor<B>(
+    mut rig: PoseAnimations<u8>, mut w: World<B>, id: Entity, target: bevy.animation.AnimationTargetId,
+    position: bevy.math.Vec3, code: u8
+) fails { ComponentError } {
+    let clip = bevy.animation.AnimationClip.new<bevy.animation.PoseTrack, u8>()
+    clip.add_curve_to_target(target, .Translation(.Constant(bevy.animation.ConstantCurve { domain: bevy.curve.UNIT, value: position })))
+    clip.add_event(0.0, code)
+    clip.add_event_to_target(target, 0.0, code + 1)
+    let h = rig.assets.clips.add(move clip)
+    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
+    let root = graph.root()
+    let node = graph.add_clip(h.id(), 1.0, root)
+    h.release()
+    let player = bevy.animation.AnimationPlayer.new()
+    player.play(node)
+    w.insert_animation(id, [.Player(move player)])?
+    let handle = rig.assets.graphs.add(move graph)
+    rig.bind(mut w, id, move handle)?
+}
+
+test "animation systems dispatch events to players and targets, skip disabled links and retarget at runtime" {
+    let w = World.new<u8>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let joint = w.spawn_empty()?
+    let rig = PoseAnimations.new<u8>()
+    defer { rig.deinit() }
+    let target = bevy.animation.AnimationTargetId.from_name("Spine")
+    add_actor(mut rig, mut w, a, target, bevy.math.X, 10)?
+    add_actor(mut rig, mut w, b, target, bevy.math.Y, 20)?
+    w.insert_spatial(joint, [.Transform(bevy.transform.Transform {})])?
+    w.insert_animation(joint, [.Target(target), .AnimatedBy(bevy.animation.AnimatedBy { player: a })])?
+    assert w.set_disabled(b, true)
+    let events: Vec<(Entity, u8)> = []
+    let steps: Vec<bevy.animation.AnimationStep> = [
+        .AdvanceTransitions, .AdvanceAnimations, .ThreadGraphs, .AnimateTargets, .TriggerRootEvents, .ExpireTransitions
+    ]
+    for step in steps {
+        rig.run_step(mut w, step, 0.25, { entity, event, _, _ => events.push((entity, event)) })?
+    }
+    assert events == [(joint, 11), (a, 10)]
+    assert w.transform(joint) is .Some(t) && t.translation == bevy.math.X
+    w.insert_animation(joint, [.AnimatedBy(bevy.animation.AnimatedBy { player: b })])?
+    w.clear_trackers()
+    rig.run_step(mut w, .AnimateTargets, 0.25, { _, _, _, _ => assert false })?
+    assert !w.is_changed(joint, TRANSFORM)
+    assert w.set_disabled(b, false)
+    events.clear()
+    for step in steps {
+        rig.run_step(mut w, step, 0.25, { entity, event, _, _ => events.push((entity, event)) })?
+    }
+    assert events == [(joint, 21), (b, 20)]
+    assert w.transform(joint) is .Some(t) && t.translation == bevy.math.Y
+    assert w.despawn(b)
+    w.clear_trackers()
+    rig.run_step(mut w, .AnimateTargets, 0.25, { _, _, _, _ => assert false })?
+    assert !w.is_changed(joint, TRANSFORM)
+}
+
+test "animation systems report a missing component after evaluating other targets" {
+    let w = World.new<u8>()?
+    let player = w.spawn_empty()?
+    let missing = w.spawn_empty()?
+    let joint = w.spawn_empty()?
+    let rig = PoseAnimations.new<u8>()
+    defer { rig.deinit() }
+    let target = bevy.animation.AnimationTargetId.from_name("Spine")
+    add_actor(mut rig, mut w, player, target, bevy.math.Z, 10)?
+    for id in [missing, joint] {
+        w.insert_animation(id, [.Target(target), .AnimatedBy(bevy.animation.AnimatedBy { player })])?
+    }
+    w.insert_spatial(joint, [.Transform(bevy.transform.Transform {})])?
+    let _ = rig.prepare(w)?
+    let result = try rig.run_step(mut w, .AnimateTargets, 0.0, { _, _, _, _ => })
+    assert result is .Err(.Pose(.MissingTransform(entity))) && entity == missing
+    assert w.transform(joint) is .Some(t) && t.translation == bevy.math.Z
+}
+
+test "animation systems update self-targeting players and skip disabled targets" {
+    let w = World.new<u8>()?
+    let player = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    let rig = PoseAnimations.new<u8>()
+    defer { rig.deinit() }
+    let target = bevy.animation.AnimationTargetId.from_name("Root")
+    add_actor(mut rig, mut w, player, target, bevy.math.Y, 10)?
+    for id in [player, child] {
+        w.insert_animation(id, [.Target(target), .AnimatedBy(bevy.animation.AnimatedBy { player })])?
+        w.insert_spatial(id, [.Transform(bevy.transform.Transform {})])?
+    }
+    assert w.set_disabled(child, true)
+    let _ = rig.prepare(w)?
+    w.clear_trackers()
+    rig.run_step(mut w, .AnimateTargets, 0.0, { _, _, _, _ => })?
+    assert w.transform(player) is .Some(t) && t.translation == bevy.math.Y
+    assert w.is_changed(player, TRANSFORM) && !w.is_changed(player, ANIMATION_PLAYER)
+    assert w.transform(child) is .Some(t) && t.translation == bevy.math.ZERO
+    assert !w.is_changed(child, TRANSFORM)
+}
+
+test "animation systems reject a cyclic graph without caching a traversal" {
+    let w = World.new<u8>()?
+    let player = w.spawn_empty()?
+    let rig = PoseAnimations.new<u8>()
+    defer { rig.deinit() }
+    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
+    let root = graph.root()
+    assert graph.add_edge(root, root)
+    let h = rig.assets.graphs.add(move graph)
+    let key = h.id()
+    rig.bind(mut w, player, move h)?
+    let result = try rig.run_step(mut w, .ThreadGraphs, 0.0, { _, _, _, _ => })
+    assert result is .Err(.Graph(.Cycle(a, b))) && a == root && b == root
+    assert !rig.assets.cache.contains(key)
+}

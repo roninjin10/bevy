@@ -1,0 +1,95 @@
+namespace bevy.ecs
+
+@derive(Copy)
+pub enum AnimationRunError {
+    Graph(bevy.animation.GraphError)
+    Pose(bevy.animation.PoseError)
+    Weights(Entity, bevy.animation.WeightsError)
+}
+
+priv fn transition_players<B>(w: World<B>) -> Vec<Entity> {
+    w.query(Query { filter: .All([.With(ANIMATION_PLAYER), .With(ANIMATION_TRANSITIONS)]) })
+}
+
+priv fn graph_players<B>(w: World<B>) -> Vec<Entity> {
+    w.query(Query { filter: .All([.With(ANIMATION_PLAYER), .With(BLEND_GRAPH_HANDLE)]) })
+}
+
+priv fn evaluate_actor<E, B>(
+    assets: bevy.animation.AnimationAssets<bevy.animation.PoseTrack, E>, w: World<B>, actor: Entity, player: Entity,
+    key: bevy.asset.AssetId<bevy.animation.BlendGraph<bevy.animation.AnimationClip<bevy.animation.PoseTrack, E>>>,
+    mut evaluator: bevy.animation.PoseEvaluator, emit: (Entity, E, f32, f32) -> ()
+) -> bool fails { bevy.animation.WeightsError } {
+    if w.contains(w.default_filters) && w.is_disabled(player) { return false }
+    let .Some(p) = w.animation_player(player) else { return false }
+    let .Some(target) = w.animation_target(actor) else { return false }
+    let .Some(graph) = assets.graphs.get(key) else { return false }
+    let .Some(sub) = assets.cache.subgraph(key, target) else { return false }
+    sub.trigger_events(graph, assets.clips, p, { code, time, weight => emit(actor, code, time, weight) })
+    sub.evaluate_pose(graph, assets.clips, p, mut evaluator)?
+    true
+}
+
+priv fn animate_targets<E, B>(
+    mut rig: PoseAnimations<E>, mut w: World<B>, emit: (Entity, E, f32, f32) -> ()
+) fails { AnimationRunError } {
+    let targets = w.query(Query { filter: .All([.With(ANIMATION_TARGET), .With(ANIMATED_BY), .Without(IS_RESOURCE)]) })
+    let first: Option<AnimationRunError> = .None
+    for actor in targets {
+        let .Some(link) = w.animated_by(actor) else { continue }
+        let .Some(key) = rig.graph_id(link.player) else { continue }
+        let outcome = try evaluate_actor(rig.assets, w, actor, link.player, key, mut rig.evaluator, emit)
+        match outcome {
+            .Err(err) => { if first.is_none() { first = .Some(.Weights(actor, err)) } },
+            .Ok(false) => {},
+            .Ok(true) => {
+                if (try rig.evaluator.commit_to(mut w, actor)) is .Err(reason) && first.is_none() {
+                    first = .Some(.Pose(reason))
+                }
+            }
+        }
+    }
+    if move first is .Some(reason) { fail reason }
+}
+
+/// Dispatch the steps installed by AnimationPlugin. Root events name
+/// the player. Targeted events name the entity being animated.
+pub fn PoseAnimations.run_step<E: std.Storable, B>(
+    mut rig: PoseAnimations<E>, mut w: World<B>, step: bevy.animation.AnimationStep,
+    delta: f32, emit: (Entity, E, f32, f32) -> ()
+) fails { AnimationRunError } {
+    match step {
+        .AdvanceTransitions => {
+            for id in transition_players(w) {
+                let _ = w.edit_animation_transitions(id, { mut t, mut p => t.advance(mut p, delta) })
+            }
+        },
+        .AdvanceAnimations => {
+            for id in graph_players(w) {
+                let .Some(key) = rig.graph_id(id) else { continue }
+                if !rig.assets.graphs.contains(key) { continue }
+                let _ = w.edit_animation_player(id, { mut p => rig.assets.advance(key, mut p, delta) })
+            }
+        },
+        .ThreadGraphs => {
+            if (try rig.prepare(w)) is .Err(reason) { fail .Graph(reason) }
+        },
+        .AnimateTargets => animate_targets(mut rig, mut w, emit)?,
+        .TriggerRootEvents => {
+            for id in graph_players(w) {
+                let .Some(key) = rig.graph_id(id) else { continue }
+                let .Some(p) = w.animation_player(id) else { continue }
+                rig.assets.trigger_root_events(key, p, { code, time, weight => emit(id, code, time, weight) })
+            }
+        },
+        .ExpireTransitions => {
+            for id in transition_players(w) {
+                let key = rig.graph_id(id)
+                let _ = w.edit_animation_transitions(id, { mut t, mut p =>
+                    if key is .Some(graph) { rig.assets.expire(graph, mut t, mut p) }
+                    else { t.expire(mut p, { _ => false }) }
+                })
+            }
+        }
+    }
+}

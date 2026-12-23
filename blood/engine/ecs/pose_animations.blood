@@ -1,0 +1,88 @@
+namespace bevy.ecs
+
+@derive(Copy)
+priv struct GraphMarker {}
+
+impl BuiltinComponent for GraphMarker {
+    fn builtin_id(_: Self) -> ComponentId { BLEND_GRAPH_HANDLE }
+    fn required_columns(_: Self) -> Vec<Self> { [] }
+    fn set_column(move _: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        put_builtin_value(mut columns.animation.graphs, id, (), now)
+    }
+}
+
+priv linear struct GraphBinding<E> {
+    player: Entity
+    graph: bevy.asset.Handle<bevy.animation.BlendGraph<bevy.animation.AnimationClip<bevy.animation.PoseTrack, E>>>
+}
+
+/// One owner per ECS world. The graph marker participates in queries
+/// and the companion store owns each linear handle until removal.
+pub linear struct PoseAnimations<E> {
+    pub assets: bevy.animation.AnimationAssets<bevy.animation.PoseTrack, E>
+    priv bindings: Vec<GraphBinding<E>>
+    priv indices: Map<Entity, u64>
+    priv evaluator: bevy.animation.PoseEvaluator
+}
+
+pub fn PoseAnimations.new<E>() -> PoseAnimations<E> {
+    PoseAnimations {
+        assets: bevy.animation.AnimationAssets.new(), bindings: Vec.new_linear(),
+        indices: Map.new(), evaluator: bevy.animation.PoseEvaluator.new()
+    }
+}
+
+pub fn PoseAnimations.deinit<E>(move rig: PoseAnimations<E>) {
+    let PoseAnimations { assets, bindings, .. } = move rig
+    for row in move bindings {
+        let GraphBinding { graph, .. } = move row
+        graph.release()
+    }
+    assets.deinit()
+}
+
+pub fn PoseAnimations.graph_id<E>(
+    rig: PoseAnimations<E>, player: Entity
+) -> Option<bevy.asset.AssetId<bevy.animation.BlendGraph<bevy.animation.AnimationClip<bevy.animation.PoseTrack, E>>>> {
+    let .Some(i) = rig.indices.lookup(player) else { return .None }
+    .Some(rig.bindings.view_linear()[i].graph.id())
+}
+
+priv fn release_graph<E>(mut rig: PoseAnimations<E>, player: Entity) {
+    let .Some(i) = rig.indices.remove(player) else { return }
+    let .Ok(row) = try rig.bindings.swap_remove(i) else { assert false; return }
+    if i < rig.bindings.len_linear() { rig.indices.insert(rig.bindings.view_linear()[i].player, i) }
+    let GraphBinding { graph, .. } = move row
+    graph.release()
+}
+
+pub fn PoseAnimations.bind<E, B>(
+    mut rig: PoseAnimations<E>, mut w: World<B>, player: Entity,
+    move graph: bevy.asset.Handle<bevy.animation.BlendGraph<bevy.animation.AnimationClip<bevy.animation.PoseTrack, E>>>
+) fails { ComponentError } {
+    if (try insert_builtin(mut w, player, [GraphMarker {}], { _, _, _ => })) is .Err(err) {
+        graph.release()
+        fail err
+    }
+    release_graph(mut rig, player)
+    rig.indices.insert(player, rig.bindings.len_linear())
+    rig.bindings.push_linear(GraphBinding { player, graph: move graph })
+}
+
+pub fn PoseAnimations.unbind<E, B>(mut rig: PoseAnimations<E>, mut w: World<B>, player: Entity) -> bool {
+    let removed = remove_builtin(mut w, player, BLEND_GRAPH_HANDLE, { _, _, _ => })
+    release_graph(mut rig, player)
+    removed
+}
+
+pub fn PoseAnimations.prepare<E: std.Storable, B>(
+    mut rig: PoseAnimations<E>, w: World<B>
+) -> u64 fails { bevy.animation.GraphError } {
+    let i = rig.bindings.len_linear()
+    while i > 0 {
+        i -= 1
+        let player = rig.bindings.view_linear()[i].player
+        if !w.has_component(player, BLEND_GRAPH_HANDLE) { release_graph(mut rig, player) }
+    }
+    rig.assets.prepare()?
+}

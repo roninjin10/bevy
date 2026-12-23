@@ -3,62 +3,72 @@ namespace parity
 priv fn animation_plugin(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
     let app = bevy.app.App.new<bevy.animation.AnimationStep>()
     if (try bevy.animation.AnimationPlugin.build(mut app, { step => step })) is .Err(_) { fail .AnimationPluginMismatch }
-    let assets = bevy.animation.AnimationAssets.new<bevy.animation.ConstantCurve<f32>, u8>()
-    defer { assets.deinit() }
+    let rig = bevy.ecs.PoseAnimations.new<u8>()
+    defer { rig.deinit() }
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .AnimationPluginMismatch }
+    let .Ok(player) = try w.spawn_empty() else { fail .AnimationPluginMismatch }
+    let .Ok(joint) = try w.spawn_empty() else { fail .AnimationPluginMismatch }
     let target = bevy.animation.AnimationTargetId.from_names(["Root", "Joint"])
-    let p = bevy.animation.AnimationPlayer.new()
-    let t = bevy.animation.AnimationTransitions.new()
-    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.ConstantCurve<f32>, u8>>()
+    if (try w.insert_animation(player, [
+        .Player(bevy.animation.AnimationPlayer.new()), .Transitions(bevy.animation.AnimationTransitions.new())
+    ])) is .Err(_) { fail .AnimationPluginMismatch }
+    if (try w.insert_animation(joint, [
+        .Target(target), .AnimatedBy(bevy.animation.AnimatedBy { player })
+    ])) is .Err(_) { fail .AnimationPluginMismatch }
+    if (try w.insert_spatial(joint, [.Transform(bevy.transform.Transform {})])) is .Err(_) { fail .AnimationPluginMismatch }
+    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
     let root = graph.root()
     let nodes: Vec<bevy.animation.BlendNodeIndex> = []
     for j in 0..3 {
-        let clip = bevy.animation.AnimationClip.new<bevy.animation.ConstantCurve<f32>, u8>()
-        clip.add_curve_to_target(target, bevy.animation.ConstantCurve {
-            domain: bevy.curve.UNIT, value: j.to_f32() * 2.5 - 1.0
-        })
+        let clip = bevy.animation.AnimationClip.new<bevy.animation.PoseTrack, u8>()
+        clip.add_curve_to_target(target, .Translation(.Constant(bevy.animation.ConstantCurve {
+            domain: bevy.curve.UNIT, value: bevy.math.ONE.scale(j.to_f32() * 2.5 - 1.0)
+        })))
         let times: [f32; 4] = [0.0, 0.25, 0.75, 1.0]
         for time in times {
             clip.add_event(time, j.to_u8())
             clip.add_event_to_target(target, time, (j + 3).to_u8())
         }
-        let h = assets.clips.add(move clip)
+        let h = rig.assets.clips.add(move clip)
         nodes.push(graph.add_clip(h.id(), (j + 1).to_f32() * 0.25, root))
         h.release()
     }
-    let handle = assets.graphs.add(move graph)
-    defer { handle.release() }
-    let key = handle.id()
-    let x: f32 = 0.0
+    let handle = rig.assets.graphs.add(move graph)
+    if (try rig.bind(mut w, player, move handle)) is .Err(_) { fail .AnimationPluginMismatch }
+    // Match Bevy's two initial app updates before starting playback.
+    for _ in 0..2 {
+        let ready: Option<()> = try app.update(.Duration(bevy.time.Duration.from_nanos(0)), { step, _ =>
+            if (try rig.run_step(mut w, step, 0.0, { _, _, _, _ => assert false })) is .Err(_) {
+                return .Err(.SystemFailed)
+            }
+            .Ok(())
+        })
+        if ready.is_none() { fail .AnimationPluginMismatch }
+    }
     let at: u64 = 0
     for i in 0..512 {
         if i % 5 == 0 {
             let id = nodes[(i / 5) % 3]
-            t.play(mut p, id, bevy.time.Duration.from_nanos(i % 11 * 125000000))
-            if !p.edit(id, { mut a =>
-                a.repeat()
-                a.speed = if i % 4 == 0 { -1.0 } else { 1.0 }
+            if !w.edit_animation_transitions(player, { mut t, mut p =>
+                t.play(mut p, id, bevy.time.Duration.from_nanos(i % 11 * 125000000))
+                assert p.edit(id, { mut a =>
+                    a.repeat()
+                    a.speed = if i % 4 == 0 { -1.0 } else { 1.0 }
+                })
             }) { fail .AnimationPluginMismatch }
         }
         let events: [u8; 6] = [0, 0, 0, 0, 0, 0]
         let dt = bevy.time.Duration.from_nanos(i % 4 * 125000000)
         let updated: Option<()> = try app.update(.Duration(dt), { step, _ =>
-            match step {
-                .AdvanceTransitions => t.advance(mut p, dt.seconds()),
-                .AdvanceAnimations => assets.advance(key, mut p, dt.seconds()),
-                .ThreadGraphs => {
-                    if (try assets.prepare()) is .Err(_) { return .Err(.SystemFailed) }
-                },
-                .AnimateTargets => {
-                    if assets.graphs.get(key) is .Some(current) && assets.cache.subgraph(key, target) is .Some(sub) {
-                        sub.trigger_events(current, assets.clips, p, { code, _, _ => events[code.to_u64()] += 1 })
-                        if sub.sample(current, assets.clips, p) is .Some(value) { x = value }
-                    }
-                },
-                .TriggerRootEvents => assets.trigger_root_events(key, p, { code, _, _ => events[code.to_u64()] += 1 }),
-                .ExpireTransitions => assets.expire(key, mut t, mut p)
-            }
+            if (try rig.run_step(mut w, step, dt.seconds(), { entity, code, _, _ =>
+                assert entity == if code < 3 { player } else { joint }
+                events[code.to_u64()] += 1
+            })) is .Err(_) { return .Err(.SystemFailed) }
             .Ok(())
         })
+        let .Some(p) = w.animation_player(player) else { fail .AnimationPluginMismatch }
+        let .Some(pose) = w.transform(joint) else { fail .AnimationPluginMismatch }
+        let x = pose.translation.x
         if updated.is_none() || at + 13 > data.len() || std.bytes.load_u32_le(data, at) != x.to_bits() {
             std.sys.Stdio.write_out("Animation plugin frame $i at $at\n")?
             fail .AnimationPluginMismatch

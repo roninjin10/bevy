@@ -1,0 +1,120 @@
+namespace bevy.ecs
+
+pub const ANIMATION_TARGET: ComponentId = ComponentId { index: 44 }
+pub const ANIMATED_BY: ComponentId = ComponentId { index: 45 }
+pub const ANIMATION_PLAYER: ComponentId = ComponentId { index: 46 }
+pub const ANIMATION_TRANSITIONS: ComponentId = ComponentId { index: 47 }
+
+pub const BLEND_GRAPH_HANDLE: ComponentId = ComponentId { index: 48 }
+
+pub enum AnimationComponent {
+    Target(bevy.animation.AnimationTargetId)
+    AnimatedBy(bevy.animation.AnimatedBy)
+    Player(bevy.animation.AnimationPlayer)
+    Transitions(bevy.animation.AnimationTransitions)
+}
+
+priv fn is_animation_key(key: ComponentId) -> bool {
+    key.index >= ANIMATION_TARGET.index && key.index <= ANIMATION_TRANSITIONS.index
+}
+
+priv struct AnimationColumns {
+    graphs: Map<Entity, Stored<()>>
+    targets: Map<Entity, Stored<bevy.animation.AnimationTargetId>>
+    links: Map<Entity, Stored<bevy.animation.AnimatedBy>>
+    players: Map<Entity, Stored<bevy.animation.AnimationPlayer>>
+    transitions: Map<Entity, Stored<bevy.animation.AnimationTransitions>>
+}
+
+priv fn new_animation_columns() -> AnimationColumns {
+    AnimationColumns { graphs: Map.new(), targets: Map.new(), links: Map.new(), players: Map.new(), transitions: Map.new() }
+}
+
+impl BuiltinComponent for AnimationComponent {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v {
+            .Target(_) => ANIMATION_TARGET, .AnimatedBy(_) => ANIMATED_BY,
+            .Player(_) => ANIMATION_PLAYER, .Transitions(_) => ANIMATION_TRANSITIONS
+        }
+    }
+    fn required_columns(_: Self) -> Vec<Self> { [] }
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Target(target) => put_builtin_value(mut columns.animation.targets, id, target, now),
+            .AnimatedBy(link) => put_builtin_value(mut columns.animation.links, id, link, now),
+            .Player(player) => put_builtin_value(mut columns.animation.players, id, move player, now),
+            .Transitions(transitions) => put_builtin_value(mut columns.animation.transitions, id, move transitions, now)
+        }
+    }
+}
+
+priv fn animation_tick(s: AnimationColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if key == BLEND_GRAPH_HANDLE { return column_tick(s.graphs, id, added) }
+    if key == ANIMATION_TARGET { return column_tick(s.targets, id, added) }
+    if key == ANIMATED_BY { return column_tick(s.links, id, added) }
+    if key == ANIMATION_PLAYER { return column_tick(s.players, id, added) }
+    column_tick(s.transitions, id, added)
+}
+
+priv fn clamp_animation(mut s: AnimationColumns, now: Tick) {
+    clamp_column(mut s.graphs, now)
+    clamp_column(mut s.targets, now)
+    clamp_column(mut s.links, now)
+    clamp_column(mut s.players, now)
+    clamp_column(mut s.transitions, now)
+}
+
+priv fn clear_animation(mut s: AnimationColumns, id: Entity, key: ComponentId) {
+    if key == BLEND_GRAPH_HANDLE { let _ = s.graphs.remove(id) }
+    else if key == ANIMATION_TARGET { let _ = s.targets.remove(id) }
+    else if key == ANIMATED_BY { let _ = s.links.remove(id) }
+    else if key == ANIMATION_PLAYER { let _ = s.players.remove(id) }
+    else { let _ = s.transitions.remove(id) }
+}
+
+pub fn World.insert_animation<B>(mut w: World<B>, id: Entity, values: [AnimationComponent]) fails { ComponentError } {
+    insert_builtin(mut w, id, values, { _, _, _ => })?
+}
+
+pub fn World.remove_animation<B>(mut w: World<B>, id: Entity, key: ComponentId) -> bool {
+    is_animation_key(key) && remove_builtin(mut w, id, key, { _, _, _ => })
+}
+
+pub fn World.animation_target<B>(w: World<B>, id: Entity) -> Option<bevy.animation.AnimationTargetId> {
+    column_value(w.storage.builtins.animation.targets, id)
+}
+
+pub fn World.animated_by<B>(w: World<B>, id: Entity) -> Option<bevy.animation.AnimatedBy> {
+    column_value(w.storage.builtins.animation.links, id)
+}
+
+pub fn World.animation_player<B>(w: World<B>, id: Entity) -> Option<view bevy.animation.AnimationPlayer> from { w } {
+    .Some(w.storage.builtins.animation.players.get_view(id)?.value)
+}
+
+pub fn World.animation_transitions<B>(w: World<B>, id: Entity) -> Option<view bevy.animation.AnimationTransitions> from { w } {
+    .Some(w.storage.builtins.animation.transitions.get_view(id)?.value)
+}
+
+pub fn World.edit_animation_player<B>(
+    mut w: World<B>, id: Entity, edit: (mut bevy.animation.AnimationPlayer) -> () from {}
+) -> bool {
+    let .Some(i) = w.storage.builtins.animation.players.index_of_opt(id) else { return false }
+    let players = w.storage.builtins.animation.players.values_view_mut()
+    edit(mut players[i].value)
+    players[i].changed = w.tick
+    true
+}
+
+pub fn World.edit_animation_transitions<B>(
+    mut w: World<B>, id: Entity, edit: (mut bevy.animation.AnimationTransitions, mut bevy.animation.AnimationPlayer) -> () from {}
+) -> bool {
+    let .Some(i) = w.storage.builtins.animation.players.index_of_opt(id) else { return false }
+    let .Some(j) = w.storage.builtins.animation.transitions.index_of_opt(id) else { return false }
+    let players = w.storage.builtins.animation.players.values_view_mut()
+    let transitions = w.storage.builtins.animation.transitions.values_view_mut()
+    edit(mut transitions[j].value, mut players[i].value)
+    transitions[j].changed = w.tick
+    players[i].changed = w.tick
+    true
+}
