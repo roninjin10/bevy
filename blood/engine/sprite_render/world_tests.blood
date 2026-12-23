@@ -1,0 +1,91 @@
+namespace bevy.sprite_render
+
+test "sprite mesh systems share a compressed quad and refresh materials only after relevant changes" {
+    provide { bevy.color.PortableMath } {
+        let world = bevy.ecs.World.new<u8>()?
+        let sprites = bevy.ecs.Sprites.new()
+        defer { sprites.deinit() }
+        let meshes = bevy.ecs.Meshes.new()
+        defer { meshes.deinit() }
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+        defer { assets.deinit() }
+        let state = SpriteMeshes.new()
+        defer { state.deinit() }
+        assert state.update(mut world, sprites, mut meshes, mut assets, layouts)? == 0
+        assert assets.len() == 1
+        let first = world.spawn_empty()?
+        let second = world.spawn_empty()?
+        for id in [first, second] { sprites.insert(mut world, id, bevy.sprite.Sprite.default())? }
+        let changes = state.update(mut world, sprites, mut meshes, mut assets, layouts)?
+        assert changes == 2 && assets.len() == 1
+        let quad = world.mesh_id(first, .Mesh2d).get()?
+        assert world.mesh_id(second, .Mesh2d) == .Some(quad)
+        let .Some(mesh) = assets.get(quad) else { assert false; return }
+        assert mesh.count_vertices()? == 4 && mesh.get_vertex_size()? == 12
+        assert mesh.try_indices()?.format() == .Uint16
+        assert !mesh.contains_attribute(bevy.mesh.ATTRIBUTE_NORMAL.id)?
+        let original = state.material_id(first).get()?
+        assert state.material_id(second) == .Some(original)
+        assert state.update(mut world, sprites, mut meshes, mut assets, layouts)? == 0
+        world.set_anchor(second, bevy.sprite.BOTTOM_RIGHT)?
+        assert state.update(mut world, sprites, mut meshes, mut assets, layouts)? == 1
+        assert state.material_id(first) == .Some(original) && state.material_id(second) != .Some(original)
+        assert state.material(second) is .Some(m) && m.anchor == bevy.sprite.BOTTOM_RIGHT.offset
+        assert sprites.edit(mut world, first, { mut s => s.flip_y = true })
+        assert state.update(mut world, sprites, mut meshes, mut assets, layouts)? == 1
+        assert state.material(first) is .Some(m) && m.flip_y
+        assert sprites.remove(mut world, second)
+        let _ = state.update(mut world, sprites, mut meshes, mut assets, layouts)?
+        assert state.material_id(second).is_none() && state.material_id(first).is_some()
+    }
+}
+
+test "sprite queue follows mesh visibility and sorts transparent items by increasing world z" {
+    provide { bevy.color.PortableMath } {
+        let world = bevy.ecs.World.new<u8>()?
+        let sprites = bevy.ecs.Sprites.new()
+        defer { sprites.deinit() }
+        let meshes = bevy.ecs.Meshes.new()
+        defer { meshes.deinit() }
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+        defer { assets.deinit() }
+        let state = SpriteMeshes.new()
+        defer { state.deinit() }
+        let ids = [world.spawn_empty()?, world.spawn_empty()?, world.spawn_empty()?, world.spawn_empty()?, world.spawn_empty()?]
+        let z = [3.0f32, 1.0, -2.0, 0.0, 0.0]
+        for i in 0..5 {
+            let sprite = bevy.sprite.Sprite.sized(bevy.math.Vec2.splat(4.0))
+            if i == 1 { sprite.alpha_mode = .Opaque }
+            sprites.insert(mut world, ids[i], move sprite)?
+            let x = if i == 4 { 80.0f32 } else { 0.0f32 }
+            world.insert_spatial(ids[i], [.Transform(bevy.transform.Transform {
+                translation: bevy.math.Vec3.new(x, 0.0, z[i])
+            })])?
+        }
+        world.insert_spatial(ids[3], [.Visibility(.Hidden)])?
+        let _ = state.update(mut world, sprites, mut meshes, mut assets, layouts)?
+        sprites.calculate_bounds_2d(mut world, images, layouts)?
+        world.propagate_transforms()
+        world.begin_visibility_frame()
+        let p = bevy.camera.OrthographicProjection.default_2d()
+        let camera = bevy.camera.Camera {}
+        camera.update_target(mut p, bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(32, 32) }, false)
+        let t = bevy.transform.GlobalTransform {}
+        let v = bevy.camera.CameraView.new(bevy.camera.compute_frustum(p, t))
+        v.camera = move camera
+        v.check_visibility(mut world)
+        world.finish_visibility_frame()
+        let queue = state.queue(world, v)
+        assert queue.len() == 3
+        assert queue[0].entity == ids[1] && queue[1].entity == ids[2] && queue[2].entity == ids[0]
+        assert queue[1].z.value == -2.0 && queue[2].z.value == 3.0
+        v.camera.is_active = false
+        assert state.queue(world, v).is_empty()
+    }
+}

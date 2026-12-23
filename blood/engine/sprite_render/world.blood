@@ -1,0 +1,134 @@
+namespace bevy.sprite_render
+
+priv linear struct AssignedMaterial {
+    entity: bevy.ecs.Entity
+    handle: bevy.asset.Handle<SpriteMeshMaterial>
+}
+
+/// State for Bevy's add_mesh and add_material systems. Keep one instance
+/// per world and run update before visibility and render extraction.
+pub linear struct SpriteMeshes {
+    priv quad: Option<bevy.asset.Handle<bevy.mesh.Mesh>> = .None
+    priv cache: SpriteMaterialCache
+    priv rows: Vec<AssignedMaterial>
+    priv indices: Map<bevy.ecs.Entity, u64>
+    priv last: bevy.ecs.Tick = bevy.ecs.Tick { value: 0 }
+}
+
+pub fn SpriteMeshes.new() -> SpriteMeshes {
+    SpriteMeshes { cache: SpriteMaterialCache.new(), rows: Vec.new_linear(), indices: Map.new() }
+}
+
+pub fn SpriteMeshes.deinit(move s: SpriteMeshes) {
+    let SpriteMeshes { quad, cache, rows, .. } = move s
+    match move quad { .Some(mesh) => mesh.release(), .None => {} }
+    for row in move rows {
+        let AssignedMaterial { handle, .. } = move row
+        handle.release()
+    }
+    cache.deinit()
+}
+
+pub fn SpriteMeshes.material_id(
+    s: SpriteMeshes, entity: bevy.ecs.Entity
+) -> Option<bevy.asset.AssetId<SpriteMeshMaterial>> {
+    let index = s.indices.lookup(entity)?
+    .Some(s.rows.view_linear()[index].handle.id())
+}
+
+pub fn SpriteMeshes.material(
+    s: SpriteMeshes, entity: bevy.ecs.Entity
+) -> Option<view SpriteMeshMaterial> from { s } {
+    s.cache.get(s.material_id(entity)?)
+}
+
+priv fn remove_assignment(mut s: SpriteMeshes, entity: bevy.ecs.Entity) {
+    let .Some(index) = s.indices.remove(entity) else { return }
+    let .Ok(row) = try s.rows.swap_remove(index) else { assert false; return }
+    if index < s.rows.len_linear() { s.indices.insert(s.rows.view_linear()[index].entity, index) }
+    let AssignedMaterial { handle, .. } = move row
+    handle.release()
+}
+
+@derive(Copy, Eq)
+pub enum SpriteMeshError { InvalidQuad, Component(bevy.ecs.ComponentError) }
+
+priv fn unit_quad() -> bevy.mesh.Mesh fails { SpriteMeshError } {
+    let .Ok(mesh) = try bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(1.0, 1.0)) else { fail .InvalidQuad }
+    if (try mesh.remove_attribute(bevy.mesh.ATTRIBUTE_NORMAL.id)) is .Err(_) { fail .InvalidQuad }
+    if !mesh.compress_mesh(bevy.mesh.MeshCompressionArgs.regular()).is_empty() { fail .InvalidQuad }
+    mesh
+}
+
+pub fn SpriteMeshes.update<B>(
+    mut s: SpriteMeshes, mut w: bevy.ecs.World<B>, sprites: bevy.ecs.Sprites,
+    mut meshes: bevy.ecs.Meshes, mut assets: bevy.asset.Assets<bevy.mesh.Mesh>,
+    layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> u64 needs { bevy.color.ColorMath } fails { SpriteMeshError } {
+    let i = s.rows.len_linear()
+    while i > 0 {
+        i -= 1
+        let id = s.rows.view_linear()[i].entity
+        if !w.has_component(id, bevy.ecs.SPRITE) || !w.has_component(id, bevy.ecs.MESH_2D) {
+            remove_assignment(mut s, id)
+        }
+    }
+    s.cache.evict_unused()
+    let added = w.query(bevy.ecs.Query { filter: .Added(bevy.ecs.SPRITE), since: .Some(s.last) })
+    if s.quad.is_none() {
+        let old = std.mem.replace(mut s.quad, .Some(assets.add(unit_quad()?)))
+        match move old { .Some(handle) => handle.release(), .None => {} }
+    }
+    if s.quad is .Some(quad) {
+        for id in added {
+            if (try meshes.insert(mut w, id, .Mesh2d, quad.share())) is .Err(e) { fail .Component(e) }
+        }
+    }
+    let dirty = w.query(bevy.ecs.Query {
+        filter: .All([.With(bevy.ecs.SPRITE), .With(bevy.ecs.ANCHOR), .With(bevy.ecs.MESH_2D),
+            .Or([.Changed(bevy.ecs.SPRITE), .Changed(bevy.ecs.ANCHOR), .Added(bevy.ecs.MESH_2D)])]),
+        since: .Some(s.last)
+    })
+    let changed = 0u64
+    for entity in dirty {
+        let .Some(sprite) = sprites.get(w, entity) else { continue }
+        let .Some(anchor) = w.anchor(entity) else { continue }
+        let handle = s.cache.get_or_insert(sprite, anchor, layouts)
+        if s.material_id(entity) == .Some(handle.id()) { handle.release(); continue }
+        remove_assignment(mut s, entity)
+        s.indices.insert(entity, s.rows.len_linear())
+        s.rows.push_linear(AssignedMaterial { entity, handle: move handle })
+        changed += 1
+    }
+    s.last = w.advance_tick()
+    changed
+}
+
+@derive(Copy)
+pub struct SpriteDraw {
+    pub entity: bevy.ecs.Entity
+    pub z: bevy.math.FloatOrd
+    priv phase: u8
+    priv order: u64
+}
+
+pub fn SpriteMeshes.queue<B>(
+    s: SpriteMeshes, w: bevy.ecs.World<B>, camera: bevy.camera.CameraView
+) -> Vec<SpriteDraw> from {} {
+    let items: Vec<SpriteDraw> = []
+    if !camera.camera.is_active { return items }
+    let visible = camera.visible.get(bevy.mesh.MeshKind.Mesh2d.visibility_class())
+    for i in 0..visible.len() {
+        let entity = visible[i]
+        let .Some(m) = s.material(entity) else { continue }
+        let .Some(t) = w.global_transform(entity) else { continue }
+        let phase: u8 = match m.alpha_mode { .Opaque => 0, .Mask(_) => 1, .Blend => 2 }
+        items.push(SpriteDraw { entity, phase, z: bevy.math.FloatOrd.new(t.translation.z), order: i })
+    }
+    items.sort_by({ a, b =>
+        if a.phase != b.phase { return a.phase.cmp(b.phase) }
+        if a.phase == 2 && a.z != b.z { return a.z.cmp(b.z) }
+        a.order.cmp(b.order)
+    })
+    items
+}

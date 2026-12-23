@@ -1,0 +1,71 @@
+namespace bevy_metal
+
+pub struct SpriteView {
+    pub camera: bevy.camera.CameraView
+    pub global: bevy.camera.ClearColor = bevy.camera.ClearColor.default()
+    pub world_from_view: bevy.transform.GlobalTransform = bevy.transform.GlobalTransform {}
+}
+
+@derive(Copy, Eq)
+pub struct SpriteReport {
+    pub draws: u64 = 0
+    pub missing_images: u64 = 0
+}
+
+pub linear struct SpriteRenderer {
+    priv opaque: MeshPipeline
+    priv blended: MeshPipeline
+    priv read_only: Object
+}
+
+pub fn Device.sprite_renderer(
+    d: Device, format: bevy.image.TextureFormat
+) -> SpriteRenderer needs { Metal } fails { MetalError } {
+    let opaque = build_pipeline(d, format, .Sprite, true)?
+    errdefer { opaque.release() }
+    let blended = build_pipeline(d, format, .SpriteBlend, true)?
+    errdefer { blended.release() }
+    let read_only = depth_state(d, false)?
+    SpriteRenderer { opaque: move opaque, blended: move blended, read_only }
+}
+
+pub fn SpriteRenderer.release(move renderer: SpriteRenderer) needs { Metal } {
+    let SpriteRenderer { opaque, blended, read_only } = move renderer
+    opaque.release()
+    blended.release()
+    Metal.release(read_only)
+}
+
+pub fn SpriteRenderer.render<B>(
+    r: SpriteRenderer, d: Device, mut target: GpuImage, mut depth: ViewDepthTexture,
+    world: bevy.ecs.World<B>, sprites: bevy.sprite_render.SpriteMeshes,
+    images: GpuImages, scene: SpriteView
+) -> SpriteReport needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    let camera: view bevy.camera.Camera = scene.camera.camera
+    let report = SpriteReport {}
+    if !camera.is_active { return report }
+    if r.opaque.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if target_format(target) != r.opaque.format { fail .InvalidTarget }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ViewPass { commands, encoder, clip_from_world } = begin_view(
+        d, target, depth, .Clear(0.0), camera, scene.global, scene.world_from_view
+    )?
+    for item in sprites.queue(world, scene.camera) {
+        let .Some(material) = sprites.material(item.entity) else { continue }
+        let .Some(t) = world.global_transform(item.entity) else { continue }
+        let .Some(source) = images.get(material.image) else { report.missing_images += 1; continue }
+        let clip = clip_from_world.mul(t.to_matrix())
+        errdefer { Metal.end(encoder) }
+        if material.alpha_mode == .Blend {
+            Metal.bind_depth(encoder, r.read_only)
+            encode_sprite(d, encoder, r.blended, clip, material, source)?
+        } else {
+            Metal.bind_depth(encoder, depth.state)
+            encode_sprite(d, encoder, r.opaque, clip, material, source)?
+        }
+        report.draws += 1
+    }
+    submit(encoder, commands)?
+    report
+}

@@ -33,12 +33,17 @@ pub fn Device.create_depth(
     Metal.usage(spec, 4)
     let .Some(handle) = Metal.texture(d.device, spec) else { fail .Texture }
     errdefer { Metal.release(handle) }
+    let state = depth_state(d, true)?
+    ViewDepthTexture { handle, state, owner: d.device, size: bevy.math.UVec2.new(width, height) }
+}
+
+priv fn depth_state(d: Device, write: bool) -> Object needs { Metal } fails { MetalError } {
     let .Some(desc) = Metal.new_object(Metal.depth_class()) else { fail .Allocation }
     defer { Metal.release(desc) }
     Metal.compare(desc, GREATER_EQUAL)
-    Metal.write_depth(desc, true)
+    Metal.write_depth(desc, write)
     let .Some(state) = Metal.depth_state(d.device, desc) else { fail .Allocation }
-    ViewDepthTexture { handle, state, owner: d.device, size: bevy.math.UVec2.new(width, height) }
+    state
 }
 
 priv fn attach_depth(pass: Object, binding: DepthBinding) needs { Metal } {
@@ -79,6 +84,28 @@ priv fn as_viewport(v: bevy.camera.Viewport, size: bevy.math.UVec2) -> MetalView
     }
 }
 
+priv struct ViewPass { commands: Object, encoder: Object, clip_from_world: bevy.math.Mat4 }
+
+priv fn begin_view(
+    d: Device, target: GpuImage, depth: ViewDepthTexture, load: bevy.camera.Camera3dDepthLoadOp,
+    camera: bevy.camera.Camera, global: bevy.camera.ClearColor, world_from_view: bevy.transform.GlobalTransform
+) -> ViewPass needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    if depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    let size = target.info.texture_descriptor.size
+    if size.width != depth.size.x || size.height != depth.size.y ||
+        camera.physical_target_size() != .Some(depth.size) { fail .InvalidExtent }
+    let viewport = as_viewport(camera.viewport ?? bevy.camera.Viewport { physical_size: depth.size }, depth.size)?
+    let clear: Option<ClearColor> = .None
+    if camera.clear_color.converted(global, .None) is .Some(c) {
+        clear = .Some(ClearColor { red: c[0].to_f64(), green: c[1].to_f64(), blue: c[2].to_f64(), alpha: c[3].to_f64() })
+    }
+    let binding = DepthBinding { handle: depth.handle, load }
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, clear, .Some(binding))?
+    Metal.viewport(encoder, viewport)
+    let clip_from_world = camera.clip_from_view().mul(world_from_view.inverse().to_matrix())
+    ViewPass { commands, encoder, clip_from_world }
+}
+
 /// One opaque pass with one mesh and any number of world transforms.
 pub fn Device.draw_view(
     d: Device, mut target: GpuImage, mut depth: ViewDepthTexture, pipeline: MeshPipeline,
@@ -87,22 +114,12 @@ pub fn Device.draw_view(
     if !scene.camera.is_active { return false }
     validate_draw(d, target, pipeline, gpu, .Mesh3d)?
     if (scene.camera_3d.depth_texture_usages & 16) == 0 { fail .InvalidTarget }
-    if depth.owner.ptr != d.device.ptr { fail .WrongDevice }
-    let size = target.info.texture_descriptor.size
-    if size.width != depth.size.x || size.height != depth.size.y ||
-        scene.camera.physical_target_size() != .Some(depth.size) { fail .InvalidExtent }
-    let viewport = as_viewport(scene.camera.viewport ?? bevy.camera.Viewport { physical_size: depth.size }, depth.size)?
-    let clear: Option<ClearColor> = .None
-    if scene.camera.clear_color.converted(scene.global, .None) is .Some(c) {
-        clear = .Some(ClearColor { red: c[0].to_f64(), green: c[1].to_f64(), blue: c[2].to_f64(), alpha: c[3].to_f64() })
-    }
-    let binding = DepthBinding { handle: depth.handle, load: scene.camera_3d.depth_load_op }
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
-    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, clear, .Some(binding))?
-    Metal.viewport(encoder, viewport)
+    let ViewPass { commands, encoder, clip_from_world } = begin_view(
+        d, target, depth, scene.camera_3d.depth_load_op, scene.camera, scene.global, scene.world_from_view
+    )?
     Metal.bind_depth(encoder, depth.state)
-    let clip_from_world = scene.camera.clip_from_view().mul(scene.world_from_view.inverse().to_matrix())
     for instance in instances {
         let params = MeshDraw {
             clip_from_local: clip_from_world.mul(instance.world_from_local.to_matrix()), tint: instance.tint

@@ -1,0 +1,158 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "sprite scene resolves live images, depth tests transparent layers and refreshes changed assets" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(8, 8, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let depth = d.create_depth(8, 8)?
+        defer { depth.release() }
+        let renderer = d.sprite_renderer(.Rgba8Unorm)?
+        defer { renderer.release() }
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let sprites = bevy.ecs.Sprites.new()
+        defer { sprites.deinit() }
+        let meshes = bevy.ecs.Meshes.new()
+        defer { meshes.deinit() }
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+        defer { assets.deinit() }
+        let state = bevy.sprite_render.SpriteMeshes.new()
+        defer { state.deinit() }
+        let tex = images.add(bevy.image.Image.default())
+        defer { tex.release() }
+        let colors = [bevy.math.X, bevy.math.Y, bevy.math.Z]
+        let depths = [0.0f32, 1.0, -1.0]
+        for i in 0..3 {
+            let entity = world.spawn_empty()?
+            let sprite = bevy.sprite.Sprite.from_image(tex.share())
+            sprite.custom_size = .Some(bevy.math.Vec2.splat(8.0))
+            let rgb = colors[i]
+            sprite.color = bevy.color.Color.from_components(.LinearRgba, [rgb.x, rgb.y, rgb.z, if i == 1 { 0.4 } else { 1.0 }])
+            if i == 0 { sprite.alpha_mode = .Opaque }
+            sprites.insert(mut world, entity, move sprite)?
+            world.insert_spatial(entity, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(depths[i]) })])?
+        }
+        let _ = state.update(mut world, sprites, mut meshes, mut assets, layouts)?
+        sprites.calculate_bounds_2d(mut world, images, layouts)?
+        world.propagate_transforms()
+        world.begin_visibility_frame()
+        let p = bevy.camera.OrthographicProjection.default_2d()
+        let camera = bevy.camera.Camera {}
+        camera.update_target(mut p, bevy.camera.RenderTargetInfo { physical_size: image.size() }, false)
+        let t = bevy.transform.GlobalTransform {}
+        let v = bevy.camera.CameraView.new(bevy.camera.compute_frustum(p, t))
+        v.camera = move camera
+        v.check_visibility(mut world)
+        world.finish_visibility_frame()
+        let view = SpriteView { camera: move v }
+        let missing = renderer.render(d, mut target, mut depth, world, state, textures, view)?
+        assert missing.draws == 0 && missing.missing_images == 3
+        let initial = images.drain_events()
+        textures.sync(d, plugin, mut images, initial)?
+        let first = renderer.render(d, mut target, mut depth, world, state, textures, view)?
+        assert first.draws == 3 && first.missing_images == 0
+        let pixels = target.read(0, 0)?
+        assert pixels[..4] == [153u8, 102, 0, 255]
+        let replacement = bevy.image.Image.default()
+        replacement.data = .Some([255, 0, 0, 255])
+        images.insert(tex.id(), move replacement)?
+        let changed = images.drain_events()
+        textures.sync(d, plugin, mut images, changed)?
+        let _ = renderer.render(d, mut target, mut depth, world, state, textures, view)?
+        let second = target.read(0, 0)?
+        assert second[1] == 0 && second[0] == pixels[0]
+        let _ = images.remove(tex.id())
+        let removed = images.drain_events()
+        textures.sync(d, plugin, mut images, removed)?
+        assert textures.len() == 1
+        let _ = renderer.render(d, mut target, mut depth, world, state, textures, view)?
+        assert target.read(0, 0)? == second
+    }
+}
+
+@target(os: "macos")
+test "GPU images stay resident until the last handle drops, even after CPU removal" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let one = images.add(bevy.image.Image.default())
+        let id = one.id()
+        let other = images.add(bevy.image.Image.default())
+        defer { other.release() }
+        {
+            errdefer { one.release() }
+            let events = images.drain_events()
+            textures.sync(d, plugin, mut images, events)?
+            images.insert(id, bevy.image.Image.default())?
+            let _ = images.remove(id)
+            let removed = images.drain_events()
+            assert removed == [.Modified(id), .Removed(id)]
+            textures.sync(d, plugin, mut images, removed)?
+            assert textures.len() == 2
+        }
+        one.release()
+        images.track()
+        let unused = images.drain_events()
+        assert unused == [.Unused(id)]
+        textures.sync(d, plugin, mut images, unused)?
+        assert textures.len() == 1 && textures.get(id).is_none() && textures.get(other.id()).is_some()
+    }
+}
+
+@target(os: "macos")
+test "GPU images respect usage flags and consume render-only data once after successful upload" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let textures = GpuImages.new()
+        defer { textures.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let cpu = bevy.image.Image.default()
+        cpu.asset_usage.render_world = false
+        let cpu_handle = images.add(move cpu)
+        defer { cpu_handle.release() }
+        let gpu = bevy.image.Image.default()
+        gpu.asset_usage.main_world = false
+        let handle = images.add(move gpu)
+        defer { handle.release() }
+        let id = handle.id()
+        let events = images.drain_events()
+        textures.sync(d, plugin, mut images, events)?
+        assert textures.get(cpu_handle.id()).is_none()
+        assert images.get(cpu_handle.id()) is .Some(i) && i.data.is_some()
+        assert images.get(id) is .Some(i) && i.data.is_none()
+        assert images.drain_events().is_empty()
+        assert images.modify(id, { mut image => image.texture_descriptor.size.width = 2 })
+        let stale = images.drain_events()
+        textures.sync(d, plugin, mut images, stale)?
+        let .Some(original) = textures.get(id) else { assert false; return }
+        assert original.read(0, 0)? == [255u8, 255, 255, 255]
+        assert images.modify(id, { mut image => image.data = .Some([0, 0, 0, 255]) })
+        let invalid = images.drain_events()
+        assert (try textures.sync(d, plugin, mut images, invalid)) is .Err(.Layout(_))
+        assert images.get(id) is .Some(i) && i.data.is_some()
+        assert images.modify(id, { mut image => image.texture_descriptor.size.width = 1 })
+        let valid = images.drain_events()
+        textures.sync(d, plugin, mut images, valid)?
+        assert images.get(id) is .Some(i) && i.data.is_none()
+        let .Some(updated) = textures.get(id) else { assert false; return }
+        assert updated.read(0, 0)? == [0u8, 0, 0, 255]
+    }
+}
