@@ -1,6 +1,16 @@
 namespace bevy_metal
 
+@derive(Eq)
+pub struct SunShadowView {
+    pub light: bevy.ecs.Entity
+    pub camera: bevy.ecs.Entity
+    pub level: u64
+    pub size: u64
+    pub cascade: bevy.pbr.GpuDirectionalCascade
+}
+
 pub struct PbrView {
+    pub cascades: Vec<SunShadowView> = []
     pub scene: View3d
     pub clusters: Option<ForwardClusters> = .None
     pub local_lights: bevy.pbr.GpuClusteredLights = bevy.pbr.GpuClusteredLights.new(.Storage)
@@ -31,6 +41,7 @@ priv struct StandardDraw {
 priv struct DirectLights {
     colors: [bevy.math.Vec4; 10]
     directions: [bevy.math.Vec4; 10]
+    shadows: [bevy.math.Vec4; 10]
     count: u32
     exposure: f32
     uv_selectors: u32 = 0
@@ -40,6 +51,7 @@ priv struct DirectLights {
     filter: u32
     frame_count: u32
     point_count: u32
+    cascade_count: u32
 }
 
 pub fn Device.standard_pipeline(
@@ -58,13 +70,18 @@ priv fn direct_lights(scene: PbrView) -> DirectLights fails { MetalError } {
     let result = DirectLights {
         local_count: local_count.to_u32(),
         filter: match scene.filter { .Hardware2x2 => 0, .Gaussian => 1, .Temporal => 2 },
-        frame_count: scene.frame_count, point_count: counts.points.to_u32(),
-        colors: [zero; 10], directions: [zero; 10],
+        frame_count: scene.frame_count, point_count: counts.points.to_u32(), cascade_count: scene.cascades.len().to_u32(),
+        colors: [zero; 10], directions: [zero; 10], shadows: [zero; 10],
         ambient: scene.ambient.extend(0.0), exposure: scene.exposure, count: scene.lights.len().to_u32()
     }
     for i in 0..scene.lights.len() {
         result.colors[i] = scene.lights[i].color
-        result.directions[i] = scene.lights[i].dir_to_light.extend(0.0)
+        let sun: view bevy.pbr.GpuSun = scene.lights[i]
+        let end = sun.depth_texture_base_index.to_u64() + sun.num_cascades.to_u64()
+        if sun.num_cascades > 0 && end > scene.cascades.len() { fail .StaleShadow }
+        result.directions[i] = sun.dir_to_light.extend(sun.depth_texture_base_index.to_f32())
+        result.shadows[i] = bevy.math.Vec4.new(sun.shadow_depth_bias, sun.shadow_normal_bias,
+            sun.cascades_overlap_proportion, sun.num_cascades.to_f32())
     }
     result
 }
@@ -136,9 +153,9 @@ priv fn encode_standard(
     let view_transform = scene.scene.world_from_view
     let casters = scene.local_lights.point_shadows()
     let spots = scene.local_lights.spot_shadows()
-    let shadowed = !casters.is_empty() || !spots.is_empty()
+    let shadowed = !casters.is_empty() || !spots.is_empty() || !scene.cascades.is_empty()
     if pipeline.shadows is .Some(maps) {
-        if maps.views[..] != casters || maps.spots[..] != spots { fail .StaleShadow }
+        if maps.views[..] != casters || maps.spots[..] != spots || maps.cascades != scene.cascades { fail .StaleShadow }
         if !pipeline.shadows_ready { fail .UninitializedShadow }
     } else if shadowed { fail .UninitializedShadow }
     validate_draw(d, target, pipeline, gpu, if shadowed { .Shadowed } else { .Standard })?

@@ -3,6 +3,7 @@ namespace bevy_metal
 priv struct ShadowMaps {
     cubes: Object
     planes: Object
+    cascades: Vec<SunShadowView>
     spots: Vec<bevy.pbr.SpotShadowView>
     pipeline: Object
     masked: Object
@@ -85,15 +86,17 @@ pub fn MeshPipeline.refresh_shadows(
     let views = view.local_lights.point_shadows()
     let spots = view.local_lights.spot_shadows()
     let .Some(old) = p.shadows else {
-        if p.kind == .Standard && views.is_empty() && spots.is_empty() { return false }
+        if p.kind == .Standard && views.is_empty() && spots.is_empty() && view.cascades.is_empty() { return false }
         fail .StaleShadow
     }
-    if old.views[..] == views && old.spots[..] == spots { return false }
+    if old.views[..] == views && old.spots[..] == spots && old.cascades == view.cascades { return false }
     if old.views.len() != views.len() || old.spots.len() != spots.len() { fail .StaleShadow }
+    if old.cascades.len() != view.cascades.len() { fail .StaleShadow }
+    if !view.cascades.is_empty() && old.cascades[0].size != view.cascades[0].size { fail .StaleShadow }
     if !views.is_empty() && old.views[0].size != views[0].size { fail .StaleShadow }
     if !spots.is_empty() && old.spots[0].size != spots[0].size { fail .StaleShadow }
     p.shadows = .Some(ShadowMaps {
-        planes: old.planes, spots: spots.to_vec(),
+        planes: old.planes, spots: spots.to_vec(), cascades: view.cascades.clone(),
         cubes: old.cubes, pipeline: old.pipeline, masked: old.masked, depth: old.depth, views: copy_shadow_views(views)?
     })
     p.shadows_ready = false
@@ -120,13 +123,18 @@ pub fn Device.standard_pipeline_for_view(
 ) -> MeshPipeline needs { Metal } fails { MetalError } {
     let views = scene.local_lights.point_shadows()
     let spots = scene.local_lights.spot_shadows()
-    if views.is_empty() && spots.is_empty() { return d.standard_pipeline(format)? }
+    let layers = spots.len() + scene.cascades.len()
+    if views.is_empty() && layers == 0 { return d.standard_pipeline(format)? }
+    let size = if !scene.cascades.is_empty() { scene.cascades[0].size }
+        else if !spots.is_empty() { spots[0].size } else { 1u64 }
+    if !spots.is_empty() && spots[0].size != size { fail .InvalidExtent }
+    for layer in scene.cascades { if layer.size != size { fail .InvalidExtent } }
     let copied = copy_shadow_views(views)?
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
     let cubes = shadow_texture(d, if views.is_empty() { 1 } else { views[0].size }, views.len(), true)?
     errdefer { Metal.release(cubes) }
-    let planes = shadow_texture(d, if spots.is_empty() { 1 } else { spots[0].size }, spots.len(), false)?
+    let planes = shadow_texture(d, size, layers, false)?
     errdefer { Metal.release(planes) }
     let library = shadow_library(d)?
     defer { Metal.release(library) }
@@ -137,7 +145,9 @@ pub fn Device.standard_pipeline_for_view(
     let depth = depth_state(d, true)?
     errdefer { Metal.release(depth) }
     let main = build_pipeline(d, format, .Shadowed, true)?
-    main.shadows = .Some(ShadowMaps { cubes, planes, spots: spots.to_vec(), pipeline, masked, depth, views: move copied })
+    main.shadows = .Some(ShadowMaps {
+        cubes, planes, spots: spots.to_vec(), cascades: scene.cascades.clone(), pipeline, masked, depth, views: move copied
+    })
     move main
 }
 
@@ -195,8 +205,13 @@ pub fn Device.draw_shadows(
             encode_shadow(encoder, clip, model, gpu, std.u32.MAX)?
         }
     }
-    for i in 0..maps.spots.len() {
+    for i in 0..maps.cascades.len() {
         let encoder = begin_shadow(commands, maps, maps.planes, i, load)?
+        defer { Metal.end(encoder) }
+        encode_shadow(encoder, maps.cascades[i].cascade.clip_from_world, model, gpu, std.u32.MAX)?
+    }
+    for i in 0..maps.spots.len() {
+        let encoder = begin_shadow(commands, maps, maps.planes, maps.cascades.len() + i, load)?
         defer { Metal.end(encoder) }
         encode_shadow(encoder, maps.spots[i].clip_from_world, model, gpu, std.u32.MAX)?
     }

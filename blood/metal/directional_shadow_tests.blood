@@ -1,0 +1,65 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "directional shadow cascades select by view depth, preserve spot layers and clear empty lists" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 33, 33, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        scene.settings.directional_map.size = 256
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let (camera, point, blocker) = shadow_fixture(mut scene, mut world)?
+        assert world.despawn(point)
+        let sun = world.spawn_empty()?
+        let white = bevy.light.DirectionalLight { shadow_maps_enabled: true, illuminance: 1500.0, shadow_normal_bias: 0.0 }
+        world.insert_lighting(sun, .Directional(white))?
+        let rotation = bevy.transform.Transform {}
+        rotation.look_to(bevy.math.Vec3.new(-0.75, 0.0, -1.0), bevy.math.Y)
+        world.insert_spatial(sun, [.Transform(rotation)])?
+        let settings = bevy.light.CascadeShadowConfigBuilder {
+            num_cascades: 2, first_cascade_far_bound: 3.3, maximum_distance: 6.0, overlap_proportion: 0.2
+        }
+        world.set_cascade_config(sun, settings.build()?)?
+        for filter in [bevy.light.ShadowFilteringMethod.Hardware2x2, .Gaussian, .Temporal] {
+            scene.filter = filter
+            let frame = scene.frame(d, mut world, camera)?
+            assert frame.draws == 2 && frame.shadow_draws > 0
+            let shaded = scene.read()?
+            // The blocker projects inside the first depth volume but lies
+            // in front of the second. Only the first cascade can occlude.
+            let volumes = world.cascades(sun).get()?
+            let levels = volumes.views.get_view(camera).get()?
+            let center = world.global_transform(blocker).get()?.translation
+            let first = levels[0].clip_from_world.project_point3(center)
+            let second = levels[1].clip_from_world.project_point3(center)
+            assert first.z > 0.0 && first.z < 1.0 && second.z > 1.0
+            let receiver = bevy.math.Z.scale(-3.0)
+            for level in levels[..] {
+                let pos = level.clip_from_world.project_point3(receiver)
+                assert pos.z > 0.0 && pos.z < 1.0
+            }
+            world.set_not_shadow_caster(blocker, true)?
+            assert scene.frame(d, mut world, camera)?.shadow_draws == 0
+            let lit = scene.read()?
+            assert lit[2176] > 60 && lit[2176] < 255
+            let ratio = bevy.color.gamma_function(shaded[2176].to_f32()/255.0) / bevy.color.gamma_function(lit[2176].to_f32()/255.0)
+            let start = settings.first_cascade_far_bound * (1.0 - settings.overlap_proportion)
+            let blend = (3.0 - start) / (settings.first_cascade_far_bound - start)
+            assert (ratio - blend).abs() < 0.02
+            world.set_not_shadow_caster(blocker, false)?
+        }
+        let spot = world.spawn_empty()?
+        world.insert_lighting(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+        assert world.despawn(spot)
+        world.insert_spatial(camera, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(4.0) })])?
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] > 60
+        world.insert_spatial(camera, [.Transform(bevy.transform.Transform { translation: bevy.math.Z })])?
+        let _ = scene.frame(d, mut world, camera)?
+        assert scene.read()?[2176] < 10
+    }
+}

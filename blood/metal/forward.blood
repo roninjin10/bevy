@@ -26,7 +26,17 @@ priv fn extract_view(
     }
     let block = suns.prepare(config, s.ambient, report.points.to_u32(), pbr.local_lights.rectangles())?
     pbr.ambient = block.header.ambient_color.xyz()
-    for light in move block.directional_lights { pbr.lights.push(move light.data) }
+    for light in move block.directional_lights {
+        let .Some(owner) = light.entity else { fail .StaleShadow }
+        let level = 0u64
+        for cascade in move light.cascades {
+            pbr.cascades.push(SunShadowView {
+                light: owner, camera, level, size: settings.directional_map.size, cascade: move cascade
+            })
+            level += 1
+        }
+        pbr.lights.push(move light.data)
+    }
     move pbr
 }
 
@@ -84,6 +94,16 @@ priv fn render_casters(
     let draws = 0u64
     let cubes = 0u64
     let planes = 0u64
+    for i in 0..maps.cascades.len() {
+        let layer: view SunShadowView = maps.cascades[i]
+        let .Some(visible) = w.cascades_visible_entities(layer.light) else { fail .StaleShadow }
+        let .Some(lists) = visible.entities.get_view(layer.camera) else { fail .StaleShadow }
+        if lists.len() <= layer.level { fail .StaleShadow }
+        let encoder = begin_shadow(commands, maps, maps.planes, i, .Clear(0.0))?
+        defer { Metal.end(encoder) }
+        draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder,
+            layer.cascade.clip_from_world, lists[layer.level].entities)?
+    }
     for light in indices.objects.keys_view() {
         let .Some(index) = indices.objects.lookup(light) else { continue }
         let i = index.to_u64()
@@ -91,7 +111,7 @@ priv fn render_casters(
             let layer = i - points
             if layer >= maps.spots.len() { continue }
             let .Some(list) = w.visible_mesh_entities(light) else { fail .StaleShadow }
-            let encoder = begin_shadow(commands, maps, maps.planes, layer, .Clear(0.0))?
+            let encoder = begin_shadow(commands, maps, maps.planes, maps.cascades.len() + layer, .Clear(0.0))?
             defer { Metal.end(encoder) }
             let clip = maps.spots[layer].clip_from_world
             draws += encode_casters(d, maps, w, meshes, assignments, materials, images, encoder, clip, list.entities)?
