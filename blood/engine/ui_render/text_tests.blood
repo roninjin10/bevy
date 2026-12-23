@@ -1,0 +1,118 @@
+namespace bevy.ui_render
+
+priv fn glyph_sample() -> bevy.text.PositionedGlyph {
+    bevy.text.PositionedGlyph {
+        position: bevy.math.Vec2.new(5.0, 6.0), section_index: 0, line_index: 0,
+        atlas_info: bevy.text.GlyphAtlasInfo {
+            texture: .Index(bevy.asset.AssetIndex.from_bits(2)),
+            rect: bevy.math.Rect.new(4.0, 8.0, 12.0, 16.0), offset: bevy.math.Vec2.splat(0.0), is_alpha_mask: true
+        }
+    }
+}
+
+priv fn text_node() -> bevy.ui.UiNode {
+    bevy.ui.UiNode {
+        computed: bevy.ui.ComputedNode {
+            size: bevy.math.Vec2.new(32.0, 24.0), padding: bevy.ui.BorderRect.new(2.0, 2.0, 2.0, 2.0),
+            inverse_scale_factor: 0.5
+        },
+        global: bevy.ui.UiGlobalTransform.from_xy(24.0, 20.0)
+    }
+}
+
+test "UI text places decorations and shadows behind glyphs, with preedit and caret last" {
+    provide { bevy.color.PortableMath } {
+        let layout = bevy.text.TextLayoutInfo {
+            glyphs: [glyph_sample()],
+            run_geometry: [bevy.text.RunGeometry {
+                section_index: 0, bounds: bevy.math.Rect.new(0.0, 0.0, 12.0, 14.0),
+                strikethrough_y: 5.0, strikethrough_thickness: 1.0, underline_y: 11.0, underline_thickness: 2.0
+            }],
+            preedit_underline_rects: [bevy.math.Rect.new(2.0, 14.0, 11.0, 15.0)],
+            selection_rects: [bevy.math.Rect.new(1.0, 2.0, 9.0, 10.0)],
+            cursor: .Some((true, bevy.math.Rect.new(9.0, 0.0, 10.0, 13.0)))
+        }
+        let sections = [bevy.sprite_render.TextSection {
+            background: .Some(.LinearRgba(bevy.color.LinearRgba.gray(0.1))),
+            strikethrough: true, underline: true, underline_color: .Some(.LinearRgba(bevy.color.LinearRgba.gray(0.3)))
+        }]
+        let style = bevy.ui.UiTextStyle {
+            cursor: .Some(bevy.text.TextCursorStyle {}), mode: .ReadOnly,
+            shadow: .Some(bevy.sprite_render.Text2dShadow { offset: bevy.math.Vec2.new(1.0, 2.0) })
+        }
+        let text = bevy.ui.UiText.extract(layout, sections, style)
+        let meta = UiMeta {}
+        assert meta.push_text(text_node(), text, { _ => .Some(bevy.math.Vec2.splat(32.0)) }) == 0
+        assert meta.vertices.len() == 44 && meta.indices.len() == 66
+        assert meta.vertices[0].position == bevy.math.Vec2.new(11.0, 12.0)
+        assert meta.vertices[4].color == bevy.color.LinearRgba.gray(0.1)
+        assert meta.vertices[8].flags == TEXTURED && meta.vertices[8].position == bevy.math.Vec2.new(13.0, 16.0)
+        assert meta.vertices[12].position == bevy.math.Vec2.new(12.0, 19.0)
+        assert meta.vertices[16].position == bevy.math.Vec2.new(12.0, 25.0)
+        assert meta.vertices[20].position == bevy.math.Vec2.new(14.0, 28.0)
+        assert meta.vertices[24].flags == TEXTURED && meta.vertices[24].position == bevy.math.Vec2.new(11.0, 12.0)
+        assert meta.vertices[28].position.y == 15.0
+        assert meta.vertices[32].color == bevy.color.LinearRgba.gray(0.3)
+        assert meta.vertices[36].position.y == 24.0
+        assert meta.vertices[40].position == bevy.math.Vec2.new(19.0, 10.0)
+        assert meta.batches.len() == 1
+    }
+}
+
+test "UI text clips a scrolled glyph against both the content box and a parent" {
+    provide { bevy.color.PortableMath } {
+        let node = text_node()
+        node.clip.push_rect(bevy.math.Rect.new(0.0, 14.0, 30.0, 23.0), bevy.math.Affine2 {})
+        let text = bevy.ui.UiText.extract(bevy.text.TextLayoutInfo { glyphs: [glyph_sample()] }, [],
+            bevy.ui.UiTextStyle { viewport: .Some(bevy.text.TextViewport { offset: bevy.math.Vec2.new(3.0, 0.0) }) })
+        let meta = UiMeta {}
+        assert meta.push_text(node, text, { _ => .None }) == 1
+        assert meta.vertices.is_empty()
+        assert meta.push_text(node, text, { _ => .Some(bevy.math.Vec2.splat(32.0)) }) == 0
+        assert meta.vertices.len() == 4
+        for v in meta.vertices {
+            assert (v.position.x == 10.0 || v.position.x == 16.0) && (v.position.y == 14.0 || v.position.y == 20.0)
+            assert v.uv.x == (v.position.x - 4.0) / 32.0
+            assert v.uv.y == (v.position.y - 4.0) / 32.0
+        }
+        assert node.clip.rects().len() == 1
+    }
+}
+
+test "UI text draws inline images after the caret without scrolling their local origin" {
+    provide { bevy.color.PortableMath } {
+        let id = bevy.ecs.Entity.new(5, 1)?
+        let missing = bevy.ecs.Entity.new(6, 1)?
+        let rect = bevy.math.Rect.new(3.0, 4.0, 11.0, 9.0)
+        let layout = bevy.text.TextLayoutInfo {
+            cursor: .Some((true, rect)), inline_boxes: [(id, .InFlow, rect), (missing, .OutOfFlow, rect)]
+        }
+        let text = bevy.ui.UiText.extract(layout, [], bevy.ui.UiTextStyle {
+            viewport: .Some(bevy.text.TextViewport { offset: bevy.math.Vec2.new(2.0, 0.0) }),
+            cursor: .Some(bevy.text.TextCursorStyle {}), mode: .Editable
+        })
+        text.extract_inline(layout, { entity =>
+            if entity != id { return .None }
+            .Some(bevy.ui.UiImage { id: .Index(bevy.asset.AssetIndex.from_bits(17)), flip_x: true })
+        })
+        let meta = UiMeta {}
+        assert meta.push_text(text_node(), text, { _ => .Some(bevy.math.Vec2.splat(16.0)) }) == 0
+        assert meta.vertices.len() == 8
+        assert meta.vertices[0].position == bevy.math.Vec2.new(11.0, 14.0)
+        assert meta.vertices[4].position == bevy.math.Vec2.new(13.0, 14.0)
+        assert meta.vertices[4].uv == bevy.math.Vec2.new(1.0, 0.0)
+        assert meta.vertices[6].uv == bevy.math.Vec2.new(0.0, 1.0)
+        assert meta.vertices[4].flags == TEXTURED
+    }
+}
+
+test "UI text scales a cached one-times layout to a two-times display about the content origin" {
+    provide { bevy.color.PortableMath } {
+        let text = bevy.ui.UiText.extract(bevy.text.TextLayoutInfo { glyphs: [glyph_sample()] }, [],
+            bevy.ui.UiTextStyle { layout_scale: .Some(1.0) })
+        let meta = UiMeta {}
+        assert meta.push_text(text_node(), text, { _ => .Some(bevy.math.Vec2.splat(32.0)) }) == 0
+        assert meta.vertices[0].position == bevy.math.Vec2.new(12.0, 14.0)
+        assert meta.vertices[2].position == bevy.math.Vec2.new(28.0, 30.0)
+    }
+}

@@ -1,0 +1,108 @@
+namespace bevy.ui_render
+
+priv fn text_quad(transform: bevy.math.Affine2, rect: bevy.math.Rect) -> Quad {
+    let matrix = transform
+    matrix.translation = transform.transform_point(rect.center())
+    Quad { transform: matrix, size: rect.size(), radius: bevy.ui.ResolvedBorderRadius {} }
+}
+
+priv fn text_rects(
+    mut meta: UiMeta, clip: bevy.ui.CalculatedClip, transform: bevy.math.Affine2,
+    items: [bevy.ui.TextRect], shadow: Option<bevy.color.LinearRgba>
+) {
+    for item in items {
+        let q = text_quad(transform, item.rect)
+        q.radius = item.radius
+        push_quad(mut meta, clip, q, shadow ?? item.color, 0)
+    }
+}
+
+priv fn text_glyphs(
+    mut meta: UiMeta, clip: bevy.ui.CalculatedClip, transform: bevy.math.Affine2,
+    glyphs: [bevy.ui.UiGlyph], shadow: Option<bevy.color.LinearRgba>,
+    resolve: (bevy.asset.AssetId<bevy.image.Image>) -> Option<bevy.math.Vec2> from {}
+) -> u64 {
+    let missing = 0u64
+    let i = 0u64
+    while i < glyphs.len() {
+        let id = glyphs[i].texture
+        let start = i
+        while i < glyphs.len() && glyphs[i].texture == id { i += 1 }
+        let .Some(size) = resolve(id) else { missing += 1; continue }
+        if size.x <= 0.0 || size.y <= 0.0 { missing += 1; continue }
+        for g in glyphs[start..i] {
+            if g.rect.is_empty() { continue }
+            let rect = bevy.math.Rect.from_center_size(g.position, g.rect.size())
+            let q = text_quad(transform, rect)
+            q.uv_min = g.rect.min.div(size)
+            q.uv_max = g.rect.max.div(size)
+            emit_quad(mut meta, clip, q, shadow ?? g.color, TEXTURED, .Some(id))
+        }
+    }
+    missing
+}
+
+priv fn paint_text(
+    mut meta: UiMeta, clip: bevy.ui.CalculatedClip, node: bevy.ui.UiNode, text: bevy.ui.UiText,
+    resolve: (bevy.asset.AssetId<bevy.image.Image>) -> Option<bevy.math.Vec2> from {}
+) -> u64 {
+    let content = node.global.affine
+    content.translation = content.transform_point(node.computed.content_box().min)
+    let spacing = node.computed.inverse_scale_factor
+    let layout_scale = text.layout_scale ?? (1.0 / spacing)
+    if layout_scale <= 0.0 || !layout_scale.is_finite() { return 0 }
+    if text.layout_scale.is_some() {
+        let scale = 1.0 / (layout_scale * spacing)
+        content.x = content.x.scale(scale)
+        content.y = content.y.scale(scale)
+    }
+    let transform = content
+    if text.viewport_offset is .Some(offset) {
+        transform.translation = content.transform_point(offset.scale(-1.0))
+    }
+    text_rects(mut meta, clip, transform, text.selections, .None)
+    text_rects(mut meta, clip, transform, text.backgrounds, .None)
+    if text.shadow_color.alpha > 0.0 {
+        let shadow = transform
+        let shift = text.shadow_offset.scale(layout_scale)
+        shadow.translation = transform.transform_point(shift)
+        let color: Option<bevy.color.LinearRgba> = .Some(text.shadow_color)
+        let _ = text_glyphs(mut meta, clip, shadow, text.glyphs, color, resolve)
+        text_rects(mut meta, clip, shadow, text.strike_through, color)
+        text_rects(mut meta, clip, shadow, text.underline, color)
+    }
+    let missing = text_glyphs(mut meta, clip, transform, text.glyphs, .None, resolve)
+    missing += text_glyphs(mut meta, clip, transform, text.placeholders, .None, resolve)
+    text_rects(mut meta, clip, transform, text.strike_through, .None)
+    text_rects(mut meta, clip, transform, text.underline, .None)
+    if text.cursor is .Some(caret) {
+        push_quad(mut meta, clip, text_quad(transform, caret.rect), caret.color, 0)
+    }
+    // Inline boxes are already in content coordinates. The editor's
+    // scroll offset applies to glyphs and decorations only.
+    if !text.inline_images.is_empty() {
+        for item in text.inline_images {
+            let image = item.1
+            if resolve(image.id).is_none() { missing += 1; continue }
+            let quad = text_quad(content, item.0)
+            if image.flip_x { std.mem.swap(mut quad.uv_min.x, mut quad.uv_max.x) }
+            if image.flip_y { std.mem.swap(mut quad.uv_min.y, mut quad.uv_max.y) }
+            emit_quad(mut meta, clip, quad, image.color, TEXTURED, .Some(image.id))
+        }
+    }
+    missing
+}
+
+/// Return the number of atlas runs waiting on a texture upload. Editable
+/// text is clipped to the content box in addition to the inherited clip.
+pub fn UiMeta.push_text(
+    mut meta: UiMeta, node: bevy.ui.UiNode, text: bevy.ui.UiText,
+    resolve: (bevy.asset.AssetId<bevy.image.Image>) -> Option<bevy.math.Vec2> from {}
+) -> u64 {
+    if node.ghost || node.display_none() || node.clip.is_fully_clipped() { return 0 }
+    if text.viewport_offset.is_some() {
+        let clip = node.clip.with_rect(node.computed.content_box(), node.global)
+        return paint_text(mut meta, clip, node, text, resolve)
+    }
+    paint_text(mut meta, node.clip, node, text, resolve)
+}

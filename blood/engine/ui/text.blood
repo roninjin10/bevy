@@ -1,0 +1,142 @@
+namespace bevy.ui
+
+pub struct UiTextStyle {
+    /// Set this for a cached layout measured at a fixed display scale.
+    /// Otherwise coordinates are already physical pixels.
+    pub layout_scale: Option<f32> = .None
+    pub color: bevy.color.Color = .Srgba(bevy.color.Srgba {})
+    pub shadow: Option<bevy.sprite_render.Text2dShadow> = .None
+    pub placeholder: Option<bevy.text.PlaceholderColor> = .None
+    pub cursor: Option<bevy.text.TextCursorStyle> = .None
+    pub viewport: Option<bevy.text.TextViewport> = .None
+    pub mode: bevy.text.TextReadWriteMode = .Static
+    pub focused: bool = false
+}
+
+@derive(Copy)
+pub struct TextRect {
+    pub rect: bevy.math.Rect
+    pub color: bevy.color.LinearRgba
+    pub radius: ResolvedBorderRadius = ResolvedBorderRadius {}
+}
+
+pub struct UiGlyph {
+    pub position: bevy.math.Vec2
+    pub rect: bevy.math.Rect
+    pub color: bevy.color.LinearRgba
+    pub texture: bevy.asset.AssetId<bevy.image.Image>
+}
+
+priv fn glyph(g: bevy.text.PositionedGlyph, color: bevy.color.LinearRgba) -> UiGlyph {
+    UiGlyph { position: g.position, rect: g.atlas_info.rect, texture: g.atlas_info.texture, color }
+}
+
+/// Render data stays in physical text coordinates until the UI pass
+/// applies the node transform, content inset and editable viewport.
+pub struct UiText {
+    pub layout_scale: Option<f32> = .None
+    pub inline_images: Vec<(bevy.math.Rect, UiImage)> = []
+    pub glyphs: Vec<UiGlyph> = []
+    pub placeholders: Vec<UiGlyph> = []
+    pub selections: Vec<TextRect> = []
+    pub backgrounds: Vec<TextRect> = []
+    pub strike_through: Vec<TextRect> = []
+    pub underline: Vec<TextRect> = []
+    pub cursor: Option<TextRect> = .None
+    pub viewport_offset: Option<bevy.math.Vec2> = .None
+    pub shadow_color: bevy.color.LinearRgba = CLEAR
+    pub shadow_offset: bevy.math.Vec2 = ORIGIN
+}
+
+priv fn extract_cursor(mut text: UiText, layout: bevy.text.TextLayoutInfo, style: UiTextStyle) needs { bevy.color.ColorMath } {
+    if style.mode == .Static { return }
+    let .Some(cursor) = style.cursor else { return }
+    if layout.cursor is .Some((true, rect)) && !rect.is_empty() && !cursor.color.is_fully_transparent() {
+        text.cursor = .Some(TextRect { rect, color: cursor.color.to_linear() })
+    }
+    let color = cursor.selection(style.focused && style.mode == .Editable).to_linear()
+    if color.alpha <= 0.0 { return }
+    for i in 0..layout.selection_rects.len() {
+        let rect = layout.selection_rects[i]
+        let r = cursor.radius(rect.height())
+        let c = bevy.text.selection_corners(layout.selection_rects, i, r)
+        let radius = ResolvedBorderRadius {
+            top_left: bevy.math.Vec2.new(c[0], r), top_right: bevy.math.Vec2.new(c[1], r),
+            bottom_left: bevy.math.Vec2.new(c[2], r), bottom_right: bevy.math.Vec2.new(c[3], r)
+        }
+        text.selections.push(TextRect { rect, color, radius })
+    }
+}
+
+pub fn UiText.extract(
+    layout: bevy.text.TextLayoutInfo, sections: [bevy.sprite_render.TextSection], style: UiTextStyle
+) -> UiText from {} needs { bevy.color.ColorMath } {
+    let text = UiText { layout_scale: style.layout_scale }
+    extract_cursor(mut text, layout, style)
+    let selected: Option<bevy.color.LinearRgba> = .None
+    if style.cursor is .Some(cursor) && cursor.selected_text_color is .Some(tint) {
+        selected = .Some(tint.to_linear())
+    }
+    let base = style.color.to_linear()
+    if style.shadow is .Some(shadow) {
+        text.shadow_color = shadow.color.to_linear()
+        text.shadow_offset = shadow.offset
+    }
+    for run in layout.run_geometry {
+        let section = run.section_index.to_u64()
+        if section >= sections.len() { continue }
+        let s = sections[section]
+        if s.background is .Some(bg) {
+            text.backgrounds.push(TextRect { rect: run.bounds, color: bg.to_linear() })
+        }
+        if s.strikethrough {
+            text.strike_through.push(TextRect {
+                rect: bevy.math.Rect.from_center_size(run.strikethrough_position(), run.strikethrough_size()),
+                color: (s.strikethrough_color ?? s.color).to_linear()
+            })
+        }
+        if s.underline {
+            text.underline.push(TextRect {
+                rect: bevy.math.Rect.from_center_size(run.underline_position(), run.underline_size()),
+                color: (s.underline_color ?? s.color).to_linear()
+            })
+        }
+    }
+    for rect in layout.preedit_underline_rects { text.underline.push(TextRect { rect, color: base }) }
+    let index = 0u32
+    let current = base
+    for g in layout.glyphs {
+        if index != g.section_index {
+            index = g.section_index
+            current = if index.to_u64() < sections.len() { sections[index.to_u64()].color.to_linear() } else { base }
+        }
+        let color = current
+        if !g.atlas_info.is_alpha_mask { color = bevy.color.LinearRgba {} }
+        else if selected is .Some(tint) {
+            let rect = bevy.math.Rect.from_center_size(g.position, g.atlas_info.rect.size())
+            if bevy.text.glyph_is_selected(rect, layout.selection_rects) { color = tint }
+        }
+        text.glyphs.push(glyph(g, color))
+    }
+    if style.viewport is .Some(viewport) {
+        text.viewport_offset = .Some(viewport.offset)
+        let hint = bevy.text.PlaceholderColor.resolve(style.placeholder, style.color).to_linear()
+        let white = bevy.color.LinearRgba { alpha: hint.alpha }
+        for g in layout.placeholder_glyphs {
+            text.placeholders.push(glyph(g, if g.atlas_info.is_alpha_mask { hint } else { white }))
+        }
+    }
+    move text
+}
+
+pub fn UiText.extract_inline(
+    mut text: UiText, layout: bevy.text.TextLayoutInfo, lookup: bevy.ecs.Entity -> Option<UiImage> from {}
+) {
+    text.inline_images.clear()
+    for item in layout.inline_boxes {
+        if item.2.is_empty() { continue }
+        let .Some(image) = lookup(item.0) else { continue }
+        if image.color.alpha <= 0.0 || image.id == .Uuid(bevy.image.TRANSPARENT_IMAGE_UUID) { continue }
+        text.inline_images.push((item.2, move image))
+    }
+}

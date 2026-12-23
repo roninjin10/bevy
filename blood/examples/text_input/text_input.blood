@@ -7,6 +7,8 @@ priv enum System { Pointer, Keyboard, Submit, FocusChanges, Widget(bevy.ui_widge
 priv enum Value { Exit(bevy.app.AppExit) }
 
 priv struct Frame {
+    sprites: u64
+    ui: bevy_metal.UiReport
     ime_enabled: bool
     candidate: bevy.math.Vec2
     pixels: Vec<u8>, left: str, selected: str, right: str, output: str
@@ -14,28 +16,28 @@ priv struct Frame {
 
 priv fn rgb(r: u8, g: u8, b: u8) -> bevy.color.Color { .Srgba(bevy.color.Srgba.rgba_u8(r, g, b, 255)) }
 
-priv fn place(mut w: bevy.ecs.World<Value>, id: bevy.ecs.Entity, x: f32, y: f32, z: f32) fails { bevy.ecs.ComponentError } {
-    w.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(x, y, z) })])?
+priv fn centered(size: bevy.math.Vec2, y: f32) -> bevy.ui.NodeStyle {
+    bevy.ui.NodeStyle {
+        justify_self: .Some(.Center), align_self: .Some(.Center),
+        width: bevy.ui.AxisStyle { preferred: .Px(size.x) }, height: bevy.ui.AxisStyle { preferred: .Px(size.y) },
+        inset: bevy.ui.UiRect.new(.Auto, .Auto, .Px(y), .Auto)
+    }
 }
 
-priv fn panel(
-    mut w: bevy.ecs.World<Value>, mut sprites: bevy.ecs.Sprites, x: f32, y: f32,
-    width: f32, height: f32, background: bevy.color.Color
-) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
-    let outer = w.spawn_empty()?
-    let inner = w.spawn_empty()?
-    sprites.insert(mut w, outer, bevy.sprite.Sprite.from_color(rgb(203, 213, 225), bevy.math.Vec2.new(width + 4.0, height + 4.0)))?
-    sprites.insert(mut w, inner, bevy.sprite.Sprite.from_color(background, bevy.math.Vec2.new(width, height)))?
-    place(mut w, outer, x, y, 0.0)?
-    place(mut w, inner, x, y, 1.0)?
+priv fn panel(move style: bevy.ui.NodeStyle, background: bevy.color.Color) -> bevy.ui.UiNode needs { bevy.color.ColorMath } {
+    style.border = bevy.ui.UiRect.all(.Px(2.0))
+    let edge = rgb(203, 213, 225).to_linear()
+    bevy.ui.UiNode {
+        layout_style: .Some(move style), use_rounding: .Some(false),
+        paint: bevy.ui.UiPaint { background_color: background.to_linear(), border_color: [edge, edge, edge, edge] }
+    }
 }
 
 priv fn label(
-    mut w: bevy.ecs.World<Value>, mut scene: bevy_metal.Offscreen2d, mut atlases: bevy.text.FontAtlasSet,
+    mut scene: bevy_metal.Offscreen2d, mut atlases: bevy.text.FontAtlasSet,
     face: bevy.text.FontFace, text: str, heading: bool
-) -> bevy.ecs.Entity needs { bevy.math.Trigonometry } fails {
-    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.image.TextureAccessError,
-    bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError, bevy.sprite_render.Text2dError
+) -> (bevy.math.Vec2, bevy.ui.UiText) needs { bevy.math.Trigonometry, bevy.color.ColorMath } fails {
+    bevy.image.TextureAccessError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError
 } {
     let settings = bevy.text.SimpleText {
         font: bevy.text.FontAtlasKey.new(if heading { 2 } else { 1 }, bevy.text.RasterSettings { size: if heading { 25.0 } else { 24.0 } }),
@@ -45,11 +47,7 @@ priv fn label(
     let block = face.layout_simple(text, settings)?
     let info = bevy.text.TextLayoutInfo {}
     info.update(mut atlases, mut scene.images, face, block)?
-    let style = bevy.sprite_render.Text2dStyle { anchor: if heading { bevy.sprite.CENTER } else { bevy.sprite.TOP_LEFT } }
-    let root = bevy.sprite_render.spawn_text2d(mut w, mut scene.sprites, mut scene.images, info, style, [])?
-    if heading { place(mut w, root, 0.0, 68.0, 2.0)? }
-    else { place(mut w, root, -190.0, -44.0, 2.0)? }
-    root
+    (info.size, bevy.ui.UiText.extract(info, [], bevy.ui.UiTextStyle { layout_scale: .Some(1.0) }))
 }
 
 priv fn key(
@@ -81,32 +79,40 @@ priv fn sample_keys(mut events: bevy.window.WindowMessages, step: u64) {
     }
 }
 
-priv fn field_boxes(sizes: [bevy.math.Vec2; 2]) -> [bevy.math.Rect; 2] fails {
-    bevy.ecs.EntityError, bevy.ecs.HierarchyError
-} {
-    let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+priv struct InputRow { boxes: [bevy.math.Rect; 2], nodes: Vec<bevy.ecs.Entity> }
+
+priv fn input_row(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>, sizes: [bevy.math.Vec2; 2]
+) -> InputRow needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError } {
     let row = ui.spawn(bevy.ui.UiNode {
         use_rounding: .Some(false),
-        layout_style: .Some(bevy.ui.NodeStyle { gap: bevy.ui.Val2.px(16.0, 0.0), align_items: .Center })
+        layout_style: .Some(bevy.ui.NodeStyle {
+            justify_self: .Some(.Center), align_self: .Some(.Center),
+            gap: bevy.ui.Val2.px(16.0, 0.0), align_items: .Center
+        })
     })?
-    let ids: Vec<bevy.ecs.Entity> = []
+    let nodes: Vec<bevy.ecs.Entity> = []
     for size in sizes {
-        let id = ui.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
-            intrinsic: size, border: bevy.ui.UiRect.all(.Px(2.0))
-        }) })?
+        let style = bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(size.x) },
+            height: bevy.ui.AxisStyle { preferred: .Px(size.y) },
+            box_sizing: .ContentBox, shrink: 0.0
+        }
+        let id = ui.spawn(panel(move style, rgb(169, 169, 169)))?
         ui.add_child(row, id)?
-        ids.push(id)
+        nodes.push(id)
     }
-    let ctx = bevy.ui.ValContext {}
+    // Input and IME coordinates are logical and relative to window center.
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(800.0, 420.0) }
     let _ = bevy.ui.compute_ui_layout(mut ui, ctx, { _, mut _ => 0.0 })
     let _ = bevy.ui.update_computed_nodes(mut ui, ctx, { _, mut _ => 0.0 })
     let origin = ui.get(row)?.global.affine.translation
     let boxes: Vec<bevy.math.Rect> = []
-    for id in ids {
+    for id in nodes {
         let node = ui.get(id)?
         boxes.push(node.computed.content_box().translate(node.global.affine.translation.sub(origin)))
     }
-    [boxes[0], boxes[1]]
+    InputRow { boxes: [boxes[0], boxes[1]], nodes: move nodes }
 }
 
 priv fn mouse(
@@ -147,7 +153,7 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
     bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.HierarchyError,
     bevy.image.TextureAccessError, bevy_metal.MetalError, std.sys.IoError, bevy.sprite_render.SpriteMeshError,
     bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError,
-    bevy.sprite_render.Text2dError, bevy.text.MaskError
+    bevy.text.MaskError
 } {
     if mode == .Window { bevy_metal.launch_application()? }
     let app = bevy.app.App.new<bevy_metal.DesktopSystem<System>>()
@@ -176,21 +182,27 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
         font: bevy.text.FontAtlasKey.new(1, bevy.text.RasterSettings { size: 24.0 }),
         layout: bevy.text.TextLayout.no_wrap()
     }
-    let _ = label(mut w, mut scene, mut atlases, heading, "Enter to submit text\nTab to switch inputs", true)?
-    panel(mut w, mut scene.sprites, 0.0, -60.0, 396.0, 48.0, rgb(43, 43, 43))?
+    let ui = device.ui_pass()?
+    defer { ui.release() }
+    let (heading_size, title) = label(mut scene, mut atlases, heading, "Enter to submit text\nTab to switch inputs", true)?
+    let _ = ui.world.spawn(bevy.ui.UiNode {
+        layout_style: .Some(centered(heading_size, -68.0)), text: .Some(move title)
+    })?
+    let result_style = centered(bevy.math.Vec2.new(400.0, 52.0), 60.0)
+    result_style.padding = bevy.ui.UiRect.all(.Px(8.0))
+    let output_root = ui.world.spawn(panel(move result_style, rgb(43, 43, 43)))?
     let fields = bevy.ecs.World.new<bevy.ui_widgets.TextField>()?
     let focus = bevy.input_focus.InputFocus.new()
     let visible = bevy.input_focus.InputFocusVisible {}
     let group = fields.spawn_empty()?
     fields.insert_focus(group, [.TabGroup(bevy.input_focus.TabGroup.new(0)), .AutoFocus], mut focus)?
     let ids: Vec<bevy.ecs.Entity> = []
-    let roots: Vec<Option<bevy.ecs.Entity>> = [.None, .None]
     let template = bevy.ui_widgets.TextField.new("")
     template.widget.mac = true
     template.input.visible_width = .Some(10.0)
     let measure = bevy.ui.TextInputMeasure.from_field(template.input, face, settings, 1.0)
     let size = bevy.ui.Measure.measure<bevy.ui.TextInputMeasure>(measure, bevy.ui.MeasureArgs {})
-    let boxes = field_boxes([size, size])?
+    let InputRow { nodes, boxes } = input_row(mut ui.world, [size, size])?
     for i in 0..2 {
         let field = template.clone()
         field.geometry.content = boxes[i]
@@ -201,14 +213,12 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
         fields.insert_focus(id, [.TabIndex(i.to_i32())], mut focus)?
         fields.add_child(group, id)?
         ids.push(id)
-        panel(mut w, mut scene.sprites, boxes[i].center().x, -boxes[i].center().y, size.x, size.y, rgb(169, 169, 169))?
     }
     let game = bevy.app.RunningApp.new(move app, move w)?
     let clipboard = bevy.clipboard.Clipboard.new()
     let router = bevy.ui_widgets.TextInputRouter.new(desktop.runtime.messages.ime)
     let reader = desktop.runtime.messages.keyboard.keys.cursor()
     let output = ""
-    let output_root: Option<bevy.ecs.Entity> = .None
     let samples: Vec<Frame> = []
     let step = 0u64
     while mode == .Window || step < 7 {
@@ -269,21 +279,28 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
             break
         }
         if submitted {
-            if output_root.take() is .Some(old) { let _ = game.world.despawn(old); scene.sprites.track(game.world) }
-            output_root = .Some(label(mut game.world, mut scene, mut atlases, face, output, false)?)
+            let (_, result) = label(mut scene, mut atlases, face, output, false)?
+            let pending: Option<bevy.ui.UiText> = .Some(move result)
+            let _ = ui.world.modify(output_root, { mut node, _ => node.text = pending.take() })
         }
         for i in 0..2 {
             let field = fields.get(ids[i])?
-            if !field.layout.needs_redraw() && roots[i].is_some() { continue }
-            if roots[i].take() is .Some(root) { let _ = game.world.despawn(root); scene.sprites.track(game.world) }
-            let style = bevy.sprite_render.TextFieldStyle { cursor: .Some(bevy.text.TextCursorStyle { selection_radius: 0.22 }) }
+            if !field.layout.needs_redraw() && ui.world.get(nodes[i])?.text.is_some() { continue }
+            let style = bevy.ui.UiTextStyle {
+                layout_scale: .Some(1.0), mode: .Editable, focused: field.layout.focused(),
+                viewport: .Some(field.input.viewport), cursor: .Some(bevy.text.TextCursorStyle { selection_radius: 0.22 })
+            }
             if i == 0 { style.placeholder = .Some(bevy.text.PlaceholderColor { color: rgb(255, 215, 0) }) }
-            let root = bevy.sprite_render.spawn_text_field(mut game.world, mut scene.sprites, mut scene.images, field.layout, field.input.viewport, style)?
-            place(mut game.world, root, boxes[i].center().x, -boxes[i].center().y, 2.0)?
-            roots[i] = .Some(root)
+            let _ = ui.world.modify(nodes[i], { mut node, _ =>
+                node.text = .Some(bevy.ui.UiText.extract(field.layout.info, [], style))
+            })
         }
-        if window is .Some(target) { let _ = desktop.draw_2d(device, mut scene, mut game.world, target)? }
-        else { let _ = scene.frame(device, mut game.world)? }
+        let (sprites, overlay) = if window is .Some(target) {
+            desktop.draw_2d_with_ui(device, mut scene, mut game.world, target, mut ui, { _, mut _ => 0.0 })?
+        } else {
+            let scene_report = scene.frame(device, mut game.world)?
+            (scene_report, scene.composite_ui(device, mut ui, { _, mut _ => 0.0 })?)
+        }
         if mode != .Window && step != 1 && step != 2 && step != 4 {
             let enabled = false
             let candidate = bevy.math.Vec2.splat(0.0)
@@ -292,7 +309,7 @@ priv fn simulate(mode: bevy_example.Mode) -> Vec<Frame> needs {
                 candidate = native.ime_position
             }
             samples.push(Frame {
-                ime_enabled: enabled, candidate,
+                ime_enabled: enabled, candidate, sprites: sprites.draws, ui: overlay,
                 pixels: scene.read()?, left: fields.get(ids[0])?.input.value(),
                 selected: fields.get(ids[0])?.input.selected_text().to_owned(),
                 right: fields.get(ids[1])?.input.raw_text().to_owned(), output: output.clone()
