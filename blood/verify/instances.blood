@@ -1,0 +1,96 @@
+namespace parity
+
+priv fn instance_scene(n: u64, external: bool) -> bevy.world_serialization.DynamicWorld fails {
+    bevy.ecs.EntityError, bevy.reflect.ReflectCloneError
+} {
+    let scene = bevy.world_serialization.DynamicWorld {}
+    for i in 0..n {
+        let entity = bevy.ecs.Entity.new(100 + i.to_u32(), 0)?
+        let target = if external && i == 0 { bevy.ecs.Entity.new(900, 0)? } else { entity }
+        let link = bevy.reflect.to_dynamic(WorldLink { target })?
+        scene.entities.push(bevy.world_serialization.DynamicEntity { entity, components: [move link] })
+    }
+    move scene
+}
+
+priv fn instance_snapshot(
+    mut out: Vec<str>, w: bevy.ecs.World<WorldObject>, s: bevy.world_serialization.WorldInstanceSpawner<WorldObject>,
+    ids: [bevy.world_serialization.InstanceId], old: [bevy.ecs.Entity]
+) {
+    let row: str = ""
+    for id in ids {
+        let live: u64 = 0
+        let same: u64 = 0
+        let dead: u64 = 0
+        let entities = s.iter_instance_entities(id)
+        for e in entities {
+            if w.contains(e) { live += 1 }
+            if w.get_typed(e, bevy.reflect.TypeId.of<WorldLink>()) is .Some(.Link(link)) {
+                if link.target == e { same += 1 }
+                if !w.contains(link.target) { dead += 1 }
+            }
+        }
+        row = "$row${s.instance_is_ready(id)} ${entities.len()} $live $same $dead "
+    }
+    let kept: u64 = 0
+    for e in old { if w.contains(e) { kept += 1 } }
+    out.push("$row$kept")
+}
+
+priv fn instance_case(
+    mut out: Vec<str>, i: u64, mut s: bevy.world_serialization.WorldInstanceSpawner<WorldObject>,
+    mut scenes: bevy.asset.Assets<bevy.world_serialization.DynamicWorld>,
+    mut worlds: bevy.asset.Assets<bevy.world_serialization.WorldAsset<WorldObject>>
+) needs { std.sys.Random } fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.reflect.ReflectCloneError, bevy.asset.InvalidGenerationError,
+    bevy.world_serialization.WorldInstanceSpawnError
+} {
+    let r = bevy.ecs.ComponentRegistry.new<WorldObject>()?
+    let w = bevy.ecs.World.new<WorldObject>()?
+    let key = bevy.asset.AssetId.default_id<bevy.world_serialization.DynamicWorld>()
+    let other = bevy.asset.AssetId.default_id<bevy.world_serialization.WorldAsset<WorldObject>>()
+    scenes.insert(key, instance_scene(i % 4, i & 4 != 0)?)?
+    let src = bevy.ecs.World.new<WorldObject>()?
+    for _ in 0..(1 + i % 3) {
+        let e = src.spawn_empty()?
+        let _ = src.insert_typed(e, .Link(WorldLink { target: e }))?
+    }
+    worlds.insert(other, bevy.world_serialization.WorldAsset.new(move src))?
+    let a = s.spawn_dynamic_sync(mut w, scenes, key, r)?
+    let b = s.spawn_dynamic_sync(mut w, scenes, key, r)?
+    let z = s.spawn_sync(mut w, worlds, other, r)?
+    let ids = [a, b, z]
+    let old: Vec<bevy.ecs.Entity> = []
+    for id in ids { for e in s.iter_instance_entities(id) { old.push(e) } }
+    instance_snapshot(mut out, w, s, ids, old)
+    if i & 8 != 0 { s.unregister_instance(a) } else { s.despawn_instance_sync(mut w, a) }
+    if i & 16 != 0 { s.despawn_instance_sync(mut w, z) }
+    instance_snapshot(mut out, w, s, ids, old)
+    scenes.insert(key, instance_scene(3 - i % 4, i & 4 == 0)?)?
+    if i & 32 != 0 { s.update_spawned_dynamic_worlds(mut w, scenes, [key], r)? }
+    if i & 64 != 0 { s.update_spawned_instances(mut w, worlds, [other], r)? }
+    instance_snapshot(mut out, w, s, ids, old)
+    s.despawn_dynamic_sync(mut w, key)
+    s.despawn_sync(mut w, other)
+    instance_snapshot(mut out, w, s, ids, old)
+}
+
+priv fn instance_samples(mut out: Vec<str>) -> Option<()> needs { std.sys.Random } {
+    for i in 0..128 {
+        let s = bevy.world_serialization.WorldInstanceSpawner.new<WorldObject>()
+        let scenes = bevy.asset.Assets.new<bevy.world_serialization.DynamicWorld>()
+        let worlds = bevy.asset.Assets.new<bevy.world_serialization.WorldAsset<WorldObject>>()
+        let ok: Option<()> = try instance_case(mut out, i, mut s, mut scenes, mut worlds)
+        s.deinit()
+        scenes.deinit()
+        worlds.deinit()
+        if ok.is_none() { return .None }
+    }
+    .Some(())
+}
+
+priv fn instances(data: [u8]) needs { std.sys.Stdio, std.sys.Random } fails { VerificationError } {
+    let out: Vec<str> = []
+    let ok = instance_samples(mut out)
+    compare_ecs_snapshots(data, "world instances", 512, .InstanceMismatch, out, ok)?
+}

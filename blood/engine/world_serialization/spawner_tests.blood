@@ -1,0 +1,94 @@
+namespace bevy.world_serialization
+
+priv fn sync_instances(
+    mut s: WorldInstanceSpawner<Objects>, mut w: bevy.ecs.World<Objects>, r: bevy.ecs.ComponentRegistry<Objects>,
+    mut scenes: bevy.asset.Assets<DynamicWorld>, mut worlds: bevy.asset.Assets<WorldAsset<Objects>>,
+    move scene: DynamicWorld, move asset: WorldAsset<Objects>
+) needs { std.sys.Random } fails { WorldInstanceSpawnError, bevy.asset.InvalidGenerationError } {
+    let key = bevy.asset.AssetId.default_id<DynamicWorld>()
+    let other = bevy.asset.AssetId.default_id<WorldAsset<Objects>>()
+    assert (try s.spawn_dynamic_sync(mut w, scenes, key, r)) is .Err(.NonExistentDynamicWorld(id)) && id == key
+    assert (try s.spawn_sync(mut w, worlds, other, r)) is .Err(.NonExistentWorldAsset(_))
+    assert s.drain_ready().is_empty()
+    scenes.insert(key, move scene)?
+    worlds.insert(other, move asset)?
+    let a = s.spawn_dynamic_sync(mut w, scenes, key, r)?
+    let b = s.spawn_dynamic_sync(mut w, scenes, key, r)?
+    let c = s.spawn_sync(mut w, worlds, other, r)?
+    assert a != b && b != c && c != a
+    let events = s.drain_ready()
+    assert events.len() == 3 && events[0].instance_id == a && events[1].instance_id == b
+    assert events[2].instance_id == c && events[2].entity == bevy.ecs.PLACEHOLDER
+    assert s.drain_ready().is_empty()
+    let x = s.iter_instance_entities(a)[0]
+    let y = s.iter_instance_entities(b)[0]
+    let z = s.iter_instance_entities(c)[0]
+    assert x != y && y != z && z != x
+    for e in [x, y, z] {
+        assert w.get_typed(e, bevy.reflect.TypeId.of<Link>()) is .Some(.LinkValue(v)) && v.target == e
+    }
+    s.unregister_instance(a)
+    assert !s.instance_is_ready(a) && s.iter_instance_entities(a).is_empty() && w.contains(x)
+    s.despawn_dynamic_sync(mut w, key)
+    assert w.contains(x) && !w.contains(y) && w.contains(z)
+    assert !s.instance_is_ready(b) && s.instance_is_ready(c)
+    assert w.despawn(z)
+    s.despawn_instance_sync(mut w, c)
+    s.despawn_sync(mut w, other)
+    assert !s.instance_is_ready(c) && w.contains(x)
+}
+
+test "world instances retain independent maps and unregister without despawning" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let e = bevy.ecs.Entity.new(11, 2)?
+    let scene = DynamicWorld {
+        entities: [DynamicEntity { entity: e, components: [bevy.reflect.to_dynamic(Link { target: e })?] }]
+    }
+    let asset = WorldAsset.from_dynamic_world(scene, r)?
+    provide { std.sys.Random.Live } {
+        let s = WorldInstanceSpawner.new<Objects>()
+        let scenes = bevy.asset.Assets.new<DynamicWorld>()
+        let worlds = bevy.asset.Assets.new<WorldAsset<Objects>>()
+        let ok: Option<()> = try sync_instances(mut s, mut w, r, mut scenes, mut worlds, move scene, move asset)
+        s.deinit()
+        scenes.deinit()
+        worlds.deinit()
+        assert ok.is_some()
+    }
+}
+
+priv fn refresh_instances(
+    mut s: WorldInstanceSpawner<Objects>, mut w: bevy.ecs.World<Objects>, r: bevy.ecs.ComponentRegistry<Objects>,
+    mut scenes: bevy.asset.Assets<DynamicWorld>, e: bevy.ecs.Entity
+) needs { std.sys.Random } fails { WorldInstanceSpawnError, bevy.asset.InvalidGenerationError } {
+    let key = bevy.asset.AssetId.default_id<DynamicWorld>()
+    scenes.insert(key, DynamicWorld { entities: [DynamicEntity { entity: e }] })?
+    let id = s.spawn_dynamic_sync(mut w, scenes, key, r)?
+    let before = s.iter_instance_entities(id)[0]
+    let _ = s.drain_ready()
+    let _ = scenes.remove(key)
+    assert (try s.update_spawned_dynamic_worlds(mut w, scenes, [key], r)) is .Err(.NonExistentDynamicWorld(k)) && k == key
+    assert !w.contains(before) && s.instance_is_ready(id) && s.iter_instance_entities(id).is_empty()
+    assert s.drain_ready().is_empty()
+    scenes.insert(key, DynamicWorld { entities: [DynamicEntity { entity: e }] })?
+    s.update_spawned_dynamic_worlds(mut w, scenes, [key], r)?
+    let after = s.iter_instance_entities(id)[0]
+    assert w.contains(after) && before != after
+    let events = s.drain_ready()
+    assert events.len() == 1 && events[0].instance_id == id
+}
+
+test "world instances retain registration across a failed reload and recover with a new generation" {
+    let r = bevy.ecs.ComponentRegistry.new<Objects>()?
+    let w = bevy.ecs.World.new<Objects>()?
+    let e = bevy.ecs.Entity.new(22, 8)?
+    provide { std.sys.Random.Live } {
+        let s = WorldInstanceSpawner.new<Objects>()
+        let scenes = bevy.asset.Assets.new<DynamicWorld>()
+        let ok: Option<()> = try refresh_instances(mut s, mut w, r, mut scenes, e)
+        scenes.deinit()
+        s.deinit()
+        assert ok.is_some()
+    }
+}

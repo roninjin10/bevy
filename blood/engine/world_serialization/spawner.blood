@@ -1,0 +1,222 @@
+namespace bevy.world_serialization
+
+@derive(Copy, Eq, Hash)
+pub struct InstanceId { priv uuid: std.Uuid }
+
+@derive(Copy, Eq)
+pub struct WorldInstanceReady {
+    pub entity: bevy.ecs.Entity
+    pub instance_id: InstanceId
+}
+
+priv struct InstanceInfo {
+    entity_map: Map<bevy.ecs.Entity, bevy.ecs.Entity>
+    parent: Option<bevy.ecs.Entity> = .None
+}
+
+priv struct Instances {
+    active: Map<InstanceId, InstanceInfo>
+    empty_entities: Vec<bevy.ecs.Entity> = []
+    ready: Vec<WorldInstanceReady> = []
+}
+
+priv linear struct Pending<A> {
+    handle: bevy.asset.Handle<A>
+    id: InstanceId
+    parent: Option<bevy.ecs.Entity>
+}
+
+priv linear struct ByAsset<A> {
+    pending: Vec<Pending<A>>
+    groups: Map<bevy.asset.AssetId<A>, Vec<InstanceId>>
+}
+
+pub linear struct WorldInstanceSpawner<B> {
+    priv instances: Instances
+    priv dynamic: ByAsset<DynamicWorld>
+    priv concrete: ByAsset<WorldAsset<B>>
+}
+
+pub fn WorldInstanceSpawner.new<B>() -> WorldInstanceSpawner<B> {
+    WorldInstanceSpawner {
+        instances: Instances { active: Map.new() },
+        dynamic: ByAsset { groups: Map.new(), pending: Vec.new_linear() },
+        concrete: ByAsset { groups: Map.new(), pending: Vec.new_linear() }
+    }
+}
+
+pub fn WorldInstanceSpawner.deinit<B>(move s: WorldInstanceSpawner<B>) {
+    let WorldInstanceSpawner { dynamic, concrete, .. } = move s
+    dynamic.deinit()
+    concrete.deinit()
+}
+
+priv fn ByAsset.deinit<A>(move store: ByAsset<A>) {
+    let ByAsset { pending, .. } = move store
+    for request in move pending {
+        let Pending { handle, .. } = move request
+        handle.release()
+    }
+}
+
+priv fn instance_id() -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    match (try std.Uuid.v4()) {
+        .Ok(uuid) => InstanceId { uuid },
+        .Err(e) => fail .Random(e),
+    }
+}
+
+priv fn record_ready(mut instances: Instances, id: InstanceId, move info: InstanceInfo) {
+    let entity = info.parent.unwrap_or(bevy.ecs.PLACEHOLDER)
+    instances.ready.push(WorldInstanceReady { entity, instance_id: id })
+    instances.active.insert(id, move info)
+}
+
+priv fn register_instance<A>(
+    mut instances: Instances, mut assets: ByAsset<A>, key: bevy.asset.AssetId<A>,
+    id: InstanceId, move info: InstanceInfo
+) {
+    let index = assets.groups.ensure(key, [])
+    let groups = assets.groups.values_view_mut()
+    groups[index].push(id)
+    record_ready(mut instances, id, move info)
+}
+
+pub fn WorldInstanceSpawner.spawn_dynamic_sync<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, assets: bevy.asset.Assets<DynamicWorld>,
+    key: bevy.asset.AssetId<DynamicWorld>, r: bevy.ecs.ComponentRegistry<B>
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    let .Some(scene) = assets.get(key) else { fail .NonExistentDynamicWorld(key) }
+    let id = instance_id()?
+    let info = InstanceInfo { entity_map: Map.new() }
+    scene.write_to_world_with(mut w, mut info.entity_map, r)?
+    register_instance(mut s.instances, mut s.dynamic, key, id, move info)
+    id
+}
+
+pub fn WorldInstanceSpawner.spawn_sync<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, assets: bevy.asset.Assets<WorldAsset<B>>,
+    key: bevy.asset.AssetId<WorldAsset<B>>, r: bevy.ecs.ComponentRegistry<B>
+) -> InstanceId needs { std.sys.Random } fails { WorldInstanceSpawnError } {
+    let .Some(asset) = assets.get(key) else {
+        fail missing_world(key)
+    }
+    let id = instance_id()?
+    let info = InstanceInfo { entity_map: Map.new() }
+    asset.write_to_world_with(mut w, mut info.entity_map, r)?
+    register_instance(mut s.instances, mut s.concrete, key, id, move info)
+    id
+}
+
+pub fn WorldInstanceSpawner.instance_is_ready<B>(s: WorldInstanceSpawner<B>, id: InstanceId) -> bool {
+    s.instances.active.contains(id)
+}
+
+pub fn WorldInstanceSpawner.iter_instance_entities<B>(
+    s: WorldInstanceSpawner<B>, id: InstanceId
+) -> [bevy.ecs.Entity] from { s } {
+    let .Some(info) = s.instances.active.get_view(id) else { return s.instances.empty_entities[..] }
+    info.entity_map.values_view()
+}
+
+pub fn WorldInstanceSpawner.drain_ready<B>(mut s: WorldInstanceSpawner<B>) -> Vec<WorldInstanceReady> {
+    std.mem.replace(mut s.instances.ready, [])
+}
+
+pub fn WorldInstanceSpawner.unregister_instance<B>(mut s: WorldInstanceSpawner<B>, id: InstanceId) {
+    let _ = s.instances.active.remove(id)
+}
+
+priv fn clear_entities<B>(mut w: bevy.ecs.World<B>, mut info: InstanceInfo) {
+    for e in info.entity_map.values_view() {
+        if w.contains(e) { let _ = w.despawn(e) }
+    }
+    info.entity_map.clear()
+}
+
+pub fn WorldInstanceSpawner.despawn_instance_sync<B>(mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, id: InstanceId) {
+    if s.instances.active.remove(id) is .Some(info) { clear_entities(mut w, mut info) }
+}
+
+pub fn WorldInstanceSpawner.despawn_dynamic_sync<B>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, key: bevy.asset.AssetId<DynamicWorld>
+) {
+    if s.dynamic.groups.remove(key) is .Some(ids) {
+        for id in ids { s.despawn_instance_sync(mut w, id) }
+    }
+}
+
+pub fn WorldInstanceSpawner.despawn_sync<B>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, key: bevy.asset.AssetId<WorldAsset<B>>
+) {
+    if s.concrete.groups.remove(key) is .Some(ids) {
+        for id in ids { s.despawn_instance_sync(mut w, id) }
+    }
+}
+
+priv fn missing_world<B>(key: bevy.asset.AssetId<WorldAsset<B>>) -> WorldInstanceSpawnError {
+    .NonExistentWorldAsset(match key { .Index(i) => .Index(i), .Uuid(u) => .Uuid(u) })
+}
+
+priv fn attach_roots<B>(mut w: bevy.ecs.World<B>, info: InstanceInfo) fails { WorldInstanceSpawnError } {
+    let .Some(parent) = info.parent else { return }
+    for e in info.entity_map.values_view() {
+        if w.contains(e) && w.parent(e).is_none() {
+            if (try w.add_child(parent, e)) is .Err(err) { fail .Hierarchy(err) }
+        }
+    }
+}
+
+// Bevy tears down the previous map before looking up the replacement.
+// Write through the stored instance so even a failed reload keeps its partial map.
+priv fn refresh<A: std.Storable, B: std.Storable>(
+    mut instances: Instances, mut store: ByAsset<A>, mut w: bevy.ecs.World<B>, keys: [bevy.asset.AssetId<A>],
+    write: (move bevy.asset.AssetId<A>, mut bevy.ecs.World<B>, mut InstanceInfo) -> Result<(), WorldInstanceSpawnError> from {}
+) fails { WorldInstanceSpawnError } {
+    for key in keys {
+        let .Some(index) = store.groups.index_of_opt(key) else { continue }
+        let orphaned = Set.new<InstanceId>()
+        for id in store.groups.values_view()[index] {
+            let .Some(i) = instances.active.index_of_opt(id) else { continue }
+            let infos = instances.active.values_view_mut()
+            clear_entities(mut w, mut infos[i])
+            if infos[i].parent is .Some(parent) && !w.contains(parent) {
+                let _ = orphaned.insert(id)
+                continue
+            }
+            if write(key.clone(), mut w, mut infos[i]) is .Err(err) { fail err }
+            attach_roots(mut w, infos[i])?
+            let entity = infos[i].parent.unwrap_or(bevy.ecs.PLACEHOLDER)
+            instances.ready.push(WorldInstanceReady { entity, instance_id: id })
+        }
+        if !orphaned.is_empty() {
+            let groups = store.groups.values_view_mut()
+            remove_orphans(mut groups[index], orphaned)
+            for id in orphaned.items_view() { let _ = instances.active.remove(id) }
+        }
+    }
+}
+
+pub fn WorldInstanceSpawner.update_spawned_dynamic_worlds<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, assets: bevy.asset.Assets<DynamicWorld>,
+    keys: [bevy.asset.AssetId<DynamicWorld>], r: bevy.ecs.ComponentRegistry<B>
+) fails { WorldInstanceSpawnError } {
+    refresh(mut s.instances, mut s.dynamic, mut w, keys, { move key, mut dest, mut info =>
+        let .Some(scene) = assets.get(key) else { return .Err(.NonExistentDynamicWorld(key)) }
+        try scene.write_to_world_with(mut dest, mut info.entity_map, r)
+    })?
+}
+
+pub fn WorldInstanceSpawner.update_spawned_instances<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut s: WorldInstanceSpawner<B>, mut w: bevy.ecs.World<B>, assets: bevy.asset.Assets<WorldAsset<B>>,
+    keys: [bevy.asset.AssetId<WorldAsset<B>>], r: bevy.ecs.ComponentRegistry<B>
+) fails { WorldInstanceSpawnError } {
+    refresh(mut s.instances, mut s.concrete, mut w, keys, { move key, mut dest, mut info =>
+        let .Some(asset) = assets.get(key) else { return .Err(missing_world(key)) }
+        try asset.write_to_world_with(mut dest, mut info.entity_map, r)
+    })?
+}
+
+priv fn remove_orphans(mut ids: Vec<InstanceId>, orphaned: Set<InstanceId>) {
+    ids.retain({ id => !orphaned.contains(id) })
+}
