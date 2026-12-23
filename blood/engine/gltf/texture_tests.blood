@@ -1,0 +1,88 @@
+namespace bevy.gltf
+
+test "glTF texture sampler respects anisotropy, filter overrides and independent wraps" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"textures\":[{\"source\":0,\"sampler\":0},{\"source\":0}],\"samplers\":[{\"wrapS\":33648,\"wrapT\":33071,\"magFilter\":9728,\"minFilter\":9986}]}")?
+    let settings = TextureSettings {}
+    let result = doc.texture_sampler(0, settings)?
+    assert result.mag_filter == .Nearest && result.min_filter == .Nearest && result.mipmap_filter == .Linear
+    assert result.address_mode_u == .MirrorRepeat && result.address_mode_v == .ClampToEdge
+    let defaults = doc.texture_sampler(1, settings)?
+    assert defaults.address_mode_u == .Repeat && defaults.address_mode_v == .Repeat
+    assert defaults.mag_filter == .Linear && defaults.min_filter == .Linear
+    settings.default_sampler.set_anisotropic_filter(4)
+    let aniso = doc.texture_sampler(0, settings)?
+    assert aniso.mag_filter == .Linear && aniso.min_filter == .Linear
+    assert aniso.anisotropy_clamp == 4 && aniso.address_mode_u == .MirrorRepeat
+    settings.override_sampler = true
+    assert doc.texture_sampler(0, settings)? == settings.default_sampler
+}
+
+test "glTF Fox PNG texture decodes from its GLB buffer view with the model sampler" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+        let file = Container.parse(bytes)?
+        let doc = Document.parse(file.json)?
+        let path = bevy.asset.AssetPath.parse("fox.glb")?
+        let value = doc.load_texture(0, path, Buffers { bin: file.bin }, TextureSettings {})?
+        let .Image(image, label) = move value else { assert false; return }
+        assert label == .Texture(0)
+        assert image.width() == 1024 && image.height() == 1024
+        assert image.texture_descriptor.format == .Rgba8UnormSrgb
+        assert image.data is .Some(pixels) && pixels.len() == 4194304
+        assert image.sampler is .Descriptor(s) && s.address_mode_u == .Repeat && s.min_filter == .Linear && s.mipmap_filter == .Linear
+    }
+}
+
+test "glTF external textures resolve names relative to their model and use linear data for non-color slots" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"../img/earth%20day.png\"}],\"textures\":[{\"source\":0},{\"source\":0},{\"source\":0},{\"source\":0}],\"materials\":[{\"normalTexture\":{\"index\":0},\"occlusionTexture\":{\"index\":1},\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":3},\"metallicRoughnessTexture\":{\"index\":2}}}]}")?
+    let path = bevy.asset.AssetPath.parse("pack://models/item.gltf")?
+    let empty: Vec<u8> = []
+    for i in 0..4 {
+        let value = doc.load_texture(i, path, Buffers { bin: empty }, TextureSettings {})?
+        let .Path(resolved, settings) = move value else { assert false; return }
+        assert resolved.display() == "pack://img/earth day.png"
+        assert settings.is_srgb == (i == 3)
+        assert settings.sampler is .Descriptor(s) && s.address_mode_u == .Repeat
+    }
+}
+
+test "glTF image data URIs prioritize the explicit MIME type, respect linear slots and carry the asset usage" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"data:application/octet-stream;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII%3D\",\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],\"materials\":[{\"occlusionTexture\":{\"index\":0}}]}")?
+    let path = bevy.asset.AssetPath { path: "scene.gltf" }
+    let empty: Vec<u8> = []
+    let settings = TextureSettings { usage: bevy.asset.RenderAssetUsages { render_world: false } }
+    let source = Buffers { bin: empty }
+    let .Image(img, label) = doc.load_texture(0, path, source, settings)? else { assert false; return }
+    assert label == .Texture(0) && img.texture_descriptor.format == .Rgba8Unorm
+    assert img.data == .Some([0,0,0,255]) && img.asset_usage == settings.usage
+    doc.images[0].mime_type = .None
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.Decode(.InvalidImageMimeType("application/octet-stream")))
+    doc.images[0].uri = .Some("data:image/png;base64,AA")
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.Uri(.InvalidBase64(2)))
+    doc.images[0].uri = .Some("://bad")
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.Path(.MissingSource))
+    doc.images[0].uri = .None
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.InvalidImage(0))
+    doc.images[0].buffer_view = .Some(8)
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.InvalidImage(0))
+    doc.images[0].mime_type = .Some("image/png")
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.Access(.InvalidView(8)))
+}
+
+test "glTF texture errors distinguish missing samplers, images, wraps and invalid filters" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"textures\":[{\"source\":3,\"sampler\":2}],\"samplers\":[{\"wrapS\":5},{\"minFilter\":10},{\"magFilter\":11}]}")?
+    let settings = TextureSettings {}
+    let empty: Vec<u8> = []
+    let source = Buffers { bin: empty }
+    let path = bevy.asset.AssetPath { path: "test.glb" }
+    assert (try doc.texture_sampler(1,settings)) is .Err(.InvalidTexture(1))
+    assert (try doc.texture_sampler(0,settings)) is .Err(.InvalidFilter(11))
+    doc.textures[0].sampler = .Some(1)
+    assert (try doc.texture_sampler(0,settings)) is .Err(.InvalidFilter(10))
+    doc.textures[0].sampler = .Some(0)
+    assert (try doc.texture_sampler(0,settings)) is .Err(.InvalidWrap(5))
+    doc.textures[0].sampler = .Some(3)
+    assert (try doc.texture_sampler(0,settings)) is .Err(.InvalidSampler(3))
+    settings.override_sampler = true
+    assert (try doc.load_texture(0,path,source,settings)) is .Err(.InvalidImage(3))
+}

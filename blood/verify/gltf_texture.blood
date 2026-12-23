@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn address_byte(mode: bevy.image.ImageAddressMode) -> u8 {
+    match mode { .Repeat => 0, .MirrorRepeat => 1, .ClampToEdge => 2, .ClampToBorder => 3 }
+}
+
+priv fn flag_byte(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+priv fn gltf_texture(data: [u8]) needs { std.sys.Fs, std.sys.Stdio, bevy.math.Trigonometry } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for i in 0..567 {
+        if at + 2 > data.len() { fail .GltfTextureMismatch }
+        let length = std.bytes.load_u16_le(data, at).to_u64()
+        at += 2
+        if at + length + 66 > data.len() { fail .GltfTextureMismatch }
+        let .Ok(doc) = try bevy.gltf.Document.parse(data[at..at + length]) else { fail .GltfTextureMismatch }
+        at += length
+        let settings = bevy.gltf.TextureSettings {}
+        if i / 189 == 1 { settings.default_sampler = bevy.image.ImageSamplerDescriptor.nearest() }
+        if i / 189 == 2 { settings.default_sampler.set_anisotropic_filter(8) }
+        let .Ok(s) = try doc.texture_sampler(0, settings) else { fail .GltfTextureMismatch }
+        let .Ok(m) = try doc.load_material(0) else { fail .GltfTextureMismatch }
+        let .Some(binding) = m.base_color_texture else { fail .GltfTextureMismatch }
+        let alpha: u8 = match m.alpha_mode { .Opaque => 0, .Blend => 1, .Mask(_) => 2, _ => 255 }
+        let cutoff: f32 = if m.alpha_mode is .Mask(c) { c } else { 0.0 }
+        let flags = [
+            address_byte(s.address_mode_u), address_byte(s.address_mode_v), flag_byte(s.mag_filter == .Linear),
+            flag_byte(s.min_filter == .Linear), flag_byte(s.mipmap_filter == .Linear), s.anisotropy_clamp.to_u8(),
+            alpha, flag_byte(binding.channel == .Uv1), flag_byte(m.needs_tangents()), flag_byte(m.double_sided)
+        ]
+        if !match_payload(data, mut at, flags) {
+            std.sys.Stdio.write_out("glTF sampler or material $i at $at\n")?
+            fail .GltfTextureMismatch
+        }
+        let t = m.uv_transform
+        let color = m.base_color
+        let fields = [cutoff, m.metallic, m.perceptual_roughness, m.normal_map_scale,
+            color.red, color.green, color.blue, color.alpha, t.x.x, t.x.y, t.y.x, t.y.y, t.translation.x, t.translation.y]
+        for j in 0..fields.len() {
+            let expected = std.bytes.load_u32_le(data, at)
+            let actual = fields[j].to_bits()
+            if actual != expected {
+                std.sys.Stdio.write_out("glTF material $i field $j at $at expected $expected got $actual\n")?
+                fail .GltfTextureMismatch
+            }
+            at += 4
+        }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+    let .Ok(file) = try bevy.gltf.Container.parse(bytes) else { fail .GltfTextureMismatch }
+    let .Ok(doc) = try bevy.gltf.Document.parse(file.json) else { fail .GltfTextureMismatch }
+    let path = bevy.asset.AssetPath { path: "Fox.glb" }
+    let source = bevy.gltf.Buffers { bin: file.bin }
+    let .Ok(.Image(image, _)) = try doc.load_texture(0, path, source, bevy.gltf.TextureSettings {}) else { fail .GltfTextureMismatch }
+    let .Some(pixels) = image.data else { fail .GltfTextureMismatch }
+    if pixels.len() != 4194304 || !match_payload(data, mut at, pixels) || at != data.len() {
+        std.sys.Stdio.write_out("Fox texture at byte $at\n")?
+        fail .GltfTextureMismatch
+    }
+}

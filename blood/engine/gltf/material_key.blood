@@ -1,0 +1,50 @@
+namespace bevy.gltf
+
+@derive(Copy, Eq, Hash)
+pub struct GltfMaterialKey {
+    pub index: Option<u64>
+    pub scale_inverted: bool = false
+}
+
+pub struct MaterialTable {
+    priv enabled: bool
+    priv entries: Map<GltfMaterialKey, GltfMaterial>
+}
+
+pub fn Document.load_materials(
+    doc: Document, enabled: bool
+) -> MaterialTable needs { bevy.math.Trigonometry } fails { MaterialError } {
+    let entries = Map.new<GltfMaterialKey, GltfMaterial>()
+    if enabled {
+        for i in 0..doc.materials.len() {
+            entries.insert(GltfMaterialKey { index: .Some(i) }, doc.load_material(i)?)
+        }
+    }
+    MaterialTable { enabled, entries: move entries }
+}
+
+pub fn MaterialTable.len(table: MaterialTable) -> u64 { table.entries.len() }
+
+pub fn MaterialTable.get(table: MaterialTable, key: GltfMaterialKey) -> Option<view GltfMaterial> from { table } {
+    table.entries.get_view(key)
+}
+
+/// Use world scale sign bits, including negative zero. Mirrored meshes
+/// share vertex data and select a separate front-culling material.
+pub fn MaterialTable.resolve(
+    mut table: MaterialTable, index: Option<u64>, world_scale: bevy.math.Vec3
+) -> GltfMaterialKey fails { MaterialError } {
+    let signs = world_scale.x.to_bits() ^ world_scale.y.to_bits() ^ world_scale.z.to_bits()
+    let key = GltfMaterialKey {
+        index: if table.enabled { index } else { .None },
+        scale_inverted: (signs & 0x80000000) != 0
+    }
+    if table.entries.contains(key) { return key }
+    let value = if key.index is .Some(i) {
+        let .Some(base) = table.entries.lookup(GltfMaterialKey { index: .Some(i) }) else { fail .InvalidMaterial(i) }
+        move base
+    } else { GltfMaterial {} }
+    if key.scale_inverted && value.cull_mode.is_some() { value.cull_mode = .Some(.Front) }
+    table.entries.insert(key, move value)
+    key
+}

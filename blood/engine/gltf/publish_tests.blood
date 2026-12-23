@@ -1,0 +1,34 @@
+namespace bevy.gltf
+
+test "glTF texture publication resolves shared external images and keeps embedded labels in the image store" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"img%201.png\"},{\"uri\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII%3D\"}],\"textures\":[{\"source\":0},{\"source\":1}],\"materials\":[{\"normalTexture\":{\"index\":0}}]}")?
+    let path = bevy.asset.AssetPath.parse("models/a.gltf")?
+    let external = bevy.asset.AssetPath.parse("models/img 1.png")?
+    let embedded = bevy.asset.AssetPath.parse("models/a.gltf#Texture1")?
+    let empty: Vec<u8> = []
+    let source = Buffers { bin: empty }
+    let options = TextureSettings { default_sampler: bevy.image.ImageSamplerDescriptor.nearest() }
+    let first = doc.load_texture(0,path,source,options)?
+    let again = doc.load_texture(0,path,source,TextureSettings {})?
+    let second = doc.load_texture(1,path,source,options)?
+    let memory = bevy.asset.MemorySource.new()
+    let .Some(raw) = doc.images[1].uri else { assert false; return }
+    let .Data(_, png) = decode_uri(raw, false)? else { assert false; return }
+    memory.insert(external.path, .Asset, move png)?
+    let app = bevy.asset.MemoryAssetServer.configured<bevy.image.Image, bevy.image.ImageLoader, bevy.image.ImageLoaderSettings>(move memory)
+    defer { app.deinit() }
+    let game = bevy.app.App.new<u8>()
+    let _ = bevy.image.ImagePlugin.default_linear().install(mut game, mut app, bevy.image.CompressedImageFormats {})?
+    let a = first.publish(path, mut app)
+    let b = second.publish(path, mut app)
+    let duplicate = again.publish(path, mut app)
+    defer { a.release(); b.release(); duplicate.release() }
+    assert a.id() == duplicate.id() && a.id() != b.id()
+    assert app.server.id_for_path(external) == .Some(a.id()) && app.server.id_for_path(embedded) == .Some(b.id())
+    assert app.server.get(a.id()).is_none() && app.server.get(b.id()).is_none()
+    update_images(mut app, bevy.ecs.Tick { value: 1 })
+    assert app.server.get(a.id()) is .Some(img) && img.texture_descriptor.format == .Rgba8Unorm &&
+        img.sampler is .Descriptor(s) && s.min_filter == .Nearest && s.address_mode_u == .Repeat
+    assert app.server.get(b.id()) is .Some(img) && img.texture_descriptor.format == .Rgba8UnormSrgb
+    assert app.server.store.len() == 4
+}

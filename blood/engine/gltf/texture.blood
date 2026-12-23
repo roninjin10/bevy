@@ -1,0 +1,108 @@
+namespace bevy.gltf
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ImageInfo {
+    pub name: Option<str>
+    pub buffer_view: Option<u64>
+    pub mime_type: Option<str>
+    pub uri: Option<str>
+}
+
+@derive(std.Json)
+pub struct Texture { pub name: Option<str>, pub source: u64, pub sampler: Option<u64> }
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct TextureSampler {
+    pub mag_filter: Option<u64>
+    pub min_filter: Option<u64>
+    pub wrap_s: Option<u64>
+    pub wrap_t: Option<u64>
+}
+
+pub struct TextureSettings {
+    pub default_sampler: bevy.image.ImageSamplerDescriptor = bevy.image.ImageSamplerDescriptor.linear()
+    pub override_sampler: bool = false
+    pub formats: bevy.image.CompressedImageFormats = bevy.image.CompressedImageFormats {}
+    pub usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+}
+
+pub enum TextureError {
+    InvalidTexture(u64), InvalidSampler(u64), InvalidWrap(u64), InvalidFilter(u64), InvalidImage(u64),
+    Access(AccessError), Uri(UriError), Path(bevy.asset.ParseAssetPathError), Decode(bevy.image.TextureError)
+}
+
+pub enum ImageOrPath {
+    Image(bevy.image.Image, GltfAssetLabel)
+    Path(bevy.asset.AssetPath, bevy.image.ImageLoaderSettings)
+}
+
+priv fn address_mode(value: Option<u64>) -> bevy.image.ImageAddressMode fails { TextureError } {
+    match value ?? 10497 {
+        33071 => .ClampToEdge, 33648 => .MirrorRepeat, 10497 => .Repeat, other => { fail .InvalidWrap(other) }
+    }
+}
+
+pub fn Document.texture_sampler(
+    doc: Document, index: u64, settings: TextureSettings
+) -> bevy.image.ImageSamplerDescriptor fails { TextureError } {
+    if index >= doc.textures.len() { fail .InvalidTexture(index) }
+    let s = settings.default_sampler.clone()
+    if settings.override_sampler { return move s }
+    s.address_mode_u = .Repeat
+    s.address_mode_v = .Repeat
+    let .Some(i) = doc.textures[index].sampler else { return move s }
+    if i >= doc.samplers.len() { fail .InvalidSampler(i) }
+    let sampler = doc.samplers[i]
+    s.address_mode_u = address_mode(sampler.wrap_s)?
+    s.address_mode_v = address_mode(sampler.wrap_t)?
+    // WGPU requires all three filters to stay linear during anisotropic filtering.
+    if s.anisotropy_clamp == 1 {
+        if sampler.mag_filter is .Some(mag) {
+            s.mag_filter = match mag { 9728 => .Nearest, 9729 => .Linear, _ => { fail .InvalidFilter(mag) } }
+        }
+        if sampler.min_filter is .Some(min) {
+            s.min_filter = match min {
+                9728 | 9984 | 9986 => .Nearest, 9729 | 9985 | 9987 => .Linear,
+                _ => { fail .InvalidFilter(min) }
+            }
+            s.mipmap_filter = if min == 9986 || min == 9987 { .Linear } else { .Nearest }
+        }
+    }
+    move s
+}
+
+priv fn embedded_image(
+    data: [u8], mime: str, index: u64, srgb: bool, sampler: bevy.image.ImageSampler, settings: TextureSettings
+) -> ImageOrPath from {} fails { TextureError } {
+    let image = bevy.image.Image.from_buffer(data, .MimeType(mime.clone()), settings.formats, srgb, sampler, settings.usage) catch { err => { fail .Decode(move err) } }
+    .Image(move image, .Texture(index))
+}
+
+pub fn Document.load_texture(
+    doc: Document, index: u64, path: bevy.asset.AssetPath, buffers: Buffers, settings: TextureSettings
+) -> ImageOrPath from {} fails { TextureError } {
+    let sampler = bevy.image.ImageSampler.Descriptor(doc.texture_sampler(index, settings)?)
+    let srgb = !doc.is_linear_texture(index)
+    let source = doc.textures[index].source
+    if source >= doc.images.len() { fail .InvalidImage(source) }
+    let image = doc.images[source]
+    if image.buffer_view is .Some(v) {
+        let .Some(mime) = image.mime_type else { fail .InvalidImage(source) }
+        let data = doc.buffer_view(buffers, v) catch { err => { fail .Access(err) } }
+        return embedded_image(data, mime, index, srgb, sampler, settings)?
+    }
+    let .Some(uri) = image.uri else { fail .InvalidImage(source) }
+    let location = decode_uri(uri, false) catch { err => { fail .Uri(err) } }
+    match move location {
+        .Data(mime, bytes) => {
+            let kind = if image.mime_type is .Some(explicit) { explicit } else { mime }
+            embedded_image(bytes, kind, index, srgb, sampler, settings)?
+        },
+        .External(name) => {
+            let resolved = path.resolve_embed_str(name) catch { err => { fail .Path(err) } }
+            .Path(move resolved, bevy.image.ImageLoaderSettings { is_srgb: srgb, sampler: move sampler, asset_usage: settings.usage })
+        }
+    }
+}
