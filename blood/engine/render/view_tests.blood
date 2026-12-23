@@ -1,0 +1,41 @@
+namespace bevy.render
+
+test "view uniforms jitter both projections by the main pass size and retain the unjittered camera" {
+    let view = ExtractedView {
+        viewport: bevy.camera.Viewport { physical_position: bevy.math.UVec2.new(4,8), physical_size: bevy.math.UVec2.new(512,128) },
+        clip_from_world: .Some(bevy.math.Mat4.from_translation(bevy.math.Y))
+    }
+    let options = ViewOptions { exposure: .Some(2.0), frame_count: 19, mip_bias: .Some(MipBias {}) }
+    let fixed = view.uniform(options)
+    assert fixed.clip_from_world == view.clip_from_world.get()?
+    assert fixed.mip_bias == -1.0 && fixed.frame_count == 19 && fixed.exposure == 2.0
+    assert fixed.frustum[0] == bevy.math.ZERO.extend(0.0)
+    options.resolution = .Some(bevy.math.UVec2.new(256,64))
+    options.jitter = .Some(TemporalJitter { offset: bevy.math.Vec2.new(0.25,-0.5) })
+    let ortho = view.uniform(options)
+    assert ortho.viewport == bevy.math.Vec4.new(4.0,8.0,512.0,128.0)
+    assert ortho.main_pass_viewport == bevy.math.Vec4.new(4.0,8.0,256.0,64.0)
+    assert ortho.clip_from_view.w == bevy.math.Vec4.new(-0.001953125,-0.015625,0.0,1.0)
+    assert ortho.clip_from_world == ortho.clip_from_view && ortho.unjittered_clip_from_world == bevy.math.Mat4.identity()
+    assert ortho.world_from_clip.mul(ortho.clip_from_world) == bevy.math.Mat4.identity()
+    view.clip_from_view.z = bevy.math.ZERO.extend(-1.0)
+    view.clip_from_view.w = bevy.math.Z.extend(0.0)
+    let perspective = view.uniform(options)
+    assert perspective.clip_from_world.z == bevy.math.Vec4.new(0.001953125,0.015625,0.0,-1.0)
+    assert perspective.unjittered_clip_from_world == view.clip_from_view
+    assert shader_words(perspective, .Uniform)?.len() == 196
+}
+
+test "shadow views choose the shadow origin or retained camera and pack all six planes" {
+    let v = ExtractedView { world_from_view: bevy.transform.GlobalTransform { translation: bevy.math.Z } }
+    let frustum = bevy.camera.Frustum.from_clip_from_world(bevy.math.Mat4.identity())
+    let options = ViewOptions { frustum: .Some(frustum.clone()), shadow_lod_origin: .Some(bevy.math.X) }
+    let point = v.uniform(options)
+    assert point.lod_view_world_position == bevy.math.X && point.world_position == bevy.math.Z
+    assert point.exposure == bevy.camera.Exposure {}.exposure() && point.mip_bias == 0.0
+    for i in 0..6 { assert point.frustum[i] == frustum.shape.half_spaces[i].normal_d() }
+    options.auxiliary_position = .Some(bevy.math.Y)
+    assert v.uniform(options).lod_view_world_position == bevy.math.Y
+    options.exposure = .Some(0.5)
+    assert v.uniform(options).lod_view_world_position == bevy.math.Z
+}

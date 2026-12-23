@@ -1,0 +1,45 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "Metal color grading blends section boundaries, rotates hue and applies camera white balance" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let source = d.create_image(bevy.image.Image.new_target_texture(1,1,.Rgba16Float,.None)?, plugin)?
+        defer { source.release() }
+        let target = d.create_image(bevy.image.Image.new_target_texture(1,1,.Rgba8UnormSrgb,.None)?, plugin)?
+        defer { target.release() }
+        let pass = d.tonemapping_pass(.Rgba8UnormSrgb, .None)?
+        defer { pass.release() }
+        let settings = bevy.render.TonemappingSettings { method: .Linear, dither: .Disabled }
+        settings.grading.global.midtones_range = bevy.math.Vec2.new(0.25,0.75)
+        settings.grading.shadows.gain = 0.0
+        settings.grading.highlights.gain = 0.0
+        let expected = [0u8,99,188,165,0]
+        for i in 0..5 {
+            let level = i.to_f64() / 4.0
+            d.clear_texture(mut source, 0, 0, ClearColor { red: level, green: level, blue: level })?
+            d.tonemap(pass, source, mut target, settings)?
+            let pixel = target.read(0,0)?
+            assert (pixel[0].to_f32() - expected[i].to_f32()).abs() <= 1.0
+        }
+        settings.grading = bevy.render.ColorGrading {}
+        settings.grading.global.hue = std.f32.PI * 2.0 / 3.0
+        d.clear_texture(mut source, 0, 0, ClearColor { red: 1.0 })?
+        d.tonemap(pass, source, mut target, settings)?
+        assert target.read(0,0)?[..3] == [0u8,255,0]
+        d.clear_texture(mut source, 0, 0, ClearColor { red: 0.5, green: 0.5, blue: 0.5 })?
+        d.tonemap(pass, source, mut target, settings)?
+        assert target.read(0,0)?[..3] == [188u8,188,188]
+        settings.grading.global.temperature = 0.08
+        settings.grading.global.tint = -0.03
+        d.tonemap(pass, source, mut target, settings)?
+        let c = settings.grading.global.balance().mul_vec3(bevy.math.ONE.scale(0.5))
+        let reference = bevy.color.LinearRgba { red: c.x, green: c.y, blue: c.z }
+        let rgb = reference.to_srgba()
+        let pixel = target.read(0,0)?
+        let channels = [rgb.red, rgb.green, rgb.blue]
+        for j in 0..3 { assert (pixel[j].to_f32() - channels[j]*255.0).abs() <= 1.0 }
+    }
+}

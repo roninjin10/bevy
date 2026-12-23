@@ -1,0 +1,48 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "camera jitter uses the viewport without changing culling and mip bias selects a coarser texture" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 17, 17, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        let viewport = bevy.camera.Viewport { physical_position: bevy.math.UVec2.new(4,4), physical_size: bevy.math.UVec2.new(9,9) }
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera { viewport: .Some(viewport) }))?
+        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let entity = world.spawn_empty()?
+        let swatch = bevy.image.Image.default_uninit()
+        swatch.texture_descriptor.size = bevy.image.Extent3d.new(2, 2, 1)
+        swatch.texture_descriptor.mip_level_count = 2
+        swatch.data = .Some([255,0,0,255, 255,0,0,255, 255,0,0,255, 255,0,0,255, 0,255,0,255])
+        let material = bevy.pbr.StandardMaterial.from_texture(scene.images.add(move swatch))
+        material.properties.unlit = true
+        let _ = scene.assignments.insert(mut world, entity, scene.materials.add(move material))?
+        // The projected half-width is 2.4 pixels. A half-pixel jitter moves the
+        // right edge past a pixel center only if scaled by the 9px viewport.
+        let mesh = bevy.mesh.Mesh.from_shape(bevy.shape.Rectangle.new(0.884,0.884))?
+        scene.meshes.insert(mut world, entity, .Mesh3d, scene.geometry.add(move mesh))?
+        world.insert_spatial(entity, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-2.0) })])?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        let stable = scene.read()?
+        let frustum = world.frustum(camera).get()?.to_owned()
+        assert stable[584..588] == [255u8,0,0,255] && stable[712..716] == stable[584..588]
+        let _ = world.insert_typed(camera, .TemporalJitter(bevy.render.TemporalJitter { offset: bevy.math.Vec2.splat(0.5) }))?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        assert world.frustum(camera).get()?.to_owned() == frustum
+        let shifted = scene.read()?
+        assert shifted[584..588] == stable[..4] && shifted[712..716] == stable[..4]
+        assert shifted[576..580] == [255u8,0,0,255]
+        let _ = world.take_typed(camera, bevy.reflect.TypeId.of<bevy.render.TemporalJitter>())
+        let _ = world.insert_typed(camera, .MipBias(bevy.render.MipBias { value: 4.0 }))?
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        assert scene.read()?[584..588] == [0u8,255,0,255]
+        let _ = world.take_typed(camera, bevy.reflect.TypeId.of<bevy.render.MipBias>())
+        assert scene.frame(d, mut world, camera)?.draws == 1
+        assert scene.read()? == stable
+    }
+}

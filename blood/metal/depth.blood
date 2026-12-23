@@ -60,6 +60,8 @@ priv fn attach_depth(pass: Object, binding: DepthBinding) needs { Metal } {
 }
 
 pub struct View3d {
+    pub mip_bias: f32 = 0.0
+    pub jitter: Option<bevy.render.TemporalJitter> = .None
     pub camera: bevy.camera.Camera
     pub camera_3d: bevy.camera.Camera3d = bevy.camera.Camera3d {}
     pub global: bevy.camera.ClearColor = bevy.camera.ClearColor.default()
@@ -86,15 +88,23 @@ priv fn as_viewport(v: bevy.camera.Viewport, size: bevy.math.UVec2) -> MetalView
 
 priv struct ViewPass { commands: Object, encoder: Object, clip_from_world: bevy.math.Mat4 }
 
+priv fn begin_view_3d(
+    d: Device, target: GpuImage, depth: ViewDepthTexture, scene: View3d
+) -> ViewPass needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    begin_view(d, target, depth, scene.camera_3d.depth_load_op, scene.camera, scene.global, scene.world_from_view, scene.jitter)?
+}
+
 priv fn begin_view(
     d: Device, target: GpuImage, depth: ViewDepthTexture, load: bevy.camera.Camera3dDepthLoadOp,
-    camera: bevy.camera.Camera, global: bevy.camera.ClearColor, world_from_view: bevy.transform.GlobalTransform
+    camera: bevy.camera.Camera, global: bevy.camera.ClearColor, world_from_view: bevy.transform.GlobalTransform,
+    jitter: Option<bevy.render.TemporalJitter>
 ) -> ViewPass needs { Metal, bevy.color.ColorMath } fails { MetalError } {
     if depth.owner.ptr != d.device.ptr { fail .WrongDevice }
     let size = target.info.texture_descriptor.size
     if size.width != depth.size.x || size.height != depth.size.y ||
         camera.physical_target_size() != .Some(depth.size) { fail .InvalidExtent }
-    let viewport = as_viewport(camera.viewport ?? bevy.camera.Viewport { physical_size: depth.size }, depth.size)?
+    let rect = camera.viewport ?? bevy.camera.Viewport { physical_size: depth.size }
+    let viewport = as_viewport(rect, depth.size)?
     let clear: Option<ClearColor> = .None
     if camera.clear_color.converted(global, .None) is .Some(c) {
         clear = .Some(ClearColor { red: c[0].to_f64(), green: c[1].to_f64(), blue: c[2].to_f64(), alpha: c[3].to_f64() })
@@ -102,7 +112,9 @@ priv fn begin_view(
     let binding = DepthBinding { handle: depth.handle, load }
     let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, clear, .Some(binding))?
     Metal.viewport(encoder, viewport)
-    let clip_from_world = camera.clip_from_view().mul(world_from_view.inverse().to_matrix())
+    let projection = camera.clip_from_view()
+    if jitter is .Some(j) { j.jitter_projection(mut projection, rect.physical_size.as_vec2()) }
+    let clip_from_world = projection.mul(world_from_view.to_matrix().inverse())
     ViewPass { commands, encoder, clip_from_world }
 }
 
@@ -116,9 +128,7 @@ pub fn Device.draw_view(
     if (scene.camera_3d.depth_texture_usages & 16) == 0 { fail .InvalidTarget }
     let pool = Metal.push_pool()
     defer { Metal.pop_pool(pool) }
-    let ViewPass { commands, encoder, clip_from_world } = begin_view(
-        d, target, depth, scene.camera_3d.depth_load_op, scene.camera, scene.global, scene.world_from_view
-    )?
+    let ViewPass { commands, encoder, clip_from_world } = begin_view_3d(d, target, depth, scene)?
     Metal.bind_depth(encoder, depth.state)
     for instance in instances {
         let params = MeshDraw {

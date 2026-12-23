@@ -34,6 +34,25 @@ rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
     echo '} }'
 } > .blood/reference/readback.rs
 
+# Use the camera's exact D65 conversion and uniform declaration with encase.
+view=../crates/bevy_render/src/view/mod.rs
+{
+    sed -n -e '/^static RGB_TO_LMS:/,/^);/p' -e '/^static LMS_TO_RGB:/,/^);/p' \
+        -e '/^static D65_XY:/p' -e '/^static D65_LMS:/p' "$view"
+    echo '#[derive(Default)]'
+    sed -n '/^pub struct ColorGrading {/,/^}/p' "$view"
+    sed -n '/^pub struct ColorGradingGlobal {/,/^}/p' "$view"
+    echo '#[derive(Copy, Clone)]'
+    sed -n '/^pub struct ColorGradingSection {/,/^}/p' "$view"
+    echo '#[derive(ShaderType)]'
+    sed -n '/^pub struct ColorGradingUniform {/,/^}/p' "$view"
+    sed -n -e '/^impl Default for ColorGradingGlobal {/,/^}/p' -e '/^impl Default for ColorGradingSection {/,/^}/p' \
+        -e '/^impl From<ColorGrading> for ColorGradingUniform {/,/^}/p' "$view"
+    echo '#[derive(ShaderType)]'
+    sed -n '/^pub struct ViewUniform {/,/^}/p' "$view"
+    sed -n -e '/^pub struct TemporalJitter {/,/^}/p' -e '/^impl TemporalJitter {/,/^}/p' ../crates/bevy_render/src/camera.rs
+} > .blood/reference/grading_types.rs
+
 # Enable all PBR texture fields. The uniform only needs the texture format,
 # so use real image assets to supply descriptors in this CPU-only fixture.
 material=../crates/bevy_pbr/src/pbr_material.rs
@@ -210,7 +229,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback standard exposure image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata color_material sprite_material readback standard exposure grading view_uniforms image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"
