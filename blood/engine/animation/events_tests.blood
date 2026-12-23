@@ -1,0 +1,79 @@
+namespace bevy.animation
+
+priv fn event_codes(events: AnimationEvents<u32>, target: AnimationEventTarget, a: ActiveAnimation) -> Vec<u32> {
+    let codes: Vec<u32> = []
+    events.trigger(target, a, { code, _, _ =>
+        codes.push(code)
+    })
+    move codes
+}
+
+test "animation event intervals exclude the arriving edge until completion" {
+    let events = AnimationEvents.new<u32>()
+    events.add(.Root, 0.25, 1)
+    events.add(.Root, 1.0, 2)
+    events.add(.Root, 0.0, 0)
+    let a = ActiveAnimation {}
+    assert event_codes(events, .Root, a).is_empty()
+    a.advance(0.25, 1.0)
+    assert event_codes(events, .Root, a) == [0]
+    a.advance(0.0, 1.0)
+    assert event_codes(events, .Root, a).is_empty()
+    a.advance(0.75, 1.0)
+    assert event_codes(events, .Root, a) == [1, 2]
+    a.advance(0.01, 1.0)
+    assert event_codes(events, .Root, a).is_empty()
+}
+
+test "animation looping events visit the end and beginning in playback order" {
+    let events = AnimationEvents.new<u32>()
+    events.add(.Root, 1.0, 3)
+    events.add(.Root, 0.25, 2)
+    events.add(.Root, 0.0, 1)
+    let a = ActiveAnimation { repeat_mode: .Forever }
+    a.set_seek_time(0.5)
+    a.advance(0.75, 1.0)
+    assert event_codes(events, .Root, a) == [3, 1]
+    a.speed = -1.0
+    a.advance(0.25, 1.0)
+    assert event_codes(events, .Root, a) == [2]
+    a.advance(0.875, 1.0)
+    assert event_codes(events, .Root, a) == [1, 3, 2]
+    a.repeat_mode = .Count(3)
+    a.advance(0.25, 1.0)
+    assert event_codes(events, .Root, a) == [1]
+}
+
+test "animation events retain duplicates and distinguish zero weight from paused playback" {
+    let events = AnimationEvents.new<u32>()
+    let target = AnimationEventTarget.Node(AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID })
+    events.add(target, 0.0, 1)
+    events.add(target, 0.0, 2)
+    events.add(target, 0.0, 3)
+    events.add(.Root, 0.0, 4)
+    let a = ActiveAnimation { weight: 0.0 }
+    a.advance(0.125, 1.0)
+    assert event_codes(events, .Root, a) == [4]
+    assert event_codes(events, target, a).is_empty()
+    a.weight = 0.5
+    assert event_codes(events, target, a) == [2, 3, 1]
+    a.pause()
+    assert event_codes(events, target, a).is_empty() && event_codes(events, .Root, a).is_empty()
+}
+
+test "animation event insertion owns non-copy payloads" {
+    let events = AnimationEvents.new<Vec<u32>>()
+    events.add(.Root, 0.25, [2])
+    events.add(.Root, 0.0, [1])
+    assert events.tracks.get_view(.Root) is .Some(track) && track.len() == 2 && track[0].event == [1]
+}
+
+test "animation event visits an owned payload by reference" {
+    let events = AnimationEvents.new<Vec<u32>>()
+    events.add(.Root, 0.0, [1])
+    let a = ActiveAnimation.new()
+    a.advance(0.125, 1.0)
+    let seen: u32 = 0
+    events.trigger(.Root, a, { codes, _, _ => seen += codes[0] })
+    assert seen == 1
+}

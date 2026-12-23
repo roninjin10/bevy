@@ -1,0 +1,39 @@
+namespace parity
+
+priv fn animation_events(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let events = bevy.animation.AnimationEvents.new<u8>()
+    let target = bevy.animation.AnimationEventTarget.Node(bevy.animation.AnimationTargetId { uuid: bevy.asset.DEFAULT_UUID })
+    let times: [f32; 12] = [0.25, 1.0, 0.0, 0.25, 0.75, 0.25, 0.0, 0.5, 1.0, 0.125, 0.875, 0.5]
+    for i in 0..times.len() {
+        events.add(.Root, times[i], i.to_u8())
+        events.add(target, times[i], i.to_u8() + 16)
+    }
+    let a = bevy.animation.ActiveAnimation.new()
+    let millis: [u64; 7] = [0, 125, 250, 375, 500, 1000, 1500]
+    let at: u64 = 0
+    for i in 0..1024 {
+        if i % 16 == 0 {
+            a.replay()
+            let reverse = (i / 16) % 2 == 1
+            a.set_seek_time(if reverse { 1.0 } else { 0.0 })
+            a.speed = if reverse { -1.0 } else { 1.0 }
+            a.repeat_mode = match (i / 32) % 3 { 0 => .Never, 1 => .Count(2), _ => .Forever }
+        }
+        if i % 13 == 2 { a.pause() } else { a.resume() }
+        a.weight = (i % 5).to_f32() * 0.25
+        a.advance(bevy.time.Duration.from_nanos(millis[(i + i / 16) % 7] * 1000000).seconds(), 1.0)
+        let frame = std.bytes.Bytes.new()
+        for destination in [target, .Root] {
+            events.trigger(destination, a, { code, time, weight =>
+                frame.push_byte(code)
+                frame.push_u32_le(time.to_bits())
+                frame.push_u32_le(weight.to_bits())
+            })
+        }
+        if !match_payload(data, mut at, [(frame.len() / 9).to_u8()]) || !match_payload(data, mut at, frame.view_of()) {
+            std.sys.Stdio.write_out("Animation events frame $i at byte $at\n")?
+            fail .AnimationEventsMismatch
+        }
+    }
+    if at != data.len() { fail .AnimationEventsMismatch }
+}

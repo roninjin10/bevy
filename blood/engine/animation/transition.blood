@@ -1,0 +1,59 @@
+namespace bevy.animation
+
+@derive(Copy)
+priv struct AnimationTransition {
+    node: BlendNodeIndex
+    weight: f32
+    decline: f32
+}
+
+pub struct AnimationTransitions {
+    priv main: Option<BlendNodeIndex> = .None
+    priv outgoing: Vec<AnimationTransition> = []
+}
+
+pub fn AnimationTransitions.new() -> AnimationTransitions { AnimationTransitions {} }
+
+pub fn AnimationTransitions.get_main_animation(t: AnimationTransitions) -> Option<BlendNodeIndex> { t.main }
+
+pub fn AnimationTransitions.play(
+    mut t: AnimationTransitions, mut player: AnimationPlayer, node: BlendNodeIndex, duration: bevy.time.Duration
+) {
+    if t.main is .Some(old) && player.animation(old) is .Some(a) && !a.is_paused() {
+        let decline: f32 = if duration.is_zero() { std.f32.INFINITY } else { 1.0 / duration.seconds() }
+        t.outgoing.push(AnimationTransition { node: old, weight: a.weight, decline })
+    }
+    t.outgoing.retain({ fade => fade.node != node })
+    t.main = .Some(node)
+    player.start(node)
+}
+
+pub fn AnimationTransitions.advance(mut t: AnimationTransitions, mut player: AnimationPlayer, delta: f32) {
+    let remaining: f32 = 1.0
+    let i = t.outgoing.len()
+    while i > 0 {
+        i -= 1
+        let next = t.outgoing[i].weight - t.outgoing[i].decline * delta
+        // Like f32::max(0), this also collapses infinity * zero to zero.
+        t.outgoing[i].weight = if next > 0.0 { next } else { 0.0 }
+        let weight = t.outgoing[i].weight * remaining
+        if player.edit(t.outgoing[i].node, { mut a => a.weight = weight }) {
+            remaining -= weight
+        }
+    }
+    if t.main is .Some(node) { let _ = player.edit(node, { mut a => a.weight = remaining }) }
+}
+
+/// A missing blend entry regains full graph weight. Keep a silent entry
+/// for blend and additive nodes when their fades finish.
+pub fn AnimationTransitions.expire(
+    mut t: AnimationTransitions, mut player: AnimationPlayer, is_blend: (BlendNodeIndex) -> bool
+) {
+    t.outgoing.retain({ fade =>
+        if fade.weight > 0.0 { return true }
+        if is_blend(fade.node) {
+            let _ = player.edit(fade.node, { mut a => a.weight = 0.0 })
+        } else { player.stop(fade.node) }
+        false
+    })
+}

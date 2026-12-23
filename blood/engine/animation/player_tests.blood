@@ -1,0 +1,88 @@
+namespace bevy.animation
+
+test "animation player start resets progress and play preserves it" {
+    let p = AnimationPlayer.new()
+    let id = BlendNodeIndex { index: 7 }
+    assert p.all_finished() && p.all_finished_and_applied() && p.all_paused() && !p.any_just_completed()
+    p.play(id)
+    assert p.edit(id, { mut a =>
+        a.weight = 0.25
+        a.speed = 0.75
+        a.seek_to(1.0)
+    })
+    p.play(id)
+    assert p.animation(id) is .Some(a) && a.seek_time() == 1.0 && a.weight == 0.25
+    p.start(id)
+    assert p.animation(id) is .Some(b) && b.seek_time() == 0.0 && b.weight == 0.25 && b.speed == 0.75
+    assert p.is_playing_animation(id)
+    p.stop(id)
+    assert !p.edit(id, { mut _ => assert false })
+    assert !p.is_playing_animation(id)
+}
+
+test "animation player group operations include paused and missing clips but advances only loaded clips" {
+    let p = AnimationPlayer.new()
+    let a = BlendNodeIndex { index: 1 }
+    let b = BlendNodeIndex { index: 4 }
+    p.play(a)
+    p.play(b)
+    p.pause_all()
+    assert p.all_paused()
+    p.seek_all_by(0.25)
+    p.adjust_speeds(2.0)
+    p.resume_all()
+    p.advance(0.5, { id => if id == a { .Some(1.0) } else { .None } })
+    assert p.animation(a) is .Some(playing) && playing.just_completed() && playing.seek_time() == 1.25
+    assert p.animation(b) is .Some(other) && other.elapsed() == 0.0 && other.seek_time() == 0.25
+    assert p.any_just_completed() && !p.all_finished()
+    p.rewind_all()
+    p.stop(b)
+    assert p.all_finished() && !p.all_finished_and_applied()
+    p.advance(0.0, { _ => .Some(1.0) })
+    assert p.all_finished_and_applied()
+    p.stop_all()
+    assert p.playing_animations().is_empty()
+}
+
+test "animation transitions consume remaining weight newest first and never resume paused outgoing clips" {
+    let p = AnimationPlayer.new()
+    let t = AnimationTransitions.new()
+    let a = BlendNodeIndex { index: 1 }
+    let b = BlendNodeIndex { index: 2 }
+    let c = BlendNodeIndex { index: 3 }
+    let d = BlendNodeIndex { index: 4 }
+    let second = bevy.time.Duration { secs: 1 }
+    t.play(mut p, a, second)
+    t.play(mut p, b, second)
+    t.advance(mut p, 0.5)
+    assert p.animation(a) is .Some(first) && first.weight == 0.5
+    t.play(mut p, c, second)
+    t.advance(mut p, 0.125)
+    assert p.animation(b) is .Some(second_clip) && second_clip.weight == 0.375
+    assert p.animation(a) is .Some(older) && older.weight == 0.234375
+    assert p.animation(c) is .Some(main) && main.weight == 0.390625
+    assert p.edit(c, { mut clip => clip.pause() })
+    t.play(mut p, d, second)
+    t.advance(mut p, 1.0)
+    t.expire(mut p, { id => id == b })
+    assert !p.is_playing_animation(a)
+    assert p.animation(b) is .Some(blend) && blend.weight == 0.0
+    assert p.animation(c) is .Some(paused) && paused.is_paused() && paused.weight == 0.390625
+    assert p.animation(d) is .Some(last) && last.weight == 1.0
+    assert t.get_main_animation() == .Some(d)
+}
+
+test "animation transitions cancel a returning clip and expire a zero-duration fade at zero delta" {
+    let p = AnimationPlayer.new()
+    let t = AnimationTransitions.new()
+    let a = BlendNodeIndex { index: 0 }
+    let b = BlendNodeIndex { index: 1 }
+    t.play(mut p, a, bevy.time.Duration {})
+    t.play(mut p, b, bevy.time.Duration { secs: 1 })
+    t.advance(mut p, 0.25)
+    t.play(mut p, a, bevy.time.Duration {})
+    t.advance(mut p, 0.0)
+    t.expire(mut p, { _ => false })
+    assert !p.is_playing_animation(b)
+    assert p.animation(a) is .Some(restored) && restored.weight == 1.0
+}

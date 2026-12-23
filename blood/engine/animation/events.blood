@@ -1,0 +1,90 @@
+namespace bevy.animation
+
+@derive(Copy, Eq, Hash, Ord)
+pub struct AnimationTargetId { pub uuid: bevy.asset.Uuid }
+
+@derive(Copy, Eq, Hash)
+pub enum AnimationEventTarget { Root, Node(AnimationTargetId) }
+
+@derive(Copy)
+priv struct TimedAnimationEvent<E> { time: f32, event: E }
+
+pub struct AnimationEvents<E> {
+    priv tracks: Map<AnimationEventTarget, Vec<TimedAnimationEvent<E>>>
+}
+
+pub fn AnimationEvents.new<E>() -> AnimationEvents<E> {
+    AnimationEvents { tracks: Map.new() }
+}
+
+@derive(Copy, Eq)
+priv enum Boundary { Insert, Forward, Reverse }
+
+priv fn boundary<E>(track: [TimedAnimationEvent<E>], time: f32, mode: Boundary) -> u64 {
+    let lo: u64 = 0
+    let hi = track.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let t = track[mid].time
+        // Insertion uses FloatOrd. Playback uses ordinary float comparisons.
+        if (t < time) || (mode != .Forward && t == time) || (mode == .Insert && t.is_nan()) { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+pub fn AnimationEvents.add<E>(
+    mut events: AnimationEvents<E>, target: AnimationEventTarget, time: f32, move event: E
+) {
+    if !events.tracks.contains(target) { events.tracks.insert(target, []) }
+    let .Some(slot) = events.tracks.index_of_opt(target) else { return }
+    let tracks = events.tracks.values_view()
+    let index = boundary(tracks[slot], time, .Insert)
+    // Rust's slice binary search inserts at the last equal element.
+    if index != 0 {
+        let t = tracks[slot][index - 1].time
+        if t == time || (t.is_nan() && time.is_nan()) { index -= 1 }
+    }
+    let output = events.tracks.values_view_mut()
+    output[slot].insert(index, TimedAnimationEvent { time, event: move event }) catch {
+        NotFound { .. } => { assert false }
+    }
+}
+
+/// Deliver a frame without copying or allocating an intermediate list.
+/// The old time is inclusive, the new time exclusive until the final frame.
+pub fn AnimationEvents.trigger<E>(
+    events: AnimationEvents<E>, target: AnimationEventTarget, a: ActiveAnimation, emit: (E, f32, f32) -> ()
+) {
+    if a.is_paused() || a.is_finished_and_applied() { return }
+    if a.weight == 0.0 && target is .Node(_) { return }
+    let .Some(previous) = a.last_seek_time() else { return }
+    let .Some(slot) = events.tracks.index_of_opt(target) else { return }
+    let track: [TimedAnimationEvent<E>] = events.tracks.values_view()[slot]
+    let reverse = a.is_playback_reversed()
+    let looping = a.just_completed() && !a.is_finished()
+    let mode: Boundary = if reverse { .Reverse } else { .Forward }
+    let start = boundary(track, previous, mode)
+    let end = boundary(track, a.seek_time(), mode)
+    let edge: u64 = if reverse { 0 } else { track.len() }
+    let stop = if a.just_completed() { edge } else { end }
+    visit_events(track, start, stop, reverse, a.weight, emit)
+    if looping { visit_events(track, track.len() - edge, end, reverse, a.weight, emit) }
+}
+
+priv fn visit_events<E>(
+    track: [TimedAnimationEvent<E>], start: u64, end: u64, reverse: bool, weight: f32, emit: (E, f32, f32) -> ()
+) {
+    let i = start
+    if reverse {
+        while i > end {
+            i -= 1
+            emit(track[i].event, track[i].time, weight)
+        }
+    } else {
+        while i < end {
+            emit(track[i].event, track[i].time, weight)
+            i += 1
+        }
+    }
+}
