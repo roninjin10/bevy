@@ -1,0 +1,116 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq, Hash)
+pub enum VertexFormat {
+    Uint8, Uint8x2, Uint8x4, Sint8, Sint8x2, Sint8x4, Unorm8, Unorm8x2, Unorm8x4, Snorm8, Snorm8x2, Snorm8x4,
+    Uint16, Uint16x2, Uint16x4, Sint16, Sint16x2, Sint16x4, Unorm16, Unorm16x2, Unorm16x4, Snorm16, Snorm16x2, Snorm16x4,
+    Float16, Float16x2, Float16x4, Float32, Float32x2, Float32x3, Float32x4,
+    Uint32, Uint32x2, Uint32x3, Uint32x4, Sint32, Sint32x2, Sint32x3, Sint32x4,
+    Float64, Float64x2, Float64x3, Float64x4, Unorm10_10_10_2, Snorm10_10_10_2, Unorm8x4Bgra
+}
+
+pub fn VertexFormat.size(format: VertexFormat) -> u64 {
+    match format {
+        .Uint8 | .Sint8 | .Unorm8 | .Snorm8 => 1,
+        .Uint8x2 | .Sint8x2 | .Unorm8x2 | .Snorm8x2 | .Uint16 | .Sint16 | .Unorm16 | .Snorm16 | .Float16 => 2,
+        .Uint8x4 | .Sint8x4 | .Unorm8x4 | .Snorm8x4 | .Uint16x2 | .Sint16x2 | .Unorm16x2 | .Snorm16x2 |
+        .Float16x2 | .Float32 | .Uint32 | .Sint32 | .Unorm10_10_10_2 | .Snorm10_10_10_2 | .Unorm8x4Bgra => 4,
+        .Uint16x4 | .Sint16x4 | .Unorm16x4 | .Snorm16x4 | .Float16x4 | .Float32x2 | .Uint32x2 | .Sint32x2 | .Float64 => 8,
+        .Float32x3 | .Uint32x3 | .Sint32x3 => 12,
+        .Float32x4 | .Uint32x4 | .Sint32x4 | .Float64x2 => 16,
+        .Float64x3 => 24,
+        .Float64x4 => 32
+    }
+}
+
+/// A codec reads or writes one element in a slice of exactly format.size() bytes.
+/// Implementations are specialized at the call site, including for application-defined types.
+pub trait VertexElement {
+    fn vertex_format() -> VertexFormat
+    fn write_vertex(v: Self, mut bytes: [u8])
+    fn read_vertex(bytes: [u8]) -> Self from {}
+}
+
+priv fn write_float(mut bytes: [u8], offset: u64, value: f32) {
+    std.bytes.store_u32_le_slice(mut bytes, offset, value.to_bits())
+}
+
+priv fn read_float(bytes: [u8], offset: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, offset))
+}
+
+impl VertexElement for u32 {
+    fn vertex_format() -> VertexFormat { .Uint32 }
+    fn write_vertex(v: Self, mut bytes: [u8]) { std.bytes.store_u32_le_slice(mut bytes, 0, v) }
+    fn read_vertex(bytes: [u8]) -> Self { std.bytes.load_u32_le(bytes, 0) }
+}
+
+impl VertexElement for f32 {
+    fn vertex_format() -> VertexFormat { .Float32 }
+    fn write_vertex(v: Self, mut bytes: [u8]) { write_float(mut bytes, 0, v) }
+    fn read_vertex(bytes: [u8]) -> Self { read_float(bytes, 0) }
+}
+
+impl VertexElement for bevy.math.Vec2 {
+    fn vertex_format() -> VertexFormat { .Float32x2 }
+    fn write_vertex(v: Self, mut bytes: [u8]) {
+        write_float(mut bytes, 0, v.x)
+        write_float(mut bytes, 4, v.y)
+    }
+    fn read_vertex(bytes: [u8]) -> Self { bevy.math.Vec2.new(read_float(bytes, 0), read_float(bytes, 4)) }
+}
+
+impl VertexElement for bevy.math.Vec3 {
+    fn vertex_format() -> VertexFormat { .Float32x3 }
+    fn write_vertex(v: Self, mut bytes: [u8]) {
+        write_float(mut bytes, 0, v.x)
+        write_float(mut bytes, 4, v.y)
+        write_float(mut bytes, 8, v.z)
+    }
+    fn read_vertex(bytes: [u8]) -> Self {
+        bevy.math.Vec3.new(read_float(bytes, 0), read_float(bytes, 4), read_float(bytes, 8))
+    }
+}
+
+impl VertexElement for bevy.math.Vec4 {
+    fn vertex_format() -> VertexFormat { .Float32x4 }
+    fn write_vertex(v: Self, mut bytes: [u8]) {
+        write_float(mut bytes, 0, v.x)
+        write_float(mut bytes, 4, v.y)
+        write_float(mut bytes, 8, v.z)
+        write_float(mut bytes, 12, v.w)
+    }
+    fn read_vertex(bytes: [u8]) -> Self {
+        bevy.math.Vec4.new(read_float(bytes, 0), read_float(bytes, 4), read_float(bytes, 8), read_float(bytes, 12))
+    }
+}
+
+@derive(Eq)
+pub struct VertexAttributeValues { priv layout: VertexFormat, priv data: Vec<u8> }
+
+pub fn VertexAttributeValues.from_bytes(layout: VertexFormat, move data: Vec<u8>) -> VertexAttributeValues fails { MeshAccessError } {
+    if data.len() % layout.size() != 0 { fail .InvalidLength }
+    VertexAttributeValues { layout, data: move data }
+}
+
+pub fn VertexAttributeValues.encode<T: VertexElement>(values: [T]) -> VertexAttributeValues from {} {
+    let layout = VertexElement.vertex_format<T>()
+    let width = layout.size()
+    let data = Vec.zeroed_u8(values.len() * width)
+    for i in 0..values.len() {
+        let part = data.slice_mut(i * width, (i + 1) * width)
+        VertexElement.write_vertex<T>(values[i], mut part)
+    }
+    VertexAttributeValues { layout, data: move data }
+}
+
+pub fn VertexAttributeValues.len(v: VertexAttributeValues) -> u64 { v.data.len() / v.layout.size() }
+pub fn VertexAttributeValues.is_empty(v: VertexAttributeValues) -> bool { v.data.is_empty() }
+pub fn VertexAttributeValues.bytes(v: VertexAttributeValues) -> [u8] from { v } { v.data[..] }
+pub fn VertexAttributeValues.format(v: VertexAttributeValues) -> VertexFormat { v.layout }
+
+pub fn VertexAttributeValues.get<T: VertexElement>(v: VertexAttributeValues, index: u64) -> Option<T> from {} {
+    if v.layout != VertexElement.vertex_format<T>() || index >= v.len() { return .None }
+    let width = v.layout.size()
+    .Some(VertexElement.read_vertex<T>(v.data[index * width..(index + 1) * width]))
+}

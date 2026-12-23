@@ -1,0 +1,86 @@
+namespace bevy.mesh
+
+priv fn example_mesh() -> Mesh fails { MeshAccessError } {
+    let mesh = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(ATTRIBUTE_UV_0, VertexAttributeValues.encode<bevy.math.Vec2>([
+        bevy.math.Vec2.new(0.25, 0.5), bevy.math.Vec2.new(0.75, 0.125)
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.X, bevy.math.Y, bevy.math.Vec3.new(-1.0, -2.0, 3.0)
+    ]))?
+    move mesh
+}
+
+test "mesh attributes pack by ascending ID and use the shortest count without truncating source columns" {
+    let mesh = example_mesh()?
+    assert mesh.count_vertices()? == 2 && mesh.get_vertex_size()? == 20
+    assert mesh.get_vertex_buffer_size()? == 40
+    let bytes = mesh.create_packed_vertex_buffer_data()?
+    let expected = [1.0f32, 0.0, 0.0, 0.25, 0.5, 0.0, 1.0, 0.0, 0.75, 0.125]
+    for i in 0..expected.len() { assert std.bytes.load_u32_le(bytes, 4 * i) == expected[i].to_bits() }
+    let dest = Vec.zeroed_u8(48)
+    dest[40] = 99
+    mesh.write_packed_vertex_buffer_data(mut dest)?
+    assert dest[0..40] == bytes[..] && dest[40] == 99
+    let small: Vec<u8> = [1, 2, 3]
+    assert (try mesh.write_packed_vertex_buffer_data(mut small)) is .Err(.InvalidLength)
+    assert small == [1, 2, 3]
+    assert mesh.try_attribute(ATTRIBUTE_POSITION.id)?.len() == 3
+    assert mesh.remove_attribute(ATTRIBUTE_UV_0.id)?.is_some()
+    assert mesh.count_vertices()? == 3 && !mesh.contains_attribute(ATTRIBUTE_UV_0.id)?
+    assert mesh.remove_attribute(ATTRIBUTE_UV_0.id)?.is_none()
+    assert (try mesh.try_attribute(ATTRIBUTE_UV_0.id)) is .Err(.NotFound)
+}
+
+test "mesh replacement validates formats and caches bounds on extraction" {
+    let mesh = example_mesh()?
+    assert (try mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<u32>([5]))) is .Err(.InvalidFormat)
+    let first = bevy.camera.Aabb.from_min_max(bevy.math.Vec3.new(-1.0, -2.0, 0.0), bevy.math.Vec3.new(1.0, 1.0, 3.0))
+    assert mesh.get_aabb() == .Some(first)
+    mesh.set_vertex(ATTRIBUTE_POSITION.id, 2, bevy.math.Z)?
+    assert (try mesh.set_vertex(ATTRIBUTE_POSITION.id, 0, 9u32)) is .Err(.InvalidFormat)
+    assert (try mesh.set_vertex(ATTRIBUTE_POSITION.id, 3, bevy.math.Z)) is .Err(.OutOfBounds)
+    let bounds = bevy.camera.Aabb.from_min_max(bevy.math.ZERO, bevy.math.ONE)
+    assert mesh.get_aabb() == .Some(bounds)
+    let gpu = mesh.take_gpu_data()?
+    assert gpu.get_aabb() == .Some(bounds) && mesh.get_aabb() == .Some(bounds)
+    assert (try mesh.count_vertices()) is .Err(.ExtractedToRenderWorld)
+    assert (try mesh.remove_attribute(ATTRIBUTE_POSITION.id)) is .Err(.ExtractedToRenderWorld)
+    gpu.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.X]))?
+    assert gpu.count_vertices()? == 1 && mesh.get_aabb() == .Some(bounds)
+}
+
+test "mesh layout selects shader locations while preserving attribute offsets and full stride" {
+    let mesh = example_mesh()?
+    mesh.insert_attribute(ATTRIBUTE_JOINT_INDEX, VertexAttributeValues.from_bytes(.Uint16x4, Vec.zeroed_u8(16))?)?
+    let full = mesh.vertex_buffer_layout()?
+    assert full.attribute_ids == [0, 2, 7]
+    assert full.layout.array_stride == 28 && full.layout.attributes[1].offset == 12
+    assert full.layout.attributes[2].shader_location == 2
+    let sub = full.get_layout([ATTRIBUTE_JOINT_INDEX.at_shader_location(9), ATTRIBUTE_POSITION.at_shader_location(1)])?
+    assert sub.array_stride == 28 && sub.attributes.len() == 2
+    assert sub.attributes[0].shader_location == 9 && sub.attributes[0].offset == 20
+    assert sub.attributes[1].offset == 0 && sub.attributes[1].format == .Float32x3
+    assert (try full.get_layout([ATTRIBUTE_TANGENT.at_shader_location(5)])) is .Err(.MissingVertexAttribute(4))
+}
+
+test "mesh layout store interns equal layouts independently of vertex values" {
+    let a = example_mesh()?
+    let b = example_mesh()?
+    b.set_vertex(ATTRIBUTE_POSITION.id, 0, bevy.math.ONE)?
+    let layouts = MeshVertexBufferLayouts.new()
+    let first = a.get_mesh_vertex_buffer_layout(mut layouts)?
+    assert b.get_mesh_vertex_buffer_layout(mut layouts)? == first && layouts.len() == 1
+    let _ = b.remove_attribute(ATTRIBUTE_UV_0.id)?
+    let second = b.get_mesh_vertex_buffer_layout(mut layouts)?
+    assert second != first && layouts.len() == 2
+    assert layouts.get(first) is .Some(layout) && layout.contains(2)
+    assert layouts.get(second) is .Some(layout) && !layout.contains(2)
+}
+
+test "mesh standalone vertex buffer layouts pack multiple instance formats and offset locations" {
+    let layout = VertexBufferLayout.from_vertex_formats(.Instance, [.Uint8x2, .Float32x4, .Uint16]).offset_locations_by(3)
+    assert layout.step_mode == .Instance && layout.array_stride == 20
+    assert layout.attributes[0].shader_location == 3 && layout.attributes[1].offset == 2
+    assert layout.attributes[2].shader_location == 5 && layout.attributes[2].offset == 18
+}

@@ -1,0 +1,106 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq, Hash)
+pub struct VertexAttributeDescriptor { pub id: u64, pub shader_location: u32 }
+
+pub fn MeshVertexAttribute.at_shader_location(attr: MeshVertexAttribute, location: u32) -> VertexAttributeDescriptor {
+    VertexAttributeDescriptor { id: attr.id, shader_location: location }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum VertexStepMode { Vertex, Instance }
+
+@derive(Copy, Eq, Hash)
+pub struct VertexAttribute { pub format: VertexFormat, pub offset: u64, pub shader_location: u32 }
+
+@derive(Eq, Hash)
+pub struct VertexBufferLayout {
+    pub array_stride: u64 = 0
+    pub step_mode: VertexStepMode = .Vertex
+    pub attributes: Vec<VertexAttribute> = []
+}
+
+@derive(Eq, Hash)
+pub struct MeshVertexBufferLayout {
+    pub attribute_ids: Vec<u64> = []
+    pub layout: VertexBufferLayout = VertexBufferLayout {}
+}
+
+@derive(Copy, Eq, Hash)
+pub enum LayoutError { MissingVertexAttribute(u64) }
+
+priv fn append_format(mut layout: VertexBufferLayout, format: VertexFormat) {
+    layout.attributes.push(VertexAttribute {
+        format, offset: layout.array_stride, shader_location: layout.attributes.len().to_u32()
+    })
+    layout.array_stride += format.size()
+}
+
+pub fn Mesh.vertex_buffer_layout(mesh: Mesh) -> MeshVertexBufferLayout from {} fails { MeshAccessError } {
+    check_access(mesh)?
+    let result = MeshVertexBufferLayout {}
+    for c in mesh.columns {
+        result.attribute_ids.push(c.attribute.id)
+        append_format(mut result.layout, c.attribute.format)
+    }
+    move result
+}
+
+pub fn MeshVertexBufferLayout.get_layout(
+    source: MeshVertexBufferLayout, descriptors: [VertexAttributeDescriptor]
+) -> VertexBufferLayout from {} fails { LayoutError } {
+    let result = VertexBufferLayout { array_stride: source.layout.array_stride, step_mode: source.layout.step_mode }
+    for d in descriptors {
+        let .Some(i) = source.attribute_ids.find_index({ id => id == d.id }) else { fail .MissingVertexAttribute(d.id) }
+        let attr = source.layout.attributes[i]
+        attr.shader_location = d.shader_location
+        result.attributes.push(attr)
+    }
+    move result
+}
+
+pub fn VertexBufferLayout.from_vertex_formats(step_mode: VertexStepMode, formats: [VertexFormat]) -> VertexBufferLayout from {} {
+    let result = VertexBufferLayout { step_mode }
+    for format in formats { append_format(mut result, format) }
+    move result
+}
+
+pub fn VertexBufferLayout.offset_locations_by(move layout: VertexBufferLayout, offset: u32) -> VertexBufferLayout {
+    for field in mut layout.attributes { field.shader_location += offset }
+    move layout
+}
+
+pub fn MeshVertexBufferLayout.contains(layout: MeshVertexBufferLayout, id: u64) -> bool {
+    layout.attribute_ids.contains(id)
+}
+
+/// A reference is local to the append-only layout store that issued it.
+@derive(Copy, Eq, Hash)
+pub struct MeshVertexBufferLayoutRef { priv index: u64 }
+
+pub struct MeshVertexBufferLayouts { priv entries: Map<MeshVertexBufferLayout, ()> }
+
+pub fn MeshVertexBufferLayouts.new() -> MeshVertexBufferLayouts { MeshVertexBufferLayouts { entries: Map.new() } }
+
+pub fn MeshVertexBufferLayouts.len(store: MeshVertexBufferLayouts) -> u64 { store.entries.len() }
+
+pub fn MeshVertexBufferLayouts.insert(mut store: MeshVertexBufferLayouts, move layout: MeshVertexBufferLayout) -> MeshVertexBufferLayoutRef {
+    if store.entries.index_of_opt(layout) is .Some(index) { return MeshVertexBufferLayoutRef { index } }
+    let index = store.len()
+    store.entries.insert(move layout, ())
+    MeshVertexBufferLayoutRef { index }
+}
+
+pub fn MeshVertexBufferLayouts.get(
+    store: MeshVertexBufferLayouts, key: MeshVertexBufferLayoutRef
+) -> Option<view MeshVertexBufferLayout> from { store } {
+    if key.index >= store.len() { return .None }
+    let layouts = store.entries.keys_view()
+    .Some(layouts[key.index])
+}
+
+pub fn Mesh.get_mesh_vertex_buffer_layout(
+    mesh: Mesh, mut store: MeshVertexBufferLayouts
+) -> MeshVertexBufferLayoutRef fails { MeshAccessError } {
+    store.insert(mesh.vertex_buffer_layout()?)
+}

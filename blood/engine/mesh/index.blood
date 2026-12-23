@@ -1,0 +1,89 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq, Hash)
+pub enum PrimitiveTopology { PointList, LineList, LineStrip, TriangleList, TriangleStrip }
+
+@derive(Copy, Eq)
+pub enum IndexFormat { Uint16, Uint32 }
+
+@derive(Copy, Eq)
+pub enum MeshWindingInvertError { WrongTopology, AbruptIndicesEnd, ExtractedToRenderWorld }
+
+@derive(Eq)
+pub enum Indices { U16(Vec<u16>), U32(Vec<u32>) }
+
+pub fn Indices.len(indices: Indices) -> u64 {
+    match indices { .U16(v) => v.len(), .U32(v) => v.len() }
+}
+
+pub fn Indices.is_empty(indices: Indices) -> bool { indices.len() == 0 }
+
+pub fn Indices.format(indices: Indices) -> IndexFormat {
+    if indices is .U16(_) { .Uint16 } else { .Uint32 }
+}
+
+pub fn Indices.get(indices: Indices, i: u64) -> Option<u32> {
+    match indices { .U16(v) => .Some(v.get_cloned(i)?.to_u32()), .U32(v) => v.get_cloned(i) }
+}
+
+pub fn Indices.values(indices: Indices) -> Vec<u32> from {} {
+    match indices {
+        .U32(v) => v.clone(),
+        .U16(v) => {
+            let result = Vec.with_capacity<u32>(v.len())
+            for i in v { result.push(i.to_u32()) }
+            move result
+        }
+    }
+}
+
+pub fn Indices.bytes(indices: Indices) -> Vec<u8> from {} {
+    let out = std.bytes.Bytes.new()
+    match indices {
+        .U16(values) => { for i in values { out.push_u16_le(i) } },
+        .U32(values) => { for i in values { out.push_u32_le(i) } }
+    }
+    out.into_vec()
+}
+
+pub fn Indices.push(mut indices: Indices, i: u32) { indices.extend([i]) }
+
+pub fn Indices.extend(mut indices: Indices, more: [u32]) {
+    if more.len() == 0 { return }
+    // The all-ones index is reserved for primitive restart, even though it fits in u16.
+    if indices is .U16(_) {
+        for value in more {
+            if value >= 65535 { indices = .U32(indices.values()); break }
+        }
+    }
+    match std.mem.replace(mut indices, .U16([])) {
+        .U16(v) => {
+            v.reserve(more.len())
+            for value in more { v.push(value.to_u16()) }
+            indices = .U16(move v)
+        },
+        .U32(v) => {
+            v.reserve(more.len())
+            for value in more { v.push(value) }
+            indices = .U32(move v)
+        }
+    }
+}
+
+priv fn invert<T>(mut v: Vec<T>, topology: PrimitiveTopology) {
+    if topology == .TriangleList {
+        for i in 0..v.len() / 3 {
+            v.swap(i * 3 + 1, i * 3 + 2)
+        }
+    } else { v.reverse() }
+}
+
+pub fn Indices.invert_winding(mut indices: Indices, topology: PrimitiveTopology) fails { MeshWindingInvertError } {
+    if topology == .PointList { fail .WrongTopology }
+    if topology == .TriangleList && indices.len() % 3 != 0 { fail .AbruptIndicesEnd }
+    if topology == .LineList && indices.len() % 2 != 0 { fail .AbruptIndicesEnd }
+    indices = match std.mem.replace(mut indices, .U16([])) {
+        .U16(v) => { invert(mut v, topology); Indices.U16(move v) },
+        .U32(v) => { invert(mut v, topology); Indices.U32(move v) }
+    }
+}

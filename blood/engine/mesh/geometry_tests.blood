@@ -1,0 +1,76 @@
+namespace bevy.mesh
+
+priv fn geometry_mesh(topology: PrimitiveTopology) -> Mesh fails { MeshAccessError } {
+    let mesh = Mesh.new(topology, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.ZERO, bevy.math.X, bevy.math.Y, bevy.math.Z.scale(2.0)
+    ]))?
+    move mesh
+}
+
+test "mesh triangles skip invalid references, preserve strip winding and ignore partial lists" {
+    let mesh = geometry_mesh(.TriangleStrip)?
+    assert (try mesh.triangles()) is .Err(.NotFound)
+    mesh.insert_indices(.U16([0, 1, 2, 3, 9, 0]))?
+    let faces = mesh.triangles()?
+    assert faces.len() == 2
+    assert faces[0].vertices == [bevy.math.ZERO, bevy.math.X, bevy.math.Y]
+    assert faces[1].vertices == [bevy.math.Y, bevy.math.X, bevy.math.Z.scale(2.0)]
+    let list = geometry_mesh(.TriangleList)?
+    list.insert_indices(.U32([0, 1, 99, 1, 2, 3, 1, 2]))?
+    assert list.triangles()?.len() == 1
+    let lines = geometry_mesh(.LineList)?
+    lines.insert_indices(.U16([0, 1]))?
+    assert (try lines.triangles()) is .Err(.WrongTopology)
+}
+
+test "mesh duplication copies arbitrary attribute bytes and validates indices before mutating any column" {
+    let mesh = geometry_mesh(.TriangleList)?
+    let attr = MeshVertexAttribute { id: 90, name: "custom", format: .Uint8 }
+    mesh.insert_attribute(attr, VertexAttributeValues.from_bytes(.Uint8, [9, 8, 7])?)?
+    mesh.insert_indices(.U32([1, 2, 3]))?
+    let before = mesh.create_packed_vertex_buffer_data()?
+    assert (try mesh.duplicate_vertices()) is .Err(.BadIndices)
+    assert mesh.try_indices()?.len() == 3 && mesh.create_packed_vertex_buffer_data()? == before
+    mesh.insert_indices(.U32([0, 1, 2, 0, 2, 1]))?
+    mesh.compress_indices()?
+    assert mesh.try_indices()?.format() == .Uint16
+    mesh.duplicate_vertices()?
+    assert mesh.indices()?.is_none() && mesh.count_vertices()? == 6
+    let expected: Vec<u8> = [9, 8, 7, 9, 7, 8]
+    assert mesh.try_attribute(90)?.bytes() == expected[..]
+    mesh.duplicate_vertices()?
+    assert mesh.try_attribute(ATTRIBUTE_POSITION.id)?.get<bevy.math.Vec3>(4) == .Some(bevy.math.Y)
+}
+
+test "mesh smooth normals weight corner angles, area normals use unnormalized cross products, flat normals split faces" {
+    let mesh = geometry_mesh(.TriangleList)?
+    mesh.insert_indices(.U16([0, 1, 2, 0, 2, 3]))?
+    mesh.compute_normals()?
+    let normal = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0).get()?
+    assert normal.sub(bevy.math.Vec3.new(1.0, 0.0, 1.0).try_normalize().get()?).length() < 0.000001
+    mesh.compute_area_weighted_normals()?
+    let weighted = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(0).get()?
+    assert weighted == bevy.math.Vec3.new(2.0, 0.0, 1.0).try_normalize().get()?
+    assert (try mesh.compute_flat_normals()) is .Err(.WrongIndexMode)
+    mesh.duplicate_vertices()?
+    mesh.compute_normals()?
+    let flat = mesh.try_attribute(ATTRIBUTE_NORMAL.id)?
+    assert flat.len() == 6 && flat.get<bevy.math.Vec3>(0) == .Some(bevy.math.Z)
+    assert flat.get<bevy.math.Vec3>(3) == .Some(bevy.math.X)
+}
+
+test "mesh degenerate faces and isolated vertices produce zero normals" {
+    let mesh = geometry_mesh(.TriangleList)?
+    mesh.insert_indices(.U32([1, 1, 2, 0, 0]))?
+    mesh.compute_smooth_normals()?
+    for i in 0..4 { assert mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(i) == .Some(bevy.math.ZERO) }
+    let calls: u64 = 0
+    mesh.compute_custom_smooth_normals({ tri, points, mut normals =>
+        calls += 1
+        normals[tri[2]] = points[3]
+    })?
+    assert calls == 1 && mesh.try_attribute(ATTRIBUTE_NORMAL.id)?.get<bevy.math.Vec3>(2) == .Some(bevy.math.Z)
+    assert triangle_normal(bevy.math.ZERO, bevy.math.X, bevy.math.X) == bevy.math.ZERO
+    assert bevy.math.X.angle_between(bevy.math.X.neg()) == std.f32.PI
+}

@@ -1,0 +1,142 @@
+namespace bevy.mesh
+
+@derive(Eq)
+pub struct MeshVertexAttribute { pub name: str, pub id: u64, pub format: VertexFormat }
+
+pub const ATTRIBUTE_POSITION: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_Position", id: 0, format: .Float32x3 }
+pub const ATTRIBUTE_NORMAL: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_Normal", id: 1, format: .Float32x3 }
+pub const ATTRIBUTE_UV_0: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_Uv", id: 2, format: .Float32x2 }
+pub const ATTRIBUTE_UV_1: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_Uv_1", id: 3, format: .Float32x2 }
+pub const ATTRIBUTE_TANGENT: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_Tangent", id: 4, format: .Float32x4 }
+pub const ATTRIBUTE_COLOR: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_Color", id: 5, format: .Float32x4 }
+pub const ATTRIBUTE_JOINT_WEIGHT: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_JointWeight", id: 6, format: .Float32x4 }
+pub const ATTRIBUTE_JOINT_INDEX: MeshVertexAttribute = MeshVertexAttribute { name: "Vertex_JointIndex", id: 7, format: .Uint16x4 }
+pub const FIRST_AVAILABLE_CUSTOM_ATTRIBUTE: u64 = 8
+
+@derive(Eq)
+pub struct MeshAttributeData { pub attribute: MeshVertexAttribute, pub values: VertexAttributeValues }
+
+/// Keep the columns sorted by ID so iteration, layout and packing agree.
+priv fn lower_bound(mesh: Mesh, id: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = mesh.columns.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mesh.columns[mid].attribute.id < id { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn column_index(mesh: Mesh, id: u64) -> Option<u64> {
+    let i = lower_bound(mesh, id)
+    if i < mesh.columns.len() && mesh.columns[i].attribute.id == id { return .Some(i) }
+    .None
+}
+
+pub fn Mesh.insert_attribute(
+    mut mesh: Mesh, attribute: MeshVertexAttribute, move values: VertexAttributeValues
+) fails { MeshAccessError } {
+    check_access(mesh)?
+    if attribute.format != values.format() { fail .InvalidFormat }
+    let i = lower_bound(mesh, attribute.id)
+    let column = MeshAttributeData { attribute: attribute.clone(), values: move values }
+    if i < mesh.columns.len() && mesh.columns[i].attribute.id == attribute.id {
+        mesh.columns[i] = move column
+    } else {
+        mesh.columns.insert(i, move column) catch { NotFound { .. } => { assert false } }
+    }
+}
+
+pub fn Mesh.attributes(mesh: Mesh) -> [MeshAttributeData] from { mesh } fails { MeshAccessError } {
+    check_access(mesh)?
+    mesh.columns[..]
+}
+
+pub fn Mesh.contains_attribute(mesh: Mesh, id: u64) -> bool fails { MeshAccessError } {
+    check_access(mesh)?
+    column_index(mesh, id).is_some()
+}
+
+pub fn Mesh.attribute(mesh: Mesh, id: u64) -> Option<view VertexAttributeValues> from { mesh } fails { MeshAccessError } {
+    check_access(mesh)?
+    let .Some(i) = column_index(mesh, id) else { return .None }
+    .Some(mesh.columns[i].values)
+}
+
+pub fn Mesh.try_attribute(mesh: Mesh, id: u64) -> view VertexAttributeValues from { mesh } fails { MeshAccessError } {
+    let .Some(values) = mesh.attribute(id)? else { fail .NotFound }
+    values
+}
+
+pub fn Mesh.remove_attribute(mut mesh: Mesh, id: u64) -> Option<VertexAttributeValues> from {} fails { MeshAccessError } {
+    check_access(mesh)?
+    let .Some(i) = column_index(mesh, id) else { return .None }
+    let .Ok(column) = try mesh.columns.remove(i) else { fail .NotFound }
+    let MeshAttributeData { values, .. } = move column
+    .Some(move values)
+}
+
+pub fn Mesh.set_vertex<T: VertexElement>(
+    mut mesh: Mesh, id: u64, index: u64, value: T
+) fails { MeshAccessError } {
+    check_access(mesh)?
+    let .Some(i) = column_index(mesh, id) else { fail .NotFound }
+    let format = mesh.columns[i].attribute.format
+    if format != VertexElement.vertex_format<T>() { fail .InvalidFormat }
+    if index >= mesh.columns[i].values.len() { fail .OutOfBounds }
+    let width = format.size()
+    let part = mesh.columns[i].values.data.slice_mut(index * width, (index + 1) * width)
+    VertexElement.write_vertex<T>(value, mut part)
+}
+
+pub fn Mesh.count_vertices(mesh: Mesh) -> u64 fails { MeshAccessError } {
+    check_access(mesh)?
+    if mesh.columns.is_empty() { return 0 }
+    let count = mesh.columns[0].values.len()
+    for column in mesh.columns { count = std.num.min(count, column.values.len()) }
+    count
+}
+
+pub fn Mesh.get_vertex_size(mesh: Mesh) -> u64 fails { MeshAccessError } {
+    check_access(mesh)?
+    let stride: u64 = 0
+    for column in mesh.columns { stride += column.attribute.format.size() }
+    stride
+}
+
+pub fn Mesh.get_vertex_buffer_size(mesh: Mesh) -> u64 fails { MeshAccessError } {
+    mesh.get_vertex_size()? * mesh.count_vertices()?
+}
+
+pub fn Mesh.write_packed_vertex_buffer_data(mesh: Mesh, mut dest: Vec<u8>) fails { MeshAccessError } {
+    let stride = mesh.get_vertex_size()?
+    let count = mesh.count_vertices()?
+    if dest.len() < stride * count { fail .InvalidLength }
+    let offset: u64 = 0
+    for column in mesh.columns {
+        let width = column.attribute.format.size()
+        for i in 0..count {
+            dest.copy_from_slice(i * stride + offset, column.values.data, i * width, width)
+        }
+        offset += width
+    }
+}
+
+pub fn Mesh.create_packed_vertex_buffer_data(mesh: Mesh) -> Vec<u8> from {} fails { MeshAccessError } {
+    let bytes = Vec.zeroed_u8(mesh.get_vertex_buffer_size()?)
+    mesh.write_packed_vertex_buffer_data(mut bytes)?
+    move bytes
+}
+
+pub fn Mesh.get_aabb(mesh: Mesh) -> Option<bevy.camera.Aabb> {
+    if mesh.final_aabb.is_some() { return mesh.final_aabb }
+    let .Ok(values) = try mesh.try_attribute(ATTRIBUTE_POSITION.id) else { return .None }
+    let minimum = values.get<bevy.math.Vec3>(0)?
+    let maximum = minimum
+    for i in 1..values.len() {
+        let p = values.get<bevy.math.Vec3>(i)?
+        minimum = minimum.min(p)
+        maximum = maximum.max(p)
+    }
+    .Some(bevy.camera.Aabb.from_min_max(minimum, maximum))
+}

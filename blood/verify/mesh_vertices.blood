@@ -1,0 +1,61 @@
+namespace parity
+
+priv fn vertex_case(data: [u8], mut at: u64, i: u64, format: bevy.mesh.VertexFormat) -> bool fails { bevy.mesh.MeshAccessError, bevy.mesh.LayoutError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    let attr = bevy.mesh.MeshVertexAttribute { name: "Test", id: 8 + i % 5, format }
+    let raw = Vec.zeroed_u8(format.size() * (i / 11 % 13))
+    for k in 0..raw.len() { raw[k] = ((i * 37 + k * 13) % 256).to_u8() }
+    mesh.insert_attribute(attr, bevy.mesh.VertexAttributeValues.from_bytes(format, move raw)?)?
+    let points: Vec<bevy.math.Vec3> = []
+    for j in 0..(i % 11) {
+        points.push(bevy.math.Vec3.new(j.to_f32() - 4.0, (i % 37).to_f32() * 0.25, (i * j % 31).to_f32() - 8.0))
+    }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>(points))?
+    let uv: Vec<bevy.math.Vec2> = []
+    for _ in 0..(i / 7 % 11) { uv.push(bevy.math.Vec2.new(0.125, -0.5)) }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_UV_0, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>(uv))?
+    let position = bevy.mesh.ATTRIBUTE_POSITION
+    let selected = mesh.vertex_buffer_layout()?.get_layout([attr.at_shader_location(9), position.at_shader_location(3)])?
+    let header = [mesh.count_vertices()?.to_u8(), mesh.get_vertex_size()?.to_u8(), format.size().to_u8(), selected.array_stride.to_u8()]
+    if at + 8 > data.len() || data[at..at + 4] != header[..] { return false }
+    at += 4
+    for field in selected.attributes {
+        if data[at].to_u64() != field.offset || data[at + 1].to_u32() != field.shader_location { return false }
+        at += 2
+    }
+    let packed = mesh.create_packed_vertex_buffer_data()?
+    if at + packed.len() > data.len() || data[at..at + packed.len()] != packed[..] { return false }
+    at += packed.len()
+    let bounds = mesh.get_aabb()
+    let gpu = mesh.take_gpu_data()?
+    if mesh.get_aabb() != bounds || gpu.get_aabb() != bounds || bounds.is_some() != (i % 11 != 0) { return false }
+    if bounds is .Some(box) {
+        for f in [box.center.x, box.center.y, box.center.z, box.half_extents.x, box.half_extents.y, box.half_extents.z] {
+            if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != f.to_bits() { return false }
+            at += 4
+        }
+    }
+    true
+}
+
+priv fn mesh_vertex_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let formats: Vec<bevy.mesh.VertexFormat> = [
+        .Uint8, .Uint8x2, .Uint8x4, .Sint8, .Sint8x2, .Sint8x4, .Unorm8,
+        .Unorm8x2, .Unorm8x4, .Snorm8, .Snorm8x2, .Snorm8x4, .Uint16, .Uint16x2,
+        .Uint16x4, .Sint16, .Sint16x2, .Sint16x4, .Unorm16, .Unorm16x2, .Unorm16x4,
+        .Snorm16, .Snorm16x2, .Snorm16x4, .Float16, .Float16x2, .Float16x4, .Float32,
+        .Float32x2, .Float32x3, .Float32x4, .Uint32, .Uint32x2, .Uint32x3, .Uint32x4,
+        .Sint32, .Sint32x2, .Sint32x3, .Sint32x4, .Float64, .Float64x2, .Float64x3,
+        .Float64x4, .Unorm10_10_10_2, .Snorm10_10_10_2, .Unorm8x4Bgra
+    ]
+    let at: u64 = 0
+    for i in 0..2048 {
+        let index = i % formats.len()
+        let ok: Option<bool> = try vertex_case(data, mut at, i, formats[index])
+        if ok != .Some(true) {
+            std.sys.Stdio.write_out("Mesh $i with vertex format $index differs at byte $at\n")?
+            fail .MeshVertexMismatch
+        }
+    }
+    if at != data.len() { fail .MeshVertexMismatch }
+}

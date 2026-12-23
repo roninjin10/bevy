@@ -1,0 +1,70 @@
+namespace parity
+
+priv fn geometry_data(i: u64, strip: bool) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(if strip { .TriangleStrip } else { .TriangleList }, bevy.asset.RenderAssetUsages {})
+    let n = i % 13 + 3
+    let points: Vec<bevy.math.Vec3> = []
+    let uv: Vec<bevy.math.Vec2> = []
+    for j in 0..n {
+        points.push(bevy.math.Vec3.new(
+            ((j * i + 27) % 103).to_f32() - 51.0, ((j * j + 3 * i) % 37).to_f32() * 0.25,
+            ((j * 13 + i * 7) % 89).to_f32() - 44.0
+        ))
+        uv.push(bevy.math.Vec2.new(j.to_f32(), -j.to_f32()))
+    }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>(points))?
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_UV_0, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec2>(uv))?
+    let indices: Vec<u32> = []
+    let limit = if strip { n + 1 } else { n }
+    for j in 0..(i % 32) { indices.push(((j * j * 7 + i * j * 5 + 13) % limit).to_u32()) }
+    mesh.insert_indices(.U32(move indices))?
+    if i & 1 == 0 { mesh.compress_indices()? }
+    move mesh
+}
+
+priv fn geometry_bytes(
+    data: [u8], mut at: u64, bytes: [u8], i: u64, stage: str
+) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if at + bytes.len() > data.len() { fail .MeshGeometryMismatch }
+    for j in 0..bytes.len() {
+        if data[at + j] != bytes[j] {
+            std.sys.Stdio.write_out("Mesh $i $stage differs at buffer byte $j, expected ${data[at + j]} and read ${bytes[j]}\n")?
+            fail .MeshGeometryMismatch
+        }
+    }
+    at += bytes.len()
+}
+
+priv fn mesh_geometry_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let normal = bevy.mesh.ATTRIBUTE_NORMAL
+    let at: u64 = 0
+    for i in 0..2048 {
+        let strip = i % 5 == 0
+        let .Ok(mesh) = try geometry_data(i, strip) else { fail .MeshGeometryMismatch }
+        let .Ok(faces) = try mesh.triangles() else { fail .MeshGeometryMismatch }
+        if at >= data.len() || data[at].to_u64() != faces.len() { fail .MeshGeometryMismatch }
+        at += 1
+        for face in faces {
+            for p in face.vertices {
+                for f in [p.x, p.y, p.z] {
+                    if at + 4 > data.len() || f.to_bits() != std.bytes.load_u32_le(data, at) { fail .MeshGeometryMismatch }
+                    at += 4
+                }
+            }
+        }
+        if strip { continue }
+        if (try mesh.compute_normals()) is .Err(_) { fail .MeshGeometryMismatch }
+        let .Ok(smooth) = try mesh.try_attribute(normal.id) else { fail .MeshGeometryMismatch }
+        geometry_bytes(data, mut at, smooth.bytes(), i, "smooth normals")?
+        if (try mesh.compute_area_weighted_normals()) is .Err(_) { fail .MeshGeometryMismatch }
+        let .Ok(area) = try mesh.try_attribute(normal.id) else { fail .MeshGeometryMismatch }
+        geometry_bytes(data, mut at, area.bytes(), i, "area normals")?
+        if (try mesh.duplicate_vertices()) is .Err(_) { fail .MeshGeometryMismatch }
+        let .Ok(packed) = try mesh.create_packed_vertex_buffer_data() else { fail .MeshGeometryMismatch }
+        geometry_bytes(data, mut at, packed, i, "duplicated vertices")?
+        if (try mesh.compute_flat_normals()) is .Err(_) { fail .MeshGeometryMismatch }
+        let .Ok(flat) = try mesh.try_attribute(normal.id) else { fail .MeshGeometryMismatch }
+        geometry_bytes(data, mut at, flat.bytes(), i, "flat normals")?
+    }
+    if at != data.len() { fail .MeshGeometryMismatch }
+}
