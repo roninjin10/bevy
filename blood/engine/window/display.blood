@@ -1,0 +1,88 @@
+namespace bevy.window
+
+pub const SDR_PAPER_WHITE_NITS: f32 = 100.0
+pub const PQ_PAPER_WHITE_NITS: f32 = 203.0
+pub const SCRGB_REFERENCE_WHITE_NITS: f32 = 80.0
+pub const HDR_PEAK_LUMINANCE_NITS: f32 = 1000.0
+pub const MAX_LUMINANCE_NITS: f32 = 10000.0
+
+@derive(Copy, Eq, Hash)
+pub enum SurfaceColorSpace { Srgb, ScRgbLinear, Pq, ExtendedSrgb, ExtendedDisplayP3 }
+
+@derive(Copy, Eq, Hash)
+pub enum TransferFunction { Srgb, Linear, Pq, ExtendedSrgb }
+
+pub fn SurfaceColorSpace.primaries(c: SurfaceColorSpace) -> bevy.color.RgbPrimaries {
+    match c { .Pq => bevy.color.BT2020, .ExtendedDisplayP3 => bevy.color.DISPLAY_P3, _ => bevy.color.BT709 }
+}
+
+pub fn SurfaceColorSpace.transfer_function(c: SurfaceColorSpace) -> TransferFunction {
+    match c { .Srgb => .Srgb, .ScRgbLinear => .Linear, .Pq => .Pq, _ => .ExtendedSrgb }
+}
+
+pub fn SurfaceColorSpace.is_hdr(c: SurfaceColorSpace) -> bool { c != .Srgb }
+
+pub fn SurfaceColorSpace.default_paper_white_nits(c: SurfaceColorSpace) -> f32 {
+    match c { .Srgb => SDR_PAPER_WHITE_NITS, .Pq => PQ_PAPER_WHITE_NITS, _ => SCRGB_REFERENCE_WHITE_NITS }
+}
+
+pub fn SurfaceColorSpace.default_peak_luminance_nits(c: SurfaceColorSpace) -> f32 {
+    if c.is_hdr() { HDR_PEAK_LUMINANCE_NITS } else { SDR_PAPER_WHITE_NITS }
+}
+
+pub fn SurfaceColorSpace.default_min_luminance_nits(_: SurfaceColorSpace) -> f32 { 0.0 }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DisplayTarget {
+    pub hdr: bool = false
+    pub color_space_override: Option<SurfaceColorSpace> = .None
+    pub paper_white_nits: Option<f32> = .None
+    pub peak_luminance_nits: Option<f32> = .None
+    pub min_luminance_nits: Option<f32> = .None
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ResolvedDisplayTarget {
+    pub color_space: SurfaceColorSpace = .Srgb
+    pub paper_white_nits: f32 = SDR_PAPER_WHITE_NITS
+    pub peak_luminance_nits: f32 = SDR_PAPER_WHITE_NITS
+    pub min_luminance_nits: f32 = 0.0
+}
+
+priv fn luminance(value: Option<f32>, fallback: f32, allow_zero: bool) -> f32 {
+    let n = value ?? fallback
+    if !n.is_finite() || n < 0.0 || (!allow_zero && n == 0.0) { return fallback }
+    n.min(MAX_LUMINANCE_NITS)
+}
+
+pub fn DisplayTarget.resolve(t: DisplayTarget, space: SurfaceColorSpace) -> ResolvedDisplayTarget {
+    let white = luminance(t.paper_white_nits, space.default_paper_white_nits(), false)
+    ResolvedDisplayTarget {
+        color_space: space, paper_white_nits: white,
+        peak_luminance_nits: luminance(t.peak_luminance_nits, space.default_peak_luminance_nits(), false).max(white),
+        min_luminance_nits: luminance(t.min_luminance_nits, space.default_min_luminance_nits(), true).min(white)
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub struct SurfaceColorSpaces { priv bits: u8 = 0 }
+
+priv fn space_bit(c: SurfaceColorSpace) -> u8 {
+    match c { .Srgb => 1, .ScRgbLinear => 2, .Pq => 4, .ExtendedSrgb => 8, .ExtendedDisplayP3 => 16 }
+}
+
+pub fn SurfaceColorSpaces.with(s: SurfaceColorSpaces, c: SurfaceColorSpace) -> SurfaceColorSpaces {
+    SurfaceColorSpaces { bits: s.bits | space_bit(c) }
+}
+
+pub fn SurfaceColorSpaces.contains(s: SurfaceColorSpaces, c: SurfaceColorSpace) -> bool { s.bits & space_bit(c) != 0 }
+
+pub fn SurfaceColorSpaces.spaces(s: SurfaceColorSpaces) -> Vec<SurfaceColorSpace> {
+    let all: [SurfaceColorSpace; 5] = [.Srgb, .ScRgbLinear, .Pq, .ExtendedSrgb, .ExtendedDisplayP3]
+    let result: Vec<SurfaceColorSpace> = []
+    for space in all { if s.contains(space) { result.push(space) } }
+    move result
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct WindowSurfaceColorSpaces { pub resolved: SurfaceColorSpace, pub supported: SurfaceColorSpaces }
