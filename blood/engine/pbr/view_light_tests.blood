@@ -1,0 +1,122 @@
+namespace bevy.pbr
+
+test "view uniform stores ambient, cluster parameters and signed spot offsets after directional lights" {
+    provide { bevy.color.PortableMath } {
+        let view = LightView {
+            entity: bevy.ecs.Entity.new(1, 0)?,
+            clusters: ExtractedClusterConfig { near: 2.0, far: 66.0, dimensions: bevy.math.UVec3.new(8, 4, 16) },
+            viewport: bevy.math.UVec2.new(320, 200), orthographic: true,
+            ambient: .Some(bevy.light.AmbientLight {
+                color: .LinearRgba(bevy.color.LinearRgba { green: 0.5, alpha: 0.125 }),
+                brightness: 4.0, affects_lightmapped_meshes: false
+            })
+        }
+        let header = view.header(bevy.light.GlobalAmbientLight.none(), 6, 2)
+        assert header.cluster_count == 512
+        assert header.cluster_factors == bevy.math.Vec4.new(0.025, 0.02, -2.0, -0.25)
+        assert header.ambient_color == bevy.math.Vec4.new(4.0, 2.0, 4.0, 0.5)
+        assert header.ambient_light_flags == 0 && header.spot_light_shadowmap_offset == -4
+        let light = GpuLights { header }
+        let words = bevy.render.shader_words(light, .Uniform)?
+        assert words.len() == 1144 && words[1000] == 0x40800000 && words[1013] == 0xfffffffc
+        assert words[1007] == 512
+        for j in 0..1000 {
+            let diagonal = j % 100 < 80 && j % 20 < 16 && j % 5 == 0
+            assert words[j] == (if diagonal { 0x3f800000u32 } else { 0u32 })
+        }
+        let web = bevy.render.shader_words(WebGlLights { lights: move light }, .Uniform)?
+        assert web.len() == 184 && web[40] == 0x40800000 && web[53] == 0xfffffffc
+        view.ambient = .None
+        let fallback = view.header(bevy.light.GlobalAmbientLight {}, 0, 1)
+        assert fallback.ambient_light_flags == 1 && fallback.ambient_color.x == 80.0
+    }
+}
+
+test "view lighting pulls sun cascades from the matching camera and filters by render layer" {
+    provide { bevy.color.PortableMath } {
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        let sun = world.spawn_empty()?
+        let hidden = world.spawn_empty()?
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        world.insert_lighting(sun, .Directional(bevy.light.DirectionalLight {
+            illuminance: 128.0, shadow_maps_enabled: true, contact_shadows_enabled: true, soft_shadow_size: .Some(0.02)
+        }))?
+        world.insert_lighting(sun, .SunDisk(bevy.light.SunDisk.mars()))?
+        world.insert_lighting(sun, .Volumetric(bevy.light.VolumetricLight {}))?
+        world.insert_lighting(hidden, .Directional(bevy.light.DirectionalLight {}))?
+        world.insert_spatial(hidden, [.RenderLayers(bevy.camera.RenderLayers.layer(2))])?
+        assert world.set_view_visible(sun) && world.set_view_visible(hidden)
+        let config = bevy.light.CascadeShadowConfigBuilder { num_cascades: 2, maximum_distance: 40.0 }
+        world.set_cascade_config(sun, config.build()?)?
+        world.update_shadow_frusta(bevy.light.DirectionalLightShadowMap {})?
+        let names = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        let decals = Map.new<bevy.ecs.Entity, u32>()
+        let render = bevy.ecs.Entity.new(54, 2)?
+        names.insert(sun, render)
+        names.insert(hidden, hidden)
+        decals.insert(render, 12)
+        let view = LightView {
+            entity: camera, clusters: ExtractedClusterConfig { near: 1.0, far: 40.0, dimensions: bevy.math.UVec3.new(3, 4, 5) },
+            viewport: bevy.math.UVec2.new(480, 320)
+        }
+        let settings = LightBufferSettings { texture_array_layers: 4, soft_shadows: true }
+        let views = [move view]
+        let suns = extract_directional_lights(world, names, decals, views, settings)?
+        assert suns.cascade_layers == 2 && suns.reserved_layers == 4
+        let lights = suns.prepare(views[0], bevy.light.GlobalAmbientLight {}, 5, [])?
+        assert lights.header.n_directional_lights == 1 && lights.header.spot_light_shadowmap_offset == -3
+        let first: view GpuSun = lights.directional_lights[0].data
+        assert first.color.x == 128.0 && first.dir_to_light == bevy.math.Z
+        assert first.flags == 15 && first.num_cascades == 2 && first.depth_texture_base_index == 0
+        assert first.soft_shadow_size == 0.02 && first.decal_index == 12
+        assert first.sun_disk_angular_size == 0.00615 && first.sun_disk_intensity == 1.0
+        let c = world.cascades(sun).get()?.views.get_view(camera).get()?
+        assert lights.directional_lights[0].cascades[1].clip_from_world == c[1].clip_from_world
+        assert lights.directional_lights[0].cascades[1].far_bound == 40.0
+        let uniform = bevy.render.shader_words(lights, .Uniform)?
+        assert uniform[87] == 15 && uniform[91] == 2 && uniform[94] == 12
+        assert uniform[1013] == 0xfffffffd && uniform[1012] == 1
+    }
+}
+
+test "native directional selection uses ascending flags and admits whole cascade sets" {
+    provide { bevy.color.PortableMath } {
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let keys = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        let decals = Map.new<bevy.ecs.Entity, u32>()
+        for i in 0..3 {
+            let id = world.spawn_empty()?
+            world.insert_lighting(id, .Directional(bevy.light.DirectionalLight {
+                illuminance: (i + 1).to_f32(), shadow_maps_enabled: i != 1
+            }))?
+            if i == 0 { world.insert_lighting(id, .Volumetric(bevy.light.VolumetricLight {}))? }
+            let config = bevy.light.CascadeShadowConfigBuilder { num_cascades: 2 }
+            world.set_cascade_config(id, config.build()?)?
+            assert world.set_view_visible(id)
+            keys.insert(id, id)
+        }
+        let settings = LightBufferSettings { texture_array_layers: 3 }
+        world.update_shadow_frusta(settings.directional_map)?
+        let views = [LightView {
+            entity: camera, clusters: ExtractedClusterConfig { near: 1.0, far: 8.0, dimensions: bevy.math.UVec3.new(1, 1, 4) },
+            viewport: bevy.math.UVec2.new(16, 16)
+        }]
+        let set = extract_directional_lights(world, keys, decals, views, settings)?
+        assert set.cascade_layers == 3 && set.reserved_layers == 0
+        let global = bevy.light.GlobalAmbientLight.none()
+        let block = set.prepare(views[0], global, 0, [])?
+        assert block.header.n_directional_lights == 3
+        assert block.directional_lights[0].data.color.x == 2.0
+        assert block.directional_lights[1].data.color.x == 3.0
+        assert block.directional_lights[1].data.num_cascades == 2
+        assert block.directional_lights[2].data.color.x == 1.0
+        assert block.directional_lights[2].data.depth_texture_base_index == 2
+        assert block.directional_lights[2].data.num_cascades == 0 && block.directional_lights[2].data.flags == 4
+        assert (try set.prepare(views[0], global, 0, [])) is .Err(.MissingView)
+    }
+}

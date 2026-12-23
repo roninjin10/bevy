@@ -1,0 +1,105 @@
+namespace bevy.pbr
+
+pub const MAX_DIRECTIONAL_LIGHTS: u64 = 10
+pub const MAX_CASCADES_PER_LIGHT: u64 = 4
+
+/// The fields following the fixed cascade array in GpuDirectionalLight.
+@derive(Eq, bevy.render.ShaderType)
+pub struct GpuSun {
+    pub color: bevy.math.Vec4
+    pub dir_to_light: bevy.math.Vec3
+    pub flags: u32
+    pub soft_shadow_size: f32 = 0.0
+    pub shadow_depth_bias: f32 = 0.0
+    pub shadow_normal_bias: f32 = 0.0
+    pub num_cascades: u32 = 0
+    pub cascades_overlap_proportion: f32 = 0.0
+    pub depth_texture_base_index: u32 = 0
+    pub decal_index: u32 = std.u32.MAX
+    pub sun_disk_angular_size: f32 = 0.0
+    pub sun_disk_intensity: f32 = 0.0
+}
+
+pub struct PreparedDirectionalLight {
+    pub cascades: Vec<GpuDirectionalCascade> = []
+    pub data: GpuSun
+}
+
+@derive(Copy, Eq, bevy.render.ShaderType)
+pub struct ViewLightHeader {
+    pub ambient_color: bevy.math.Vec4
+    pub cluster_dimensions: bevy.math.UVec3
+    pub cluster_count: u32
+    pub cluster_factors: bevy.math.Vec4
+    pub n_directional_lights: u32 = 0
+    pub spot_light_shadowmap_offset: i32 = 0
+    pub ambient_light_flags: u32 = 0
+    pub n_rect_lights: u32 = 0
+}
+
+pub struct GpuLights {
+    pub directional_lights: Vec<PreparedDirectionalLight> = []
+    pub header: ViewLightHeader
+    pub rect_lights: Vec<GpuRectLight> = []
+}
+
+pub struct WebGlLights { pub lights: GpuLights }
+
+priv fn sun_layout(cascades: u64) -> bevy.render.ShaderLayout {
+    let level = bevy.render.ShaderType.shader_layout<GpuDirectionalCascade>()
+    let array = bevy.render.array_layout(level, cascades)
+    let data = bevy.render.ShaderType.shader_layout<GpuSun>()
+    bevy.render.finish_layout(bevy.render.extend_layout(array, data))
+}
+
+priv fn view_layout(suns: u64, cascades: u64) -> bevy.render.ShaderLayout {
+    let array = bevy.render.array_layout(sun_layout(cascades), suns)
+    let header = bevy.render.ShaderType.shader_layout<ViewLightHeader>()
+    let rect = bevy.render.ShaderType.shader_layout<GpuRectLight>()
+    let result = bevy.render.extend_layout(array, header)
+    bevy.render.finish_layout(bevy.render.extend_layout(result, bevy.render.array_layout(rect, MAX_RECT_LIGHTS)))
+}
+
+/// An unused Bevy cascade still contains the identity transform. Its texel
+/// size, far bound and padding remain zero in the staging buffer.
+priv fn write_view(
+    lights: GpuLights, mut words: [u32], mut cursor: u64, suns: u64, cascades: u64
+) {
+    let start = cursor
+    let stride = sun_layout(cascades).size / 4
+    let level_stride = bevy.render.ShaderType.shader_layout<GpuDirectionalCascade>().size / 4
+    for i in 0..suns {
+        cursor = start + i * stride
+        for j in 0..cascades {
+            if i < lights.directional_lights.len() && j < lights.directional_lights[i].cascades.len() {
+                bevy.render.write_member(lights.directional_lights[i].cascades[j], mut words, mut cursor)
+            } else {
+                for k in 0..4 { words[cursor + k * 5] = 0x3f800000 }
+                cursor += level_stride
+            }
+        }
+        if i < lights.directional_lights.len() {
+            bevy.render.write_member(lights.directional_lights[i].data, mut words, mut cursor)
+        }
+    }
+    cursor = start + suns * stride
+    bevy.render.write_member(lights.header, mut words, mut cursor)
+    for i in 0..std.num.min(MAX_RECT_LIGHTS, lights.rect_lights.len()) {
+        bevy.render.write_member(lights.rect_lights[i], mut words, mut cursor)
+    }
+    cursor = start + view_layout(suns, cascades).size / 4
+}
+
+impl bevy.render.ShaderType for GpuLights {
+    fn shader_layout() -> bevy.render.ShaderLayout { view_layout(MAX_DIRECTIONAL_LIGHTS, MAX_CASCADES_PER_LIGHT) }
+    fn write_fields(value: Self, mut words: [u32], mut cursor: u64) {
+        write_view(value, mut words, mut cursor, MAX_DIRECTIONAL_LIGHTS, MAX_CASCADES_PER_LIGHT)
+    }
+}
+
+impl bevy.render.ShaderType for WebGlLights {
+    fn shader_layout() -> bevy.render.ShaderLayout { view_layout(1, 1) }
+    fn write_fields(value: Self, mut words: [u32], mut cursor: u64) {
+        write_view(value.lights, mut words, mut cursor, 1, 1)
+    }
+}

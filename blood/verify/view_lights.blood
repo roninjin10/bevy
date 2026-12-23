@@ -1,0 +1,83 @@
+namespace parity
+
+priv fn light_uniform(i: u32, webgl: bool) -> bevy.pbr.GpuLights from {} {
+    let x = i.to_f32()
+    let n = i % (if webgl { 2u32 } else { 11u32 })
+    let header = bevy.pbr.ViewLightHeader {
+        ambient_color: bevy.math.Vec4.new(0.5, x, 2.0, 0.25),
+        cluster_dimensions: bevy.math.UVec3.new(i, 4, 16), cluster_count: i * 64,
+        cluster_factors: bevy.math.Vec4.new(0.125, 0.25, 4.0, -x),
+        n_directional_lights: n, spot_light_shadowmap_offset: 15 - i.to_i32(),
+        ambient_light_flags: i % 2, n_rect_lights: i % 9
+    }
+    let view = bevy.pbr.GpuLights { header }
+    for index in 0..n.to_u64() {
+        let j = index.to_u32()
+        let value = x + j.to_f32()
+        let disk = match (i + j) % 3 {
+            0 => bevy.light.SunDisk.earth(), 1 => bevy.light.SunDisk.mars(), _ => bevy.light.SunDisk.off()
+        }
+        let levels = (i + j) % (if webgl { 2u32 } else { 5u32 })
+        let data = bevy.pbr.GpuSun {
+            color: bevy.math.Vec4.new(value, value, value, value), dir_to_light: bevy.math.Z, flags: (i + j) & 15,
+            soft_shadow_size: 0.125, shadow_depth_bias: 0.25, shadow_normal_bias: 1.5,
+            num_cascades: levels, cascades_overlap_proportion: 0.125,
+            depth_texture_base_index: j * 4, decal_index: std.u32.MAX - j,
+            sun_disk_angular_size: disk.angular_size, sun_disk_intensity: disk.intensity
+        }
+        let light = bevy.pbr.PreparedDirectionalLight { data: move data }
+        for k in 0..levels.to_u64() {
+            light.cascades.push(bevy.pbr.GpuDirectionalCascade {
+                clip_from_world: bevy.math.Mat4.from_translation(bevy.math.Vec3.new(x, j.to_f32(), k.to_f32())),
+                texel_size: 0.5, far_bound: k.to_f32() + x
+            })
+        }
+        view.directional_lights.push(move light)
+    }
+    for j in 0..header.n_rect_lights.to_u64() {
+        view.rect_lights.push(bevy.pbr.GpuRectLight {
+            position: bevy.math.Vec3.new(x, j.to_f32(), 0.0), right: bevy.math.X, up: bevy.math.Y,
+            width: 3.0, height: 4.0, range: 5.0, color: bevy.math.ONE.extend(1.0)
+        })
+    }
+    move view
+}
+
+priv fn view_lights(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 690128 { fail .ViewLightMismatch }
+    let at: u64 = 0
+    let native = bevy.render.DynamicBuffer.new<bevy.pbr.GpuLights>(.Uniform)
+    let web = bevy.render.DynamicBuffer.new<bevy.pbr.WebGlLights>(.Uniform)
+    for webgl in [false, true] {
+        for i in 0..128 {
+            let value = light_uniform(i.to_u32(), webgl)
+            let .Ok(offset) = try {
+                if webgl { web.push(bevy.pbr.WebGlLights { lights: move value })? }
+                else { native.push(value)? }
+            } else { fail .ViewLightMismatch }
+            let want = std.bytes.load_u64_le(data, at)
+            if offset.to_u64() != want {
+                std.sys.Stdio.write_out("View $i webgl=$webgl offset $offset expected $want\n")?
+                fail .ViewLightMismatch
+            }
+            at += 8
+        }
+        let size = std.bytes.load_u64_le(data, at)
+        at += 8
+        let block = if webgl { web.words() } else { native.words() }
+        if size != block.len() * 4 || size > data.len() - at { fail .ViewLightMismatch }
+        for j in 0..block.len() {
+            let want = std.bytes.load_u32_le(data, at)
+            let got = block[j]
+            if want != got {
+                let stride: u64 = if webgl { 192 } else { 1152 }
+                let frame = j / stride
+                let word = j % stride
+                std.sys.Stdio.write_out("View $frame webgl=$webgl word $word at $at expected $want got $got\n")?
+                fail .ViewLightMismatch
+            }
+            at += 4
+        }
+    }
+    if at != data.len() { fail .ViewLightMismatch }
+}

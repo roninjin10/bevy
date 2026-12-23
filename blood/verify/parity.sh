@@ -65,6 +65,12 @@ for record in GpuDirectionalCascade GpuRectLight; do
     sed -n "/^pub struct $record {/,/^}/p" "$light"
 done > .blood/reference/shader_types.rs
 
+# GpuLights changes array lengths between the native and WebGL paths.
+for record in GpuDirectionalCascade GpuDirectionalLight GpuRectLight GpuLights; do
+    echo '#[derive(Clone, Copy, Default, ShaderType)]'
+    sed -n "/^pub struct $record {/,/^}/p" "$light"
+done > .blood/reference/view_types.rs
+
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
     cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \
@@ -97,7 +103,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

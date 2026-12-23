@@ -1,0 +1,64 @@
+namespace bevy.pbr
+
+test "camera lighting packs active views in input order and reserves shared spot shadow layers" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        let other = world.spawn_empty()?
+        let inactive = world.spawn_empty()?
+        let sun = world.spawn_empty()?
+        let spot = world.spawn_empty()?
+        let rect = world.spawn_empty()?
+        let p = bevy.camera.PerspectiveProjection {}
+        let size = bevy.math.UVec2.new(64, 32)
+        for id in [camera, other, inactive] {
+            let view = bevy.camera.Camera { is_active: id != inactive, viewport: .Some(bevy.camera.Viewport { physical_size: size }) }
+            view.computed.clip_from_view = p.get_clip_from_view()
+            world.insert_lighting(id, .Camera(move view))?
+            world.insert_lighting(id, .Camera3d(bevy.camera.Camera3d {}))?
+            world.insert_lighting(id, .Projection(.Perspective(p)))?
+            world.set_cluster_config(id, .Single)?
+        }
+        world.insert_lighting(other, .Ambient(bevy.light.AmbientLight { brightness: 3.0 }))?
+        world.insert_spatial(other, [.RenderLayers(bevy.camera.RenderLayers.layer(10))])?
+        world.insert_lighting(sun, .Directional(bevy.light.DirectionalLight { shadow_maps_enabled: true }))?
+        world.insert_lighting(spot, .Spot(bevy.light.SpotLight { shadow_maps_enabled: true }))?
+        world.insert_lighting(rect, .Rect(bevy.light.RectLight {}))?
+        let ids = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        for id in [spot, sun, rect] {
+            ids.insert(id, id)
+            assert world.set_view_visible(id)
+        }
+        world.set_cluster_settings(.Some(ClusterCapabilities {}.settings()))
+        world.update_camera_frusta()
+        world.assign_lights_to_clusters()?
+        let decals = Map.new<bevy.ecs.Entity, u32>()
+        let options = LightingOptions { binding: .Uniform, settings: LightBufferSettings { texture_array_layers: 4 } }
+        let cameras = [other, inactive, camera]
+        let .Some(view) = extract_light_view(world, camera) else { assert false; return }
+        assert view.viewport == size && !view.orthographic && view.ambient.is_none()
+        assert extract_light_view(world, inactive).is_none()
+        assert (try extract_directional_lights(world, ids, decals, [move view], options.settings)) is .Err(.MissingCascades)
+        world.update_shadow_frusta(options.settings.directional_map)?
+        let frame = prepare_lighting(world, cameras, ids, decals, options)?
+        assert frame.offsets.lookup(other) == .Some(0) && frame.offsets.lookup(camera) == .Some(4608)
+        assert !frame.offsets.contains(inactive)
+        let words = frame.view_words()
+        assert words.len() == 2296 && words[1000] == 0x40400000 && words[1012] == 0
+        assert words[1013] == 4 && words[1015] == 1
+        assert words[1152 + 1012] == 1 && words[1152 + 1013] == 4
+        assert frame.indices.objects.lookup(spot) == .Some(0) && frame.objects.words()[12] == 42
+        assert frame.report.rectangles == 1 && frame.report.spots == 1
+        options.settings.webgl = true
+        let small = prepare_lighting(world, cameras, ids, decals, options)?
+        assert small.offsets.lookup(camera) == .Some(768)
+        assert small.view_words()[192 + 31] == 1 && small.view_words()[53] == 1
+        options.settings.webgl = false
+        options.settings.texture_array_layers = 8
+        options.binding = .Storage
+        let storage = prepare_lighting(world, cameras, ids, decals, options)?
+        assert storage.indices.objects.lookup(rect) == .Some(1) && storage.view_words()[1015] == 0
+        assert storage.objects.words()[12] == 43
+        assert storage.objects.words()[32] == 64
+    }
+}

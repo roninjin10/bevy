@@ -1,0 +1,73 @@
+namespace bevy.pbr
+
+pub struct LightingOptions {
+    pub binding: ClusterBinding = .Uniform
+    pub settings: LightBufferSettings = LightBufferSettings {}
+    pub ambient: bevy.light.GlobalAmbientLight = bevy.light.GlobalAmbientLight {}
+    pub uniform_alignment: u64 = 256
+}
+
+pub struct PreparedLighting {
+    pub objects: GpuClusteredLights
+    pub report: LightReport
+    pub indices: ClusterIndices
+    pub offsets: Map<bevy.ecs.Entity, u32>
+    priv uniforms: Vec<u32>
+}
+
+pub fn PreparedLighting.view_words(frame: PreparedLighting) -> [u32] from { frame } {
+    frame.uniforms[..]
+}
+
+pub fn extract_light_view<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    world: bevy.ecs.World<B>, id: bevy.ecs.Entity
+) -> Option<LightView> from {} {
+    if !world.matches_default_filters(id) { return .None }
+    let grid = world.clusters(id)?
+    let value = world.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Camera>())?
+    let .Camera(camera) = bevy.ecs.LightingComponent.lighting_input<B>(value) else { return .None }
+    if !camera.is_active { return .None }
+    let size = camera.physical_viewport_size()?
+    if size.x == 0 || size.y == 0 { return .None }
+    let result = LightView {
+        entity: id, viewport: size, orthographic: camera.computed.clip_from_view.w.w == 1.0,
+        clusters: ExtractedClusterConfig { near: grid.near, far: grid.far, dimensions: grid.dimensions }
+    }
+    if world.get_typed(id, bevy.reflect.TypeId.of<bevy.light.AmbientLight>()) is .Some(item) &&
+        bevy.ecs.LightingComponent.lighting_input<B>(item) is .Ambient(ambient) { result.ambient = .Some(ambient) }
+    .Some(move result)
+}
+
+/// Pass cameras in render order after cluster assignment and shadow updates.
+/// The object indices are shared across views. Uniform offsets use camera IDs
+/// from the main world so they can be paired with extract_view_clusters.
+pub fn prepare_lighting<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    world: bevy.ecs.World<B>, cameras: [bevy.ecs.Entity],
+    render_ids: Map<bevy.ecs.Entity, bevy.ecs.Entity>, decals: Map<bevy.ecs.Entity, u32>, options: LightingOptions
+) -> PreparedLighting from {} needs { bevy.color.ColorMath, bevy.math.Trigonometry }
+    fails { SunError, LightBufferError, bevy.render.ShaderWriteError } {
+    let settings = options.settings
+    let views: Vec<LightView> = []
+    for id in cameras {
+        if extract_light_view(world, id) is .Some(view) { views.push(move view) }
+    }
+    let suns = extract_directional_lights(world, render_ids, decals, views, settings)?
+    settings.directional_layers = suns.reserved_layers
+    let lights = extract_lights(world, render_ids, decals)
+    let indices = ClusterIndices.new()
+    let objects = GpuClusteredLights.new(options.binding)
+    let report = objects.prepare(lights, settings, mut indices)?
+    let alignment = options.uniform_alignment
+    let native = bevy.render.DynamicBuffer.with_alignment<GpuLights>(.Uniform, alignment)?
+    let web = bevy.render.DynamicBuffer.with_alignment<WebGlLights>(.Uniform, alignment)?
+    let offsets = Map.new<bevy.ecs.Entity, u32>()
+    for view in views {
+        let block = suns.prepare(view, options.ambient, report.points.to_u32(), objects.rectangles())?
+        let offset = if settings.webgl { web.push(WebGlLights { lights: move block })? } else { native.push(block)? }
+        offsets.insert(view.entity, offset)
+    }
+    PreparedLighting {
+        objects: move objects, report, indices: move indices, offsets: move offsets,
+        uniforms: if settings.webgl { bevy.render.DynamicBuffer.into_words(move web) } else { bevy.render.DynamicBuffer.into_words(move native) }
+    }
+}

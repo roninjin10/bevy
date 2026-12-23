@@ -1,0 +1,153 @@
+namespace bevy.pbr
+
+@derive(Copy, Eq)
+pub enum SunError { MissingView, MissingCascades, InvalidTransform }
+
+priv struct Sun {
+    main: bevy.ecs.Entity
+    render: bevy.ecs.Entity
+    light: bevy.light.DirectionalLight
+    transform: bevy.transform.GlobalTransform
+    layers: bevy.camera.RenderLayers
+    disk: bevy.light.SunDisk
+    volumetric: bool
+    decal: u32
+}
+
+pub struct DirectionalLights {
+    /// The largest cascade set over all views determines where spot maps start.
+    pub cascade_layers: u32 = 0
+    /// The conservative allocation used to cap the number of shadowed spots.
+    pub reserved_layers: u32 = 0
+    priv views: Map<bevy.ecs.Entity, Vec<PreparedDirectionalLight>>
+}
+
+priv fn layers_of<B>(w: bevy.ecs.World<B>, id: bevy.ecs.Entity) -> bevy.camera.RenderLayers from {} {
+    if w.render_layers(id) is .Some(mask) { return mask.to_owned() }
+    bevy.camera.RenderLayers.default_layers()
+}
+
+priv fn gather_suns<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    world: bevy.ecs.World<B>, render_ids: Map<bevy.ecs.Entity, bevy.ecs.Entity>, decals: Map<bevy.ecs.Entity, u32>
+) -> Vec<Sun> from {} {
+    let ty = bevy.reflect.TypeId.of<bevy.light.DirectionalLight>()
+    let .Some(key) = world.typed_id(ty) else { return [] }
+    let marker = world.typed_id(bevy.reflect.TypeId.of<bevy.light.VolumetricLight>())
+    let ids = world.query(bevy.ecs.Query { filter: .With(key) })
+    let result: Vec<Sun> = []
+    for id in ids {
+        let .Some(render) = render_ids.lookup(id) else { continue }
+        if !(world.view_visibility(id) is .Some(v) && v.get()) || world.cascade_config(id).is_none() { continue }
+        let .Some(transform) = world.global_transform(id) else { continue }
+        let .Some(value) = world.get_typed(id, ty) else { continue }
+        let .Directional(light) = bevy.ecs.LightingComponent.lighting_input<B>(value) else { continue }
+        let disk = bevy.light.SunDisk.earth()
+        if world.get_typed(id, bevy.reflect.TypeId.of<bevy.light.SunDisk>()) is .Some(component) &&
+            bevy.ecs.LightingComponent.lighting_input<B>(component) is .SunDisk(d) { disk = d }
+        result.push(Sun {
+            main: id, render, light, transform, layers: layers_of(world, id), disk,
+            volumetric: marker is .Some(m) && world.has_component(id, m),
+            decal: decals.lookup(render) ?? std.u32.MAX
+        })
+    }
+    move result
+}
+
+priv fn prepare_sun<B>(
+    world: bevy.ecs.World<B>, camera: bevy.ecs.Entity, sun: Sun, count: u64,
+    base: u64, volume: bool, settings: LightBufferSettings
+) -> PreparedDirectionalLight from {} needs { bevy.color.ColorMath } fails { SunError } {
+    let light = sun.light
+    let .Some(direction) = sun.transform.z.try_normalize() else { fail .InvalidTransform }
+    let .Some(config) = world.cascade_config(sun.main) else { fail .MissingCascades }
+    let flags: u32 = 0
+    if light.contact_shadows_enabled { flags |= 8 }
+    if light.affects_lightmapped_mesh_diffuse { flags |= 4 }
+    if light.shadow_maps_enabled && sun.volumetric && volume { flags |= 2 }
+    let levels: Vec<GpuDirectionalCascade> = []
+    if count > 0 {
+        flags |= 1
+        let .Some(all) = world.cascades(sun.main) else { fail .MissingCascades }
+        let .Some(view_levels) = all.views.get_view(camera) else { fail .MissingCascades }
+        if count > view_levels.len() { fail .MissingCascades }
+        for j in 0..count {
+            levels.push(GpuDirectionalCascade {
+                clip_from_world: view_levels[j].clip_from_world, texel_size: view_levels[j].texel_size,
+                far_bound: config.bounds[j]
+            })
+        }
+    }
+    PreparedDirectionalLight {
+        cascades: move levels,
+        data: GpuSun {
+            color: emission(light.color, light.illuminance), dir_to_light: direction, flags,
+            soft_shadow_size: if settings.soft_shadows { light.soft_shadow_size ?? 0.0 } else { 0.0 },
+            shadow_depth_bias: light.shadow_depth_bias,
+            shadow_normal_bias: light.shadow_normal_bias * 1.4142135623730951,
+            num_cascades: count.to_u32(), cascades_overlap_proportion: config.overlap_proportion,
+            depth_texture_base_index: base.to_u32(), decal_index: sun.decal,
+            sun_disk_angular_size: sun.disk.angular_size, sun_disk_intensity: sun.disk.intensity
+        }
+    }
+}
+
+pub fn extract_directional_lights<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    world: bevy.ecs.World<B>, render_ids: Map<bevy.ecs.Entity, bevy.ecs.Entity>,
+    decals: Map<bevy.ecs.Entity, u32>, views: [LightView], settings: LightBufferSettings
+) -> DirectionalLights from {} needs { bevy.color.ColorMath } fails { SunError } {
+    let suns = gather_suns(world, render_ids, decals)
+    let max_lights = if settings.webgl { 1u64 } else { MAX_DIRECTIONAL_LIGHTS }
+    let max_levels = if settings.webgl { 1u64 } else { MAX_CASCADES_PER_LIGHT }
+    let capacity = if settings.webgl { 1u64 } else { settings.texture_array_layers.to_u64() }
+    let shadowed: u64 = 0
+    let volumes: u64 = 0
+    for i in 0..std.num.min(max_lights, suns.len()) {
+        if suns[i].light.shadow_maps_enabled { shadowed += 1 }
+        if suns[i].volumetric { volumes += 1 }
+    }
+    volumes = std.num.min(volumes, capacity / max_levels)
+    let result = DirectionalLights {
+        views: Map.new(), reserved_layers: (std.num.min(shadowed, capacity / max_levels) * max_levels).to_u32()
+    }
+    // Match the ascending Boolean tuple in prepare_lights at the pinned revision.
+    suns.sort_unstable_by { a, b =>
+        if a.volumetric != b.volumetric { a.volumetric.cmp(b.volumetric) }
+        else if a.light.shadow_maps_enabled != b.light.shadow_maps_enabled {
+            a.light.shadow_maps_enabled.cmp(b.light.shadow_maps_enabled)
+        } else { a.render.cmp(b.render) }
+    }
+    for camera in views {
+        let mask = layers_of(world, camera.entity)
+        let required: u64 = 0
+        let used: u64 = 0
+        let matches: Vec<PreparedDirectionalLight> = []
+        for sun in suns {
+            if !sun.layers.intersects(mask) { continue }
+            let .Some(config) = world.cascade_config(sun.main) else { continue }
+            let count = if sun.light.shadow_maps_enabled { std.num.min(max_levels, config.bounds.len()) } else { 0 }
+            required = std.num.min(required + count, capacity)
+            if matches.len() >= max_lights { continue }
+            if used + count > capacity { count = 0 }
+            let active = prepare_sun(world, camera.entity, sun, count, used, matches.len() < volumes, settings)?
+            matches.push(move active)
+            used += count
+        }
+        result.cascade_layers = std.num.max(result.cascade_layers, required.to_u32())
+        result.views.insert(camera.entity, move matches)
+    }
+    move result
+}
+
+/// Move the extracted records into the view's uniform once per frame.
+pub fn DirectionalLights.prepare(
+    mut suns: DirectionalLights, camera: LightView, global: bevy.light.GlobalAmbientLight,
+    points: u32, rectangles: [GpuRectLight]
+) -> GpuLights from {} needs { bevy.color.ColorMath } fails { SunError } {
+    let .Some(lights) = suns.views.remove(camera.entity) else { fail .MissingView }
+    let header = camera.header(global, points, suns.cascade_layers)
+    let rects: Vec<GpuRectLight> = []
+    for i in 0..std.num.min(rectangles.len(), MAX_RECT_LIGHTS) { rects.push(rectangles[i]) }
+    header.n_directional_lights = lights.len().to_u32()
+    header.n_rect_lights = rects.len().to_u32()
+    GpuLights { directional_lights: move lights, header: move header, rect_lights: move rects }
+}
