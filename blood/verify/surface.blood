@@ -1,0 +1,49 @@
+namespace parity
+
+priv fn surface_negotiation(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 32768 * 5 { fail .SurfaceMismatch }
+    let spaces: [bevy.window.SurfaceColorSpace; 5] = [.Srgb, .ScRgbLinear, .Pq, .ExtendedSrgb, .ExtendedDisplayP3]
+    let formats: [bevy.image.TextureFormat; 5] = [.Bgra8Unorm, .Rgba8UnormSrgb, .Rgba8Unorm, .Rgba16Float, .Rgb10a2Unorm]
+    let modes: [bevy.window.PresentMode; 4] = [.Fifo, .FifoRelaxed, .Immediate, .Mailbox]
+    let requests: [bevy.window.PresentMode; 6] = [.AutoVsync, .AutoNoVsync, .Fifo, .FifoRelaxed, .Immediate, .Mailbox]
+    for i in 0..32768 {
+        let bits = i.to_u32().wrapping_mul(2654435769)
+        let caps = bevy.render.SurfaceCapabilities {}
+        for j in 0..5 {
+            if (bits & (1u32 << (20 + j).to_u32())) != 0 { caps.formats.push(formats[j]) }
+            let flags = bevy.window.EMPTY_SPACES
+            for k in 0..4 {
+                if (bits & (1u32 << (4 * j + k).to_u32())) != 0 { flags = flags.with(spaces[k + 1]) }
+            }
+            caps.format_capabilities.push(bevy.render.SurfaceFormatCapabilities { format: formats[j], color_spaces: flags })
+        }
+        for k in 0..4 {
+            if k == 0 || (bits & (1u32 << (24 + k).to_u32())) != 0 { caps.present_modes.push(modes[k]) }
+        }
+        let index = (i / 6) % 6
+        let display = bevy.window.DisplayTarget { hdr: (bits & (1u32 << 28)) != 0 }
+        if index < 5 { display.color_space_override = .Some(spaces[index]) }
+        let supported = caps.supported_color_spaces()
+        let record = [0u8, 255, 255, 255, 255]
+        for k in 0..5 { if supported.contains(spaces[k]) { record[0] |= (1u32 << k.to_u32()).to_u8() } }
+        let mode = caps.present_mode(requests[i % 6])
+        for k in 0..4 { if mode == .Some(modes[k]) { record[1] = k.to_u8() } }
+        if caps.negotiate(display) is .Some(choice) {
+            for k in 0..5 {
+                if choice.format == formats[k] { record[2] = k.to_u8() }
+                if choice.resolved == spaces[k] { record[3] = k.to_u8() }
+            }
+            record[4] = match choice.texture_view_format() {
+                .Some(.Bgra8UnormSrgb) => 1, .Some(.Rgba8UnormSrgb) => 2, .None => 0, _ => fail .SurfaceMismatch
+            }
+        }
+        for field in 0..5 {
+            let got = record[field]
+            let want = data[i * 5 + field]
+            if got != want {
+                std.sys.Stdio.write_out("Surface $i field $field expected $want got $got\n")?
+                fail .SurfaceMismatch
+            }
+        }
+    }
+}

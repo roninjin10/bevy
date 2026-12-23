@@ -1,0 +1,60 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "AppKit hosts a Metal surface on a hidden window and preserves physical resolution overrides" {
+    provide { Metal, AppKit, bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let window = bevy.window.Window {
+            visible: false, focused: false, title: "Bevy • Blood", resizable: false, has_shadow: false,
+            resolution: bevy.window.WindowResolution.new(400, 240).with_scale_factor_override(1.0),
+            enabled_buttons: bevy.window.EnabledButtons { minimize: false }
+        }
+        let native = device.window(mut window)?
+        defer { native.release() }
+        assert !native.visible()
+        assert native.title()? == window.title
+        assert !AppKit.has_shadow(native.handle)
+        assert window.resolution.base_scale_factor() > 0.0 && window.scale_factor() == 1.0
+        assert native.surface.size() == bevy.math.UVec2.new(400, 240)
+        assert (AppKit.style(native.handle) & 15) == 3
+        let app = bevy.app.App.new<u8>()
+        let scene = device.offscreen_2d(mut app, 16, 16, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let _ = scene.frame(device, mut world)?
+        scene.present(device, native.surface)?
+        assert !native.visible()
+    }
+}
+
+@target(os: "macos")
+test "AppKit applies window changes and rejects invalid extents before updating the native title" {
+    provide { Metal, AppKit } {
+        let d = Device.open()?
+        defer { d.release() }
+        let w = bevy.window.Window { visible: false, focused: false, resolution: bevy.window.WindowResolution.new(400, 240) }
+        let native = d.window(mut w)?
+        defer { native.release() }
+        let scale = w.resolution.base_scale_factor()
+        assert w.physical_size() == bevy.math.Vec2.new(400.0, 240.0).scale(scale).as_uvec2()
+        assert w.size() == bevy.math.Vec2.new(400.0, 240.0)
+        w.title = "Resized"
+        w.resolution.set(350.0, 250.0)
+        w.resizable = false
+        w.movable_by_window_background = true
+        w.has_shadow = false
+        w.titlebar_show_title = false
+        native.apply(w)?
+        assert native.title()? == w.title && !native.visible()
+        assert !AppKit.has_shadow(native.handle)
+        assert AppKit.movable_by_background(native.handle)
+        assert AppKit.title_visibility(native.handle) == 1
+        assert (AppKit.style(native.handle) & 8) == 0
+        assert native.surface.size() == w.physical_size()
+        w.resolution.set_physical_resolution(27000, 500)
+        w.title = "Invalid"
+        assert (try native.apply(w)) is .Err(.InvalidExtent)
+        assert native.title()? == "Resized"
+    }
+}

@@ -1,0 +1,127 @@
+namespace bevy.render
+
+@derive(Copy, Eq)
+pub struct SurfaceFormatCapabilities {
+    pub format: bevy.image.TextureFormat
+    pub color_spaces: bevy.window.SurfaceColorSpaces
+}
+
+pub struct SurfaceCapabilities {
+    pub formats: Vec<bevy.image.TextureFormat> = []
+    pub format_capabilities: Vec<SurfaceFormatCapabilities> = []
+    pub present_modes: Vec<bevy.window.PresentMode> = []
+}
+
+@derive(Copy, Eq)
+pub struct NegotiatedSurface {
+    pub format: bevy.image.TextureFormat
+    pub resolved: bevy.window.SurfaceColorSpace
+}
+
+@derive(Copy, Eq)
+pub struct SurfaceConfiguration {
+    pub size: bevy.math.UVec2
+    pub surface: NegotiatedSurface
+    pub present_mode: bevy.window.PresentMode
+    pub alpha_mode: bevy.window.CompositeAlphaMode
+    pub maximum_frame_latency: u32
+}
+
+pub fn NegotiatedSurface.texture_view_format(s: NegotiatedSurface) -> Option<bevy.image.TextureFormat> {
+    // HDR output is already encoded, including on an 8-bit surface.
+    if s.resolved != .Srgb { return .None }
+    for format in s.format.srgb_view_formats() { return .Some(format) }
+    .None
+}
+
+priv const HDR_PREFERENCE: [bevy.window.SurfaceColorSpace; 4] = [.Pq, .ScRgbLinear, .ExtendedSrgb, .ExtendedDisplayP3]
+
+priv fn srgb_format(f: bevy.image.TextureFormat) -> bool {
+    match f {
+        .Rgba8UnormSrgb | .Bgra8UnormSrgb | .Bc1RgbaUnormSrgb | .Bc2RgbaUnormSrgb | .Bc3RgbaUnormSrgb |
+        .Bc7RgbaUnormSrgb | .Etc2Rgb8UnormSrgb | .Etc2Rgb8A1UnormSrgb | .Etc2Rgba8UnormSrgb |
+        .Astc { channel: .UnormSrgb, .. } => true,
+        _ => false
+    }
+}
+
+priv fn surface_format(caps: SurfaceCapabilities, space: bevy.window.SurfaceColorSpace) -> Option<bevy.image.TextureFormat> {
+    if space == .Srgb {
+        for f in caps.formats {
+            if f == .Rgba8UnormSrgb || f == .Bgra8UnormSrgb { return .Some(f) }
+        }
+        if caps.formats.is_empty() { return .None }
+        return .Some(caps.formats[0])
+    }
+    let fallback: Option<bevy.image.TextureFormat> = .None
+    for candidate in caps.format_capabilities {
+        let f = candidate.format
+        if !candidate.color_spaces.contains(space) || srgb_format(f) { continue }
+        if space == .Pq && f == .Rgb10a2Unorm { return .Some(f) }
+        if f == .Rgba16Float {
+            if space != .Pq { return .Some(f) }
+            fallback = .Some(f)
+        } else if space != .ScRgbLinear && fallback.is_none() {
+            fallback = .Some(f)
+        }
+    }
+    fallback
+}
+
+pub fn SurfaceCapabilities.supported_color_spaces(caps: SurfaceCapabilities) -> bevy.window.SurfaceColorSpaces {
+    let spaces = bevy.window.EMPTY_SPACES
+    if !caps.formats.is_empty() { spaces = spaces.with(.Srgb) }
+    for space in HDR_PREFERENCE {
+        if surface_format(caps, space).is_some() { spaces = spaces.with(space) }
+    }
+    spaces
+}
+
+pub fn SurfaceCapabilities.negotiate(
+    caps: SurfaceCapabilities, display: bevy.window.DisplayTarget
+) -> Option<NegotiatedSurface> {
+    let requested_hdr = display.hdr
+    if display.color_space_override is .Some(space) {
+        if surface_format(caps, space) is .Some(f) { return .Some(NegotiatedSurface { format: f, resolved: space }) }
+        requested_hdr = requested_hdr || space.is_hdr()
+        // Unsupported explicit requests fall back to SDR before other HDR modes.
+        if !caps.formats.is_empty() { requested_hdr = false }
+    }
+    if requested_hdr {
+        for space in HDR_PREFERENCE {
+            if surface_format(caps, space) is .Some(f) { return .Some(NegotiatedSurface { format: f, resolved: space }) }
+        }
+    }
+    let .Some(format) = surface_format(caps, .Srgb) else { return .None }
+    .Some(NegotiatedSurface { format, resolved: .Srgb })
+}
+
+pub fn SurfaceCapabilities.present_mode(
+    caps: SurfaceCapabilities, requested: bevy.window.PresentMode
+) -> Option<bevy.window.PresentMode> {
+    let modes: view Vec<bevy.window.PresentMode> = caps.present_modes
+    if requested == .AutoVsync {
+        if modes.contains(.FifoRelaxed) { return .Some(.FifoRelaxed) }
+    } else if requested == .AutoNoVsync {
+        if modes.contains(.Immediate) { return .Some(.Immediate) }
+        if modes.contains(.Mailbox) { return .Some(.Mailbox) }
+    } else {
+        if modes.contains(requested) { return .Some(requested) }
+        if requested == .Mailbox && modes.contains(.Immediate) { return .Some(.Immediate) }
+    }
+    if modes.contains(.Fifo) { .Some(.Fifo) } else { .None }
+}
+
+pub fn SurfaceCapabilities.configure(
+    caps: SurfaceCapabilities, window: bevy.window.Window, display: bevy.window.DisplayTarget
+) -> Option<SurfaceConfiguration> {
+    let .Some(surface) = caps.negotiate(display) else { return .None }
+    let .Some(present_mode) = caps.present_mode(window.present_mode) else { return .None }
+    let size = window.physical_size()
+    if size.x == 0 { size.x = 1 }
+    if size.y == 0 { size.y = 1 }
+    .Some(SurfaceConfiguration {
+        size, surface, present_mode, alpha_mode: window.composite_alpha_mode,
+        maximum_frame_latency: if window.desired_maximum_frame_latency is .Some(latency) { latency.get() } else { 2 }
+    })
+}

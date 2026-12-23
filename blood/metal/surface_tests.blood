@@ -1,0 +1,103 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "Metal layer configures a real drawable, resizes and preserves the last valid configuration" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let w = bevy.window.Window { resolution: bevy.window.WindowResolution.new(19, 13) }
+        let surface = d.surface(w)?
+        defer { surface.release() }
+        assert !surface.configure(w)?
+        assert Metal.display_sync(surface.layer) && Metal.drawable_count(surface.layer) == 3
+        assert Metal.is_opaque(surface.layer)
+        {
+            let pool = Metal.push_pool()
+            defer { Metal.pop_pool(pool) }
+            let drawable = acquire_drawable(surface)?
+            let texture = Metal.drawable_texture(drawable)
+            assert Metal.texture_width(texture) == 19 && Metal.texture_height(texture) == 13
+            assert Metal.texture_format(texture) == BGRA8_SRGB
+        }
+        w.resolution = bevy.window.WindowResolution.new(0, 7)
+        w.present_mode = .AutoNoVsync
+        w.composite_alpha_mode = .PreMultiplied
+        w.desired_maximum_frame_latency = .Some(bevy.window.FrameLatency.new(1))
+        assert surface.configure(w)?
+        assert !Metal.display_sync(surface.layer) && Metal.drawable_count(surface.layer) == 2
+        assert !Metal.is_opaque(surface.layer)
+        w.resolution = bevy.window.WindowResolution.new(17000, 100)
+        assert (try surface.configure(w)) is .Err(.InvalidExtent)
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let drawable = acquire_drawable(surface)?
+        let texture = Metal.drawable_texture(drawable)
+        assert Metal.texture_width(texture) == 1 && Metal.texture_height(texture) == 7
+    }
+}
+
+@target(os: "macos")
+test "Metal layer presents a sprite target and copies its actual BGRA drawable before recycling it" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 8, 6, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let id = world.spawn_empty()?
+        let red = bevy.color.Color.from_components(.LinearRgba, [1.0, 0.0, 0.0, 1.0])
+        scene.sprites.insert(mut world, id, bevy.sprite.Sprite.from_color(red, bevy.math.Vec2.splat(2.0)))?
+        assert scene.frame(d, mut world)?.draws == 1
+        let w = bevy.window.Window { resolution: bevy.window.WindowResolution.new(8, 6) }
+        let s = d.surface(w)?
+        defer { s.release() }
+        let image = bevy.image.Image.new_target_texture(8, 6, .Bgra8UnormSrgb, .None)?
+        let copy = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+        defer { copy.release() }
+        scene.present_and_capture(d, s, mut copy)?
+        let pixels = copy.read(0, 0)?
+        assert pixels[..4] == [47u8, 44, 43, 255]
+        assert pixels[112..116] == [0u8, 0, 255, 255]
+        assert world.despawn(id)
+        assert scene.frame(d, mut world)?.draws == 0
+        for _ in 0..5 { scene.present(d, s)? }
+        scene.present_and_capture(d, s, mut copy)?
+        assert copy.read(0, 0)?[112..116] == pixels[..4]
+    }
+}
+
+@target(os: "macos")
+test "Metal layer capture rejects mismatched buffers and samples the tone mapped 3D output" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_3d(mut app, 16, 9, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let camera = world.spawn_empty()?
+        let clear = bevy.color.Color.from_components(.LinearRgba, [1.0, 0.0, 0.0, 1.0])
+        world.insert_lighting(camera, .Camera(bevy.camera.Camera { clear_color: .Custom(clear) }))?
+        world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+        world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        scene.set_tonemapping(d, bevy.render.TonemappingSettings { method: .Reinhard, dither: .Disabled }, .None)?
+        assert scene.frame(d, mut world, camera)?.draws == 0
+        let w = bevy.window.Window { resolution: bevy.window.WindowResolution.new(32, 18) }
+        let surface = d.surface(w)?
+        defer { surface.release() }
+        let plugin = bevy.image.ImagePlugin.default_linear()
+        let invalid = d.create_image(bevy.image.Image.new_target_texture(32, 18, .Rgba8UnormSrgb, .None)?, plugin)?
+        defer { invalid.release() }
+        let short = d.create_image(bevy.image.Image.new_target_texture(32, 17, .Bgra8UnormSrgb, .None)?, plugin)?
+        defer { short.release() }
+        let dst = d.create_image(bevy.image.Image.new_target_texture(32, 18, .Bgra8UnormSrgb, .None)?, plugin)?
+        defer { dst.release() }
+        assert (try scene.present_and_capture(d, surface, mut short)) is .Err(.InvalidTarget)
+        assert (try scene.present_and_capture(d, surface, mut invalid)) is .Err(.InvalidTarget)
+        scene.present_and_capture(d, surface, mut dst)?
+        let data = dst.read(0, 0)?
+        for i in 0..576 { assert data[i*4..i*4+4] == [0u8, 0, 188, 255] }
+        scene.present(d, surface)?
+    }
+}

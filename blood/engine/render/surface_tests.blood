@@ -1,0 +1,51 @@
+namespace bevy.render
+
+test "surface negotiation separates SDR views from encoded HDR outputs and handles missing formats" {
+    let caps = SurfaceCapabilities {}
+    let display = bevy.window.DisplayTarget {}
+    assert caps.negotiate(display).is_none()
+    caps.formats = [.Bgra8Unorm, .Rgba8UnormSrgb]
+    assert caps.negotiate(display).get()?.format == .Rgba8UnormSrgb
+    caps.formats = [.Bgra8Unorm]
+    assert caps.negotiate(display).get()?.texture_view_format() == .Some(.Bgra8UnormSrgb)
+    let spaces = bevy.window.EMPTY_SPACES.with(.Pq).with(.ScRgbLinear)
+    caps.format_capabilities = [
+        SurfaceFormatCapabilities { format: .Bgra8UnormSrgb, color_spaces: spaces },
+        SurfaceFormatCapabilities { format: .Bgra8Unorm, color_spaces: spaces }
+    ]
+    display.hdr = true
+    let hdr = caps.negotiate(display).get()?
+    assert hdr.format == .Bgra8Unorm && hdr.resolved == .Pq && hdr.texture_view_format().is_none()
+    assert !caps.supported_color_spaces().contains(.ScRgbLinear)
+    caps.format_capabilities.push(SurfaceFormatCapabilities { format: .Rgba16Float, color_spaces: spaces })
+    assert caps.negotiate(display).get()?.format == .Rgba16Float
+    caps.format_capabilities.push(SurfaceFormatCapabilities { format: .Rgb10a2Unorm, color_spaces: spaces })
+    assert caps.negotiate(display).get()?.format == .Rgb10a2Unorm
+    display.color_space_override = .Some(.ScRgbLinear)
+    assert caps.negotiate(display).get()?.format == .Rgba16Float
+    display.color_space_override = .Some(.ExtendedDisplayP3)
+    assert caps.negotiate(display).get()?.resolved == .Srgb
+    caps.formats = []
+    assert caps.negotiate(display).get()?.resolved == .Pq
+    assert !caps.supported_color_spaces().contains(.Srgb)
+    assert caps.negotiate(bevy.window.DisplayTarget {}).is_none()
+}
+
+test "surface configuration clamps minimized sizes and follows presentation fallback order" {
+    let caps = SurfaceCapabilities { formats: [.Bgra8Unorm], present_modes: [.Fifo, .Immediate] }
+    let w = bevy.window.Window { resolution: bevy.window.WindowResolution.new(0, 7), present_mode: .Mailbox }
+    let display = bevy.window.DisplayTarget {}
+    let config = caps.configure(w, display).get()?
+    assert config.size == bevy.math.UVec2.new(1, 7) && config.present_mode == .Immediate
+    assert config.maximum_frame_latency == 2 && config.alpha_mode == .Auto
+    caps.present_modes.push(.Mailbox)
+    assert caps.present_mode(.Mailbox) == .Some(.Mailbox)
+    assert caps.present_mode(.AutoNoVsync) == .Some(.Immediate)
+    assert caps.present_mode(.AutoVsync) == .Some(.Fifo)
+    caps.present_modes.push(.FifoRelaxed)
+    assert caps.present_mode(.AutoVsync) == .Some(.FifoRelaxed)
+    w.desired_maximum_frame_latency = .Some(bevy.window.FrameLatency.new(1))
+    assert caps.configure(w, display).get()?.maximum_frame_latency == 1
+    caps.present_modes = []
+    assert caps.configure(w, display).is_none()
+}

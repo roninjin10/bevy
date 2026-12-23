@@ -1,0 +1,127 @@
+namespace bevy_metal
+
+/// A layer-hosting NSWindow. Construct, update and release it on the main thread.
+pub linear struct NativeWindow {
+    priv handle: Object
+    pub surface: Surface
+}
+
+priv fn style_mask(w: bevy.window.Window) -> u64 {
+    let mask = 0u64
+    if w.decorations && w.titlebar_shown {
+        mask |= 1
+        if w.enabled_buttons.close { mask |= 2 }
+        if w.enabled_buttons.minimize { mask |= 4 }
+        if w.fullsize_content_view { mask |= 32768 }
+    }
+    if w.resizable { mask |= 8 }
+    mask
+}
+
+priv fn window_style(handle: Object, w: bevy.window.Window) needs { Metal, AppKit } {
+    let mask = style_mask(w)
+    if mask != AppKit.style(handle) { AppKit.set_style(handle, mask) }
+    AppKit.set_title(handle, ns_string(w.title))
+    AppKit.set_shadow(handle, w.has_shadow)
+    AppKit.set_movable(handle, w.movable_by_window_background)
+    Metal.set_opaque(handle, !w.transparent)
+    if (mask & 1) != 0 {
+        AppKit.set_title_visibility(handle, if w.titlebar_show_title { 0 } else { 1 })
+        AppKit.transparent_title(handle, w.titlebar_transparent)
+        let enabled = [w.enabled_buttons.close, w.enabled_buttons.minimize, w.enabled_buttons.maximize]
+        for i in 0..3 {
+            if AppKit.button(handle, i) is .Some(button) {
+                AppKit.set_enabled(button, enabled[i])
+                AppKit.hide(button, !w.titlebar_show_buttons)
+            }
+        }
+    }
+}
+
+priv fn window_visibility(handle: Object, w: bevy.window.Window) needs { AppKit } {
+    if w.visible == AppKit.visible(handle) { return }
+    if !w.visible { AppKit.conceal(handle, .None) }
+    else if w.focused { AppKit.focus(handle, .None) }
+    else { AppKit.show(handle, .None) }
+}
+
+pub fn NativeWindow.visible(w: NativeWindow) -> bool needs { AppKit } { AppKit.visible(w.handle) }
+
+pub fn NativeWindow.title(w: NativeWindow) -> str from {} needs { Metal, AppKit } fails { MetalError } {
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let title = AppKit.title(w.handle)
+    let n = Metal.utf8_length(title, 4)
+    let bytes = Vec.zeroed_u8(n + 1)
+    if !Metal.get_string(title, mut bytes.items.slice_mut(0, n + 1), n + 1, 4) { fail .Readback }
+    let .Ok(text) = try std.text.from_utf8_slice(bytes[..n]) else { fail .Readback }
+    text
+}
+
+pub fn NativeWindow.release(move native: NativeWindow) needs { Metal, AppKit } {
+    let NativeWindow { handle, surface } = move native
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    AppKit.close(handle)
+    Metal.release(handle)
+    surface.release()
+}
+
+pub fn Device.window(
+    d: Device, mut window: bevy.window.Window
+) -> NativeWindow needs { Metal, AppKit } fails { MetalError } {
+    if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    validate_window(window)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let _ = AppKit.application(AppKit.app_class())
+    let .Some(raw) = AppKit.allocate(AppKit.window_class()) else { fail .Allocation }
+    let rect = ContentRect { width: window.width().to_f64(), height: window.height().to_f64() }
+    let .Some(handle) = AppKit.init_window(raw, rect, style_mask(window), 2, false) else { fail .Allocation }
+    AppKit.release_on_close(handle, false)
+    errdefer { AppKit.close(handle); Metal.release(handle) }
+    let .Some(content) = AppKit.content_view(handle) else { fail .InvalidTarget }
+    let scale = AppKit.scale(handle)
+    let logical = window.size()
+    let next = window.clone()
+    next.resolution.set_scale_factor(scale.to_f32())
+    if next.resolution.scale_factor_override().is_none() { next.resolution.set(logical.x, logical.y) }
+    let surface = d.surface(next)?
+    apply_content(handle, surface.layer, next, scale)
+    AppKit.set_layer(content, .Some(surface.layer))
+    AppKit.wants_layer(content, true)
+    configure_layer(surface.layer, surface.config)
+    window_visibility(handle, next)
+    window.resolution = next.resolution
+    NativeWindow { handle, surface: move surface }
+}
+
+priv fn validate_window(w: bevy.window.Window) fails { MetalError } {
+    if w.mode != .Windowed || w.title.contains("\0") { fail .InvalidTarget }
+    if !(w.scale_factor() > 0.0 && w.scale_factor().is_finite()) { fail .InvalidExtent }
+    let _ = configuration(w)?
+}
+
+priv fn apply_content(
+    handle: Object, layer: Object, window: bevy.window.Window, scale: f64
+) needs { Metal, AppKit } {
+    window_style(handle, window)
+    let size = PixelSize {
+        width: window.physical_width().to_f64() / scale,
+        height: window.physical_height().to_f64() / scale
+    }
+    AppKit.resize(handle, size)
+    AppKit.contents_scale(layer, scale)
+}
+
+/// Apply changed settings on the main thread. Validate before mutating NSWindow.
+pub fn NativeWindow.apply(mut native: NativeWindow, window: bevy.window.Window) needs { Metal, AppKit } fails { MetalError } {
+    if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    validate_window(window)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let handle = native.handle
+    apply_content(handle, native.surface.layer, window, AppKit.scale(handle))
+    let _ = native.surface.configure(window)?
+    window_visibility(handle, window)
+}

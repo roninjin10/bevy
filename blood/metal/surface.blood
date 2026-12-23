@@ -1,0 +1,159 @@
+namespace bevy_metal
+
+@repr(C) @derive(Copy)
+priv struct PixelSize { width: f64, height: f64 }
+
+/// An SDR swap chain backed by CAMetalLayer. The layer owns the drawable pool.
+pub linear struct Surface {
+    priv pipeline: MeshPipeline
+    priv owner: Object
+    priv layer: Object
+    priv config: bevy.render.SurfaceConfiguration
+}
+
+pub fn Surface.release(move surface: Surface) needs { Metal } {
+    let Surface { layer, pipeline, .. } = move surface
+    pipeline.release()
+    Metal.release(layer)
+}
+
+priv fn configuration(window: bevy.window.Window) -> bevy.render.SurfaceConfiguration fails { MetalError } {
+    let caps = bevy.render.SurfaceCapabilities { formats: [.Bgra8UnormSrgb], present_modes: [.Immediate, .Fifo] }
+    let .Some(config) = caps.configure(window, bevy.window.DisplayTarget {}) else { fail .InvalidTarget }
+    validate_extent(config.size.x, config.size.y)?
+    if config.alpha_mode == .PostMultiplied { fail .InvalidTarget }
+    config
+}
+
+priv fn configure_layer(layer: Object, c: bevy.render.SurfaceConfiguration) needs { Metal } {
+    let size = c.size
+    Metal.drawable_size(layer, PixelSize { width: size.x.to_f64(), height: size.y.to_f64() })
+    Metal.set_display_sync(layer, c.present_mode == .Fifo)
+    // CAMetalLayer permits double or triple buffering.
+    Metal.set_drawable_count(layer, if c.maximum_frame_latency == 1 { 2 } else { 3 })
+    Metal.set_opaque(layer, c.alpha_mode != .PreMultiplied)
+}
+
+pub fn Device.surface(d: Device, window: bevy.window.Window) -> Surface needs { Metal } fails { MetalError } {
+    let config = configuration(window)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let .Some(layer) = Metal.new_object(Metal.layer_class()) else { fail .Allocation }
+    errdefer { Metal.release(layer) }
+    let pipeline = build_pipeline(d, config.surface.format, .Present, false)?
+    Metal.layer_device(layer, d.device)
+    Metal.pixel_format(layer, BGRA8_SRGB)
+    configure_layer(layer, config)
+    Surface { owner: d.device, layer, config, pipeline: move pipeline }
+}
+
+pub fn Surface.configure(mut s: Surface, window: bevy.window.Window) -> bool needs { Metal } fails { MetalError } {
+    let config = configuration(window)?
+    if config == s.config { return false }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    configure_layer(s.layer, config)
+    s.config = config
+    true
+}
+
+/// Valid only inside the current frame's autorelease pool.
+priv fn acquire_drawable(s: Surface) -> Object needs { Metal } fails { MetalError } {
+    let .Some(drawable) = Metal.next_drawable(s.layer) else { fail .DrawableUnavailable }
+    drawable
+}
+
+priv fn present_shader() -> str {
+    std.text.join([
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        fullscreen_vertex(),
+        "fragment float4 fs(float4 pos [[position]], texture2d<float> src [[texture(0)]],",
+        "                   constant float2 &size [[buffer(0)]]) {",
+        "  constexpr sampler screen(coord::normalized,address::clamp_to_edge,filter::linear);",
+        "  return src.sample(screen,pos.xy/size,level(0));",
+        "}"
+    ], "\n")
+}
+
+priv fn present_surface(
+    surface: Surface, d: Device, image: GpuImage, capture: Option<Object>
+) needs { Metal } fails { MetalError } {
+    if d.device.ptr != surface.owner.ptr { fail .WrongDevice }
+    validate_source(d, image)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let drawable = acquire_drawable(surface)?
+    let texture = Metal.drawable_texture(drawable)
+    let size = surface.config.size
+    if Metal.texture_width(texture) != size.x.to_u64() || Metal.texture_height(texture) != size.y.to_u64() ||
+        Metal.texture_format(texture) != BGRA8_SRGB { fail .InvalidTarget }
+    let pass = Metal.pass(Metal.pass_class())
+    let .Some(attachment) = Metal.attachment(Metal.attachments(pass), 0) else { fail .RenderPass }
+    Metal.set_texture(attachment, texture)
+    Metal.set_load(attachment, 0)
+    Metal.set_store(attachment, 1)
+    let .Some(commands) = Metal.commands(d.queue) else { fail .CommandBuffer }
+    let .Some(encoder) = Metal.render(commands, pass) else { fail .RenderEncoder }
+    Metal.bind_pipeline(encoder, surface.pipeline.state)
+    Metal.bind_texture(encoder, image.color_view ?? image.handle, 0)
+    let words = [size.x.to_f32().to_bits(), size.y.to_f32().to_bits()]
+    Metal.bind_fragment(encoder, words, 8, 0)
+    Metal.draw(encoder, 3, 0, 3)
+    Metal.end(encoder)
+    if capture is .Some(dst) {
+        let .Some(blit) = Metal.encoder(commands) else { fail .BlitEncoder }
+        let extent = Triple { x: size.x.to_u64(), y: size.y.to_u64(), z: 1 }
+        Metal.blit_texture(blit, texture, 0, 0, Triple {}, extent, dst, 0, 0, Triple {})
+        Metal.end(blit)
+    }
+    Metal.present_drawable(commands, drawable)
+    wait_for_commands(commands)?
+}
+
+pub fn Offscreen2d.present(scene: Offscreen2d, d: Device, surface: Surface) needs { Metal } fails { MetalError } {
+    present_surface(surface, d, scene.target, .None)?
+}
+
+pub fn Offscreen3d.present(scene: Offscreen3d, d: Device, surface: Surface) needs { Metal } fails { MetalError } {
+    if scene.post is .Some(p) {
+        present_surface(surface, d, p.output, .None)?
+    } else {
+        present_surface(surface, d, scene.target, .None)?
+    }
+}
+
+/// A screenshot needs a readable drawable. Enable blit access for this
+/// submission only and restore the regular framebuffer-only layer afterward.
+pub fn Surface.present_and_capture(
+    surface: Surface, d: Device, image: GpuImage, mut destination: GpuImage
+) needs { Metal } fails { MetalError } {
+    if destination.owner.ptr != d.device.ptr || surface.owner.ptr != d.device.ptr { fail .WrongDevice }
+    let desc: view bevy.image.TextureDescriptor = destination.info.texture_descriptor
+    let size = surface.config.size
+    if desc.dimension != .D2 || desc.format != .Bgra8UnormSrgb || !desc.usage.copy_dst ||
+        desc.size != bevy.image.Extent3d.new(size.x, size.y, 1) { fail .InvalidTarget }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    Metal.framebuffer_only(surface.layer, false)
+    defer { Metal.framebuffer_only(surface.layer, true) }
+    present_surface(surface, d, image, .Some(destination.handle))?
+}
+
+pub fn Offscreen3d.present_and_capture(
+    scene: Offscreen3d, d: Device, surface: Surface, mut destination: GpuImage
+) needs { Metal } fails { MetalError } {
+    if scene.post is .Some(p) {
+        surface.present_and_capture(d, p.output, mut destination)?
+    } else {
+        surface.present_and_capture(d, scene.target, mut destination)?
+    }
+}
+
+pub fn Offscreen2d.present_and_capture(
+    scene: Offscreen2d, d: Device, surface: Surface, mut destination: GpuImage
+) needs { Metal } fails { MetalError } {
+    surface.present_and_capture(d, scene.target, mut destination)?
+}
+
+pub fn Surface.size(surface: Surface) -> bevy.math.UVec2 { surface.config.size }
