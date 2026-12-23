@@ -1,0 +1,125 @@
+namespace bevy_metal
+
+pub struct MeshDraw {
+    pub clip_from_local: bevy.math.Mat4 = bevy.math.Mat4.identity()
+    pub tint: bevy.math.Vec4 = bevy.math.Vec4.new(1.0, 1.0, 1.0, 1.0)
+}
+
+@derive(bevy.render.ShaderType)
+priv struct DrawParams {
+    clip_from_local: bevy.math.Mat4
+    tint: bevy.math.Vec4
+    stride: u32
+    position: u32
+    color: u32
+}
+
+pub linear struct GpuMesh {
+    priv owner: Object
+    priv vertex: Object
+    priv index: Object
+    priv mesh: bevy.render.RenderMesh
+    priv stride: u32
+    priv position: u32
+    priv color: u32
+}
+
+pub fn GpuMesh.release(move mesh: GpuMesh) needs { Metal } {
+    let GpuMesh { vertex, index, .. } = move mesh
+    Metal.release(vertex)
+    if index.ptr != 0 { Metal.release(index) }
+}
+
+priv fn upload_data(d: Device, bytes: [u8]) -> Object needs { Metal } fails { MetalError } {
+    if bytes.is_empty() { fail .EmptyBuffer }
+    if bytes.len() > Metal.max_buffer_length(d.device) { fail .OutOfBounds }
+    let .Some(handle) = Metal.upload_bytes(d.device, bytes, bytes.len(), 0) else { fail .Upload }
+    handle
+}
+
+pub fn Device.upload_mesh(
+    d: Device, mesh: bevy.mesh.Mesh, mut layouts: bevy.mesh.MeshVertexBufferLayouts
+) -> GpuMesh needs { Metal } fails { MetalError } {
+    let .Ok(render) = try bevy.render.RenderMesh.prepare(mesh, mut layouts) else { fail .InvalidMesh }
+    let .Some(layout) = layouts.get(render.layout) else { fail .InvalidLayout }
+    let stride = layout.layout.array_stride
+    if stride % 4 != 0 || stride > std.u32.MAX.to_u64() { fail .InvalidLayout }
+    let position = std.u32.MAX
+    let color = std.u32.MAX
+    for i in 0..layout.attribute_ids.len() {
+        let attr = layout.layout.attributes[i]
+        let id = layout.attribute_ids[i]
+        if id == bevy.mesh.ATTRIBUTE_POSITION.id {
+            if attr.format != .Float32x3 || attr.offset % 4 != 0 { fail .InvalidLayout }
+            position = (attr.offset / 4).to_u32()
+        }
+        if id == bevy.mesh.ATTRIBUTE_COLOR.id {
+            if attr.format != .Float32x4 || attr.offset % 4 != 0 { fail .InvalidLayout }
+            color = (attr.offset / 4).to_u32()
+        }
+    }
+    if position == std.u32.MAX { fail .InvalidLayout }
+    let .Ok(vertices) = try mesh.create_packed_vertex_buffer_data() else { fail .InvalidMesh }
+    let vertex = upload_data(d, vertices)?
+    errdefer { Metal.release(vertex) }
+    let index = Object { ptr: 0 }
+    if render.indexed() {
+        let .Ok(indices) = try mesh.try_indices() else { fail .InvalidMesh }
+        let restart = if indices.format() == .Uint16 { 65535u32 } else { std.u32.MAX }
+        let strip = render.key_bits.strip_index_format().is_some()
+        for i in 0..indices.len() {
+            let .Some(n) = indices.get(i) else { fail .BadIndex }
+            if n >= render.vertex_count && !(strip && n == restart) { fail .BadIndex }
+        }
+        index = upload_data(d, indices.bytes())?
+    }
+    GpuMesh { owner: d.device, vertex, index, mesh: render, stride: (stride / 4).to_u32(), position, color }
+}
+
+pub fn Device.draw_mesh(
+    d: Device, mut target: GpuImage, pipeline: MeshPipeline, gpu: GpuMesh, params: MeshDraw
+) needs { Metal } fails { MetalError } {
+    validate_draw(d, target, pipeline, gpu, false)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, .None, .None)?
+    {
+        errdefer { Metal.end(encoder) }
+        encode_mesh(encoder, pipeline, gpu, params)?
+    }
+    submit(encoder, commands)?
+}
+
+priv fn validate_draw(
+    d: Device, target: GpuImage, pipeline: MeshPipeline, gpu: GpuMesh, depth: bool
+) fails { MetalError } {
+    if pipeline.depth_enabled != depth { fail .InvalidTarget }
+    if d.device.ptr != pipeline.owner.ptr || d.device.ptr != gpu.owner.ptr {
+        fail .WrongDevice
+    }
+    let format = target.info.texture_descriptor.format
+    if target.info.texture_view_descriptor is .Some(v) && v.format is .Some(f) { format = f }
+    if pipeline.format != format { fail .InvalidTarget }
+}
+
+priv fn encode_mesh(
+    encoder: Object, pipeline: MeshPipeline, gpu: GpuMesh, params: MeshDraw
+) needs { Metal } fails { MetalError } {
+    let args = DrawParams {
+        clip_from_local: params.clip_from_local, tint: params.tint,
+        stride: gpu.stride, position: gpu.position, color: gpu.color
+    }
+    let .Ok(words) = try bevy.render.shader_words(args, .Uniform) else { fail .InvalidLayout }
+    Metal.bind_pipeline(encoder, pipeline.state)
+    Metal.bind_vertex(encoder, gpu.vertex, 0, 0)
+    Metal.bind_params(encoder, words, words.len() * 4, 1)
+    let topology: u64 = match gpu.mesh.primitive_topology() {
+        .PointList => 0, .LineList => 1, .LineStrip => 2, .TriangleList => 3, .TriangleStrip => 4
+    }
+    match gpu.mesh.buffer_info {
+        .NonIndexed => { Metal.draw(encoder, topology, 0, gpu.mesh.vertex_count.to_u64()) },
+        .Indexed { count, index_format } => {
+            Metal.draw_indices(encoder, topology, count.to_u64(), if index_format == .Uint16 { 0 } else { 1 }, gpu.index, 0)
+        }
+    }
+}

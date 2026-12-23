@@ -1,0 +1,40 @@
+namespace parity
+
+priv fn mesh_metadata(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 960 * 73 { fail .MeshMetadataMismatch }
+    let topologies = [bevy.mesh.PrimitiveTopology.PointList, bevy.mesh.PrimitiveTopology.LineList,
+        bevy.mesh.PrimitiveTopology.LineStrip, bevy.mesh.PrimitiveTopology.TriangleList, bevy.mesh.PrimitiveTopology.TriangleStrip]
+    let formats: [Option<bevy.mesh.IndexFormat>; 3] = [.None, .Some(.Uint16), .Some(.Uint32)]
+    for i in 0..960 {
+        let at = 73 * i
+        let topology = topologies[i % 5]
+        let format = formats[i / 5 % 3]
+        let key = bevy.mesh.BaseMeshPipelineKey.from_primitive_topology_and_strip_index(topology, format)
+        if i / 15 % 2 == 1 { key.bits |= bevy.mesh.MORPH_TARGETS }
+        if key.bits != std.bytes.load_u64_le(data, at) || key.primitive_topology() != topology {
+            std.sys.Stdio.write_out("Base pipeline key mismatch for mesh $i\n")?
+            fail .MeshMetadataMismatch
+        }
+        let mesh = bevy.mesh.Mesh.new(topology, bevy.asset.RenderAssetUsages {})
+        let x = i.to_f32() * 0.125
+        if (i & 1) != 0 {
+            mesh.final_aabb = .Some(bevy.camera.Aabb {
+                center: bevy.math.Vec3.new(x, -x, 3.0), half_extents: bevy.math.Vec3.new(2.0, 5.0, x)
+            })
+        }
+        for c in 0..2 {
+            if (i & (2u64 << c.to_u32())) != 0 {
+                let half = c.to_f32() + 1.0
+                mesh.final_uv_ranges[c] = .Some(bevy.math.Rect.new(-x - half, 4.0 - x, -x + half, 4.0 + x))
+            }
+        }
+        let result = bevy.render.MeshMetadata.for_mesh(mesh)
+        if result.is_some() != (data[at + 8] == 1) { fail .MeshMetadataMismatch }
+        if result is .Some(value) {
+            let .Ok(words) = try bevy.render.shader_words(value, .Storage) else { fail .MeshMetadataMismatch }
+            if words.len() != 16 { fail .MeshMetadataMismatch }
+            let cursor = at + 9
+            compare_words(data, mut cursor, words, i, "mesh metadata")?
+        }
+    }
+}

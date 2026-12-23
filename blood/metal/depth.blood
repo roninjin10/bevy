@@ -1,0 +1,115 @@
+namespace bevy_metal
+
+priv const DEPTH32_FLOAT: u64 = 252
+priv const GREATER_EQUAL: u64 = 6
+
+@repr(C) @derive(Copy)
+priv struct MetalViewport { x: f64, y: f64, width: f64, height: f64, near: f64, far: f64 }
+
+@derive(Copy)
+priv struct DepthBinding { handle: Object, load: bevy.camera.Camera3dDepthLoadOp }
+
+pub linear struct ViewDepthTexture {
+    priv owner: Object
+    priv handle: Object
+    priv state: Object
+    priv size: bevy.math.UVec2
+}
+
+pub fn ViewDepthTexture.release(move depth: ViewDepthTexture) needs { Metal } {
+    let ViewDepthTexture { handle, state, .. } = move depth
+    Metal.release(state)
+    Metal.release(handle)
+}
+
+pub fn Device.create_depth(
+    d: Device, width: u32, height: u32
+) -> ViewDepthTexture needs { Metal } fails { MetalError } {
+    validate_extent(width, height)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let spec = Metal.describe(Metal.texture_class(), DEPTH32_FLOAT, width.to_u64(), height.to_u64(), false)
+    Metal.storage(spec, 2)
+    Metal.usage(spec, 4)
+    let .Some(handle) = Metal.texture(d.device, spec) else { fail .Texture }
+    errdefer { Metal.release(handle) }
+    let .Some(desc) = Metal.new_object(Metal.depth_class()) else { fail .Allocation }
+    defer { Metal.release(desc) }
+    Metal.compare(desc, GREATER_EQUAL)
+    Metal.write_depth(desc, true)
+    let .Some(state) = Metal.depth_state(d.device, desc) else { fail .Allocation }
+    ViewDepthTexture { handle, state, owner: d.device, size: bevy.math.UVec2.new(width, height) }
+}
+
+priv fn attach_depth(pass: Object, binding: DepthBinding) needs { Metal } {
+    let attachment = Metal.depth_attachment(pass)
+    Metal.set_texture(attachment, binding.handle)
+    Metal.set_store(attachment, 1)
+    match binding.load {
+        .Clear(value) => {
+            Metal.set_load(attachment, 2)
+            Metal.clear_depth(attachment, value.to_f64())
+        },
+        .Load => { Metal.set_load(attachment, 1) }
+    }
+}
+
+pub struct View3d {
+    pub camera: bevy.camera.Camera
+    pub camera_3d: bevy.camera.Camera3d = bevy.camera.Camera3d {}
+    pub global: bevy.camera.ClearColor = bevy.camera.ClearColor.default()
+    pub world_from_view: bevy.transform.GlobalTransform = bevy.transform.GlobalTransform {}
+}
+
+@derive(Copy)
+pub struct MeshInstance {
+    pub world_from_local: bevy.transform.GlobalTransform = bevy.transform.GlobalTransform {}
+    pub tint: bevy.math.Vec4 = bevy.math.Vec4.new(1.0, 1.0, 1.0, 1.0)
+}
+
+priv fn as_viewport(v: bevy.camera.Viewport, size: bevy.math.UVec2) -> MetalViewport fails { MetalError } {
+    let start = v.physical_position
+    let extent = v.physical_size
+    if extent.x == 0 || extent.y == 0 || start.x > size.x || start.y > size.y ||
+        extent.x > size.x - start.x || extent.y > size.y - start.y { fail .InvalidExtent }
+    if !(v.depth.start >= 0.0 && v.depth.start <= v.depth.end && v.depth.end <= 1.0) { fail .InvalidTarget }
+    MetalViewport {
+        x: start.x.to_f64(), y: start.y.to_f64(), width: extent.x.to_f64(), height: extent.y.to_f64(),
+        near: v.depth.start.to_f64(), far: v.depth.end.to_f64()
+    }
+}
+
+/// One opaque pass with one mesh and any number of world transforms.
+pub fn Device.draw_view(
+    d: Device, mut target: GpuImage, mut depth: ViewDepthTexture, pipeline: MeshPipeline,
+    gpu: GpuMesh, scene: View3d, instances: [MeshInstance]
+) -> bool needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    if !scene.camera.is_active { return false }
+    validate_draw(d, target, pipeline, gpu, true)?
+    if (scene.camera_3d.depth_texture_usages & 16) == 0 { fail .InvalidTarget }
+    if depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    let size = target.info.texture_descriptor.size
+    if size.width != depth.size.x || size.height != depth.size.y ||
+        scene.camera.physical_target_size() != .Some(depth.size) { fail .InvalidExtent }
+    let viewport = as_viewport(scene.camera.viewport ?? bevy.camera.Viewport { physical_size: depth.size }, depth.size)?
+    let clear: Option<ClearColor> = .None
+    if scene.camera.clear_color.converted(scene.global, .None) is .Some(c) {
+        clear = .Some(ClearColor { red: c[0].to_f64(), green: c[1].to_f64(), blue: c[2].to_f64(), alpha: c[3].to_f64() })
+    }
+    let binding = DepthBinding { handle: depth.handle, load: scene.camera_3d.depth_load_op }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ColorPass { commands, encoder } = begin_color_pass(d, target, 0, 0, clear, .Some(binding))?
+    Metal.viewport(encoder, viewport)
+    Metal.bind_depth(encoder, depth.state)
+    let clip_from_world = scene.camera.clip_from_view().mul(scene.world_from_view.inverse().to_matrix())
+    for instance in instances {
+        let params = MeshDraw {
+            clip_from_local: clip_from_world.mul(instance.world_from_local.to_matrix()), tint: instance.tint
+        }
+        errdefer { Metal.end(encoder) }
+        encode_mesh(encoder, pipeline, gpu, params)?
+    }
+    submit(encoder, commands)?
+    true
+}

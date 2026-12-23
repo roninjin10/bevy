@@ -1,0 +1,82 @@
+namespace bevy.render
+
+@derive(Copy, ShaderType)
+pub struct MeshMetadata {
+    pub aabb_center: bevy.math.Vec3 = bevy.math.ZERO
+    pub pad1: u32 = 0
+    pub aabb_half_extents: bevy.math.Vec3 = bevy.math.ZERO
+    pub pad2: u32 = 0
+    pub uv_channels_min_and_extents: [bevy.math.Vec4; 2]
+}
+
+pub fn MeshMetadata.for_mesh(mesh: bevy.mesh.Mesh) -> Option<MeshMetadata> {
+    if mesh.final_aabb.is_none() && mesh.final_uv_ranges == [.None, .None] { return .None }
+    let result = MeshMetadata { uv_channels_min_and_extents: [bevy.math.Vec4.new(0.0, 0.0, 1.0, 1.0); 2] }
+    if mesh.final_aabb is .Some(bounds) {
+        result.aabb_center = bounds.center
+        result.aabb_half_extents = bounds.half_extents
+    }
+    for i in 0..2 {
+        if mesh.final_uv_ranges[i] is .Some(uv) {
+            result.uv_channels_min_and_extents[i] = bevy.math.Vec4.new(uv.min.x, uv.min.y, uv.width(), uv.height())
+        }
+    }
+    .Some(result)
+}
+
+@derive(Copy, Eq)
+pub enum RenderMeshBufferInfo {
+    Indexed { count: u32, index_format: bevy.mesh.IndexFormat }
+    NonIndexed
+}
+
+@derive(Copy, Eq)
+pub struct RenderMesh {
+    pub vertex_count: u32
+    pub aabb_center: bevy.math.Vec3
+    pub buffer_info: RenderMeshBufferInfo
+    pub key_bits: bevy.mesh.BaseMeshPipelineKey
+    pub layout: bevy.mesh.MeshVertexBufferLayoutRef
+}
+
+pub fn RenderMesh.primitive_topology(mesh: RenderMesh) -> bevy.mesh.PrimitiveTopology {
+    mesh.key_bits.primitive_topology()
+}
+
+pub fn RenderMesh.indexed(mesh: RenderMesh) -> bool { mesh.buffer_info != .NonIndexed }
+
+pub fn RenderMesh.index_format(mesh: RenderMesh) -> Option<bevy.mesh.IndexFormat> {
+    if mesh.buffer_info is .Indexed { index_format, .. } { return .Some(index_format) }
+    .None
+}
+
+pub fn RenderMesh.has_morph_targets(mesh: RenderMesh) -> bool {
+    (mesh.key_bits.bits & bevy.mesh.MORPH_TARGETS) != 0
+}
+
+pub fn mesh_byte_len(mesh: bevy.mesh.Mesh) -> u64 fails { bevy.mesh.MeshAccessError } {
+    let length = mesh.get_vertex_buffer_size()?
+    let .Some(indices) = mesh.indices()? else { return length }
+    length + indices.len() * (if indices.format() == .Uint16 { 2u64 } else { 4u64 })
+}
+
+pub fn RenderMesh.prepare(
+    mesh: bevy.mesh.Mesh, mut layouts: bevy.mesh.MeshVertexBufferLayouts
+) -> RenderMesh fails { bevy.mesh.MeshAccessError } {
+    let info = RenderMeshBufferInfo.NonIndexed
+    let format: Option<bevy.mesh.IndexFormat> = .None
+    if mesh.indices()? is .Some(indices) {
+        if indices.len() > std.u32.MAX.to_u64() { fail .InvalidLength }
+        format = .Some(indices.format())
+        info = .Indexed { count: indices.len().to_u32(), index_format: indices.format() }
+    }
+    let count = mesh.count_vertices()?
+    if count > std.u32.MAX.to_u64() { fail .InvalidLength }
+    let key = bevy.mesh.BaseMeshPipelineKey.from_primitive_topology_and_strip_index(mesh.primitive_topology(), format)
+    if mesh.has_morph_targets()? { key.bits |= bevy.mesh.MORPH_TARGETS }
+    let center = match mesh.get_aabb() { .Some(aabb) => aabb.center, .None => bevy.math.ZERO }
+    RenderMesh {
+        vertex_count: count.to_u32(), aabb_center: center, buffer_info: info,
+        key_bits: key, layout: mesh.get_mesh_vertex_buffer_layout(mut layouts)?
+    }
+}

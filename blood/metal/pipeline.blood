@@ -1,0 +1,95 @@
+namespace bevy_metal
+
+pub linear struct MeshPipeline {
+    priv state: Object
+    priv depth_enabled: bool
+    priv owner: Object
+    priv format: bevy.image.TextureFormat
+}
+
+pub fn MeshPipeline.release(move pipeline: MeshPipeline) needs { Metal } {
+    let MeshPipeline { state, .. } = move pipeline
+    Metal.release(state)
+}
+
+priv fn ns_string(value: str) -> Object needs { Metal } {
+    let bytes = std.bytes.of_str(value)
+    bytes.push(0)
+    Metal.string(Metal.strings(), bytes)
+}
+
+priv fn error_description(address: u64) -> str needs { Metal } {
+    if address == 0 { return "No diagnostic returned" }
+    let value = Metal.description(Object { ptr: address })
+    let size = Metal.utf8_length(value, 4)
+    if size > 1048576 { return "Diagnostic exceeds one MiB" }
+    let bytes = Vec.zeroed_u8(size + 1)
+    if !Metal.get_string(value, mut bytes.items.slice_mut(0, size + 1), size + 1, 4) { return "Invalid diagnostic" }
+    let .Ok(message) = try std.text.from_utf8_slice(bytes[..size]) else { return "Invalid UTF-8 diagnostic" }
+    message
+}
+
+priv fn compile_library(d: Device, source: str) -> Object needs { Metal } fails { MetalError } {
+    let error_slot = [0u64]
+    let .Some(library) = Metal.library(d.device, ns_string(source), .None, mut error_slot[..]) else {
+        fail .ShaderLibrary(error_description(error_slot[0]))
+    }
+    library
+}
+
+priv fn mesh_shader() -> str {
+    std.text.join([
+        "#include <metal_stdlib>",
+        "using namespace metal;",
+        "struct Params { float4x4 clip_from_local; float4 tint; uint stride; uint position; uint color; };",
+        "struct Vertex { float4 position [[position]]; float4 color; };",
+        "vertex Vertex vs(uint id [[vertex_id]], device const float *v [[buffer(0)]], constant Params &p [[buffer(1)]]) {",
+        "  uint i = id * p.stride + p.position;",
+        "  Vertex out;",
+        "  out.position = p.clip_from_local * float4(v[i], v[i+1], v[i+2], 1);",
+        "  out.color = p.tint;",
+        "  if (p.color != 0xffffffffu) {",
+        "    i = id * p.stride + p.color;",
+        "    out.color *= float4(v[i], v[i+1], v[i+2], v[i+3]);",
+        "  }",
+        "  return out;",
+        "}",
+        "fragment float4 fs(Vertex in [[stage_in]]) { return in.color; }"
+    ], "\n")
+}
+
+pub fn Device.mesh_pipeline(
+    d: Device, format: bevy.image.TextureFormat
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    make_pipeline(d, format, false)?
+}
+
+pub fn Device.mesh_pipeline_3d(
+    d: Device, format: bevy.image.TextureFormat
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    make_pipeline(d, format, true)?
+}
+
+priv fn make_pipeline(
+    d: Device, format: bevy.image.TextureFormat, depth_enabled: bool
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    let tag = metal_format(format)?
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let error_slot = [0u64]
+    let library = compile_library(d, mesh_shader())?
+    defer { Metal.release(library) }
+    let .Some(vs) = Metal.function(library, ns_string("vs")) else { fail .ShaderFunction }
+    defer { Metal.release(vs) }
+    let .Some(fs) = Metal.function(library, ns_string("fs")) else { fail .ShaderFunction }
+    defer { Metal.release(fs) }
+    let .Some(desc) = Metal.new_object(Metal.pipeline_class()) else { fail .Pipeline("No render pipeline descriptor") }
+    defer { Metal.release(desc) }
+    Metal.vertex(desc, vs)
+    Metal.fragment(desc, fs)
+    let .Some(color) = Metal.attachment(Metal.attachments(desc), 0) else { fail .Pipeline("Missing color attachment") }
+    Metal.pixel_format(color, tag)
+    if depth_enabled { Metal.depth_format(desc, DEPTH32_FLOAT) }
+    let .Some(state) = Metal.pipeline(d.device, desc, mut error_slot[..]) else { fail .Pipeline(error_description(error_slot[0])) }
+    MeshPipeline { state, owner: d.device, format, depth_enabled }
+}

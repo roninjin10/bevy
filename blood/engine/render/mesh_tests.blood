@@ -1,0 +1,49 @@
+namespace bevy.render
+
+test "render meshes preserve draw counts, strip restart width and canonical vertex layouts" {
+    let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+    let mesh = bevy.mesh.Mesh.new(.TriangleStrip, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.X, bevy.math.Y, bevy.math.Z
+    ]))?
+    let simple = RenderMesh.prepare(mesh, mut layouts)?
+    assert simple.vertex_count == 3 && !simple.indexed() && simple.index_format().is_none()
+    assert simple.key_bits.bits == 0x4000000000000000 && simple.primitive_topology() == .TriangleStrip
+    assert simple.aabb_center == bevy.math.Vec3.new(0.5, 0.5, 0.5)
+    assert mesh_byte_len(mesh)? == 36
+    mesh.insert_indices(.U16([0, 1, 2, 65535, 2, 1, 0]))?
+    mesh.set_morph_targets([bevy.mesh.MorphAttributes.new(bevy.math.X, bevy.math.Y, bevy.math.Z)])?
+    let indexed = RenderMesh.prepare(mesh, mut layouts)?
+    assert indexed.indexed() && indexed.index_format() == .Some(.Uint16)
+    assert indexed.buffer_info == .Indexed { count: 7, index_format: .Uint16 }
+    assert indexed.key_bits.bits == 0xc800000000000000 && indexed.has_morph_targets()
+    assert indexed.key_bits.strip_index_format() == .Some(.Uint16)
+    assert indexed.layout == simple.layout && layouts.len() == 1
+    assert mesh_byte_len(mesh)? == 50
+    let extracted = mesh.take_gpu_data()?
+    assert (try RenderMesh.prepare(mesh, mut layouts)) is .Err(.ExtractedToRenderWorld)
+    assert RenderMesh.prepare(extracted, mut layouts)? == indexed
+}
+
+test "mesh metadata encodes compression bounds and UV fallback into sixteen words" {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    assert MeshMetadata.for_mesh(mesh).is_none()
+    mesh.final_uv_ranges[1] = .Some(bevy.math.Rect.new(-2.0, 3.0, 4.0, 7.0))
+    mesh.final_aabb = .Some(bevy.camera.Aabb { center: bevy.math.X, half_extents: bevy.math.Y })
+    let metadata = MeshMetadata.for_mesh(mesh).get()?
+    let words = shader_words(metadata, .Storage)?
+    let expected = [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, -2.0, 3.0, 6.0, 4.0]
+    assert words.len() == expected.len()
+    for i in 0..16 { assert words[i] == expected[i].to_bits() }
+}
+
+test "list topology ignores strip index width without losing indexed draw information" {
+    let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_indices(.U32([]))?
+    let result = RenderMesh.prepare(mesh, mut layouts)?
+    assert result.indexed() && result.index_format() == .Some(.Uint32)
+    assert result.key_bits.strip_index_format().is_none()
+    assert result.key_bits.bits == 0x3000000000000000
+    assert result.aabb_center == bevy.math.ZERO && result.vertex_count == 0
+}

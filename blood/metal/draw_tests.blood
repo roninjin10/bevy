@@ -1,0 +1,99 @@
+namespace bevy_metal
+
+priv fn test_triangle() -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.Vec3.new(-0.75, -0.75, 0.5),
+        bevy.math.Vec3.new(0.75, -0.75, 0.5),
+        bevy.math.Vec3.new(0.0, 0.75, 0.5)
+    ]))?
+    mesh
+}
+
+@target(os: "macos")
+test "Metal rasterizes indexed and nonindexed meshes with transforms and preserves the load target" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let image = bevy.image.Image.new_target_texture(32, 32, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, bevy.image.ImagePlugin.default_nearest())?
+        defer { target.release() }
+        let mesh = test_triangle()?
+        let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+        let pipeline = d.mesh_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        for mode in 0..3 {
+            if mode == 1 { mesh.insert_indices(.U16([0, 1, 2]))? }
+            if mode == 2 { mesh.insert_indices(.U32([2, 0, 1]))? }
+            let gpu = d.upload_mesh(mesh, mut layouts)?
+            defer { gpu.release() }
+            d.clear_texture(mut target, 0, 0, ClearColor { blue: 1.0 })?
+            let params = MeshDraw { tint: bevy.math.Vec4.new(1.0, 0.0, 0.0, 1.0) }
+            d.draw_mesh(mut target, pipeline, gpu, params)?
+            let first = target.read(0, 0)?
+            let center = (16u64 * 32 + 16) * 4
+            assert first[center..center + 4] == [255u8, 0, 0, 255]
+            assert first[0..4] == [0u8, 0, 255, 255]
+            params.clip_from_local = bevy.math.Mat4.from_translation(bevy.math.Vec3.new(0.75, 0.0, 0.0))
+            params.tint = bevy.math.Vec4.new(0.0, 1.0, 0.0, 1.0)
+            d.draw_mesh(mut target, pipeline, gpu, params)?
+            let second = target.read(0, 0)?
+            assert second[center..center + 4] == [255u8, 0, 0, 255]
+            assert second[center + 48..center + 52] == [0u8, 255, 0, 255]
+        }
+        assert layouts.len() == 1
+    }
+}
+
+@target(os: "macos")
+test "Metal reports shader compiler diagnostics and recovers on the same device" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let .Err(.ShaderLibrary(message)) = try compile_library(d, "vertex broken_shader {") else { assert false; return }
+        assert message.contains("error")
+        let pipeline = d.mesh_pipeline(.Bgra8Unorm)?
+        pipeline.release()
+    }
+}
+
+priv fn attempt_upload(d: Device, mesh: bevy.mesh.Mesh) needs { Metal } fails { MetalError } {
+    let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+    let gpu = d.upload_mesh(mesh, mut layouts)?
+    gpu.release()
+}
+
+@target(os: "macos")
+test "vertex color uses the interleaved offset and multiplies the tint before sRGB conversion" {
+    provide { Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let image = bevy.image.Image.new_target_texture(4, 4, .Rgba8Unorm, .Some(.Rgba8UnormSrgb))?
+        let target = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+        defer { target.release() }
+        let layout = bevy.mesh.MeshVertexBufferLayouts.new()
+        let mesh = test_triangle()?
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_NORMAL,
+            bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([bevy.math.Z; 3]))?
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_COLOR,
+            bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>([bevy.math.Vec4.new(0.5, 1.0, 0.0, 0.5); 3]))?
+        let gpu = d.upload_mesh(mesh, mut layout)?
+        defer { gpu.release() }
+        let linear = d.mesh_pipeline(.Rgba8Unorm)?
+        defer { linear.release() }
+        let params = MeshDraw { tint: bevy.math.Vec4.new(1.0, 0.5, 1.0, 0.8) }
+        assert (try d.draw_mesh(mut target, linear, gpu, params)) is .Err(.InvalidTarget)
+        let pipeline = d.mesh_pipeline(.Rgba8UnormSrgb)?
+        defer { pipeline.release() }
+        d.draw_mesh(mut target, pipeline, gpu, params)?
+        let pixels = target.read(0, 0)?
+        assert pixels[40..44] == [188u8, 188, 0, 102]
+        assert pixels[0..4] == [0u8, 0, 0, 0]
+        mesh.insert_indices(.U16([0, 1, 3]))?
+        assert (try attempt_upload(d, mesh)) is .Err(.BadIndex)
+        let _ = mesh.remove_attribute(bevy.mesh.ATTRIBUTE_POSITION.id)?
+        assert (try attempt_upload(d, mesh)) is .Err(.InvalidLayout)
+    }
+}

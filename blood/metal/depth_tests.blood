@@ -1,0 +1,65 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "perspective camera draws opaque instances with reverse Z, depth load and a physical viewport" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let image = bevy.image.Image.new_target_texture(32, 16, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+        defer { target.release() }
+        let depth = d.create_depth(32, 16)?
+        defer { depth.release() }
+        let pipeline = d.mesh_pipeline_3d(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+        let mesh = d.upload_mesh(test_triangle()?, mut layouts)?
+        defer { mesh.release() }
+        let camera = bevy.camera.Camera {
+            viewport: .Some(bevy.camera.Viewport {
+                physical_position: bevy.math.UVec2.new(16, 0), physical_size: bevy.math.UVec2.new(16, 16)
+            }),
+            clear_color: .Custom(bevy.color.Color.from_components(.LinearRgba, [0.0, 0.0, 1.0, 1.0]))
+        }
+        let projection = bevy.camera.PerspectiveProjection {}
+        camera.update_target(mut projection, bevy.camera.RenderTargetInfo { physical_size: image.size() }, false)
+        let view = View3d { camera, world_from_view: bevy.transform.GlobalTransform { translation: bevy.math.Z } }
+        let near = MeshInstance {
+            world_from_local: bevy.transform.GlobalTransform { translation: bevy.math.Z.neg() },
+            tint: bevy.math.Vec4.new(1.0, 0.0, 0.0, 1.0)
+        }
+        let far = MeshInstance {
+            world_from_local: bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(-3.0) },
+            tint: bevy.math.Vec4.new(0.0, 1.0, 0.0, 1.0)
+        }
+        let instances = [near, far]
+        assert d.draw_view(mut target, mut depth, pipeline, mesh, view, instances)?
+        let center = (8u64 * 32 + 24) * 4
+        let first = target.read(0, 0)?
+        assert first[center..center + 4] == [255u8, 0, 0, 255]
+        assert first[center - 64..center - 60] == [0u8, 0, 255, 255]
+        view.camera.clear_color = .None
+        view.camera_3d.depth_load_op = .Load
+        assert d.draw_view(mut target, mut depth, pipeline, mesh, view, instances[1..])?
+        assert target.read(0, 0)? == first
+        view.camera_3d.depth_load_op = .Clear(0.0)
+        assert d.draw_view(mut target, mut depth, pipeline, mesh, view, instances[1..])?
+        let after = target.read(0, 0)?
+        assert after[center..center + 4] == [0u8, 255, 0, 255]
+        view.camera_3d.depth_load_op = .Load
+        let equal = instances[1]
+        equal.tint = bevy.math.Vec4.new(1.0, 1.0, 0.0, 1.0)
+        assert d.draw_view(mut target, mut depth, pipeline, mesh, view, [equal])?
+        let preserved = target.read(0, 0)?
+        assert preserved[center..center + 4] == [255u8, 255, 0, 255]
+        view.camera_3d.depth_load_op = .Clear(0.0)
+        view.camera_3d.depth_texture_usages = 0
+        assert (try d.draw_view(mut target, mut depth, pipeline, mesh, view, instances)) is .Err(.InvalidTarget)
+        view.camera_3d.depth_texture_usages = 16
+        view.camera.viewport = .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(33, 16) })
+        assert (try d.draw_view(mut target, mut depth, pipeline, mesh, view, instances)) is .Err(.InvalidExtent)
+        view.camera.is_active = false
+        assert !d.draw_view(mut target, mut depth, pipeline, mesh, view, instances[..1])?
+        assert target.read(0, 0)? == preserved
+    }
+}

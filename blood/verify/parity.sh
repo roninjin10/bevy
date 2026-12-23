@@ -85,6 +85,16 @@ done > .blood/reference/view_types.rs
     } } }'
 } > .blood/reference/texture_writes.rs
 
+# Read the real metadata layout and compression bounds from the mesh allocator.
+{
+    echo '#[derive(Default, ShaderType)]'
+    sed -n '/^pub struct MeshMetadata {/,/^}/p' ../crates/bevy_render/src/mesh/mod.rs
+    echo 'fn metadata(mesh: &Mesh) -> Option<MeshMetadata> {'
+    sed -n '/^        const UV_RANGES_NONE:/,/^        };/p' ../crates/bevy_render/src/mesh/allocator.rs |
+        sed 's/=> return,/=> return None,/'
+    echo 'Some(metadata) }'
+} > .blood/reference/mesh_metadata.rs
+
 # Reuse the clear-color and MSAA decisions from the two render systems.
 {
     echo '{'
@@ -128,7 +138,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload image_loader; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds mesh_compression mesh_ray mesh_cast primitives radial polygon solids capsule icosphere extrusion morph tangents mesh_edits mesh_serial animation animation_events blend_graph keyframes animation_weights animation_cache animation_plugin graph_serial animation_ids animation_properties animation_poses gltf_labels gltf_fox gltf_morph gltf_texture gltf_instances gltf_scene shadows casters clusters assignment probes atmosphere light_records shader_layouts view_lights clear_color texture_upload mesh_metadata image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"
