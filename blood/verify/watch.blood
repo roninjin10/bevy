@@ -1,0 +1,93 @@
+namespace parity
+
+priv fn source_event(mut source: bevy.asset.MemorySource, i: u64, loader: str) {
+    let path = "files/asset.bin"
+    assert (try source.insert(path, .Asset, [i.to_u8()])) is .Ok(_)
+    assert (try source.remove(path, .Metadata)) is .Ok(_)
+    let event: bevy.asset.AssetSourceEvent = match i % 16 {
+        0 => .RemovedUnknown(path.clone(), false),
+        1 => .AddedAsset(path.clone()),
+        2 => .ModifiedAsset(path.clone()),
+        3 => .RemovedAsset(path.clone()),
+        4 => .RenamedAsset(path.clone(), "files/new.bin"),
+        5 => .AddedMeta(path.clone()),
+        6 => {
+            put_bias(mut source, path, loader, 4)
+            .ModifiedMeta(path.clone())
+        },
+        7 => .RemovedMeta(path.clone()),
+        8 => .RenamedMeta(path.clone(), "files/new.bin"),
+        9 => .AddedFolder(path.clone()),
+        10 => .RemovedFolder(path.clone()),
+        11 => .RenamedFolder(path.clone(), "files/new.bin"),
+        12 => {
+            source.notify(.ModifiedAsset(path.clone()))
+            source.notify(.ModifiedAsset("files/./asset.bin"))
+            .ModifiedMeta(path.clone())
+        },
+        13 => {
+            let meta: Vec<u8> = []
+            meta.push_str("(asset:Ignore)")
+            assert (try source.insert(path, .Metadata, move meta)) is .Ok(_)
+            .ModifiedMeta(path.clone())
+        },
+        14 => {
+            assert (try source.remove(path, .Asset)) is .Ok(_)
+            .ModifiedAsset(path.clone())
+        },
+        _ => .ModifiedAsset(path.clone()),
+    }
+    source.notify(move event)
+}
+
+priv fn watch_snapshot(
+    mut app: bevy.asset.MemoryAssetServer<u32, u8, ()>, id: bevy.asset.AssetId<u32>, i: u64, frame: u64
+) -> str {
+    bevy.asset.MemoryAssetServer.update_typed<u32, u8, u32>(mut app, bevy.ecs.Tick { value: (i * 3 + frame).to_u32() },
+        { _, raw =>
+            let .Some(settings) = raw else { return .Ok(0) }
+            let .Some(.Unsigned(bias)) = settings.field("bias") else { return .Err("missing bias") }
+            .Ok(bias.to_u32())
+        }, { _, _, bytes, bias => .Ok(bevy.asset.LoadedAsset { value: 100000 + bytes[0].to_u32() + bias }) })
+    let state = match app.server.load_state(id) {
+        .Loading => "loading",
+        .Loaded => "loaded",
+        .Failed(_) => "failed",
+        _ => "unknown",
+    }
+    let value = if app.server.get(id) is .Some(item) { "$item" } else { "0" }
+    let failures = app.server.failures.drain().len()
+    let events = std.text.Builder.new()
+    for event in app.server.events.drain() {
+        events.push_str(match event {
+            .LoadedWithDependencies(key) if key == id => "L",
+            .Added(key) if key == id => "A",
+            .Modified(key) if key == id => "M",
+            _ => "?",
+        })
+    }
+    "$i $frame $state $value $failures ${events.finish()}"
+}
+
+priv fn watch_loads(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .WatchMismatch }
+    let rows = text.split("\n")
+    assert rows.len() == 290
+    let actual: Vec<str> = []
+    let app = bevy.asset.MemoryAssetServer.new<u32, u8>(bevy.asset.MemorySource.new())
+    app.source.watch(.Manual)
+    let _ = app.loaders.register(rows[0], ["bin"], 1)
+    let h = app.load(bevy.asset.AssetPath { path: "files/asset.bin" })
+    for i in 0..96 {
+        if i != 0 { source_event(mut app.source, i, rows[0]) }
+        for frame in 0..3 { actual.push(watch_snapshot(mut app, h.id(), i, frame)) }
+    }
+    h.release()
+    app.deinit()
+    for i in 0..288 {
+        if actual[i] != rows[i + 1] {
+            std.sys.Stdio.eprintln("watch frame $i expected ${rows[i + 1]} got ${actual[i]}")
+            fail .WatchMismatch
+        }
+    }
+}

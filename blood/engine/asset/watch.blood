@@ -1,0 +1,56 @@
+namespace bevy.asset
+
+/// Paths are local to one source, without a source prefix or asset label.
+pub enum AssetSourceEvent {
+    AddedAsset(str), ModifiedAsset(str), RemovedAsset(str), RenamedAsset(str, str),
+    AddedMeta(str), ModifiedMeta(str), RemovedMeta(str), RenamedMeta(str, str),
+    AddedFolder(str), RemovedFolder(str), RenamedFolder(str, str),
+    RemovedUnknown(str, bool)
+}
+
+@derive(Copy, Eq)
+pub enum WatchMode { Off, Manual, Automatic }
+
+pub fn MemorySource.watch(mut source: MemorySource, mode: WatchMode) {
+    source.mode = mode
+    if mode == .Off { source.changes.clear() }
+}
+
+pub fn MemorySource.notify(mut source: MemorySource, move event: AssetSourceEvent) {
+    if source.mode != .Off { source.changes.push(move event) }
+}
+
+priv fn added_or_modified(mut source: MemorySource, path: str, kind: FileKind, replaced: bool) {
+    if source.mode != .Automatic { return }
+    let name = path.clone()
+    match kind {
+        .Asset => source.notify(if replaced { .ModifiedAsset(move name) } else { .AddedAsset(move name) }),
+        .Metadata => source.notify(if replaced { .ModifiedMeta(move name) } else { .AddedMeta(move name) }),
+    }
+}
+
+priv fn collect_changes(mut source: MemorySource, name: Option<str>, mut reloads: Set<AssetPath>) {
+    if source.changes.is_empty() { return }
+    for event in move std.mem.take(mut source.changes) {
+        match move event {
+            .AddedAsset(path) | .ModifiedAsset(path) | .ModifiedMeta(path) => {
+                let _ = reloads.insert(AssetPath { path: move path, source: name.clone() })
+            },
+            _ => {},
+        }
+    }
+}
+
+// Queue only after applying this frame's load results. A single frame may
+// contain several notifications for the same file, including its metadata.
+priv fn process_changes<A, L, C>(mut app: MemoryAssetServer<A, L, C>) {
+    let reloads = Set.new<AssetPath>()
+    collect_changes(mut app.source, .None, mut reloads)
+    for i in 0..app.sources.len() {
+        if app.sources.values_view()[i].changes.is_empty() { continue }
+        let name = app.sources.keys_view()[i].clone()
+        let rows = app.sources.values_view_mut()
+        collect_changes(mut rows[i], .Some(move name), mut reloads)
+    }
+    for path in reloads.items_view() { app.reload(path) }
+}

@@ -1,0 +1,82 @@
+namespace bevy.asset
+
+priv fn watch_tick(mut app: MemoryAssetServer<u8, u8, ()>, step: u32) {
+    app.update(bevy.ecs.Tick { value: step }, { _, _, bytes => .Ok(LoadedAsset { value: bytes[0] }) })
+}
+
+test "watched writes coalesce per path and publish on the update after notification" {
+    let path = AssetPath.parse("data/map.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [1])?
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(path)
+    let id = h.id()
+    watch_tick(mut app, 1)
+    let _ = app.server.events.drain()
+    assert (try app.source.insert(path.path, .Asset, [2])) is .Ok(_)
+    assert (try app.source.insert("data/./map.bin", .Asset, [3])) is .Ok(_)
+    watch_tick(mut app, 2)
+    assert app.server.events.len() == 0
+    if app.server.get(id) is .Some(value) { assert value == 1 } else { assert false }
+    watch_tick(mut app, 3)
+    assert app.server.events.drain() == [AssetEvent.LoadedWithDependencies(id), .Modified(id)]
+    if app.server.get(id) is .Some(value) { assert value == 3 } else { assert false }
+    app.source.watch(.Off)
+    assert (try app.source.insert(path.path, .Asset, [4])) is .Ok(_)
+    watch_tick(mut app, 4)
+    watch_tick(mut app, 5)
+    assert app.server.events.len() == 0
+    h.release()
+    app.deinit()
+}
+
+test "added assets recover live failed handles only in the changing source" {
+    let local = AssetPath.parse("x.bin")?
+    let named = AssetPath.parse("pack://x.bin")?
+    let source = MemorySource.new()
+    source.watch(.Automatic)
+    let app = MemoryAssetServer.new<u8, u8>(MemorySource.new())
+    app.sources.insert("pack", move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let a = app.load(local)
+    let b = app.load(named)
+    watch_tick(mut app, 1)
+    assert app.server.failures.drain().len() == 2
+    let pack = app.sources.values_view_mut()
+    assert (try pack[0].insert(named.path, .Asset, [9])) is .Ok(_)
+    watch_tick(mut app, 2)
+    watch_tick(mut app, 3)
+    assert app.server.events.drain() == [AssetEvent.LoadedWithDependencies(b.id()), .Added(b.id())]
+    assert app.server.load_state(a.id()) is .Failed(_)
+    if app.server.get(b.id()) is .Some(value) { assert value == 9 } else { assert false }
+    a.release()
+    b.release()
+    app.deinit()
+}
+
+test "manual source events filter metadata adds and deletes but reload modified metadata" {
+    let path = AssetPath.parse("tile.bin")?
+    let source = MemorySource.new()
+    source.insert(path.path, .Asset, [2])?
+    source.watch(.Manual)
+    let app = MemoryAssetServer.new<u8, u8>(move source)
+    let _ = app.loaders.register("binary", ["bin"], 1)
+    let h = app.load(path)
+    watch_tick(mut app, 1)
+    assert (try memory_meta(mut app.source, path.path, "(asset:Ignore)")) is .Ok(_)
+    app.source.notify(.AddedMeta(path.path.clone()))
+    app.source.notify(.RemovedMeta(path.path.clone()))
+    watch_tick(mut app, 2)
+    watch_tick(mut app, 3)
+    assert app.server.is_loaded(h.id())
+    app.source.notify(.ModifiedMeta(path.path.clone()))
+    watch_tick(mut app, 4)
+    watch_tick(mut app, 5)
+    assert app.server.load_state(h.id()) is .Failed(_)
+    let failures = app.server.failures.drain()
+    assert failures.len() == 1 && failures[0].error is .CannotLoadIgnoredAsset
+    h.release()
+    app.deinit()
+}
