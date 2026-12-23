@@ -1,0 +1,143 @@
+namespace bevy.app
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct Steps { count: u32 }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum StepData { Value(Steps) }
+
+test "reflected app startup and fixed updates share one registry and distinct change windows" {
+    let app = App.new<u8>()
+    app.add_time()?
+    let startup = bevy.ecs.Schedule.new<u8>()
+    let _ = startup.add_deferred_system(1)
+    app.set_schedule(.Startup, move startup)?
+    let fixed = bevy.ecs.Schedule.new<u8>()
+    let _ = fixed.add_deferred_system(2)
+    app.set_schedule(.FixedUpdate, move fixed)?
+    app.add_system(.Update, 3)
+    let r = bevy.ecs.ComponentRegistry.new<StepData>()?
+    let w = bevy.ecs.World.new<StepData>()?
+    let id = w.spawn_empty()?
+    let game = RunningApp.new(move app, move w)?
+    let ty = bevy.reflect.TypeId.of<Steps>()
+    let seen: Vec<u32> = []
+    for _ in 0..3 {
+        game.update_with_registry(.FixedTimesteps(2), r, { _, _ => .Ok(true) }, { call, mut world, mut q =>
+            let n = if world.get_typed(id, ty) is .Some(.Value(v)) { v.count } else { 0u32 }
+            if call.system == 3 {
+                let .Some(key) = world.typed_id(ty) else { return .Err(.DispatchFailed(call.node)) }
+                assert world.is_changed(id, key) && world.is_added(id, key) == seen.is_empty()
+                seen.push(n)
+            } else {
+                let .Ok(data) = try bevy.reflect.to_dynamic(Steps { count: n + 1 }) else { return .Err(.DispatchFailed(call.node)) }
+                q.insert_reflect(id, move data)
+            }
+            .Ok(())
+        })?
+        let .Some(key) = game.world.typed_id(ty) else { assert false; return }
+        assert !game.world.is_changed(id, key)
+    }
+    assert seen == [1, 3, 5]
+}
+
+test "reflected app manual flush reports stage and node and preserves the command suffix" {
+    let app = App.new<u8>()
+    let deferred = bevy.ecs.Schedule.new<u8>()
+    let node = deferred.add_deferred_system(3)
+    deferred.set_apply_final_deferred(false)
+    app.set_schedule(.PostUpdate, move deferred)?
+    let r = bevy.ecs.ComponentRegistry.new<StepData>()?
+    let w = bevy.ecs.World.new<StepData>()?
+    let id = w.spawn_empty()?
+    let game = RunningApp.new(move app, move w)?
+    game.run_stage_with_registry(.PostUpdate, r, { _, _ => .Ok(true) }, { call, mut _, mut q =>
+        q.insert_reflect(id, bevy.reflect.DynamicValue.structure())
+        let .Ok(data) = try bevy.reflect.to_dynamic(Steps { count: 42 }) else { return .Err(.DispatchFailed(call.node)) }
+        q.insert_reflect(id, move data)
+        .Ok(())
+    })?
+    assert game.pending_count(.PostUpdate) == 2
+    game.apply_deferred_with_registry(.Last, r)?
+    let .Err(.Schedule(stage, reason)) = try game.apply_deferred_with_registry(.PostUpdate, r) else { assert false; return }
+    assert stage == .PostUpdate && reason == .CommandFailed(node, .Reflection(id, .UnknownType))
+    assert game.pending_count(.PostUpdate) == 1
+    game.apply_deferred_with_registry(.PostUpdate, r)?
+    assert game.world.get_typed(id, bevy.reflect.TypeId.of<Steps>()) is .Some(.Value(v)) && v.count == 42
+}
+
+priv fn reflected_child() -> RunningApp<u8, StepData> fails { AppError, bevy.ecs.EntityError } {
+    let app = App.new<u8>()
+    let stage = bevy.ecs.Schedule.new<u8>()
+    let _ = stage.add_deferred_system(1)
+    app.set_schedule(.Update, move stage)?
+    RunningApp.new(move app, bevy.ecs.World.new<StepData>()?)?
+}
+
+test "reflected app extracts main writes before clearing ticks and runs child commands in its own world" {
+    let r = bevy.ecs.ComponentRegistry.new<StepData>()?
+    let ty = bevy.reflect.TypeId.of<Steps>()
+    let main = reflected_child()?
+    let source = main.world.spawn_empty()?
+    let sub = reflected_child()?
+    let _ = sub.world.register_component("other", .SparseSet)?
+    let dest = sub.world.spawn_empty()?
+    let apps = SubApps.new<u8, u8, StepData>(move main)
+    apps.insert(4, move sub, .Some(.Update))
+    let observed: Vec<u32> = []
+    apps.update_with_registry(.FixedTimesteps(0), r, { label, mut src, mut dst =>
+        assert label == 4
+        let .Some(desc) = r.get(ty) else { return .Err(.SystemFailed) }
+        let .Some(key) = src.typed_id(ty) else { return .Err(.SystemFailed) }
+        assert src.is_added(source, key)
+        if (try desc.copy_to(src, mut dst, source, dest)) is .Err(_) { return .Err(.SystemFailed) }
+        .Ok(())
+    }, { _, _, _ => .Ok(true) }, { label, call, mut world, mut q =>
+        if label.is_none() {
+            let .Ok(data) = try bevy.reflect.to_dynamic(Steps { count: 33 }) else { return .Err(.DispatchFailed(call.node)) }
+            q.insert_reflect(source, move data)
+        } else {
+            let .Some(.Value(v)) = world.get_typed(dest, ty) else { return .Err(.DispatchFailed(call.node)) }
+            observed.push(v.count)
+            q.remove_reflect(dest, "bevy.app.Steps")
+        }
+        .Ok(())
+    })?
+    assert observed == [33]
+    let .Some(child_game) = apps.get(4) else { assert false; return }
+    assert child_game.world.typed_id(ty) != apps.main.world.typed_id(ty)
+    assert child_game.world.get_typed(dest, ty).is_none()
+    assert apps.main.world.get_typed(source, ty) is .Some(.Value(_))
+    assert !apps.main.world.is_changed(source, apps.main.world.typed_id(ty).get()?)
+    apps.update_sub_app_with_registry(4, r, { _, mut _, mut _ => .Ok(()) }, { _, _, _ => .Ok(true) },
+        { _, call, mut _, mut q =>
+            let .Ok(data) = try bevy.reflect.to_dynamic(Steps { count: 17 }) else { return .Err(.DispatchFailed(call.node)) }
+            q.insert_reflect(dest, move data)
+            .Ok(())
+        })?
+    assert apps.get(4) is .Some(last) && last.world.get_typed(dest, ty) is .Some(.Value(v)) && v.count == 17
+}
+
+test "reflected app loop processes reflected commands and exit messages in order" {
+    provide { std.sys.Clock.Test } {
+        let r = bevy.ecs.ComponentRegistry.new<StepData>()?
+        let game = reflected_child()?
+        let id = game.world.spawn_empty()?
+        let ty = bevy.reflect.TypeId.of<Steps>()
+        let frames: u32 = 0
+        let exit = game.run_with_registry(.Loop(.Some(std.time.Duration { ns: 1200 })), r, { code =>
+            let .Value(v) = code
+            AppExit.from_code(v.count.to_u8())
+        }, { _, _ => .Ok(true) }, { call, mut world, mut q =>
+            frames += 1
+            assert frames <= 3
+            let n = if world.get_typed(id, ty) is .Some(.Value(v)) { v.count + 1 } else { 1u32 }
+            let .Ok(data) = try bevy.reflect.to_dynamic(Steps { count: n }) else { return .Err(.DispatchFailed(call.node)) }
+            q.insert_reflect(id, move data)
+            if n == 3 { q.write_message(APP_EXIT, .Value(Steps { count: 9 })) }
+            .Ok(())
+        })?
+        assert exit.code == 9 && std.sys.Clock.Test.reading() == 2400
+        assert game.world.get_typed(id, ty) is .Some(.Value(last)) && last.count == 3
+    }
+}

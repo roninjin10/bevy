@@ -1,0 +1,107 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+priv struct FrameValue { n: u32 }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum AppData { Frame(FrameValue) }
+
+priv fn frame_snapshot(w: bevy.ecs.World<AppData>, id: bevy.ecs.Entity, key: bevy.ecs.ComponentId) -> u32 {
+    let .Some(row) = w.find_component(id, key) else { return 0 }
+    let .Frame(v) = row.value
+    let added: u32 = if w.is_added(id, key) { 1 } else { 0 }
+    let changed: u32 = if w.is_changed(id, key) { 2 } else { 0 }
+    v.n * 4 + added + changed
+}
+
+priv fn child_write(
+    id: bevy.ecs.Entity, key: bevy.ecs.ComponentId, mut observed: u32,
+    call: bevy.app.Invocation<u8>, w: bevy.ecs.World<AppData>, mut q: bevy.ecs.Commands<AppData>
+) -> Result<(), bevy.ecs.ScheduleError> from {} {
+    observed = frame_snapshot(w, id, key)
+    if observed > 0 {
+        let .Ok(v) = try bevy.reflect.to_dynamic(FrameValue { n: observed / 4 + 1 }) else { return .Err(.DispatchFailed(call.node)) }
+        q.insert_reflect(id, move v)
+    }
+    .Ok(())
+}
+
+priv fn copy_frame(
+    from_id: bevy.ecs.Entity, to_id: bevy.ecs.Entity, key: bevy.ecs.ComponentId, mut snapshot: u32,
+    src: bevy.ecs.World<AppData>, mut dst: bevy.ecs.World<AppData>, r: bevy.ecs.ComponentRegistry<AppData>
+) -> Result<(), bevy.app.AppError> from {} {
+    snapshot = frame_snapshot(src, from_id, key)
+    if snapshot == 0 {
+        if (try dst.remove_reflect(to_id, "parity.FrameValue", r)) is .Err(_) { return .Err(.SystemFailed) }
+    } else if src.is_changed(from_id, key) {
+        let .Ok(v) = try bevy.reflect.to_dynamic(FrameValue { n: snapshot / 4 }) else { return .Err(.SystemFailed) }
+        if (try dst.insert_reflect(to_id, v, r)) is .Err(_) { return .Err(.SystemFailed) }
+    }
+    .Ok(())
+}
+
+priv fn reflected_app_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.app.AppError, bevy.time.TimeError,
+    bevy.ecs.ComponentError, bevy.ecs.EntityError
+} {
+    let r = bevy.ecs.ComponentRegistry.new<AppData>()?
+    let .Some(desc) = r.by_path("parity.FrameValue") else { fail .ReflectAppMismatch }
+    let app = bevy.app.App.new<u8>()
+    app.add_time()?
+    let stages = [bevy.app.Stage.Startup, .FixedUpdate, .PostUpdate]
+    for i in 0..stages.len() {
+        let s = bevy.ecs.Schedule.new<u8>()
+        let _ = s.add_deferred_system(i.to_u8())
+        app.set_schedule(stages[i], move s)?
+    }
+    let main = bevy.app.RunningApp.new(move app, bevy.ecs.World.new<AppData>()?)?
+    let src_id = main.world.spawn_empty()?
+    let key = desc.register_component(mut main.world)?
+    let children = bevy.app.SubApps.new<u8, u8, AppData>(move main)
+    let config = bevy.app.App.new<u8>()
+    let stage = bevy.ecs.Schedule.new<u8>()
+    let _ = stage.add_deferred_system(3)
+    config.set_schedule(.Update, move stage)?
+    let sub = bevy.app.RunningApp.new(move config, bevy.ecs.World.new<AppData>()?)?
+    let dst_id = sub.world.spawn_empty()?
+    let _ = sub.world.register_component("unrelated", .Table)?
+    let child_key = desc.register_component(mut sub.world)?
+    children.insert(1, move sub, .Some(.Update))
+    for i in 0..512 {
+        let extracted: u32 = 0
+        let observed: u32 = 0
+        if i % 9 == 5 {
+            children.update_sub_app_with_registry(1, r,
+                { _, mut src, mut dst => copy_frame(src_id, dst_id, key, mut extracted, src, mut dst, r) },
+                { _, _, _ => .Ok(true) },
+                { _, call, mut w, mut q => child_write(dst_id, child_key, mut observed, call, w, mut q) })?
+        } else {
+            let delta = bevy.time.Duration.from_nanos(((i * 47 + 5) % 129) * 1000000)
+            children.update_with_registry(.Duration(delta), r,
+                { _, mut src, mut dst => copy_frame(src_id, dst_id, key, mut extracted, src, mut dst, r) },
+                { _, _, _ => .Ok(true) },
+                { label, call, mut w, mut q =>
+                    if label.is_some() { return child_write(dst_id, child_key, mut observed, call, w, mut q) }
+                    if call.system == 2 {
+                        if i % 5 == 2 { q.remove_reflect(src_id, "parity.FrameValue") }
+                    } else {
+                        let n = if call.system == 0 { 3u32 } else { frame_snapshot(w, src_id, key) / 4 + 5 }
+                        let .Ok(v) = try bevy.reflect.to_dynamic(FrameValue { n }) else { return .Err(.DispatchFailed(call.node)) }
+                        q.insert_reflect(src_id, move v)
+                    }
+                    .Ok(())
+                })?
+        }
+        let .Some(child) = children.get(1) else { fail .ReflectAppMismatch }
+        let a = frame_snapshot(children.main.world, src_id, key)
+        let b = frame_snapshot(child.world, dst_id, child_key)
+        out.push("$extracted $observed $a $b")
+    }
+}
+
+priv fn reflect_app(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "reflected app", 512, .ReflectAppMismatch, { mut out =>
+        let result: Option<()> = try reflected_app_samples(mut out)
+        result
+    })?
+}

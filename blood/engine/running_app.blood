@@ -56,8 +56,35 @@ pub fn RunningApp.apply_deferred<S: std.Storable, B: std.Storable>(mut game: Run
     if (try game.executors[i].apply_deferred(mut game.world)) is .Err(reason) { fail .Schedule(stage, reason) }
 }
 
+pub fn RunningApp.apply_deferred_with_registry<S: std.Storable, B: std.Storable + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut game: RunningApp<S, B>, stage: Stage, registry: bevy.ecs.ComponentRegistry<B>
+) fails { AppError } {
+    let .Some(i) = game.slots.lookup(stage) else { return }
+    if (try game.executors[i].apply_deferred_with_registry(mut game.world, registry)) is .Err(reason) {
+        fail .Schedule(stage, reason)
+    }
+}
+
 pub fn RunningApp.run_stage<S: std.Copy, B: std.Storable>(
     mut game: RunningApp<S, B>, stage: Stage,
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError } {
+    game.run_stage_with_flush(stage, { mut q, mut w => try q.apply(mut w) }, check, execute)?
+}
+
+pub fn RunningApp.run_stage_with_registry<S: std.Copy, B: std.Storable + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut game: RunningApp<S, B>, stage: Stage,
+    registry: bevy.ecs.ComponentRegistry<B>,
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError } {
+    game.run_stage_with_flush(stage, { mut q, mut w => try q.apply_with_registry(mut w, registry) }, check, execute)?
+}
+
+pub fn RunningApp.run_stage_with_flush<S: std.Copy, B: std.Storable>(
+    mut game: RunningApp<S, B>, stage: Stage,
+    flush: (mut bevy.ecs.Commands<B>, mut bevy.ecs.World<B>) -> Result<(), bevy.ecs.CommandError> from {},
     check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
     execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
 ) fails { AppError } {
@@ -65,7 +92,7 @@ pub fn RunningApp.run_stage<S: std.Copy, B: std.Storable>(
     if stage == .FixedPostUpdate && game.app.time_enabled { game.world.signal_message_update() }
     let .Some(i) = game.slots.lookup(stage) else { return }
     let time = game.app.current
-    let result = try game.executors[i].run(mut game.world,
+    let result = try game.executors[i].run_with_flush(mut game.world, flush,
         { node, system, w => check(Invocation { stage, node, system, time }, w) },
         { node, system, mut w, mut q => execute(Invocation { stage, node, system, time }, mut w, mut q) })
     if result is .Err(reason) { fail .Schedule(stage, reason) }
@@ -76,10 +103,19 @@ pub fn RunningApp.run_default_schedule<S: std.Copy, B: std.Storable>(
     check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
     execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
 ) fails { AppError, bevy.time.TimeError } {
+    game.run_default_schedule_with_flush(step, { mut q, mut w => try q.apply(mut w) }, check, execute)?
+}
+
+pub fn RunningApp.run_default_schedule_with_flush<S: std.Copy, B: std.Storable>(
+    mut game: RunningApp<S, B>, step: Step,
+    flush: (mut bevy.ecs.Commands<B>, mut bevy.ecs.World<B>) -> Result<(), bevy.ecs.CommandError> from {},
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError, bevy.time.TimeError } {
     let frame = start_frame(game.app)?
     defer { if game.app.time_enabled { game.app.current = game.app.virtual_time.as_generic() } }
     while next_stage(mut game.app, mut frame, step)? is .Some(stage) {
-        game.run_stage(stage, check, execute)?
+        game.run_stage_with_flush(stage, flush, check, execute)?
     }
 }
 
@@ -89,5 +125,15 @@ pub fn RunningApp.update<S: std.Copy, B: std.Storable>(
     execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
 ) fails { AppError, bevy.time.TimeError } {
     game.run_default_schedule(step, check, execute)?
+    game.world.clear_trackers()
+}
+
+pub fn RunningApp.update_with_registry<S: std.Copy, B: std.Storable + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut game: RunningApp<S, B>, step: Step,
+    registry: bevy.ecs.ComponentRegistry<B>,
+    check: (Invocation<S>, bevy.ecs.World<B>) -> Result<bool, bevy.ecs.ScheduleError> from {},
+    execute: (Invocation<S>, mut bevy.ecs.World<B>, mut bevy.ecs.Commands<B>) -> Result<(), bevy.ecs.ScheduleError> from {}
+) fails { AppError, bevy.time.TimeError } {
+    game.run_default_schedule_with_flush(step, { mut q, mut w => try q.apply_with_registry(mut w, registry) }, check, execute)?
     game.world.clear_trackers()
 }
