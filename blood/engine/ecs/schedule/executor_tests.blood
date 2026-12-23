@@ -1,0 +1,105 @@
+namespace bevy.ecs
+
+test "executor applies each system buffer in schedule order across delayed runs" {
+    let w = World.new<u32>()?
+    let s = Schedule.new<u8>()
+    let b = s.add_deferred_system(2)
+    let a = s.add_deferred_system(1)
+    s.before_ignore_deferred(a, b)?
+    s.run_if(b, 3)?
+    s.set_apply_final_deferred(false)
+    let executor = Executor.new<u8, u32>(move s)?
+    for frame in 0..2 {
+        executor.run(mut w, { node, code, world =>
+            assert node == b && code == 3
+            assert world.resource_entity("last").is_none()
+            .Ok(frame == 0)
+        }, { _, code, mut _, mut q =>
+            q.insert_resource("last", frame.to_u32() * 10 + code.to_u32())
+            .Ok(())
+        })?
+        assert w.resource_entity("last").is_none()
+    }
+    assert executor.pending_count() == 3
+    executor.apply_deferred(mut w)?
+    assert w.resource("last")? == 2
+    assert executor.pending_count() == 0
+    executor.apply_deferred(mut w)?
+    assert w.resource("last")? == 2
+}
+
+test "executor flushes spawns before a dependent condition and system" {
+    let w = World.new<str>()?
+    let s = Schedule.new<u8>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_system(2)
+    s.before(a, b)?
+    s.run_if(b, 3)?
+    let executor = Executor.new<u8, str>(move s)?
+    let calls: Vec<u8> = []
+    executor.run(mut w, { _, _, world => .Ok(world.resource_entity("done").is_some()) },
+        { node, code, mut world, mut q =>
+            calls.push(code)
+            if node == a {
+                let .Ok(id) = try q.spawn(mut world, "queued") else { return .Err(.DispatchFailed(node)) }
+                assert !world.contains(id)
+                q.insert_resource("done", "yes")
+            } else {
+                assert world.entities.count == 3
+            }
+            .Ok(())
+        })?
+    assert calls == [1, 2]
+    assert w.resource("done")? == "yes"
+}
+
+test "executor identifies the offending buffer and retries only its suffix" {
+    let w = World.new<u32>()?
+    let id = w.spawn_empty()?
+    let s = Schedule.new<u8>()
+    let a = s.add_deferred_system(1)
+    let executor = Executor.new<u8, u32>(move s)?
+    let bad = ComponentId { index: 77 }
+    let result = try executor.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut _, mut q =>
+        q.insert_resource("value", 1)
+        q.try_insert(id, bad, 2)
+        q.insert_resource("value", 3)
+        .Ok(())
+    })
+    let .Err(failure) = result else { assert false; return }
+    assert failure == .CommandFailed(a, .UnknownComponent(bad))
+    assert executor.pending_count() == 1 && w.resource("value")? == 1
+    executor.apply_deferred(mut w)?
+    assert executor.pending_count() == 0 && w.resource("value")? == 3
+}
+
+test "executor rejects queued writes from systems registered without commands" {
+    let w = World.new<u8>()?
+    let s = Schedule.new<u8>()
+    let a = s.add_system(1)
+    let executor = Executor.new<u8, u8>(move s)?
+    let result = try executor.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut _, mut q =>
+        q.insert_resource("hidden", 2)
+        .Ok(())
+    })
+    let .Err(failure) = result else { assert false; return }
+    assert failure == .UnexpectedCommands(a)
+    assert executor.pending_count() == 0 && w.resource_entity("hidden").is_none()
+}
+
+test "executor discards unapplied spawns after a failed system" {
+    let w = World.new<u8>()?
+    let s = Schedule.new<u8>()
+    let _ = s.add_deferred_system(1)
+    let executor = Executor.new<u8, u8>(move s)?
+    let result = try executor.run(mut w, { _, _, _ => .Ok(true) }, { node, _, mut world, mut q =>
+        let .Ok(_) = try q.spawn(mut world, 1) else { assert false; return .Err(.ApplyFailed) }
+        .Err(.DispatchFailed(node))
+    })
+    assert result is .Err(.DispatchFailed(_))
+    assert executor.pending_count() == 1
+    executor.discard(mut w)
+    assert executor.pending_count() == 0 && w.entities.pending_count == 1
+    executor.apply_deferred(mut w)?
+    assert w.entities.count == 1
+}

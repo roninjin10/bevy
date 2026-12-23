@@ -1,0 +1,56 @@
+namespace parity
+
+priv fn make_executor(mode: u64) -> bevy.ecs.Executor<u8, u32> fails { bevy.ecs.ScheduleError } {
+    let s = bevy.ecs.Schedule.new<u8>()
+    let read = s.add_system(2)
+    let b = s.add_deferred_system(1)
+    let a = s.add_deferred_system(0)
+    s.run_if(a, 1)?
+    s.run_if(b, 2)?
+    s.set_apply_final_deferred(mode & 4 == 0)
+    match mode & 3 {
+        0 => s.chain([a, b, read])?,
+        1 => s.chain_ignore_deferred([a, b, read])?,
+        2 => {
+            s.before_ignore_deferred(a, b)?
+            s.before(b, read)?
+        },
+        _ => {
+            let flush = s.add_apply_deferred()
+            s.chain_ignore_deferred([a, flush, b, read])?
+        },
+    }
+    bevy.ecs.Executor.new<u8, u32>(move s)?
+}
+
+priv fn executors(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ScheduleError
+} {
+    assert data.len() == 1024 * 20
+    for mode in 0..8 {
+        let w = bevy.ecs.World.new<u32>()?
+        let _ = w.insert_resource("value", 0)?
+        let executor = make_executor(mode)?
+        for frame in 0..128 {
+            let trace = [std.u32.MAX, std.u32.MAX, std.u32.MAX, 0u32, 0u32]
+            executor.run(mut w, { _, bit, _ => .Ok((frame & bit.to_u64()) == 0) },
+                { node, code, mut world, mut queue =>
+                    let .Ok(value) = try world.resource("value") else { return .Err(.DispatchFailed(node)) }
+                    trace[code.to_u64()] = value.to_owned()
+                    if code < 2 { queue.insert_resource("value", frame.to_u32() * 10 + code.to_u32() + 1) }
+                    .Ok(())
+                })?
+            trace[3] = w.resource("value")?.to_owned()
+            if frame % 5 == 4 || frame == 127 { executor.apply_deferred(mut w)? }
+            trace[4] = w.resource("value")?.to_owned()
+            for j in 0..5 {
+                let expected = std.bytes.load_u32_le(data, (mode * 128 + frame) * 20 + j * 4)
+                if expected != trace[j] {
+                    std.sys.Stdio.eprintln("executor mode $mode frame $frame field $j expected $expected got ${trace[j]}")
+                    fail .ExecutorMismatch
+                }
+            }
+        }
+        assert executor.pending_count() == 0
+    }
+}

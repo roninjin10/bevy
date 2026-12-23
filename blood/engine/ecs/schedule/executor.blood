@@ -1,0 +1,95 @@
+namespace bevy.ecs
+
+priv struct SystemQueue<B> { node: NodeId, commands: Commands<B> }
+
+priv struct Buffers<B> {
+    slots: Vec<Option<u64>>
+    queues: Vec<SystemQueue<B>>
+}
+
+/// Single-threaded executor. Each deferred system keeps its own queue even
+/// when final synchronization is disabled across several schedule runs.
+pub struct Executor<S, B> {
+    priv schedule: Schedule<S>
+    priv buffers: Buffers<B>
+}
+
+pub fn Executor.new<S, B>(move schedule: Schedule<S>) -> Executor<S, B> fails { ScheduleError } {
+    schedule.initialize()?
+    let buffers = Buffers<B> { slots: [], queues: [] }
+    for _ in schedule.nodes { buffers.slots.push(.None) }
+    if schedule.plan is .Some(plan) {
+        for i in plan.order {
+            if i >= schedule.nodes.len() || !schedule.nodes[i].deferred { continue }
+            buffers.slots[i] = .Some(buffers.queues.len())
+            buffers.queues.push(SystemQueue { node: NodeId { index: i }, commands: Commands.new<B>() })
+        }
+    }
+    Executor { schedule: move schedule, buffers: move buffers }
+}
+
+pub fn Executor.pending_count<S, B>(e: Executor<S, B>) -> u64 {
+    let count: u64 = 0
+    for q in e.buffers.queues { count += q.commands.len() }
+    count
+}
+
+priv fn apply_buffers<B>(mut buffers: Buffers<B>, mut w: World<B>) -> Result<bool, ScheduleError> from {} {
+    for q in mut buffers.queues {
+        if q.commands.is_empty() { continue }
+        if (try q.commands.apply(mut w)) is .Err(reason) { return .Err(.CommandFailed(q.node, reason)) }
+    }
+    .Ok(true)
+}
+
+pub fn Executor.discard<S, B>(mut e: Executor<S, B>, mut w: World<B>) {
+    for q in mut e.buffers.queues { q.commands.discard(mut w) }
+    e.schedule.pending = false
+}
+
+pub fn Executor.apply_deferred<S, B>(mut e: Executor<S, B>, mut w: World<B>) fails { ScheduleError } {
+    if !e.schedule.pending { return }
+    let _ = apply_buffers(mut e.buffers, mut w)?
+    e.schedule.pending = false
+}
+
+pub fn Executor.run<S: std.Copy, B: std.Storable>(
+    mut e: Executor<S, B>, mut w: World<B>,
+    check: (NodeId, S, World<B>) -> Result<bool, ScheduleError> from {},
+    execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
+) fails { ScheduleError } {
+    e.schedule.initialize()?
+    let cursor = start_run()
+    let answer = true
+    while next_event(mut e.schedule, mut cursor, answer) is .Some(event) {
+        answer = dispatch_world(event, mut e.buffers, mut w, check, execute)?
+    }
+}
+
+priv fn dispatch_world<S: std.Copy, B: std.Storable>(
+    event: ScheduleEvent<S>, mut buffers: Buffers<B>, mut w: World<B>,
+    check: (NodeId, S, World<B>) -> Result<bool, ScheduleError> from {},
+    execute: (NodeId, S, mut World<B>, mut Commands<B>) -> Result<(), ScheduleError> from {}
+) -> Result<bool, ScheduleError> from {} {
+    match event {
+        .Check(node, predicate) => check(node, predicate, w),
+        .ApplyDeferred => apply_buffers(mut buffers, mut w),
+        .Run(node, system) => {
+            let result = if buffers.slots[node.index] is .Some(slot) {
+                execute(node, system, mut w, mut buffers.queues[slot].commands)
+            } else {
+                let q = Commands.new<B>()
+                let status = execute(node, system, mut w, mut q)
+                if !q.is_empty() {
+                    q.discard(mut w)
+                    return .Err(.UnexpectedCommands(node))
+                }
+                status
+            }
+            match result {
+                .Ok(_) => .Ok(true),
+                .Err(reason) => .Err(reason),
+            }
+        },
+    }
+}

@@ -1,0 +1,95 @@
+namespace bevy.ecs
+
+// Advance through set predicates first, then the system predicates. The
+// caller runs an event without holding any borrows into the compiled plan.
+priv struct RunCursor {
+    position: u64 = 0
+    parent: u64 = 0
+    condition: u64 = 0
+    passed: bool = true
+    enabled: bool = true
+    flushing: bool = false
+    evaluated: Map<u64, bool>
+}
+
+priv fn start_run() -> RunCursor { RunCursor { evaluated: Map.new() } }
+
+priv fn next_event<S: std.Copy>(mut s: Schedule<S>, mut c: RunCursor, answer: bool) -> Option<ScheduleEvent<S>> {
+    // A dispatch error ends iteration here, leaving pending writes for retry.
+    if c.flushing {
+        s.pending = false
+        c.flushing = false
+    }
+    let .Some(plan) = s.plan else { assert false; return .None }
+    while c.position < plan.order.len() {
+        let i = plan.order[c.position]
+        if i >= s.nodes.len() {
+            c.position += 1
+            if !s.pending { continue }
+            c.flushing = true
+            return .Some(.ApplyDeferred)
+        }
+        if s.nodes[i].task is .Set { c.position += 1; continue }
+
+        let in_set = c.parent < plan.parents[i].len()
+        let owner = if in_set { plan.parents[i][c.parent] } else { i }
+        let predicates = s.nodes[owner].conditions
+        if in_set && c.condition == 0 {
+            if predicates.is_empty() { c.parent += 1; continue }
+            if c.evaluated.lookup(owner) is .Some(passed) {
+                c.enabled = c.enabled && passed
+                c.parent += 1
+                continue
+            }
+        }
+        if c.condition > 0 { c.passed = c.passed && answer }
+        if c.condition < predicates.len() {
+            let predicate = predicates[c.condition]
+            c.condition += 1
+            return .Some(.Check(NodeId { index: owner }, predicate))
+        }
+        c.enabled = c.enabled && c.passed
+        if in_set { c.evaluated.insert(owner, c.passed) }
+        c.passed = true
+        c.condition = 0
+        if in_set { c.parent += 1; continue }
+
+        let enabled = c.enabled
+        c.enabled = true
+        c.parent = 0
+        c.position += 1
+        if !enabled { continue }
+        match s.nodes[i].task {
+            .Set => {},
+            .ApplyDeferred => {
+                if !s.pending { continue }
+                c.flushing = true
+                return .Some(.ApplyDeferred)
+            },
+            .System(system) => {
+                if s.nodes[i].deferred { s.pending = true }
+                return .Some(.Run(NodeId { index: i }, system))
+            },
+        }
+    }
+    if s.final_sync && s.pending {
+        c.flushing = true
+        return .Some(.ApplyDeferred)
+    }
+    .None
+}
+
+pub fn Schedule.apply_deferred<S>(mut s: Schedule<S>, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}) fails { ScheduleError } {
+    if !s.pending { return }
+    let _ = dispatch(.ApplyDeferred)?
+    s.pending = false
+}
+
+pub fn Schedule.run<S: std.Copy>(mut s: Schedule<S>, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}) fails { ScheduleError } {
+    s.initialize()?
+    let cursor = start_run()
+    let answer = true
+    while next_event(mut s, mut cursor, answer) is .Some(event) {
+        answer = dispatch(event)?
+    }
+}
