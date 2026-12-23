@@ -1,0 +1,51 @@
+namespace bevy.render
+
+@deriver(bevy.render.derive_shader_type, uses: [
+    bevy.render.empty_layout, bevy.render.extend_layout, bevy.render.finish_layout,
+    bevy.render.array_layout, bevy.render.write_array, bevy.render.write_member
+])
+pub trait ShaderType {
+    fn shader_layout() -> ShaderLayout
+    fn write_fields(value: Self, mut words: [u32], mut cursor: u64)
+}
+
+/// Generate typed field access. Arrays carry their length in the schema and
+/// use one loop over the element type even for very large records.
+pub fn derive_shader_type(s: std.meta.Schema) -> std.meta.DerivePlan {
+    if !(std.meta.def_info(s, s.target).shape is .Struct { .. }) || s.fields().is_empty() {
+        return .Refuse { field: "", reason: "a shader record must be a nonempty struct" }
+    }
+    let b = std.meta.builder(s)
+    let layout = std.meta.fn_call(mut b, s.uses[0], [])
+    let calls: Vec<std.meta.Expr> = []
+    for field in s.fields() {
+        let ty = field.ty
+        let length: u64 = 0
+        if std.meta.ty_node(s, field.ty) is .Array { elem, len } {
+            if len == 0 { return .Refuse { field: field.name.clone(), reason: "shader arrays need a positive length" } }
+            ty = elem
+            length = len.to_u64()
+        }
+        let member = std.meta.trait_call_typed(mut b, s.trait_def, "shader_layout", [ty], [])
+        if length > 0 {
+            let count = std.meta.u64_lit(mut b, length)
+            member = std.meta.fn_call(mut b, s.uses[3], [std.meta.read_arg(member), std.meta.read_arg(count)])
+        }
+        layout = std.meta.fn_call(mut b, s.uses[1], [std.meta.read_arg(layout), std.meta.read_arg(member)])
+        let record = std.meta.param(mut b, 0)
+        let source = std.meta.field_expr(mut b, record, field.name)
+        let dest = std.meta.param(mut b, 1)
+        let at = std.meta.param(mut b, 2)
+        let writer = if length > 0 { s.uses[4] } else { s.uses[5] }
+        calls.push(std.meta.push_expr(mut b, .Call {
+            callee: writer, has_member: false, member: "", type_args: [ty],
+            args: [std.meta.read_arg(source), std.meta.inout_arg(dest), std.meta.inout_arg(at)]
+        }))
+    }
+    let result = std.meta.fn_call(mut b, s.uses[2], [std.meta.read_arg(layout)])
+    let body = std.meta.block_stmts(mut b, calls)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "shader_layout", overflow: .Default, body: result },
+        std.meta.ImplFn { name: "write_fields", overflow: .Default, body }
+    ])
+}

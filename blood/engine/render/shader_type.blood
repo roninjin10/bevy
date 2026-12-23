@@ -1,0 +1,86 @@
+namespace bevy.render
+
+@derive(Copy, Eq)
+pub enum ShaderBinding { Storage, Uniform }
+
+@derive(Copy, Eq)
+pub enum ShaderWriteError { UniformLayout, BufferTooSmall, InvalidAlignment, OffsetOverflow }
+
+/// Byte alignment and occupied size under WGSL host-shareable layout rules.
+/// Uniform bindings impose additional constraints on the same layout.
+@derive(Copy, Eq)
+pub struct ShaderLayout {
+    pub alignment: u64
+    pub size: u64
+    pub uniform_compatible: bool = true
+    priv aggregate: bool = false
+    priv next_uniform_offset: u64 = 0
+}
+
+priv fn align_up(n: u64, alignment: u64) -> u64 {
+    n + ((alignment - n % alignment) % alignment)
+}
+
+pub fn empty_layout() -> ShaderLayout { ShaderLayout { alignment: 4, size: 0, aggregate: true } }
+
+pub fn extend_layout(record: ShaderLayout, field: ShaderLayout) -> ShaderLayout {
+    let offset = align_up(record.size, field.alignment)
+    let uniform = record.uniform_compatible && field.uniform_compatible &&
+        offset >= record.next_uniform_offset && (!field.aggregate || offset % 16 == 0)
+    ShaderLayout {
+        alignment: std.num.max(record.alignment, field.alignment),
+        size: offset + field.size, aggregate: true, uniform_compatible: uniform,
+        next_uniform_offset: if field.aggregate { offset + align_up(field.size, 16) } else { 0 }
+    }
+}
+
+pub fn finish_layout(record: ShaderLayout) -> ShaderLayout {
+    ShaderLayout {
+        alignment: record.alignment, size: align_up(record.size, record.alignment),
+        aggregate: true, uniform_compatible: record.uniform_compatible
+    }
+}
+
+pub fn array_layout(element: ShaderLayout, count: u64) -> ShaderLayout {
+    let stride = align_up(element.size, element.alignment)
+    ShaderLayout {
+        alignment: element.alignment, size: stride * count, aggregate: true,
+        uniform_compatible: stride % 16 == 0 && element.uniform_compatible
+    }
+}
+
+pub fn write_member<T: ShaderType>(value: T, mut words: [u32], mut cursor: u64) {
+    let layout = ShaderType.shader_layout<T>()
+    cursor = align_up(cursor, layout.alignment / 4)
+    let end = cursor + layout.size / 4
+    ShaderType.write_fields<T>(value, mut words, mut cursor)
+    cursor = end
+}
+
+pub fn write_array<T: ShaderType>(values: [T], mut words: [u32], mut cursor: u64) {
+    let layout = ShaderType.shader_layout<T>()
+    for value in values {
+        write_member(value, mut words, mut cursor)
+        cursor = align_up(cursor, layout.alignment / 4)
+    }
+}
+
+pub fn write_shader<T: ShaderType>(value: T, mut words: [u32], binding: ShaderBinding) fails { ShaderWriteError } {
+    let layout = ShaderType.shader_layout<T>()
+    if binding == .Uniform && !layout.uniform_compatible { fail .UniformLayout }
+    if words.len() < layout.size / 4 { fail .BufferTooSmall }
+    for i in 0..(layout.size / 4) { words[i] = 0 }
+    let cursor: u64 = 0
+    ShaderType.write_fields<T>(value, mut words, mut cursor)
+}
+
+pub fn shader_words<T: ShaderType>(value: T, binding: ShaderBinding) -> Vec<u32> from {} fails { ShaderWriteError } {
+    let layout = ShaderType.shader_layout<T>()
+    if binding == .Uniform && !layout.uniform_compatible { fail .UniformLayout }
+    let count = layout.size / 4
+    let words = Vec.with_capacity<u32>(count)
+    for _ in 0..count { words.push(0) }
+    let cursor: u64 = 0
+    ShaderType.write_fields<T>(value, mut words.items.slice_mut(0, count), mut cursor)
+    move words
+}

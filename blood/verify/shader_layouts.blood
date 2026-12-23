@@ -1,0 +1,72 @@
+namespace parity
+
+@derive(bevy.render.ShaderType)
+priv struct ShaderBlock {
+    frame: u32
+    shift: bevy.math.IVec2
+    scale: bevy.math.Vec2
+    viewport: bevy.math.UVec2
+    cells: bevy.math.UVec3
+    offset: i32
+    cascades: [bevy.pbr.GpuDirectionalCascade; 2]
+    rect: bevy.pbr.GpuRectLight
+    gain: f32
+}
+
+@derive(Copy, bevy.render.ShaderType)
+priv struct ShaderWeights { size: u32, weights: [f32; 3] }
+
+priv fn compare_words(data: [u8], mut at: u64, words: [u32], frame: u64, stage: str)
+    needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    for j in 0..words.len() {
+        let want = std.bytes.load_u32_le(data, at)
+        let got = words[j]
+        if want != got {
+            std.sys.Stdio.write_out("Shader frame $frame $stage word $j at $at expected $want got $got\n")?
+            fail .ShaderLayoutMismatch
+        }
+        at += 4
+    }
+}
+
+priv fn shader_layouts(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 155648 { fail .ShaderLayoutMismatch }
+    let at: u64 = 0
+    let dynamic = bevy.render.DynamicBuffer.new<ShaderBlock>(.Uniform)
+    let packed = bevy.render.BufferVec.new<ShaderWeights>()
+    for i in 0..512 {
+        let x = i.to_f32()
+        let a = bevy.pbr.GpuDirectionalCascade {
+            clip_from_world: bevy.math.Mat4.from_translation(bevy.math.Vec3.new(x, -x, 0.25)),
+            texel_size: x / 512.0, far_bound: 2.0 + x
+        }
+        let m = bevy.math.Mat4.identity()
+        m.y.y = 2.0
+        m.z.z = x + 1.0
+        let b = bevy.pbr.GpuDirectionalCascade { clip_from_world: m, texel_size: 0.125, far_bound: 8.0 + x }
+        let block = ShaderBlock {
+            frame: i.to_u32(), shift: bevy.math.IVec2 { x: -i.to_i32(), y: 1 },
+            scale: bevy.math.Vec2.new(1.0, x),
+            viewport: bevy.math.UVec2.new(i.to_u32(), i.to_u32() + 100),
+            cells: bevy.math.UVec3.new(2, 3, i.to_u32()), offset: 33 - i.to_i32(),
+            cascades: [move a, move b],
+            rect: bevy.pbr.GpuRectLight {
+                color: bevy.math.Vec4.new(x, 1.0, 0.25, 0.5),
+                position: bevy.math.Vec3.new(1.0, 2.0, x),
+                width: x + 1.0, right: bevy.math.X, height: 3.0, up: bevy.math.Y, range: 4.0 + x
+            },
+            gain: x * 0.125
+        }
+        let weights = ShaderWeights { size: i.to_u32(), weights: [x, -x, 0.25] }
+        let .Ok(uniform) = try bevy.render.shader_words(block, .Uniform) else { fail .ShaderLayoutMismatch }
+        let .Ok(storage) = try bevy.render.shader_words(weights, .Storage) else { fail .ShaderLayoutMismatch }
+        if uniform.len() != 72 || storage.len() != 4 { fail .ShaderLayoutMismatch }
+        let .Ok(offset) = try dynamic.push(block) else { fail .ShaderLayoutMismatch }
+        if offset.to_u64() != i * 512 || packed.push(weights) != i { fail .ShaderLayoutMismatch }
+        let duplicate = at
+        compare_words(data, mut duplicate, dynamic.words()[(offset.to_u64() / 4)..], i, "dynamic")?
+        compare_words(data, mut duplicate, packed.words()[(i * 4)..], i, "packed")?
+        compare_words(data, mut at, uniform, i, "uniform")?
+        compare_words(data, mut at, storage, i, "storage")?
+    }
+}

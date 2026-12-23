@@ -1,0 +1,81 @@
+namespace bevy.render
+
+/// Host staging for dynamic uniform and storage bindings. Offsets and
+/// alignment use bytes, while the backing data is a contiguous word slice.
+pub struct DynamicBuffer<T> {
+    priv binding: ShaderBinding
+    priv alignment: u64 = 256
+    priv data: Vec<u32> = []
+}
+
+pub fn DynamicBuffer.new<T>(binding: ShaderBinding) -> DynamicBuffer<T> {
+    DynamicBuffer<T> { binding }
+}
+
+pub fn DynamicBuffer.with_alignment<T>(binding: ShaderBinding, alignment: u64)
+    -> DynamicBuffer<T> fails { ShaderWriteError } {
+    if alignment < 32 || (alignment & (alignment - 1)) != 0 { fail .InvalidAlignment }
+    DynamicBuffer<T> { binding, alignment }
+}
+
+pub fn DynamicBuffer.binding_size<T: ShaderType>(b: DynamicBuffer<T>) -> u64 {
+    ShaderType.shader_layout<T>().size
+}
+
+pub fn DynamicBuffer.is_empty<T>(b: DynamicBuffer<T>) -> bool { b.data.is_empty() }
+pub fn DynamicBuffer.clear<T>(mut b: DynamicBuffer<T>) { b.data.clear() }
+pub fn DynamicBuffer.words<T>(b: DynamicBuffer<T>) -> [u32] from { b } { b.data[..] }
+
+pub fn DynamicBuffer.push<T: ShaderType>(
+    mut b: DynamicBuffer<T>, value: T
+) -> u32 fails { ShaderWriteError } {
+    let layout = ShaderType.shader_layout<T>()
+    if b.binding == .Uniform && !layout.uniform_compatible { fail .UniformLayout }
+    let offset = align_up(b.data.len() * 4, b.alignment)
+    if offset > std.u32.MAX_U64 { fail .OffsetOverflow }
+    append_value(mut b.data, offset / 4, value)
+    offset.to_u32()
+}
+
+priv fn grow_words(mut data: Vec<u32>, end: u64) {
+    if end <= data.len() { return }
+    let count = end - data.len()
+    data.reserve(count)
+    for _ in 0..count { data.push(0) }
+}
+
+priv fn append_value<T: ShaderType>(mut data: Vec<u32>, start: u64, value: T) {
+    let end = start + ShaderType.shader_layout<T>().size / 4
+    grow_words(mut data, end)
+    let cursor: u64 = 0
+    ShaderType.write_fields<T>(value, mut data.items.slice_mut(start, end), mut cursor)
+}
+
+/// Bevy's BufferVec stores adjacent fixed-size records at their minimum
+/// binding size. Each push returns a record index.
+pub struct BufferVec<T> { priv data: Vec<u32> = [] }
+
+pub fn BufferVec.new<T>() -> BufferVec<T> { BufferVec<T> {} }
+pub fn BufferVec.is_empty<T>(b: BufferVec<T>) -> bool { b.data.is_empty() }
+pub fn BufferVec.clear<T>(mut b: BufferVec<T>) { b.data.clear() }
+pub fn BufferVec.words<T>(b: BufferVec<T>) -> [u32] from { b } { b.data[..] }
+
+pub fn BufferVec.len<T: ShaderType>(b: BufferVec<T>) -> u64 {
+    b.data.len() * 4 / ShaderType.shader_layout<T>().size
+}
+
+pub fn BufferVec.push<T: ShaderType>(mut b: BufferVec<T>, value: T) -> u64 {
+    let index = b.len()
+    let start = b.data.len()
+    append_value(mut b.data, start, value)
+    index
+}
+
+pub fn BufferVec.truncate<T: ShaderType>(mut b: BufferVec<T>, count: u64) {
+    if count < b.len() { b.data.truncate(count * (ShaderType.shader_layout<T>().size / 4)) }
+}
+
+/// Expand the binding with all-zero records, including field and tail padding.
+pub fn BufferVec.pad_to<T: ShaderType>(mut b: BufferVec<T>, count: u64) {
+    grow_words(mut b.data, count * (ShaderType.shader_layout<T>().size / 4))
+}

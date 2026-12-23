@@ -1,0 +1,80 @@
+namespace bevy.render
+
+@derive(Copy, ShaderType)
+priv struct ShaderNode {
+    tint: bevy.math.Vec3
+    flags: u32
+    scale: bevy.math.Vec2
+}
+
+@derive(ShaderType)
+priv struct ShaderScene {
+    first: i32
+    lights: [ShaderNode; 2]
+    clip: bevy.math.Mat4
+    weight: f32
+}
+
+@derive(Copy, ShaderType)
+priv struct StorageSamples { count: u32, weights: [f32; 3] }
+
+@derive(Copy, ShaderType)
+priv struct ScalarPair { a: f32, b: f32 }
+
+@derive(Copy, ShaderType)
+priv struct NestedScalar { pair: ScalarPair, c: u32 }
+
+test "shader derive respects vec3 tails, array stride, matrix columns and struct rounding" {
+    let node = ShaderNode { tint: bevy.math.Vec3.new(1.0, 2.0, 3.0), flags: 17, scale: bevy.math.Vec2.new(4.0, 5.0) }
+    let scene = ShaderScene {
+        first: -3, lights: [node, node], clip: bevy.math.Mat4.from_translation(bevy.math.Z), weight: 0.5
+    }
+    let layout = ShaderType.shader_layout<ShaderScene>()
+    assert layout.size == 160 && layout.alignment == 16 && layout.uniform_compatible
+    let words = shader_words(scene, .Uniform)?
+    assert words.len() == 40 && words[0] == 0xfffffffd
+    assert words[1] == 0 && words[2] == 0 && words[3] == 0
+    assert words[4] == 0x3f800000 && words[7] == 17 && words[8] == 0x40800000
+    assert words[10] == 0 && words[11] == 0
+    assert words[15] == 17 && words[16] == 0x40800000
+    assert words[20] == 0x3f800000 && words[34] == 0x3f800000
+    assert words[36] == 0x3f000000 && words[39] == 0
+}
+
+test "uniform buffers reject short array strides and missing nested struct padding" {
+    let samples = StorageSamples { count: 3, weights: [1.0, -2.0, 0.0] }
+    assert shader_words(samples, .Storage)? == [3u32, 0x3f800000, 0xc0000000, 0]
+    assert (try shader_words(samples, .Uniform)) is .Err(.UniformLayout)
+    let nested = NestedScalar { pair: ScalarPair { a: 1.0, b: 0.0 }, c: 7 }
+    assert (try shader_words(nested, .Uniform)) is .Err(.UniformLayout)
+    assert shader_words(nested, .Storage)? == [0x3f800000u32, 0, 7]
+}
+
+test "shader writes validate capacity before modifying the destination" {
+    let dest = [9u32, 9, 9, 9, 9]
+    let value = bevy.math.Vec4.new(0.0, -1.0, 0.25, 0.0)
+    assert (try write_shader(value, mut dest[..3], .Storage)) is .Err(.BufferTooSmall)
+    assert dest[0] == 9 && dest[2] == 9
+    write_shader(value, mut dest[..], .Uniform)?
+    assert dest == [0u32, 0xbf800000, 0x3e800000, 0, 9]
+}
+@derive(Copy, ShaderType)
+priv struct OffsetPair { prefix: u32, pair: ScalarPair }
+
+@derive(Copy, ShaderType)
+priv struct AlignedPair { pair: ScalarPair, color: bevy.math.Vec4 }
+
+@derive(Copy, ShaderType)
+priv struct ThreeVectors { positions: [bevy.math.Vec3; 3] }
+
+test "nested structures require uniform alignment while arrays of vec3 include stride padding" {
+    let pair = ScalarPair { a: 1.0, b: 2.0 }
+    let offset = OffsetPair { prefix: 1, pair }
+    assert (try shader_words(offset, .Uniform)) is .Err(.UniformLayout)
+    assert shader_words(offset, .Storage)? == [1u32, 0x3f800000, 0x40000000]
+    let aligned = AlignedPair { pair, color: bevy.math.ONE.extend(1.0) }
+    assert shader_words(aligned, .Uniform)? == [0x3f800000u32, 0x40000000, 0, 0, 0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000]
+    let vectors = ThreeVectors { positions: [bevy.math.X, bevy.math.Y, bevy.math.Z] }
+    let words = shader_words(vectors, .Uniform)?
+    assert words == [0x3f800000u32, 0, 0, 0, 0, 0x3f800000, 0, 0, 0, 0, 0x3f800000, 0]
+}

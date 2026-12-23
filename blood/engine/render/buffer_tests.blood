@@ -1,0 +1,57 @@
+namespace bevy.render
+
+test "dynamic uniforms return byte offsets and leave the last record unpadded" {
+    let buf = DynamicBuffer.new<ShaderNode>(.Uniform)
+    assert buf.is_empty() && buf.binding_size() == 32
+    let node = ShaderNode { tint: bevy.math.X, flags: 9, scale: bevy.math.Vec2.splat(2.0) }
+    assert buf.push(node)? == 0 && buf.words().len() == 8
+    node.flags = 27
+    assert buf.push(node)? == 256 && buf.words().len() == 72
+    assert buf.words()[3] == 9 && buf.words()[67] == 27
+    for gap in buf.words()[8..64] { assert gap == 0 }
+    buf.clear()
+    assert buf.is_empty() && buf.push(node)? == 0
+    assert buf.words().len() == 8 && buf.words()[3] == 27
+}
+
+test "dynamic storage uses element size rounded up to a valid device alignment" {
+    let sample = StorageSamples { count: 3, weights: [1.0, 2.0, 3.0] }
+    let u = DynamicBuffer.new<StorageSamples>(.Uniform)
+    assert (try u.push(sample)) is .Err(.UniformLayout)
+    assert u.is_empty()
+    for alignment in [0u64, 16, 40, 127] {
+        assert (try DynamicBuffer.with_alignment<StorageSamples>(.Storage, alignment)) is .Err(.InvalidAlignment)
+    }
+    let s = DynamicBuffer.with_alignment<StorageSamples>(.Storage, 32)?
+    for i in 0..20 { assert s.push(sample)? == i.to_u32() * 32 }
+    assert s.words().len() == 156 && s.words()[152] == 3
+    let m = DynamicBuffer.with_alignment<bevy.math.Mat4>(.Storage, 32)?
+    assert m.push(bevy.math.Mat4.identity())? == 0
+    assert m.push(bevy.math.Mat4.identity())? == 64
+    let huge = DynamicBuffer.with_alignment<u32>(.Storage, 4294967296)?
+    assert huge.push(1)? == 0 && (try huge.push(2)) is .Err(.OffsetOverflow)
+    assert huge.words() == [1u32]
+}
+
+test "buffer vectors use the shader minimum size and reset padding after truncation" {
+    let packed = BufferVec.new<ShaderNode>()
+    assert packed.is_empty()
+    let node = ShaderNode { tint: bevy.math.X, flags: 9, scale: bevy.math.Vec2.splat(2.0) }
+    assert packed.push(node) == 0
+    node.flags = 27
+    assert packed.push(node) == 1 && packed.len() == 2
+    assert packed.words().len() == 16 && packed.words()[11] == 27
+    packed.truncate(22)
+    assert packed.len() == 2
+    packed.truncate(1)
+    assert packed.len() == 1 && packed.words()[3] == 9
+    packed.pad_to(3)
+    assert packed.len() == 3
+    for word in packed.words()[8..] { assert word == 0 }
+    packed.clear()
+    assert packed.is_empty()
+    let tight = BufferVec.new<bevy.math.Vec3>()
+    let _ = tight.push(bevy.math.X)
+    let _ = tight.push(bevy.math.Z)
+    assert tight.words().len() == 6 && tight.words()[5] == 0x3f800000
+}
