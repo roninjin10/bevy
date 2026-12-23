@@ -1,0 +1,69 @@
+namespace bevy_metal
+
+/// A retained, shared-storage Metal buffer. Offsets and lengths use bytes.
+pub linear struct Buffer {
+    priv handle: Object
+    priv owner: Object
+    priv length: u64
+}
+
+pub fn Buffer.size(buffer: Buffer) -> u64 { buffer.length }
+
+pub fn Buffer.release(move buffer: Buffer) needs { Metal } {
+    let Buffer { handle, .. } = move buffer
+    Metal.release(handle)
+}
+
+pub fn Device.upload(d: Device, words: [u32]) -> Buffer from {} needs { Metal } fails { MetalError } {
+    if words.is_empty() { fail .EmptyBuffer }
+    let length = words.len() * 4
+    if length > Metal.max_buffer_length(d.device) { fail .OutOfBounds }
+    let handle = Metal.upload(d.device, words, length, 0)
+    if handle.ptr == 0 { fail .Upload }
+    Buffer { handle, owner: d.device, length }
+}
+
+pub fn Device.allocate(d: Device, length: u64) -> Buffer from {} needs { Metal } fails { MetalError } {
+    if length == 0 { fail .EmptyBuffer }
+    if length % 4 != 0 { fail .Unaligned }
+    if length > Metal.max_buffer_length(d.device) { fail .OutOfBounds }
+    let handle = Metal.allocate(d.device, length, 0)
+    if handle.ptr == 0 { fail .Allocation }
+    Buffer { handle, owner: d.device, length }
+}
+
+pub fn Buffer.read(buffer: Buffer, mut output: [u32]) needs { Metal } fails { MetalError } {
+    if output.len() * 4 != buffer.length { fail .LengthMismatch }
+    let contents = Metal.contents(buffer.handle)
+    if contents.is_null() { fail .Readback }
+    let _ = Metal.read(mut output, contents, buffer.length)
+}
+
+pub fn Device.copy_buffer(
+    d: Device, src: Buffer, start: u64, mut dst: Buffer, offset: u64, length: u64
+) needs { Metal } fails { MetalError } {
+    if src.owner.ptr != d.device.ptr || dst.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if (start | offset | length) % 4 != 0 { fail .Unaligned }
+    if start > src.length || offset > dst.length || length > src.length - start || length > dst.length - offset {
+        fail .OutOfBounds
+    }
+    if length == 0 { return }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let commands = Metal.commands(d.queue)
+    if commands.ptr == 0 { fail .CommandBuffer }
+    let encoder = Metal.encoder(commands)
+    if encoder.ptr == 0 { fail .BlitEncoder }
+    Metal.copy(encoder, src.handle, start, dst.handle, offset, length)
+    submit(encoder, commands)?
+}
+
+pub fn Device.copy_words(d: Device, input: [u32], mut output: [u32]) needs { Metal } fails { MetalError } {
+    if input.len() != output.len() { fail .LengthMismatch }
+    let src = d.upload(input)?
+    defer { src.release() }
+    let dst = d.allocate(src.size())?
+    defer { dst.release() }
+    d.copy_buffer(src, 0, mut dst, 0, src.size())?
+    dst.read(mut output)?
+}

@@ -1,0 +1,160 @@
+namespace bevy_metal
+
+@derive(Copy)
+@repr(transparent) priv struct Object { priv ptr: u64 }
+
+@repr(C) @derive(Copy)
+pub struct ClearColor {
+    pub red: f64 = 0.0
+    pub green: f64 = 0.0
+    pub blue: f64 = 0.0
+    pub alpha: f64 = 1.0
+}
+
+@repr(C) @derive(Copy)
+priv struct Region { x: u64 = 0, y: u64 = 0, z: u64 = 0, width: u64, height: u64, depth: u64 = 1 }
+
+pub extern service Metal {
+    @objc_class("MTLTextureDescriptor")
+    priv fn texture_class() -> Object
+    @objc_class("MTLRenderPassDescriptor")
+    priv fn pass_class() -> Object
+    @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:")
+    priv fn describe(cls: Object, format: u64, width: u64, height: u64, mipmapped: bool) -> Object
+    @objc("setStorageMode:")
+    priv fn storage(desc: Object, mode: u64)
+    @objc("setUsage:")
+    priv fn usage(desc: Object, flags: u64)
+    @objc("newTextureWithDescriptor:")
+    priv fn texture(device: Object, desc: Object) -> Object
+    @objc("renderPassDescriptor")
+    priv fn pass(cls: Object) -> Object
+    @objc("colorAttachments")
+    priv fn attachments(pass: Object) -> Object
+    @objc("objectAtIndexedSubscript:")
+    priv fn attachment(array: Object, index: u64) -> Object
+    @objc("setTexture:")
+    priv fn set_texture(attachment: Object, texture: Object)
+    // Metal takes MTLClearColor by value. A borrowed argument supplies
+    // a pointer instead of four floating-point registers on Apple Silicon.
+    @objc("setClearColor:")
+    priv fn set_clear(attachment: Object, move clear: ClearColor)
+    @objc("setLoadAction:")
+    priv fn set_load(attachment: Object, load: u64)
+    @objc("setStoreAction:")
+    priv fn set_store(attachment: Object, store: u64)
+    @objc("renderCommandEncoderWithDescriptor:")
+    priv fn render(commands: Object, desc: Object) -> Object
+    @objc("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+    priv fn pixels(texture: Object, @ptr mut dst: [u8], row_size: u64, move area: Region, level: u64)
+    priv fn push_pool() -> Object = "objc_autoreleasePoolPush"
+    priv fn pop_pool(pool: Object) = "objc_autoreleasePoolPop"
+    priv fn device() -> Object = "MTLCreateSystemDefaultDevice"
+    priv fn release(object: Object) = "objc_release"
+    @objc("maxBufferLength")
+    priv fn max_buffer_length(device: Object) -> u64
+    @objc("newCommandQueue")
+    priv fn queue(device: Object) -> Object
+    @objc("newBufferWithBytes:length:options:")
+    priv fn upload(device: Object, @ptr words: [u32], length: u64, options: u64) -> Object
+    @objc("newBufferWithLength:options:")
+    priv fn allocate(device: Object, length: u64, options: u64) -> Object
+    @objc("commandBuffer")
+    priv fn commands(queue: Object) -> Object
+    @objc("blitCommandEncoder")
+    priv fn encoder(commands: Object) -> Object
+    @objc("copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:")
+    priv fn copy(encoder: Object, src: Object, start: u64, dst: Object, offset: u64, size: u64)
+    @objc("endEncoding")
+    priv fn end(encoder: Object)
+    @objc("commit")
+    priv fn commit(commands: Object)
+    @objc("waitUntilCompleted")
+    priv fn wait(commands: Object)
+    @objc("status")
+    priv fn status(commands: Object) -> u64
+    @objc("contents")
+    priv fn contents(buffer: Object) -> std.ffi.Ptr<u32>
+    priv fn read(@ptr mut dst: [u32], src: std.ffi.Ptr<u32>, length: u64) -> std.ffi.MutPtr<u32> = "memcpy"
+}
+
+@derive(Copy, Eq)
+pub enum MetalError {
+    LengthMismatch, EmptyBuffer, OutOfBounds, Unaligned, WrongDevice, NoDevice, NoQueue, Upload, Allocation, CommandBuffer, BlitEncoder,
+    Submission(u64), Readback, InvalidExtent, InvalidTarget, UnsupportedFormat, Texture, RenderPass, RenderEncoder
+}
+
+pub linear struct Device {
+    priv device: Object
+    priv queue: Object
+}
+
+pub fn Device.open() -> Device needs { Metal } fails { MetalError } {
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let device = Metal.device()
+    if device.ptr == 0 { fail .NoDevice }
+    errdefer { Metal.release(device) }
+    let queue = Metal.queue(device)
+    if queue.ptr == 0 { fail .NoQueue }
+    Device { device, queue }
+}
+
+pub fn Device.release(move d: Device) needs { Metal } {
+    let Device { device, queue } = d
+    Metal.release(queue)
+    Metal.release(device)
+}
+
+priv fn submit(encoder: Object, commands: Object) needs { Metal } fails { MetalError } {
+    Metal.end(encoder)
+    Metal.commit(commands)
+    Metal.wait(commands)
+    let status = Metal.status(commands)
+    if status != 4 { fail .Submission(status) }
+}
+
+pub fn Device.clear_rgba8(
+    d: Device, width: u32, height: u32, color: ClearColor, mut output: [u8]
+) needs { Metal } fails { MetalError } {
+    render_clear(d, width, height, RGBA8_UNORM, color, mut output)?
+}
+
+priv const RGBA8_UNORM: u64 = 70
+priv const RGBA8_SRGB: u64 = 71
+priv const BGRA8_UNORM: u64 = 80
+priv const BGRA8_SRGB: u64 = 81
+
+priv fn validate_extent(width: u32, height: u32) fails { MetalError } {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 { fail .InvalidExtent }
+}
+
+priv fn render_clear(
+    d: Device, width: u32, height: u32, format: u64, color: ClearColor, mut output: [u8]
+) needs { Metal } fails { MetalError } {
+    validate_extent(width, height)?
+    let row = width.to_u64() * 4
+    if output.len() != row * height.to_u64() { fail .LengthMismatch }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let desc = Metal.describe(Metal.texture_class(), format, width.to_u64(), height.to_u64(), false)
+    Metal.storage(desc, 0)
+    Metal.usage(desc, 4)
+    let texture = Metal.texture(d.device, desc)
+    if texture.ptr == 0 { fail .Texture }
+    defer { Metal.release(texture) }
+    let pass = Metal.pass(Metal.pass_class())
+    let attachment = Metal.attachment(Metal.attachments(pass), 0)
+    if attachment.ptr == 0 { fail .RenderPass }
+    Metal.set_texture(attachment, texture)
+    Metal.set_load(attachment, 2)
+    Metal.set_store(attachment, 1)
+    Metal.set_clear(attachment, color)
+    let commands = Metal.commands(d.queue)
+    if commands.ptr == 0 { fail .CommandBuffer }
+    let encoder = Metal.render(commands, pass)
+    if encoder.ptr == 0 { fail .RenderEncoder }
+    submit(encoder, commands)?
+    let area = Region { width: width.to_u64(), height: height.to_u64() }
+    Metal.pixels(texture, mut output, row, area, 0)
+}

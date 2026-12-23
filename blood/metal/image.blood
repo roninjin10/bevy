@@ -1,0 +1,36 @@
+namespace bevy_metal
+
+/// Execute the camera's clear operation on a single-sample offscreen color
+/// target. A load operation leaves the existing host image untouched.
+pub fn Device.clear_image(
+    d: Device, camera: bevy.camera.Camera, global: bevy.camera.ClearColor, mut image: bevy.image.Image
+) -> bool needs { Metal, bevy.color.ColorMath } fails { MetalError } {
+    if !camera.is_active { return false }
+    let .Some(c) = camera.clear_color.converted(global, .None) else { return false }
+    let desc: view bevy.image.TextureDescriptor = image.texture_descriptor
+    if desc.dimension != .D2 || desc.size.depth_or_array_layers != 1 ||
+        desc.mip_level_count != 1 || desc.sample_count != 1 || !desc.usage.render_attachment {
+        fail .InvalidTarget
+    }
+    let width = image.width()
+    let height = image.height()
+    validate_extent(width, height)?
+    let format = desc.format
+    if image.texture_view_descriptor is .Some(v) && v.format is .Some(f) {
+        if f != format && !desc.view_formats.contains(f) { fail .InvalidTarget }
+        format = f
+    }
+    let pixel_format = match format {
+        .Rgba8Unorm => RGBA8_UNORM,
+        .Rgba8UnormSrgb => RGBA8_SRGB,
+        .Bgra8Unorm => BGRA8_UNORM,
+        .Bgra8UnormSrgb => BGRA8_SRGB,
+        _ => fail .UnsupportedFormat
+    }
+    let clear = ClearColor { red: c[0].to_f64(), green: c[1].to_f64(), blue: c[2].to_f64(), alpha: c[3].to_f64() }
+    let size = width.to_u64() * height.to_u64() * 4
+    let bytes = Vec.zeroed_u8(size)
+    render_clear(d, width, height, pixel_format, clear, mut bytes.items.slice_mut(0, size))?
+    image.data = .Some(move bytes)
+    true
+}

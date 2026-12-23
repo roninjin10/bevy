@@ -1,0 +1,45 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "image target honors camera overrides, load and inactive cameras across passes" {
+    provide { Metal, bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let image = bevy.image.Image.new_target_texture(9, 11, .Rgba8UnormSrgb, .None)?
+        let global = bevy.camera.ClearColor.default()
+        let camera = bevy.camera.Camera {}
+        assert device.clear_image(camera, global, mut image)?
+        let last = bevy.math.UVec3.new(8, 10, 0)
+        assert image.pixel_bytes(last)? == [43u8, 44, 47, 255]
+        camera.clear_color = .Custom(bevy.color.Color.from_components(.LinearRgba, [1.0, 0.0, 0.0, 0.2]))
+        assert device.clear_image(camera, global, mut image)?
+        assert image.pixel_bytes(last)? == [255u8, 0, 0, 51]
+        camera.clear_color = .None
+        assert !device.clear_image(camera, global, mut image)?
+        camera.clear_color = .Default
+        camera.is_active = false
+        assert !device.clear_image(camera, global, mut image)?
+        assert image.pixel_bytes(last)? == [255u8, 0, 0, 51]
+        camera.is_active = true
+        image.texture_descriptor.usage.render_attachment = false
+        assert (try device.clear_image(camera, global, mut image)) is .Err(.InvalidTarget)
+        assert image.pixel_bytes(last)? == [255u8, 0, 0, 51]
+    }
+}
+
+@target(os: "macos")
+test "Metal copies a complete camera light uniform without changing padding or signed offsets" {
+    provide { Metal, bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let view = bevy.pbr.LightView {
+            entity: bevy.ecs.Entity.new(4, 0)?, viewport: bevy.math.UVec2.new(800, 600),
+            clusters: bevy.pbr.ExtractedClusterConfig { dimensions: bevy.math.UVec3.new(8, 6, 4), near: 2.0, far: 16.0 }
+        }
+        let lights = bevy.pbr.GpuLights { header: view.header(bevy.light.GlobalAmbientLight {}, 5, 2) }
+        let input = bevy.render.shader_words(lights, .Uniform)?
+        let output: [u32; 1144] = [0; 1144]
+        device.copy_words(input, mut output[..])?
+        assert output[..] == input[..] && output[1013] == 0xfffffffd
+    }
+}
