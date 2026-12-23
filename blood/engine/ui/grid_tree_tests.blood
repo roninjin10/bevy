@@ -1,0 +1,90 @@
+namespace bevy.ui
+
+test "UI grid tree sizes spanning rows and places nested flex children after sizing their grid area" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(240.0, 130.0) }
+    let panel = NodeStyle {
+        display: .Grid, width: AxisStyle { preferred: .Percent(100.0) }, height: AxisStyle { preferred: .Percent(100.0) },
+        grid_template_columns: [RepeatedGridTrack.px(.Count(1), 60.0), RepeatedGridTrack.fr(.Count(1), 1.0)],
+        grid_template_rows: [RepeatedGridTrack.fr(.Count(2), 1.0)],
+        padding: UiRect.all(.Px(10.0)), gap: Val2.px(10.0, 6.0)
+    }
+    let root = world.spawn(UiNode { layout_style: .Some(move panel) })?
+    let head = world.spawn(UiNode { layout_style: .Some(NodeStyle { grid_column: GridPlacement.span(2)? }) })?
+    let body = world.spawn(UiNode { layout_style: .Some(NodeStyle { grid_column: GridPlacement.start(2)?, justify: .Center }) })?
+    let badge = world.spawn(UiNode { layout_style: .Some(NodeStyle { width: AxisStyle { preferred: .Px(30.0) } }) })?
+    world.add_child(root, head)?
+    world.add_child(root, body)?
+    world.add_child(body, badge)?
+    assert compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 }) == 4
+    assert compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 }) == 0
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(head)?.computed.size == bevy.math.Vec2.new(220.0, 52.0)
+    assert world.get(body)?.computed.size == bevy.math.Vec2.new(150.0, 52.0)
+    assert world.get(badge)?.computed.size == bevy.math.Vec2.new(30.0, 52.0)
+    assert world.get(badge)?.global.affine.translation == bevy.math.Vec2.new(155.0, 94.0)
+}
+
+test "UI grid tree measures implicit tracks through ghosts and accounts for auto margins" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(500.0, 400.0), scale_factor: 2.0 }
+    let root = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        display: .Grid, grid_auto_columns: [GridTrack.px(40.0)], gap: Val2.px(3.0, 2.0)
+    }) })?
+    let ghost = world.spawn(UiNode { ghost: true })?
+    let a = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        grid_column: GridPlacement.start(2)?, margin: UiRect { left: .Auto },
+        width: AxisStyle { preferred: .Px(15.0) }, height: AxisStyle { preferred: .Px(20.0) }
+    }) })?
+    world.add_child(root, ghost)?
+    world.add_child(ghost, a)?
+    let _ = compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(root)?.computed.size == bevy.math.Vec2.new(166.0, 40.0)
+    assert world.get(a)?.global.affine.translation == bevy.math.Vec2.new(151.0, 20.0)
+}
+
+test "UI grid tree includes padding before accumulating fractional tracks across a rounding boundary" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(223.5, 100.0) }
+    let root = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        display: .Grid, rtl: true, width: AxisStyle { preferred: .Percent(100.0) },
+        grid_template_columns: [
+            RepeatedGridTrack.px(.Count(1), 42.0), RepeatedGridTrack.fr(.Count(1), 1.0),
+            RepeatedGridTrack.fr(.Count(1), 2.0), RepeatedGridTrack.px(.Count(1), 33.0)
+        ],
+        gap: Val2.px(4.0, 3.0), padding: UiRect.px(3.0, 5.0, 4.0, 2.0)
+    }) })?
+    let child = world.spawn(UiNode { layout_style: .Some(NodeStyle { height: AxisStyle { preferred: .Px(20.0) } }) })?
+    world.add_child(root, child)?
+    let _ = compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 })
+    let .Some(box) = world.get(child)?.layout else { assert false; return }
+    assert box.location.x == 176.0
+}
+
+test "UI grid tree display none releases a cell, clips descendants and restores their boxes" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(120.0, 40.0) }
+    let panel = NodeStyle {
+        display: .Grid, grid_template_columns: [RepeatedGridTrack.px(.Count(2), 60.0)],
+        grid_template_rows: [RepeatedGridTrack.px(.Count(1), 40.0)]
+    }
+    let root = world.spawn(UiNode { layout_style: .Some(move panel) })?
+    let before = world.spawn(UiNode { layout_style: .Some(NodeStyle { display: .None }) })?
+    let after = world.spawn(UiNode { layout_style: .Some(NodeStyle {}) })?
+    let child = world.spawn(UiNode { layout_style: .Some(NodeStyle { width: AxisStyle { preferred: .Px(10.0) } }) })?
+    world.add_child(root, before)?
+    world.add_child(before, child)?
+    world.add_child(root, after)?
+    let _ = compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(after)?.global.affine.translation.x == 30.0
+    assert world.get(before)?.clip.is_fully_clipped() && world.get(child)?.clip.is_fully_clipped()
+    assert world.get(child)?.computed.size == ORIGIN
+    assert world.modify(before, { mut node, _ => node.layout_style = .Some(NodeStyle {}) })
+    let _ = compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(after)?.global.affine.translation.x == 90.0
+    assert world.get(child)?.computed.size == bevy.math.Vec2.new(10.0, 40.0)
+    assert !world.get(child)?.clip.is_fully_clipped()
+}
