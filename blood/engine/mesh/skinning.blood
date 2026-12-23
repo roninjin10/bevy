@@ -1,0 +1,95 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq)
+pub struct JointIndices { pub lanes: [u16; 4] }
+
+impl VertexElement for JointIndices {
+    fn vertex_format() -> VertexFormat { .Uint16x4 }
+    fn write_vertex(v: Self, mut bytes: [u8]) {
+        for i in 0..4 { std.bytes.store_u16_le_slice(mut bytes, i * 2, v.lanes[i]) }
+    }
+    fn read_vertex(bytes: [u8]) -> Self {
+        let lanes: [u16; 4] = [0, 0, 0, 0]
+        for i in 0..4 { lanes[i] = std.bytes.load_u16_le(bytes, i * 2) }
+        JointIndices { lanes }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Influence { pub vertex_index: u64, pub joint_index: u16, pub joint_weight: f32 }
+
+@derive(Eq)
+pub enum SkinnedMeshBoundsError {
+    MissingAttribute(str), UnexpectedFormat(str, VertexFormat), ExtractedToRenderWorld, NoSkinnedJoints
+}
+
+priv fn skin_values(
+    mesh: Mesh, attr: MeshVertexAttribute
+) -> view VertexAttributeValues from { mesh } fails { SkinnedMeshBoundsError } {
+    let .Ok(column) = try mesh.attribute(attr.id) else { fail .ExtractedToRenderWorld }
+    let .Some(values) = column else { fail .MissingAttribute(attr.name.clone()) }
+    if values.format() != attr.format { fail .UnexpectedFormat(attr.name.clone(), values.format()) }
+    values
+}
+
+/// Visit positive weights in vertex and lane order, including repeated joints.
+/// Return false from the visitor to stop before the end of the buffer.
+pub fn Mesh.visit_influences(
+    mesh: Mesh, visit: (Influence) -> bool from {}
+) fails { SkinnedMeshBoundsError } {
+    let indices = skin_values(mesh, ATTRIBUTE_JOINT_INDEX)?
+    let weights = skin_values(mesh, ATTRIBUTE_JOINT_WEIGHT)?
+    let n = std.num.min(indices.len(), weights.len())
+    for i in 0..n {
+        let .Some(joints) = indices.get<JointIndices>(i) else { assert false; return }
+        let .Some(values) = weights.get<bevy.math.Vec4>(i) else { assert false; return }
+        for k in 0..4 {
+            let weight = values.at(k)
+            if weight > 0.0 && !visit(Influence { vertex_index: i, joint_index: joints.lanes[k], joint_weight: weight }) { return }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct JointBounds { pub index: u16, pub bounds: bevy.camera.Aabb }
+
+@derive(Eq)
+pub struct SkinnedMeshBounds { pub joints: Vec<JointBounds> = [] }
+
+pub fn SkinnedMeshBounds.from_mesh(mesh: Mesh) -> SkinnedMeshBounds from {} fails { SkinnedMeshBoundsError } {
+    let positions = skin_values(mesh, ATTRIBUTE_POSITION)?
+    let boxes = Map.new<u16, bevy.shape.Aabb3d>()
+    let influenced = false
+    mesh.visit_influences({ v =>
+        influenced = true
+        if positions.get<bevy.math.Vec3>(v.vertex_index) is .Some(point) {
+            let i = boxes.ensure(v.joint_index, bevy.shape.Aabb3d.from_min_max(point, point))
+            let entries = boxes.values_view_mut()
+            entries[i].include(point)
+        }
+        true
+    })?
+    let keys = boxes.keys()
+    if influenced && keys.is_empty() { fail .NoSkinnedJoints }
+    keys.sort()
+    let result = SkinnedMeshBounds {}
+    for index in keys {
+        let .Some(box) = boxes.lookup(index) else { assert false; continue }
+        result.joints.push(JointBounds { index, bounds: box.as_aabb() })
+    }
+    move result
+}
+
+pub fn Mesh.skinned_mesh_bounds(mesh: Mesh) -> Option<view SkinnedMeshBounds> from { mesh } {
+    if mesh.skin_bounds is .Some(bounds) { return .Some(bounds) }
+    .None
+}
+
+pub fn Mesh.set_skinned_mesh_bounds(mut mesh: Mesh, move bounds: Option<SkinnedMeshBounds>) {
+    mesh.skin_bounds = move bounds
+}
+
+pub fn Mesh.generate_skinned_mesh_bounds(mut mesh: Mesh) fails { SkinnedMeshBoundsError } {
+    let bounds = SkinnedMeshBounds.from_mesh(mesh)?
+    mesh.skin_bounds = .Some(move bounds)
+}

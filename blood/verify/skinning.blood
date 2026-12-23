@@ -1,0 +1,90 @@
+namespace parity
+
+priv fn skin_transform(i: u64) -> bevy.transform.GlobalTransform {
+    bevy.transform.GlobalTransform {
+        x: bevy.math.Vec3.new(if i % 2 == 0 { -2.0 } else { 1.0 }, 0.0, 0.0),
+        y: bevy.math.Vec3.new(0.25, 1.0, 0.0),
+        z: bevy.math.Vec3.new(0.0, 0.5, 2.0),
+        translation: bevy.math.Vec3.new(i.to_f32(), 1.0, -2.0)
+    }
+}
+
+priv fn skinned_geometry(i: u64) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    let points: Vec<bevy.math.Vec3> = []
+    for j in 0..(i % 27) {
+        points.push(bevy.math.Vec3.new((i * j % 17).to_f32() - 8.0, (j % 4).to_f32(), (i + j * 3).to_f32() * 0.125))
+    }
+    let indices: Vec<bevy.mesh.JointIndices> = []
+    for j in 0..(i % 19) {
+        let lanes: [u16; 4] = [0, 0, 0, 0]
+        for k in 0..4 { lanes[k] = ((j * 5 + i + k * 7) % 16).to_u16() }
+        indices.push(bevy.mesh.JointIndices { lanes })
+    }
+    let weights: Vec<bevy.math.Vec4> = []
+    for j in 0..(i % 23) {
+        let v: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4 { v[k] = ((j * i + k) % 7).to_f32() * 0.25 - 0.5 }
+        weights.push(bevy.math.Vec4.new(v[0], v[1], v[2], v[3]))
+    }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>(points))?
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_INDEX, bevy.mesh.VertexAttributeValues.encode<bevy.mesh.JointIndices>(indices))?
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_WEIGHT, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>(weights))?
+    move mesh
+}
+
+priv fn same_triple(data: [u8], mut at: u64, v: bevy.math.Vec3) -> bool {
+    for f in [v.x, v.y, v.z] {
+        if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != f.to_bits() { return false }
+        at += 4
+    }
+    true
+}
+
+priv fn skin_case(data: [u8], mut at: u64, i: u64, poses: bevy.mesh.SkinnedMeshInverseBindposes) -> bool {
+    let .Ok(mesh) = try skinned_geometry(i) else { return false }
+    if at >= data.len() { return false }
+    let count = data[at].to_u64()
+    at += 1
+    let visited: u64 = 0
+    let matches = true
+    if (try mesh.visit_influences({ influence =>
+        if at + 6 > data.len() || data[at].to_u64() != influence.vertex_index ||
+            data[at + 1].to_u16() != influence.joint_index || std.bytes.load_u32_le(data, at + 2) != influence.joint_weight.to_bits() {
+            matches = false
+            return false
+        }
+        visited += 1
+        at += 6
+        true
+    })) is .Err(_) { return false }
+    if !matches || visited != count || at >= data.len() { return false }
+    let n = data[at].to_u64()
+    at += 1
+    if n == 255 { return (try mesh.generate_skinned_mesh_bounds()) is .Err(.NoSkinnedJoints) }
+    if (try mesh.generate_skinned_mesh_bounds()) is .Err(_) { return false }
+    let .Some(bounds) = mesh.skinned_mesh_bounds() else { return false }
+    if bounds.joints.len() != n { return false }
+    for joint in bounds.joints {
+        if at >= data.len() || data[at].to_u16() != joint.index { return false }
+        at += 1
+        if !same_triple(data, mut at, joint.bounds.center) || !same_triple(data, mut at, joint.bounds.half_extents) { return false }
+    }
+    if n == 0 { return true }
+    let local: Option<bevy.transform.GlobalTransform> = if i % 2 == 0 { .Some(skin_transform(i % 7)) } else { .None }
+    let .Ok(box) = try mesh.skinned_aabb(poses.matrices, local, { j => .Some(skin_transform(j.to_u64())) }) else { return false }
+    same_triple(data, mut at, box.min) && same_triple(data, mut at, box.max)
+}
+
+priv fn skin_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let poses = bevy.mesh.SkinnedMeshInverseBindposes { matrices: [] }
+    for j in 0..16 { poses.matrices.push(bevy.math.Mat4.from_translation(bevy.math.Vec3.new(-1.0, j.to_f32(), 1.0))) }
+    let at: u64 = 0
+    for i in 0..1024 {
+        if !skin_case(data, mut at, i, poses) {
+            std.sys.Stdio.write_out("Skinning mesh $i differs at byte $at\n")?
+            fail .SkinMismatch
+        }
+    }
+    if at != data.len() { fail .SkinMismatch }
+}

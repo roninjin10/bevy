@@ -1,9 +1,11 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-mkdir -p .blood/reference
-rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
-.blood/reference/timer > .blood/reference/timer.bin
+clean_target=${BEVY_REFERENCE_CLEAN_TARGET:-0}
+case "$clean_target" in
+    0|1) ;;
+    *) echo "Invalid BEVY_REFERENCE_CLEAN_TARGET" >&2; exit 2 ;;
+esac
 
 # A complete set of reference executables can take several GiB. Keep Cargo's
 # dependency cache and release just the fixture package between bounded batches.
@@ -11,6 +13,10 @@ batch_size=${BEVY_REFERENCE_BATCH_SIZE:-0}
 case "$batch_size" in
     *[!0-9]*) echo "Invalid BEVY_REFERENCE_BATCH_SIZE" >&2; exit 2 ;;
 esac
+
+mkdir -p .blood/reference
+rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
+.blood/reference/timer > .blood/reference/timer.bin
 
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
@@ -26,6 +32,12 @@ run_reference_batch() {
     fi
 }
 
+# The image decoder trace is larger than all other traces combined. In
+# clean mode release the previous generated output and regenerate it last.
+if [ "$clean_target" = 1 ]; then
+    : > .blood/reference/image_loader.bin
+fi
+
 set --
 for suite in \
     world app messages input geometry transform hierarchy state dependent color spaces models \
@@ -38,7 +50,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas image_loader sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas dynamic_atlas image_convert static_atlas sprite picking devices pointer_events mesh_indices mesh_vertices mesh_geometry mesh_transform mesh_merge mesh_bounds skinning skinned_bounds image_loader; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"
@@ -46,4 +58,8 @@ for suite in \
     fi
 done
 run_reference_batch "$@"
+# Only the captured bytes are needed by the Blood compiler and comparator.
+if [ "$clean_target" = 1 ]; then
+    cargo clean --manifest-path verify/ecs/Cargo.toml --target-dir verify/ecs/target
+fi
 blood run parity.main

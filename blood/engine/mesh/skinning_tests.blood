@@ -1,0 +1,69 @@
+namespace bevy.mesh
+
+priv fn skin_mesh(points: [bevy.math.Vec3]) -> Mesh fails { MeshAccessError } {
+    let mesh = Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(ATTRIBUTE_POSITION, VertexAttributeValues.encode<bevy.math.Vec3>(points))?
+    mesh.insert_attribute(ATTRIBUTE_JOINT_INDEX, VertexAttributeValues.encode<JointIndices>([
+        JointIndices { lanes: [3, 1, 7, 0] }, JointIndices { lanes: [1, 1, 0, 2] }, JointIndices { lanes: [3, 3, 2, 0] }
+    ]))?
+    mesh.insert_attribute(ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues.encode<bevy.math.Vec4>([
+        bevy.math.Vec4.new(0.5, 0.5, -1.0, 0.0), bevy.math.Vec4.new(1.0, 0.5, 0.0, std.f32.from_bits(0x7fc00001)),
+        bevy.math.Vec4.new(0.25, 0.75, -0.0, 0.0), bevy.math.ONE.extend(1.0)
+    ]))?
+    move mesh
+}
+
+test "skinning visits only positive influences and builds compact bounds in joint order" {
+    let mesh = skin_mesh([bevy.math.ZERO, bevy.math.X, bevy.math.Y])?
+    let influences: Vec<Influence> = []
+    mesh.visit_influences({ influence => influences.push(influence); true })?
+    assert influences.len() == 6 && influences[0].joint_index == 3 && influences[1].joint_index == 1
+    assert influences[2].vertex_index == 1 && influences[3].joint_weight == 0.5
+    assert influences[5].vertex_index == 2 && influences[5].joint_index == 3
+    mesh.generate_skinned_mesh_bounds()?
+    let .Some(bounds) = mesh.skinned_mesh_bounds() else { assert false; return }
+    assert bounds.joints.len() == 2
+    assert bounds.joints[0].index == 1 && bounds.joints[0].bounds.max() == bevy.math.X
+    assert bounds.joints[1].index == 3 && bounds.joints[1].bounds.max() == bevy.math.Y
+    let gpu = mesh.take_gpu_data()?
+    assert mesh.skinned_mesh_bounds() == gpu.skinned_mesh_bounds()
+    assert (try mesh.generate_skinned_mesh_bounds()) is .Err(.ExtractedToRenderWorld)
+}
+
+test "skinning distinguishes absent columns, wrong formats, no influences and missing positions" {
+    let mesh = skin_mesh([])?
+    assert (try mesh.generate_skinned_mesh_bounds()) is .Err(.NoSkinnedJoints)
+    mesh.insert_attribute(ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues.encode<bevy.math.Vec4>([]))?
+    mesh.generate_skinned_mesh_bounds()?
+    assert mesh.skinned_mesh_bounds() is .Some(bounds) && bounds.joints.is_empty()
+    let _ = mesh.remove_attribute(ATTRIBUTE_JOINT_INDEX.id)?
+    assert (try mesh.generate_skinned_mesh_bounds()) is .Err(.MissingAttribute("Vertex_JointIndex"))
+    let wrong = MeshVertexAttribute { name: "custom", id: ATTRIBUTE_JOINT_INDEX.id, format: .Uint32 }
+    mesh.insert_attribute(wrong, VertexAttributeValues.encode<u32>([1]))?
+    assert (try mesh.generate_skinned_mesh_bounds()) is .Err(.UnexpectedFormat("Vertex_JointIndex", .Uint32))
+    assert mesh.skinned_mesh_bounds().is_some()
+    mesh.set_skinned_mesh_bounds(.None)
+    assert mesh.skinned_mesh_bounds().is_none()
+}
+
+test "skinning transforms joint boxes through bind poses and returns model-relative bounds" {
+    let mesh = skin_mesh([bevy.math.ZERO, bevy.math.X, bevy.math.Y])?
+    let poses = SkinnedMeshInverseBindposes { matrices: [
+        bevy.math.Mat4.identity(), bevy.math.Mat4.from_translation(bevy.math.X.neg()),
+        bevy.math.Mat4.identity(), bevy.math.Mat4.identity()
+    ] }
+    let joints: Vec<bevy.transform.GlobalTransform> = [
+        bevy.transform.GlobalTransform {}, bevy.transform.GlobalTransform { x: bevy.math.X.scale(-2.0), translation: bevy.math.X },
+        bevy.transform.GlobalTransform {}, bevy.transform.GlobalTransform { translation: bevy.math.Y.scale(-1.0) }
+    ]
+    assert (try mesh.skinned_aabb(poses.matrices, .None, { _ => .None })) is .Err(.MissingSkinnedMeshBounds)
+    mesh.generate_skinned_mesh_bounds()?
+    assert (try mesh.skinned_aabb(poses.matrices, .None, { _ => .None })) is .Err(.MissingJointEntity)
+    let empty = SkinnedMeshInverseBindposes { matrices: [] }
+    assert (try mesh.skinned_aabb(empty.matrices, .None, { _ => .None })) is .Err(.OutOfRangeJointIndex(1))
+    let world = mesh.skinned_aabb(poses.matrices, .None, { j => joints.get_cloned(j.to_u64()) })?
+    assert world.min == bevy.math.Y.neg() && world.max == bevy.math.X.scale(3.0)
+    let t = bevy.transform.GlobalTransform { translation: bevy.math.X }
+    let local = mesh.skinned_aabb(poses.matrices, .Some(t), { j => joints.get_cloned(j.to_u64()) })?
+    assert local.min == bevy.math.Vec3.new(-1.0, -1.0, 0.0) && local.max == bevy.math.X.scale(2.0)
+}

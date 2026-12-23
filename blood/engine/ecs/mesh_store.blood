@@ -1,9 +1,21 @@
 namespace bevy.ecs
 
 @derive(Copy, Eq, Hash)
-priv struct MeshSlot { id: Entity, kind: bevy.mesh.MeshKind }
+priv struct MeshSlot { id: Entity, key: ComponentId }
 
-priv linear struct MeshRow { slot: MeshSlot, handle: bevy.asset.Handle<bevy.mesh.Mesh> }
+priv linear enum MeshOwner {
+    Geometry(bevy.asset.Handle<bevy.mesh.Mesh>)
+    Bindposes(bevy.asset.Handle<bevy.mesh.SkinnedMeshInverseBindposes>)
+}
+
+priv fn MeshOwner.release(move owner: MeshOwner) {
+    match move owner {
+        .Geometry(h) => h.release(),
+        .Bindposes(h) => h.release()
+    }
+}
+
+priv linear struct MeshRow { slot: MeshSlot, handle: MeshOwner }
 
 /// One store per world keeps a strong handle for each (entity, component).
 pub linear struct Meshes {
@@ -37,7 +49,7 @@ pub fn Meshes.track<B>(mut meshes: Meshes, w: World<B>) {
     while i > 0 {
         i -= 1
         let slot = meshes.rows.view_linear()[i].slot
-        if !w.has_component(slot.id, slot.kind.component_id()) { drop_mesh(mut meshes, slot) }
+        if !w.has_component(slot.id, slot.key) { drop_mesh(mut meshes, slot) }
     }
 }
 
@@ -51,12 +63,16 @@ pub fn Meshes.insert_observed<B>(
     mut meshes: Meshes, mut w: World<B>, id: Entity, kind: bevy.mesh.MeshKind, move handle: bevy.asset.Handle<bevy.mesh.Mesh>,
     dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
 ) fails { ComponentError } {
-    let slot = MeshSlot { id, kind }
+    let slot = MeshSlot { id, key: kind.component_id() }
     let value = MeshBundle.Instance { kind, asset: handle.id(), added: !w.has_component(id, kind.component_id()) }
     if (try insert_builtin(mut w, id, [value], dispatch)) is .Err(err) {
         handle.release()
         fail err
     }
+    store_mesh_owner(mut meshes, slot, .Geometry(move handle))
+}
+
+priv fn store_mesh_owner(mut meshes: Meshes, slot: MeshSlot, move handle: MeshOwner) {
     drop_mesh(mut meshes, slot)
     meshes.indices.insert(slot, meshes.rows.len_linear())
     meshes.rows.push_linear(MeshRow { slot, handle: move handle })
@@ -71,6 +87,6 @@ pub fn Meshes.remove_observed<B>(
     dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
 ) -> bool {
     let removed = remove_builtin(mut w, id, kind.component_id(), dispatch)
-    drop_mesh(mut meshes, MeshSlot { id, kind })
+    drop_mesh(mut meshes, MeshSlot { id, key: kind.component_id() })
     removed
 }

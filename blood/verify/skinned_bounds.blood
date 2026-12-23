@@ -1,0 +1,109 @@
+namespace parity
+
+@derive(Copy)
+priv enum SkinSystem { Propagate, Bounds, Skin, Reset, Check, Finish }
+
+priv fn skin_triangle() -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError, bevy.mesh.SkinnedMeshBoundsError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.ZERO, bevy.math.X.scale(2.0), bevy.math.Y.scale(4.0)
+    ]))?
+    let a = bevy.mesh.JointIndices { lanes: [0, 0, 0, 0] }
+    let b = bevy.mesh.JointIndices { lanes: [1, 0, 0, 0] }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_INDEX, bevy.mesh.VertexAttributeValues.encode<bevy.mesh.JointIndices>([a, a, b]))?
+    let full = bevy.math.X.extend(0.0)
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_WEIGHT, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>([full, full, full]))?
+    mesh.generate_skinned_mesh_bounds()?
+    move mesh
+}
+
+priv fn set_translation(
+    mut w: bevy.ecs.World<u8>, id: bevy.ecs.Entity, v: bevy.math.Vec3
+) fails { bevy.ecs.ComponentError } {
+    w.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: v })])?
+}
+
+priv fn skinned_scene(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .SkinnedSceneMismatch }
+    let app = bevy.app.App.new<SkinSystem>()
+    if (try bevy.transform.TransformPlugin.build(mut app, .Propagate)) is .Err(_) { fail .SkinnedSceneMismatch }
+    if (try bevy.camera.VisibilityPlugin.build(mut app, .Reset, .Check, .Finish)) is .Err(_) { fail .SkinnedSceneMismatch }
+    let .Ok(poses) = try bevy.camera.VisibilityPlugin.add_mesh_bounds(mut app, .Bounds, .Skin) else { fail .SkinnedSceneMismatch }
+    defer { poses.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let changes = bevy.asset.AssetChanges.new<bevy.mesh.Mesh>()
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let triangle: Option<bevy.mesh.Mesh> = try skin_triangle()
+    let .Some(mesh) = move triangle else { fail .SkinnedSceneMismatch }
+    let h = assets.add(move mesh)
+    defer { h.release() }
+    let bind = poses.add(bevy.mesh.SkinnedMeshInverseBindposes { matrices: [
+        bevy.math.Mat4.identity(), bevy.math.Mat4.from_translation(bevy.math.Y.neg())
+    ] })
+    defer { bind.release() }
+    let .Ok(a) = try w.spawn_empty() else { fail .SkinnedSceneMismatch }
+    let .Ok(b) = try w.spawn_empty() else { fail .SkinnedSceneMismatch }
+    if (try set_translation(mut w, a, bevy.math.ZERO)) is .Err(_) { fail .SkinnedSceneMismatch }
+    if (try set_translation(mut w, b, bevy.math.Y.scale(2.0))) is .Err(_) { fail .SkinnedSceneMismatch }
+    let ids: Vec<bevy.ecs.Entity> = []
+    for i in 0..128 {
+        let .Ok(id) = try w.spawn_empty() else { fail .SkinnedSceneMismatch }
+        if (try meshes.insert(mut w, id, .Mesh3d, h.share())) is .Err(_) { fail .SkinnedSceneMismatch }
+        if (try set_translation(mut w, id, bevy.math.X.scale((i % 11).to_f32()))) is .Err(_) { fail .SkinnedSceneMismatch }
+        let joints: Vec<bevy.ecs.Entity> = if i & 1 == 0 { [a, b] } else { [a] }
+        if (try meshes.insert_skin(mut w, id, bind.share(), move joints)) is .Err(_) { fail .SkinnedSceneMismatch }
+        if i & 2 == 0 && (try w.set_dynamic_skinned_mesh_bounds(id, true)) is .Err(_) { fail .SkinnedSceneMismatch }
+        if i & 4 != 0 && (try w.set_no_auto_aabb(id, true)) is .Err(_) { fail .SkinnedSceneMismatch }
+        if i & 8 != 0 {
+            let box = bevy.camera.Aabb.from_min_max(bevy.math.ZERO, bevy.math.ONE)
+            if (try w.insert_spatial(id, [.Aabb(box)])) is .Err(_) { fail .SkinnedSceneMismatch }
+        }
+        ids.push(id)
+    }
+    let at: u64 = 0
+    for frame in 0..5 {
+        if frame == 1 && (try set_translation(mut w, b, bevy.math.Vec3.new(-3.0, -8.0, 2.0))) is .Err(_) { fail .SkinnedSceneMismatch }
+        if frame == 2 {
+            for i in 0..ids.len() {
+                if i & 2 != 0 && (try w.set_dynamic_skinned_mesh_bounds(ids[i], true)) is .Err(_) { fail .SkinnedSceneMismatch }
+                if i & 4 != 0 && (try w.set_no_auto_aabb(ids[i], false)) is .Err(_) { fail .SkinnedSceneMismatch }
+            }
+        }
+        if frame == 3 && !w.despawn(b) { fail .SkinnedSceneMismatch }
+        let result: Option<()> = try app.update(.FixedTimesteps(0), { system, _ =>
+            match system {
+                .Propagate => w.propagate_transforms(),
+                .Bounds => {
+                    if (try meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)) is .Err(_) { return .Err(.SystemFailed) }
+                },
+                .Skin => {
+                    if (try meshes.update_skinned_mesh_bounds(mut w, assets, poses)) is .Err(_) { return .Err(.SystemFailed) }
+                },
+                .Reset | .Check | .Finish => {}
+            }
+            .Ok(())
+        })
+        if result.is_none() { fail .SkinnedSceneMismatch }
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let flags: u8 = if w.aabb(id).is_some() { 1 } else { 0 }
+            if w.is_added(id, bevy.ecs.AABB) { flags |= 2 }
+            if w.is_changed(id, bevy.ecs.AABB) { flags |= 4 }
+            if at >= data.len() || data[at] != flags {
+                std.sys.Stdio.write_out("Skinned bounds frame $frame entity $i flags $flags differ at byte $at\n")?
+                fail .SkinnedSceneMismatch
+            }
+            at += 1
+            if w.aabb(id) is .Some(box) {
+                if !same_triple(data, mut at, box.center) || !same_triple(data, mut at, box.half_extents) {
+                    std.sys.Stdio.write_out("Skinned bounds frame $frame entity $i differs at byte $at\n")?
+                    fail .SkinnedSceneMismatch
+                }
+            }
+        }
+        w.clear_trackers()
+    }
+    if at != data.len() { fail .SkinnedSceneMismatch }
+}

@@ -1,0 +1,82 @@
+namespace bevy.ecs
+
+pub const SKINNED_MESH: ComponentId = ComponentId { index: 37 }
+pub const DYNAMIC_SKINNED_MESH_BOUNDS: ComponentId = ComponentId { index: 38 }
+
+priv enum SkinComponent { Skin(bevy.mesh.SkinnedMesh), Dynamic }
+
+impl BuiltinComponent for SkinComponent {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v { .Skin(_) => SKINNED_MESH, .Dynamic => DYNAMIC_SKINNED_MESH_BOUNDS }
+    }
+    fn required_columns(_: Self) -> Vec<Self> { [] }
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Skin(skin) => put_builtin_value(mut columns.meshes.skins, id, move skin, now),
+            .Dynamic => put_builtin_value(mut columns.meshes.dynamic, id, (), now)
+        }
+    }
+}
+
+pub fn World.skinned_mesh<B>(w: World<B>, id: Entity) -> Option<view bevy.mesh.SkinnedMesh> from { w } {
+    let .Some(cell) = w.storage.builtins.meshes.skins.get_view(id) else { return .None }
+    .Some(cell.value)
+}
+
+pub fn World.set_dynamic_skinned_mesh_bounds<B>(mut w: World<B>, id: Entity, enabled: bool) fails { ComponentError } {
+    if enabled {
+        insert_builtin(mut w, id, [SkinComponent.Dynamic], { _, _, _ => })?
+    } else {
+        let _ = remove_builtin(mut w, id, DYNAMIC_SKINNED_MESH_BOUNDS, { _, _, _ => })
+    }
+}
+
+pub fn Meshes.insert_skin<B>(
+    mut meshes: Meshes, mut w: World<B>, id: Entity, move poses: bevy.asset.Handle<bevy.mesh.SkinnedMeshInverseBindposes>,
+    move joints: Vec<Entity>
+) fails { ComponentError } {
+    let skin = bevy.mesh.SkinnedMesh { inverse_bindposes: poses.id(), joints: move joints }
+    if (try insert_builtin(mut w, id, [SkinComponent.Skin(move skin)], { _, _, _ => })) is .Err(err) {
+        poses.release()
+        fail err
+    }
+    store_mesh_owner(mut meshes, MeshSlot { id, key: SKINNED_MESH }, .Bindposes(move poses))
+}
+
+pub fn Meshes.remove_skin<B>(mut meshes: Meshes, mut w: World<B>, id: Entity) -> bool {
+    let removed = remove_builtin(mut w, id, SKINNED_MESH, { _, _, _ => })
+    drop_mesh(mut meshes, MeshSlot { id, key: SKINNED_MESH })
+    removed
+}
+
+pub fn World.skinned_aabb<B>(
+    w: World<B>, id: Entity, assets: bevy.asset.Assets<bevy.mesh.Mesh>, poses: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+) -> Option<bevy.camera.Aabb> fails { bevy.mesh.SkinPoseError } {
+    let .Some(skin) = w.skinned_mesh(id) else { return .None }
+    let .Some(instance) = w.mesh_3d(id) else { return .None }
+    let .Some(mesh) = assets.get(instance.id) else { return .None }
+    let .Some(bind) = poses.get(skin.inverse_bindposes) else { return .None }
+    // Each index must address both arrays. Clip the slice so missing
+    // transforms and missing bindings are reported in the same joint order.
+    let count = std.num.min(skin.joints.len(), bind.matrices.len())
+    let box = mesh.skinned_aabb(bind.matrices[0..count], w.global_transform(id), { index =>
+        let entity = skin.joints[index.to_u64()]
+        if w.is_disabled(entity) && w.contains(w.default_filters) { return .None }
+        w.global_transform(entity)
+    })?
+    .Some(box.as_aabb())
+}
+
+/// Runs after ordinary mesh bounds. A missing asset or joint leaves the
+/// last bound untouched, and a successful pose always updates the tick.
+pub fn Meshes.update_skinned_mesh_bounds<B>(
+    mut meshes: Meshes, mut w: World<B>, assets: bevy.asset.Assets<bevy.mesh.Mesh>,
+    poses: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+) fails { ComponentError } {
+    meshes.track(w)
+    let ids = w.query(Query { filter: .All([.With(DYNAMIC_SKINNED_MESH_BOUNDS), .With(SKINNED_MESH), .With(MESH_3D), .With(AABB)]) })
+    for id in ids {
+        let .Ok(.Some(bounds)) = try w.skinned_aabb(id, assets, poses) else { continue }
+        apply_builtin(mut w, id, SpatialComponent.Aabb(bounds), { _, _, _ => })?
+    }
+}

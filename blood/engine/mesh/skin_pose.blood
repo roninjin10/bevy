@@ -1,0 +1,47 @@
+namespace bevy.mesh
+
+@derive(bevy.reflect.TypePath)
+pub struct SkinnedMeshInverseBindposes { pub matrices: Vec<bevy.math.Mat4> }
+
+@derive(Copy, Eq)
+pub enum SkinPoseError { MissingSkinnedMeshBounds, MissingJointEntity, OutOfRangeJointIndex(u16) }
+
+/// Convert a box under an affine transformation. The absolute basis projects
+/// the half extents without enumerating the eight corners.
+priv fn transform_box(box: bevy.camera.Aabb, t: bevy.transform.GlobalTransform) -> bevy.shape.Aabb3d {
+    let center = t.transform_point(box.center)
+    let half = box.half_extents
+    let size = t.x.abs().scale(half.x).add(t.y.abs().scale(half.y)).add(t.z.abs().scale(half.z))
+    bevy.shape.Aabb3d.from_min_max(center.sub(size), center.add(size))
+}
+
+/// The joint lookup returns a world transform for the requested skin index.
+/// Combine boxes in world space before applying the inverse entity transform.
+pub fn Mesh.skinned_aabb(
+    mesh: Mesh, poses: [bevy.math.Mat4], world_from_entity: Option<bevy.transform.GlobalTransform>,
+    joint_transform: (u16) -> Option<bevy.transform.GlobalTransform> from {}
+) -> bevy.shape.Aabb3d fails { SkinPoseError } {
+    let .Some(bounds) = mesh.skinned_mesh_bounds() else { fail .MissingSkinnedMeshBounds }
+    let combined: Option<bevy.shape.Aabb3d> = .None
+    for joint in bounds.joints {
+        if joint.index.to_u64() >= poses.len() { fail .OutOfRangeJointIndex(joint.index) }
+        let m = poses[joint.index.to_u64()]
+        let .Some(t) = joint_transform(joint.index) else { fail .MissingJointEntity }
+        let bind = bevy.transform.GlobalTransform { x: m.x.xyz(), y: m.y.xyz(), z: m.z.xyz(), translation: m.w.xyz() }
+        let box = transform_box(joint.bounds, t.mul(bind))
+        if combined is .Some(previous) {
+            combined = .Some(bevy.shape.Aabb3d.from_min_max(previous.min.min(box.min), previous.max.max(box.max)))
+        } else {
+            combined = .Some(box)
+        }
+    }
+    let .Some(world) = combined else { fail .MissingJointEntity }
+    if world_from_entity is .Some(t) { return transform_box(world.as_aabb(), t.inverse()) }
+    world
+}
+
+@derive(bevy.reflect.TypePath)
+pub struct SkinnedMesh {
+    pub inverse_bindposes: bevy.asset.AssetId<SkinnedMeshInverseBindposes>
+    pub joints: Vec<bevy.ecs.Entity>
+}

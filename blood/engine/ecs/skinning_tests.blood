@@ -1,0 +1,100 @@
+namespace bevy.ecs
+
+priv fn animated_triangle() -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError, bevy.mesh.SkinnedMeshBoundsError } {
+    let mesh = bounds_mesh()?
+    let zero = bevy.mesh.JointIndices { lanes: [0, 0, 0, 0] }
+    let one = bevy.mesh.JointIndices { lanes: [1, 0, 0, 0] }
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_INDEX, bevy.mesh.VertexAttributeValues.encode<bevy.mesh.JointIndices>([zero, zero, one]))?
+    let full = bevy.math.X.extend(0.0)
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_JOINT_WEIGHT, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec4>([full, full, full]))?
+    mesh.generate_skinned_mesh_bounds()?
+    move mesh
+}
+
+priv fn bindposes() -> bevy.mesh.SkinnedMeshInverseBindposes {
+    bevy.mesh.SkinnedMeshInverseBindposes { matrices: [bevy.math.Mat4.identity(), bevy.math.Mat4.identity()] }
+}
+
+test "skinning updates only opted-in existing boxes and preserves bounds when a joint is unavailable" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let poses = bevy.asset.Assets.new<bevy.mesh.SkinnedMeshInverseBindposes>()
+    defer { poses.deinit() }
+    let id = w.spawn_empty()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    w.insert_spatial(a, [.GlobalTransform(bevy.transform.GlobalTransform {})])?
+    w.insert_spatial(b, [.GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.Y.scale(2.0) })])?
+    meshes.insert(mut w, id, .Mesh3d, assets.add(animated_triangle()?))?
+    meshes.insert_skin(mut w, id, poses.add(bindposes()), [a, b])?
+    assert w.is_added(id, SKINNED_MESH)
+    w.set_dynamic_skinned_mesh_bounds(id, true)?
+    meshes.update_skinned_mesh_bounds(mut w, assets, poses)?
+    assert w.aabb(id).is_none()
+    let changes = bevy.asset.AssetChanges.new<bevy.mesh.Mesh>()
+    meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)?
+    assert w.aabb(id) is .Some(original) && original.max().y == 4.0
+    w.set_dynamic_skinned_mesh_bounds(id, false)?
+    w.clear_trackers()
+    meshes.update_skinned_mesh_bounds(mut w, assets, poses)?
+    assert !w.is_changed(id, AABB)
+    w.set_dynamic_skinned_mesh_bounds(id, true)?
+    w.set_no_auto_aabb(id, true)?
+    w.insert_spatial(id, [.NoFrustumCulling, .GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.X })])?
+    meshes.update_skinned_mesh_bounds(mut w, assets, poses)?
+    assert w.is_changed(id, AABB) && w.aabb(id) is .Some(moved) && moved.min().x == -1.0 && moved.max().y == 6.0
+    w.clear_trackers()
+    meshes.update_skinned_mesh_bounds(mut w, assets, poses)?
+    assert w.is_changed(id, AABB)
+    w.clear_trackers()
+    let _ = w.set_disabled(b, true)
+    meshes.update_skinned_mesh_bounds(mut w, assets, poses)?
+    assert !w.is_changed(id, AABB)
+    assert w.despawn(b)
+    meshes.update_skinned_mesh_bounds(mut w, assets, poses)?
+    assert !w.is_changed(id, AABB) && w.aabb(id) is .Some(last) && last.max().y == 6.0
+}
+
+test "skinning bindings release on replacement, removal, failed insertion and despawn" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let poses = bevy.asset.Assets.new<bevy.mesh.SkinnedMeshInverseBindposes>()
+    defer { poses.deinit() }
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    meshes.insert_skin(mut w, a, poses.add(bindposes()), [b])?
+    meshes.insert_skin(mut w, b, poses.add(bindposes()), [a])?
+    w.clear_trackers()
+    meshes.insert_skin(mut w, a, poses.add(bindposes()), [b, a])?
+    assert w.is_changed(a, SKINNED_MESH) && !w.is_added(a, SKINNED_MESH)
+    assert w.skinned_mesh(a) is .Some(skin) && skin.joints == [b, a]
+    assert meshes.remove_skin(mut w, a) && !meshes.remove_skin(mut w, a)
+    poses.track()
+    assert poses.len() == 1
+    assert w.despawn(b)
+    assert (try meshes.insert_skin(mut w, b, poses.add(bindposes()), [])) is .Err(.NotSpawned)
+    meshes.track(w)
+    poses.track()
+    assert poses.is_empty()
+}
+
+test "skinning reports the first failing joint in index order even if a later joint has no binding" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let poses = bevy.asset.Assets.new<bevy.mesh.SkinnedMeshInverseBindposes>()
+    defer { poses.deinit() }
+    let id = w.spawn_empty()?
+    let a = w.spawn_empty()?
+    meshes.insert(mut w, id, .Mesh3d, assets.add(animated_triangle()?))?
+    meshes.insert_skin(mut w, id, poses.add(bindposes()), [a])?
+    assert (try w.skinned_aabb(id, assets, poses)) is .Err(.MissingJointEntity)
+    w.insert_spatial(a, [.GlobalTransform(bevy.transform.GlobalTransform {})])?
+    assert (try w.skinned_aabb(id, assets, poses)) is .Err(.OutOfRangeJointIndex(1))
+}
