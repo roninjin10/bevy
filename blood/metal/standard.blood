@@ -2,8 +2,10 @@ namespace bevy_metal
 
 pub struct PbrView {
     pub scene: View3d
+    pub local_lights: bevy.pbr.GpuClusteredLights = bevy.pbr.GpuClusteredLights.new(.Storage)
     pub lights: Vec<bevy.pbr.GpuSun> = []
     pub exposure: f32 = 1.0
+    pub ambient: bevy.math.Vec3 = bevy.math.ZERO
 }
 
 @derive(bevy.render.ShaderType)
@@ -30,6 +32,8 @@ priv struct DirectLights {
     exposure: f32
     uv_selectors: u32 = 0
     active_maps: u32 = 0
+    ambient: bevy.math.Vec4
+    local_count: u32
 }
 
 pub fn Device.standard_pipeline(
@@ -41,9 +45,14 @@ pub fn Device.standard_pipeline(
 priv fn direct_lights(scene: PbrView) -> DirectLights fails { MetalError } {
     if scene.lights.len() > bevy.pbr.MAX_DIRECTIONAL_LIGHTS { fail .OutOfBounds }
     let zero = bevy.math.ZERO.extend(0.0)
+    let counts = scene.local_lights.counts()
+    if counts.rectangles != 0 { fail .UnsupportedLight }
+    let local_count = counts.points + counts.spots
+    if local_count > std.u32.MAX.to_u64() { fail .OutOfBounds }
     let result = DirectLights {
+        local_count: local_count.to_u32(),
         colors: [zero; 10], directions: [zero; 10],
-        exposure: scene.exposure, count: scene.lights.len().to_u32()
+        ambient: scene.ambient.extend(0.0), exposure: scene.exposure, count: scene.lights.len().to_u32()
     }
     for i in 0..scene.lights.len() {
         result.colors[i] = scene.lights[i].color
@@ -57,12 +66,13 @@ priv struct TextureBinding { texture: Object, sampler: Object }
 
 priv fn resolve_textures(
     d: Device, images: GpuImages, material: bevy.pbr.StandardMaterial, gpu: GpuMesh, mut lighting: DirectLights
-) -> Vec<TextureBinding> from {} fails { MetalError } {
-    let slots: [bevy.pbr.MaterialSlot; 9] = [
+) -> [TextureBinding; 10] from {} fails { MetalError } {
+    let slots: [bevy.pbr.MaterialSlot; 10] = [
         .BaseColor, .Emissive, .MetallicRoughness, .Clearcoat, .ClearcoatRoughness, .Specular, .SpecularTint,
-        .Normal, .ClearcoatNormal
+        .Normal, .ClearcoatNormal, .Occlusion
     ]
-    let bindings: Vec<TextureBinding> = []
+    let empty = Object { ptr: 0 }
+    let bindings = [TextureBinding { texture: empty, sampler: empty }; 10]
     let bound = 0u64
     let has_uv = gpu.uv != std.u32.MAX || gpu.uv1 != std.u32.MAX
     for i in 0..slots.len() {
@@ -77,10 +87,30 @@ priv fn resolve_textures(
         }
         let .Some(source) = images.get(id ?? bevy.asset.AssetId.default_id<bevy.image.Image>()) else { fail .MissingImage }
         validate_source(d, source)?
-        bindings.push(TextureBinding { texture: source.color_view ?? source.handle, sampler: source.sampler })
+        bindings[i] = TextureBinding { texture: source.color_view ?? source.handle, sampler: source.sampler }
     }
     if bound != material.texture_count() { fail .UnsupportedMaterial }
     bindings
+}
+
+/// Metal copies small records into the encoder. For larger arrays the
+/// command buffer retains the uploaded resource through completion.
+priv fn bind_local_lights(
+    d: Device, encoder: Object, records: bevy.pbr.GpuClusteredLights, count: u32
+) needs { Metal } fails { MetalError } {
+    if count == 0 {
+        let empty: [u32; 20] = [0; 20]
+        Metal.bind_fragment(encoder, empty, 80, 2)
+        return
+    }
+    let words = records.words()[..count.to_u64() * 20]
+    if words.len() <= 1024 {
+        Metal.bind_fragment(encoder, words, words.len() * 4, 2)
+    } else {
+        let storage = d.upload(words)?
+        defer { storage.release() }
+        Metal.bind_fragment_buffer(encoder, storage.handle, 0, 2)
+    }
 }
 
 /// One forward opaque or alpha-masked pass. Unbound slots use ImagePlugin's
@@ -138,6 +168,10 @@ pub fn Device.draw_standard(
         Metal.bind_sampler(encoder, bindings[i].sampler, i)
     }
     Metal.bind_fragment(encoder, lights, lights.len() * 4, 1)
+    {
+        errdefer { Metal.end(encoder) }
+        bind_local_lights(d, encoder, scene.local_lights, lighting.local_count)?
+    }
     issue_mesh(encoder, gpu)
     submit(encoder, commands)?
     true

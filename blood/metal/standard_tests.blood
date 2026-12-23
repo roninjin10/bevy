@@ -1,5 +1,12 @@
 namespace bevy_metal
 
+/// Compare the pixel centered on the world origin of a 17 by 17 target.
+priv fn expect_center(target: GpuImage, color: bevy.math.Vec3) needs { Metal } fails { MetalError } {
+    let expected = bevy.color.LinearRgba { red: color.x, green: color.y, blue: color.z }.to_u8_array()
+    let pixels = target.read(0, 0)?
+    for i in 0..4 { assert (pixels[576 + i].to_i64() - expected[i].to_i64()).abs() <= 1 }
+}
+
 priv fn pbr_view(size: bevy.math.UVec2) -> PbrView {
     let projection = bevy.camera.PerspectiveProjection {}
     let camera = bevy.camera.Camera {
@@ -48,13 +55,8 @@ test "Metal PBR direct lighting matches the Blood BRDF across materials and ligh
             m.properties.perceptual_roughness = 0.25 + (i / 16).to_f32() * 0.35
             let uniform = m.uniform({ _ => .None })
             let reference = surface.evaluate(uniform, dir, bevy.math.ONE)
-            let expected = bevy.color.LinearRgba { red: reference.x, green: reference.y, blue: reference.z }.to_u8_array()
             assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
-            let rgba = target.read(0, 0)?
-            for channel in 0..4 {
-                let got = rgba[576 + channel]
-                assert (got.to_i64() - expected[channel].to_i64()).abs() <= 1
-            }
+            expect_center(target, reference)?
         }
     }
 }
@@ -290,10 +292,126 @@ test "Metal PBR uses independent base and clearcoat tangent normals under reflec
                 surface.clearcoat_normal = frame.map_normal(top, u.flags, 1.0, false)
             }
             let color = surface.evaluate(u, dir, bevy.math.ONE)
-            let expected = bevy.color.LinearRgba { red: color.x, green: color.y, blue: color.z }.to_u8_array()
             assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, textures)?
-            let pixels = target.read(0, 0)?
-            for j in 0..4 { assert (pixels[576 + j].to_i64() - expected[j].to_i64()).abs() <= 1 }
+            expect_center(target, color)?
         }
+    }
+}
+
+@target(os: "macos")
+test "Metal PBR restricts occlusion to ambient light and preserves direct and emissive terms" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let source = GpuImages.new()
+        defer { source.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        source.sync(d, plugin, mut images, events)?
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let pipeline = d.standard_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let mesh = upload_quad(d)?
+        defer { mesh.release() }
+        let scene = pbr_view(image.size())
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        let occlusion = images.add(bevy.image.Image.new(bevy.image.Extent3d.new(2, 1, 1), .D2,
+            [0, 128], .R8Unorm, bevy.asset.RenderAssetUsages {})?)
+        defer { occlusion.release() }
+        let update = images.drain_events()
+        source.sync(d, plugin, mut images, update)?
+        let t = bevy.transform.GlobalTransform {}
+        scene.exposure = 0.5
+        scene.ambient = bevy.math.Vec3.new(1.0, 0.5, 0.0)
+        m.properties.emissive = bevy.color.LinearRgba { red: 0.0, green: 0.1, blue: 0.2 }
+        m.properties.perceptual_roughness = 0.8
+        let surface = bevy.pbr.DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let u = m.uniform({ _ => .None })
+        let direct = surface.evaluate(u, bevy.math.Z, bevy.math.ONE)
+        let ambient = surface.ambient(u, scene.ambient, bevy.math.ONE)
+        for i in 0..3 {
+            if i == 1 { m.set_texture(.Occlusion, occlusion.share()) }
+            m.properties.uv_transform.translation.x = if i == 2 { -0.25 } else { 0.25 }
+            let weight = if i == 0 { 1.0f32 } else if i == 1 { 128.0f32 / 255.0 } else { 0.0f32 }
+            let color = direct.add(ambient.scale(weight)).scale(scene.exposure).add(u.emissive.xyz())
+            assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+            expect_center(target, color)?
+        }
+    }
+}
+
+@target(os: "macos")
+test "Metal PBR point and spot illumination follows radius, cone, falloff and active record count" {
+    provide { Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let image = bevy.image.Image.new_target_texture(17, 17, .Rgba8Unorm, .None)?
+        let target = d.create_image(image, plugin)?
+        defer { target.release() }
+        let source = GpuImages.new()
+        defer { source.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(), bevy.image.Image.default())?
+        let events = images.drain_events()
+        source.sync(d, plugin, mut images, events)?
+        let depth = d.create_depth(17, 17)?
+        defer { depth.release() }
+        let pipeline = d.standard_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let mesh = upload_quad(d)?
+        defer { mesh.release() }
+        let scene = pbr_view(image.size())
+        let m = bevy.pbr.StandardMaterial.default()
+        defer { m.release() }
+        let t = bevy.transform.GlobalTransform {}
+        scene.lights.clear()
+        m.properties.perceptual_roughness = 0.65
+        m.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 0.8, green: 0.4, blue: 0.1 })
+        m.properties.clearcoat_perceptual_roughness = 0.42
+        let surface = bevy.pbr.DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let indices = bevy.pbr.ClusterIndices.new()
+        let settings = bevy.pbr.LightBufferSettings {}
+        let lights: Vec<bevy.pbr.ClusterLight> = []
+        for i in 0..32 {
+            let radius = (i % 4).to_f32() * 0.35
+            let count = if (i & 4) != 0 { 64u64 } else { 1u64 }
+            let lumens = 96.0f32 / count.to_f32()
+            let center = bevy.math.Vec3.new((i / 8).to_f32() * 0.35, 0.2, 2.0)
+            let kind: bevy.pbr.LightSource = if (i & 8) != 0 {
+                .Spot(bevy.light.SpotLight { intensity: lumens, radius, range: 4.0, inner_angle: 0.1, outer_angle: 0.45 })
+            } else { .Point(bevy.light.PointLight { intensity: lumens, range: 4.0, radius }) }
+            m.properties.clearcoat = if (i & 16) != 0 { 0.5 } else { 0.0 }
+            lights.clear()
+            for j in 0..count {
+                lights.push(bevy.pbr.ClusterLight {
+                    entity: bevy.ecs.Entity.new(j.to_u32(), 0)?, source: kind,
+                    transform: bevy.transform.GlobalTransform { translation: center }
+                })
+            }
+            let _ = scene.local_lights.prepare(lights, settings, mut indices)?
+            let record = lights[0].encode(settings, bevy.pbr.LightSlots {})?
+            let u = m.uniform({ _ => .None })
+            let color = surface.local_light(u, bevy.math.ZERO, record).scale(count.to_f32())
+            assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+            expect_center(target, color)?
+        }
+        let last = target.read(0, 0)?
+        lights[0].source = .Rect(bevy.light.RectLight {})
+        let _ = scene.local_lights.prepare(lights[..1], settings, mut indices)?
+        assert (try d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)) is .Err(.UnsupportedLight)
+        assert target.read(0, 0)? == last
+        let _ = scene.local_lights.prepare([], settings, mut indices)?
+        assert d.draw_standard(mut target, mut depth, pipeline, mesh, t, scene, m, source)?
+        assert target.read(0, 0)?[576..580] == [0u8, 0, 0, 255]
     }
 }

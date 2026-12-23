@@ -83,3 +83,69 @@ test "direct BRDF applies tangent handedness, two-channel reconstruction, scale 
     let n = raw.map_normal(bevy.math.Vec3.new(1.0, 0.5, 1.0), 0, 1.0, false).get()?
     assert (n.x - 2.0 * n.z).abs() < 0.000001
 }
+
+test "ambient BRDF accounts for material color, specular occlusion and per-channel visibility" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        m.properties.reflectance = 0.0
+        m.properties.base_color = .LinearRgba(bevy.color.LinearRgba { red: 1.0, green: 0.5, blue: 0.25 })
+        let surface = DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let light = bevy.math.Vec3.new(0.5, 1.0, 2.0)
+        let occlusion = bevy.math.Vec3.new(1.0, 0.5, 0.0)
+        let diffuse = surface.ambient(m.uniform({ _ => .None }), light, occlusion)
+        assert diffuse.sub(bevy.math.Vec3.new(0.226225, 0.113125, 0.0)).length() < 0.000001
+        m.properties.metallic = 1.0
+        m.properties.perceptual_roughness = 1.0
+        let u = m.uniform({ _ => .None })
+        assert surface.ambient(u, light, bevy.math.ZERO) == bevy.math.ZERO
+        let metal = surface.ambient(u, light, occlusion)
+        assert metal.sub(bevy.math.Vec3.new(0.22625, 0.11315, 0.0)).length() < 0.000001
+    }
+}
+
+test "local BRDF reproduces the zero-radius limit and the light range boundary" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let m = StandardMaterial.default()
+        defer { m.release() }
+        let source = ClusterLight {
+            entity: bevy.ecs.Entity.new(1, 0)?,
+            source: .Point(bevy.light.PointLight { range: 4.0, radius: 0.0, intensity: 16.0 * std.f32.PI }),
+            transform: bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(2.0) }
+        }
+        let light = source.encode(LightBufferSettings {}, LightSlots {})?
+        let surface = DirectSurface { normal: bevy.math.Z, view: bevy.math.Z }
+        let u = m.uniform({ _ => .None })
+        let dir = surface.evaluate(u, bevy.math.Z, bevy.math.ONE)
+        let point = surface.local_light(u, bevy.math.ZERO, light)
+        assert point.sub(dir.scale(0.87890625)).length() < 0.000001
+        assert surface.local_light(u, bevy.math.Z.scale(-2.0), light) == bevy.math.ZERO
+        assert surface.local_light(u, bevy.math.Z.scale(2.0), light) == bevy.math.ZERO
+        light.position_radius.w = 0.5
+        let finite = surface.local_light(u, bevy.math.ZERO, light)
+        assert finite.x > 0.0 && finite.x < point.x
+        assert surface.local_light(u, bevy.math.Z.scale(1.9999), light).is_finite()
+        m.properties.reflectance = 0.0
+        let lambert = surface.local_light(m.uniform({ _ => .None }), bevy.math.ZERO, light)
+        assert (lambert.x - 0.87890625 / std.f32.PI).abs() < 0.000001
+    }
+}
+
+test "local BRDF squared cone interpolation reconstructs both spot Y signs" {
+    provide { bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let source = ClusterLight {
+            entity: bevy.ecs.Entity.new(1, 0)?,
+            source: .Spot(bevy.light.SpotLight { inner_angle: 0.0, outer_angle: std.f32.PI / 3.0 }),
+            transform: bevy.transform.GlobalTransform { z: bevy.math.Y }
+        }
+        let down = source.encode(LightBufferSettings {}, LightSlots {})?
+        assert down.spot_attenuation(bevy.math.Y) == 1.0
+        assert down.spot_attenuation(bevy.math.Y.neg()) == 0.0
+        let edge = bevy.math.Vec3.new(0.4375f32.sqrt(), 0.75, 0.0)
+        assert (down.spot_attenuation(edge) - 0.25).abs() < 0.000001
+        source.transform.z = bevy.math.Y.neg()
+        let up = source.encode(LightBufferSettings {}, LightSlots {})?
+        assert (up.spot_attenuation(edge.neg()) - 0.25).abs() < 0.000001
+        assert up.spot_attenuation(bevy.math.X) == 0.0
+    }
+}

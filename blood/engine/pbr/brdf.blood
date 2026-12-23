@@ -76,39 +76,133 @@ pub fn f_ab(perceptual: f32, nv: f32) -> bevy.math.Vec2 {
     bevy.math.Vec2.new((z - 1.04 * a).max(0.00005), (w + 1.04 * a).max(0.00005))
 }
 
-/// Given normalized directions, evaluate direct diffuse and specular
-/// reflection. Clearcoat defaults to the base normal. Emission and ambient
-/// contributions are applied separately, once per fragment.
+priv fn StandardMaterialUniform.diffuse_color(m: StandardMaterialUniform) -> bevy.math.Vec3 {
+    m.base_color.xyz().scale(1.0 - m.metallic).scale(1.0 - m.specular_transmission)
+        .scale(1.0 - m.diffuse_transmission)
+}
+
+priv fn StandardMaterialUniform.specular_color(m: StandardMaterialUniform) -> bevy.math.Vec3 {
+    let dielectric = m.reflectance.scale(0.16).mul(m.reflectance)
+    dielectric.scale(1.0 - m.metallic).add(m.base_color.xyz().scale(m.metallic))
+}
+
+priv fn specular_occlusion(f0: bevy.math.Vec3) -> f32 {
+    f0.dot(bevy.math.ONE.scale(16.5)).max(0.0).min(1.0)
+}
+
+priv fn environment_brdf(color: bevy.math.Vec3, ab: bevy.math.Vec2) -> bevy.math.Vec3 {
+    color.scale(ab.x).add(bevy.math.ONE.scale(ab.y))
+}
+
+pub fn DirectSurface.ambient(
+    s: DirectSurface, m: StandardMaterialUniform, light: bevy.math.Vec3, visibility: bevy.math.Vec3
+) -> bevy.math.Vec3 {
+    let nv = s.normal.dot(s.view).max(0.0001).min(1.0)
+    let f0 = m.specular_color()
+    let diffuse = environment_brdf(m.diffuse_color(), f_ab(1.0, nv))
+    let specular = environment_brdf(f0, f_ab(m.roughness, nv))
+    diffuse.add(specular.scale(specular_occlusion(f0))).mul(light).mul(visibility)
+}
+
+/// Angular factor from the packed spot direction and precomputed cone.
+pub fn GpuClusteredLight.spot_attenuation(light: GpuClusteredLight, to_light: bevy.math.Vec3) -> f32 {
+    if (light.flags & SPOT_LIGHT) == 0 { return 1.0 }
+    let c = light.light_custom_data
+    let y = (1.0f32 - c.x * c.x - c.y * c.y).max(0.0).sqrt()
+    let axis = bevy.math.Vec3.new(c.x, if (light.flags & SPOT_LIGHT_Y_NEGATIVE) != 0 { -y } else { y }, c.y)
+    let cone = (-axis.dot(to_light) * c.z + c.w).max(0.0).min(1.0)
+    cone * cone
+}
+
+@derive(Copy)
+priv struct Incident {
+    direction: bevy.math.Vec3
+    radius_over_distance: f32 = 0.0
+    distance: f32 = 1.0
+}
+
+@derive(Copy)
+priv struct Highlight {
+    nl: f32, nh: f32, lh: f32
+    alpha: f32
+    intensity: f32
+}
+
+/// The representative point is different for each reflective layer.
+/// The positive clamp keeps the closest point in front of the surface
+/// even when the fragment lies inside the sphere.
+priv fn Incident.highlight(
+    light: Incident, n: bevy.math.Vec3, v: bevy.math.Vec3, alpha: f32
+) -> Highlight {
+    let l = light.direction
+    let ratio = light.radius_over_distance
+    let width = alpha
+    let strength = 1.0f32
+    if ratio > 0.0 {
+        let r = n.scale(2.0 * n.dot(v)).sub(v)
+        let delta = r.scale(l.dot(r).max(0.0001 / light.distance)).sub(l)
+        let length = delta.length()
+        if length > 0.0 { l = l.add(delta.scale((ratio / length).min(1.0))).try_normalize() ?? l }
+        let broader = (alpha + ratio * 0.5).min(1.0)
+        let norm = alpha / broader
+        let a2 = (1.0f32 - alpha) * (1.0 - alpha)
+        width += (broader - alpha) * (1.0 - a2 * a2)
+        let nl = n.dot(l).max(0.0).min(1.0)
+        strength = norm * norm * (nl / (nl + ratio * ratio).max(0.0001))
+    }
+    let h = l.add(v).try_normalize() ?? bevy.math.ZERO
+    Highlight {
+        nl: n.dot(l).max(0.0).min(1.0), nh: n.dot(h).max(0.0).min(1.0),
+        lh: l.dot(h).max(0.0).min(1.0), alpha: width, intensity: strength
+    }
+}
+
+priv fn shade(s: DirectSurface, material: StandardMaterialUniform, light: Incident) -> bevy.math.Vec3 {
+    let nl = s.normal.dot(light.direction).max(0.0).min(1.0)
+    let nv = s.normal.dot(s.view).max(0.0001).min(1.0)
+    let alpha = roughness(material.roughness)
+    let spec = light.highlight(s.normal, s.view, alpha)
+    let lh = if light.radius_over_distance == 0.0 { spec.lh } else {
+        let h = light.direction.add(s.view).try_normalize() ?? bevy.math.ZERO
+        light.direction.dot(h).max(0.0).min(1.0)
+    }
+    let scatter = 0.5f32 + 2.0 * alpha * lh * lh
+    let diffuse = material.diffuse_color().scale(schlick(1.0, scatter, nl) * schlick(1.0, scatter, nv) / std.f32.PI)
+    let f0 = material.specular_color()
+    let f90 = bevy.math.ONE.scale(specular_occlusion(f0))
+    let fresnel = f0.add(f90.sub(f0).scale(pow5(1.0 - spec.lh)))
+    let ab = f_ab(material.roughness, nv)
+    let compensation = bevy.math.ONE.add(f0.scale(1.0 / (ab.x + ab.y) - 1.0))
+    let specular = fresnel.scale(spec.intensity * distribution(spec.alpha, spec.nh) * smith(spec.alpha, nv, spec.nl)).mul(compensation)
+    if material.clearcoat <= 0.0 { return diffuse.scale(nl).add(specular.scale(spec.nl)) }
+    let top = light.highlight(s.clearcoat_normal ?? s.normal, s.view, roughness(material.clearcoat_perceptual_roughness))
+    let fc = schlick(0.04, 1.0, top.lh) * material.clearcoat
+    let inv = 1.0f32 - fc
+    let clamped_lh = top.lh.max(0.0001)
+    let coat = top.intensity * distribution(top.alpha, top.nh) * (0.25 / (clamped_lh * clamped_lh)) * fc
+    diffuse.scale(nl).add(specular.scale(inv * spec.nl)).scale(inv).add(bevy.math.ONE.scale(coat * top.nl))
+}
+
+/// Evaluate a directional source given normalized world-space vectors.
 pub fn DirectSurface.evaluate(
     s: DirectSurface, material: StandardMaterialUniform,
     direction: bevy.math.Vec3, radiance: bevy.math.Vec3
 ) -> bevy.math.Vec3 {
-    let nl = s.normal.dot(direction).max(0.0).min(1.0)
-    let coat_normal = s.clearcoat_normal ?? s.normal
-    let coat_nl = coat_normal.dot(direction).max(0.0).min(1.0)
-    if nl == 0.0 && (material.clearcoat <= 0.0 || coat_nl == 0.0) { return bevy.math.ZERO }
-    let .Some(h) = direction.add(s.view).try_normalize() else { return bevy.math.ZERO }
-    let nv = s.normal.dot(s.view).max(0.0001).min(1.0)
-    let nh = s.normal.dot(h).max(0.0).min(1.0)
-    let lh = direction.dot(h).max(0.0).min(1.0)
-    let alpha = roughness(material.roughness)
-    let albedo = material.base_color.xyz()
-    let diffuse_color = albedo.scale(1.0 - material.metallic).scale(1.0 - material.specular_transmission)
-        .scale(1.0 - material.diffuse_transmission)
-    let scatter = 0.5f32 + 2.0 * alpha * lh * lh
-    let diffuse = diffuse_color.scale(schlick(1.0, scatter, nl) * schlick(1.0, scatter, nv) / std.f32.PI)
-    let dielectric = material.reflectance.scale(0.16).mul(material.reflectance)
-    let f0 = dielectric.scale(1.0 - material.metallic).add(albedo.scale(material.metallic))
-    let f90 = bevy.math.ONE.scale(f0.dot(bevy.math.ONE.scale(16.5)).max(0.0).min(1.0))
-    let fresnel = f0.add(f90.sub(f0).scale(pow5(1.0 - lh)))
-    let ab = f_ab(material.roughness, nv)
-    let compensation = bevy.math.ONE.add(f0.scale(1.0 / (ab.x + ab.y) - 1.0))
-    let specular = fresnel.scale(distribution(alpha, nh) * smith(alpha, nv, nl)).mul(compensation)
-    if material.clearcoat <= 0.0 { return diffuse.add(specular).scale(nl).mul(radiance) }
-    let fc = schlick(0.04, 1.0, lh) * material.clearcoat
-    let inv = 1.0f32 - fc
-    let clamped_lh = lh.max(0.0001)
-    let coat_nh = coat_normal.dot(h).max(0.0).min(1.0)
-    let coat = distribution(roughness(material.clearcoat_perceptual_roughness), coat_nh) * (0.25 / (clamped_lh * clamped_lh)) * fc
-    diffuse.add(specular.scale(inv)).scale(inv * nl).add(bevy.math.ONE.scale(coat * coat_nl)).mul(radiance)
+    shade(s, material, Incident { direction }).mul(radiance)
+}
+
+/// Evaluate point or spot radiance before shadows and camera exposure.
+pub fn DirectSurface.local_light(
+    s: DirectSurface, material: StandardMaterialUniform, position: bevy.math.Vec3, light: GpuClusteredLight
+) -> bevy.math.Vec3 {
+    if (light.flags & RECT_LIGHT) != 0 { return bevy.math.ZERO }
+    let delta = light.position_radius.xyz().sub(position)
+    let d2 = delta.dot(delta)
+    let c = light.color_inverse_square_range
+    let attenuation = distance_attenuation(d2, c.w)
+    if attenuation == 0.0 || d2 == 0.0 { return bevy.math.ZERO }
+    let distance = d2.sqrt()
+    let direction = delta.scale(1.0 / distance)
+    let incident = Incident { direction, distance, radius_over_distance: light.position_radius.w / distance }
+    shade(s, material, incident).mul(c.xyz()).scale(attenuation * light.spot_attenuation(direction))
 }
