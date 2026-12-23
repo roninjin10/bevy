@@ -1,0 +1,125 @@
+namespace parity
+
+priv fn pose_rotation(i: u64) -> bevy.math.Quat {
+    match i % 7 {
+        0 => bevy.math.Quat {},
+        1 => bevy.math.Quat { xyz: bevy.math.X, w: 0.0 },
+        2 => bevy.math.Quat { xyz: bevy.math.Y, w: 0.0 },
+        3 => bevy.math.Quat { xyz: bevy.math.Z, w: 0.0 },
+        4 => bevy.math.Quat { xyz: bevy.math.Vec3.new(0.5, 0.5, 0.5), w: 0.5 },
+        5 => bevy.math.Quat { xyz: bevy.math.Vec3.new(-0.5, 0.5, -0.5), w: 0.5 },
+        // The fixture negates all four components, including signed zeros.
+        _ => bevy.math.Quat { xyz: bevy.math.ZERO.neg(), w: -1.0 }
+    }
+}
+
+priv fn pose_value(k: u64, n: u64) -> f32 {
+    ((k * 31 + n * 43) % 197).to_f32() / 64.0 - 1.0
+}
+
+priv fn pose_clip(k: u64, target: bevy.animation.AnimationTargetId) -> bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>
+    fails { bevy.curve.SampleError } {
+    let clip = bevy.animation.AnimationClip.new<bevy.animation.PoseTrack, u8>()
+    let times: Vec<f32> = [0.0, 0.5, 1.25]
+    let positions: Vec<(f32, bevy.math.Vec3)> = []
+    let rotations: Vec<(f32, bevy.math.Quat)> = []
+    let scales: Vec<(f32, bevy.math.Vec3)> = []
+    for n in 0..3 {
+        let v = bevy.math.Vec3.new(pose_value(k, n), pose_value(k, n + 1), pose_value(k, n + 2))
+        positions.push((times[n], v))
+        rotations.push((times[n], pose_rotation(k + n)))
+        scales.push((times[n], bevy.math.ONE.scale(v.x)))
+    }
+    if k % 4 != 0 {
+        clip.add_curve_to_target(target, .Translation(.Linear(bevy.animation.BlendableKeyframeCurve.new(move positions)?)))
+    }
+    if k % 5 != 0 {
+        clip.add_curve_to_target(target, .Rotation(.Linear(bevy.animation.BlendableKeyframeCurve.new(move rotations)?)))
+    }
+    if k % 3 != 0 {
+        clip.add_curve_to_target(target, .Scale(.Stepped(bevy.animation.SteppedKeyframeCurve.new(move scales)?)))
+    }
+    let weights: Vec<f32> = []
+    for n in 0..6 { weights.push(pose_value(k, n)) }
+    clip.add_curve_to_target(target, .Weights(bevy.animation.WideKeyframeCurve.linear(move times, move weights)?))
+    move clip
+}
+
+priv fn compare_pose(values: [f32], data: [u8], mut at: u64, i: u64, frame: u64)
+    needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    for j in 0..values.len() {
+        if at + 4 > data.len() { fail .PoseMismatch }
+        let actual = values[j].to_bits()
+        let expected = std.bytes.load_u32_le(data, at)
+        if actual != expected {
+            std.sys.Stdio.write_out("Pose $i frame $frame channel $j at byte $at expected $expected found $actual\n")?
+            fail .PoseMismatch
+        }
+        at += 4
+    }
+}
+
+priv fn pose_graph(
+    mut clips: bevy.asset.Assets<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>,
+    data: [u8], mut at: u64, i: u64
+) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let target = bevy.animation.AnimationTargetId.from_names(["Root", "Body"])
+    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
+    let root = graph.root()
+    let layer = graph.add_additive_blend(0.75, root)
+    let ordinary = graph.add_blend(1.0, root)
+    let p = bevy.animation.AnimationPlayer.new()
+    for j in 0..6 {
+        let k = i * 5 + j
+        let .Ok(clip) = try pose_clip(k, target) else { fail .PoseMismatch }
+        let v = clip.sample_translation(target, j.to_f32() * 0.5 - 0.75) ?? bevy.math.ONE.scale(-9.0)
+        compare_pose([v.x, v.y, v.z], data, mut at, i, j)?
+        let id: bevy.asset.AssetId<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>> =
+            .Uuid(bevy.asset.Uuid { high: 0, low: j + 1 })
+        if (try clips.insert(id, move clip)) is .Err(_) { fail .PoseMismatch }
+        let node = graph.add_clip(id, (1 + k % 4).to_f32() * 0.25, if j % 2 == 0 { layer } else { ordinary })
+        if i % 11 != 0 {
+            p.play(node)
+            assert p.edit(node, { mut active =>
+                active.repeat()
+                active.weight = ((i + 3 * j) % 5).to_f32() * 0.25
+                if k % 7 == 0 { active.pause() }
+            })
+        }
+    }
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .PoseMismatch }
+    let .Ok(actor) = try w.spawn_empty() else { fail .PoseMismatch }
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    meshes.insert_morph_weights(mut w, actor, [-1.0, -1.0, -1.0], .None) catch { _ => { fail .PoseMismatch } }
+    if (try w.insert_spatial(actor, [.Transform(bevy.transform.Transform {})])) is .Err(_) { fail .PoseMismatch }
+    let .Ok(order) = try graph.thread() else { fail .PoseMismatch }
+    let sub = order.for_target(graph, clips, target)
+    let evaluator = bevy.animation.PoseEvaluator.new()
+    for frame in 0..16 {
+        graph.advance(mut p, clips, 0.125)
+        if (try sub.evaluate_pose(graph, clips, p, mut evaluator)) is .Err(_) { fail .PoseMismatch }
+        if (try evaluator.commit_to(mut w, actor)) is .Err(_) { fail .PoseMismatch }
+        let .Some(t) = w.transform(actor) else { fail .PoseMismatch }
+        let .Some(morph) = w.morph_weights(actor) else { fail .PoseMismatch }
+        let weights = morph.weights()
+        let q = bevy.animation.interpolate_with_cubic_bezier(
+            pose_rotation(i), pose_rotation(i + 1), pose_rotation(i + 2), pose_rotation(i + 3),
+            frame.to_f32() * 0.125 - 0.25, (i % 9).to_f32() * 0.25
+        )
+        compare_pose([
+            t.translation.x, t.translation.y, t.translation.z,
+            t.rotation.xyz.x, t.rotation.xyz.y, t.rotation.xyz.z, t.rotation.w,
+            t.scale.x, t.scale.y, t.scale.z, weights[0], weights[1], weights[2],
+            q.xyz.x, q.xyz.y, q.xyz.z, q.w
+        ], data, mut at, i, frame)?
+    }
+}
+
+priv fn animation_poses(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let clips = bevy.asset.Assets.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
+    defer { clips.deinit() }
+    let at: u64 = 0
+    for i in 0..128 { pose_graph(mut clips, data, mut at, i)? }
+    if at != data.len() { fail .PoseMismatch }
+}

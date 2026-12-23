@@ -1,0 +1,71 @@
+namespace bevy.animation
+
+@derive(Copy, Eq)
+pub enum PoseError { MissingTransform(bevy.ecs.Entity), MissingMorphWeights(bevy.ecs.Entity) }
+
+@derive(AnimationCurveEvaluator)
+pub struct PoseEvaluator {
+    priv translation: CurveEvaluator<bevy.math.Vec3>
+    priv rotation: CurveEvaluator<bevy.math.Quat>
+    priv scale: CurveEvaluator<bevy.math.Vec3>
+    priv weights: WeightsCurveEvaluator
+}
+
+pub fn PoseEvaluator.new() -> PoseEvaluator {
+    PoseEvaluator {
+        translation: CurveEvaluator.new<bevy.math.Vec3>(),
+        rotation: CurveEvaluator.new<bevy.math.Quat>(),
+        scale: CurveEvaluator.new<bevy.math.Vec3>(),
+        weights: WeightsCurveEvaluator.new()
+    }
+}
+
+pub fn PoseEvaluator.apply(
+    mut e: PoseEvaluator, track: PoseTrack, node: BlendNodeIndex, weight: f32, time: f32
+) fails { WeightsError } {
+    match track {
+        .Translation(c) => e.translation.apply(node, weight, c.sample_clamped(time)),
+        .Rotation(c) => e.rotation.apply(node, weight, c.sample_clamped(time)),
+        .Scale(c) => e.scale.apply(node, weight, c.sample_clamped(time)),
+        .Weights(c) => {
+            if (try e.weights.apply_curve(c, node, weight, time)) is .Err(err) {
+                e = PoseEvaluator.new()
+                fail err
+            }
+        }
+    }
+}
+
+pub fn ThreadedBlendSubgraph.evaluate_pose<E>(
+    t: ThreadedBlendSubgraph, graph: BlendGraph<AnimationClip<PoseTrack, E>>,
+    clips: bevy.asset.Assets<AnimationClip<PoseTrack, E>>, player: AnimationPlayer,
+    mut evaluator: PoseEvaluator
+) fails { WeightsError } {
+    t.evaluate_with(graph, clips, player, mut evaluator, { mut e, curve, id, weight, time =>
+        e.apply(curve, id, weight, time)?
+    })?
+}
+
+/// Update only components with samples. A missing destination consumes
+/// the pending samples, preventing them from reaching a later target.
+pub fn PoseEvaluator.commit_to<B>(
+    mut e: PoseEvaluator, mut world: bevy.ecs.World<B>, actor: bevy.ecs.Entity
+) -> bool fails { PoseError } {
+    let position = e.translation.commit()
+    let rotation = e.rotation.commit()
+    let scale = e.scale.commit()
+    let changed = position.is_some() || rotation.is_some() || scale.is_some()
+    if changed {
+        let found = world.edit_transform(actor, { mut t =>
+            if position is .Some(v) { t.translation = v }
+            if rotation is .Some(q) { t.rotation = q }
+            if scale is .Some(s) { t.scale = s }
+        })
+        if !found {
+            reset_weights(mut e.weights)
+            fail .MissingTransform(actor)
+        }
+    }
+    let .Ok(morphed) = try e.weights.commit_to(mut world, actor) else { fail .MissingMorphWeights(actor) }
+    changed || morphed
+}

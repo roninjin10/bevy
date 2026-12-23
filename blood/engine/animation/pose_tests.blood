@@ -1,0 +1,65 @@
+namespace bevy.animation
+
+test "animation pose evaluator commits only sampled components and tracks changes" {
+    let w = bevy.ecs.World.new<u8>()?
+    let actor = w.spawn_empty()?
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    meshes.insert_morph_weights(mut w, actor, [0.25, 0.75], .None)?
+    w.insert_spatial(actor, [.Transform(bevy.transform.Transform { scale: bevy.math.X })])?
+    w.clear_trackers()
+    let e = PoseEvaluator.new()
+    let node = BlendNodeIndex { index: 1 }
+    let track = PoseTrack.Translation(.Constant(ConstantCurve { domain: bevy.curve.UNIT, value: bevy.math.Y }))
+    e.apply(track, node, 1.0, 0.25)?
+    assert e.commit_to(mut w, actor)?
+    assert w.transform(actor) is .Some(t) && t.translation == bevy.math.Y && t.scale == bevy.math.X
+    assert w.is_changed(actor, bevy.ecs.TRANSFORM) && !w.is_added(actor, bevy.ecs.TRANSFORM)
+    assert !w.is_changed(actor, bevy.ecs.MORPH_WEIGHTS)
+    w.clear_trackers()
+    assert !e.commit_to(mut w, actor)?
+    assert !w.is_changed(actor, bevy.ecs.TRANSFORM)
+    let morph = PoseTrack.Weights(WideKeyframeCurve.linear<f32>([0.0, 1.0], [0.0, 1.0])?)
+    e.apply(morph, node, 1.0, 0.5)?
+    assert e.commit_to(mut w, actor)?
+    assert !w.is_changed(actor, bevy.ecs.TRANSFORM)
+    assert w.is_changed(actor, bevy.ecs.MORPH_WEIGHTS)
+    assert w.morph_weights(actor) is .Some(pose) && pose.weights()[0] == 0.5 && pose.weights()[1] == 0.75
+}
+
+test "animation pose evaluator clears sibling properties on a failed track or commit" {
+    let w = bevy.ecs.World.new<u8>()?
+    let actor = w.spawn_empty()?
+    let node = BlendNodeIndex { index: 1 }
+    let e = PoseEvaluator.new()
+    let scale = PoseTrack.Scale(.Constant(ConstantCurve { domain: bevy.curve.UNIT, value: bevy.math.Y }))
+    let one = PoseTrack.Weights(WideKeyframeCurve.linear<f32>([0.0, 1.0], [0.0, 1.0])?)
+    let two = PoseTrack.Weights(WideKeyframeCurve.linear<f32>([0.0, 1.0], [0.0, 1.0, 0.0, 1.0])?)
+    e.apply(scale, node, 1.0, 0.5)?
+    e.apply(one, node, 1.0, 0.5)?
+    assert (try e.apply(two, node, 1.0, 0.5)) is .Err(.MismatchedWidth(1, 2))
+    assert !e.commit_to(mut w, actor)?
+    e.apply(scale, node, 1.0, 0.5)?
+    assert (try e.commit_to(mut w, actor)) is .Err(.MissingTransform(id)) && id == actor
+    assert !e.commit_to(mut w, actor)?
+    e.apply(one, node, 1.0, 0.5)?
+    assert (try e.commit_to(mut w, actor)) is .Err(.MissingMorphWeights(id)) && id == actor
+    assert !e.commit_to(mut w, actor)?
+}
+
+test "animation pose commits transform and discards failed weights before the next entity" {
+    let w = bevy.ecs.World.new<u8>()?
+    let actor = w.spawn_empty()?
+    w.insert_spatial(actor, [.Transform(bevy.transform.Transform {})])?
+    let node = BlendNodeIndex { index: 0 }
+    let e = PoseEvaluator.new()
+    let scale = PoseTrack.Scale(.Constant(ConstantCurve { domain: bevy.curve.UNIT, value: bevy.math.X }))
+    let weights = PoseTrack.Weights(WideKeyframeCurve.linear<f32>([0.0, 1.0], [0.0, 1.0])?)
+    e.apply(scale, node, 1.0, 0.5)?
+    e.apply(weights, node, 1.0, 0.5)?
+    assert (try e.commit_to(mut w, actor)) is .Err(.MissingMorphWeights(id)) && id == actor
+    assert w.transform(actor) is .Some(t) && t.scale == bevy.math.X
+    w.clear_trackers()
+    assert !e.commit_to(mut w, actor)?
+    assert !w.is_changed(actor, bevy.ecs.TRANSFORM)
+}
