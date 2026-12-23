@@ -79,27 +79,43 @@ pub fn ReflectComponent.reflect<B: ComponentSet + ReflectComponents>(
 pub fn ReflectComponent.insert<B: ComponentSet + ReflectComponents>(
     c: ReflectComponent<B>, mut w: World<B>, id: Entity, source: bevy.reflect.DynamicValue
 ) -> bool fails { ReflectComponentError } {
+    c.insert_observed(mut w, id, source, { _, _, _ => })?
+}
+
+pub fn ReflectComponent.insert_observed<B: ComponentSet + ReflectComponents>(
+    c: ReflectComponent<B>, mut w: World<B>, id: Entity, source: bevy.reflect.DynamicValue,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> bool fails { ReflectComponentError } {
     if !w.contains(id) { fail .Storage(.NotSpawned) }
     let value = ReflectComponents.build<B>(c.slot, source)?
-    store_reflected(c, mut w, id, move value)?
+    store_reflected(c, mut w, id, move value, dispatch)?
 }
 
 priv fn store_reflected<B: ComponentSet>(
-    c: ReflectComponent<B>, mut w: World<B>, id: Entity, move value: B
+    c: ReflectComponent<B>, mut w: World<B>, id: Entity, move value: B,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
 ) -> bool fails { ReflectComponentError } {
     let key = match (try c.register_component(mut w)) {
         .Ok(k) => k,
         .Err(err) => fail .Storage(err),
     }
-    match (try w.insert_component(id, key, move value)) {
+    match (try w.insert_component_observed(id, key, move value, dispatch)) {
         .Ok(added) => added,
         .Err(err) => fail .Storage(err),
     }
 }
 
 pub fn ReflectComponent.take<B: ComponentSet>(c: ReflectComponent<B>, mut w: World<B>, id: Entity) -> Option<B> {
+    c.take_observed(mut w, id, { _, _, _ => })
+}
+
+pub fn ReflectComponent.take_observed<B: ComponentSet>(
+    c: ReflectComponent<B>, mut w: World<B>, id: Entity,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Option<B> {
     if !c.contains(w, id) { return .None }
-    w.take_typed(id, c.id)
+    let .Some(key) = w.typed_id(c.id) else { return .None }
+    w.take_component_observed(id, key, dispatch)
 }
 
 pub fn ReflectComponent.remove<B: ComponentSet>(c: ReflectComponent<B>, mut w: World<B>, id: Entity) {
@@ -150,7 +166,7 @@ pub fn ReflectComponent.apply_or_insert_mapped<B: ComponentSet + ReflectComponen
     if c.immutable || !c.contains(w, id) {
         let built = ReflectComponents.build<B>(c.slot, patch)?
         let mapped = ReflectComponents.remapped<B>(move built, mut mapper)
-        return store_reflected(c, mut w, id, move mapped)?
+        return store_reflected(c, mut w, id, move mapped, { _, _, _ => })?
     }
     apply_with(c, mut w, id, patch, { move value =>
         ReflectComponents.remapped<B>(move value, mut mapper)

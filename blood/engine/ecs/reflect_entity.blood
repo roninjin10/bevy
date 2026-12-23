@@ -10,37 +10,58 @@ pub enum ReflectedTake<B> {
 pub fn World.insert_reflect<B: ComponentSet + ReflectComponents>(
     mut w: World<B>, id: Entity, value: bevy.reflect.DynamicValue, registry: ComponentRegistry<B>
 ) fails { ReflectComponentError } {
+    w.insert_reflect_observed(id, value, registry, { _, _, _ => })?
+}
+
+pub fn World.insert_reflect_observed<B: ComponentSet + ReflectComponents>(
+    mut w: World<B>, id: Entity, value: bevy.reflect.DynamicValue, registry: ComponentRegistry<B>,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { ReflectComponentError } {
     if !w.contains(id) { fail .Storage(.NotSpawned) }
     let .Some(ty) = value.represented_type() else { fail .UnknownType }
     if registry.get(ty.id) is .Some(component) {
-        let _ = component.insert(mut w, id, value)?
+        let _ = component.insert_observed(mut w, id, value, dispatch)?
         return
     }
     let .Some(bundle) = registry.bundle(ty.id) else { fail .UnknownType }
-    bundle.insert(mut w, id, value)?
+    bundle.insert_observed(mut w, id, value, dispatch)?
 }
 
 pub fn World.take_reflect<B: ComponentSet>(
     mut w: World<B>, id: Entity, path: str, registry: ComponentRegistry<B>
 ) -> Option<ReflectedTake<B>> fails { ComponentError } {
+    w.take_reflect_observed(id, path, registry, { _, _, _ => })?
+}
+
+pub fn World.take_reflect_observed<B: ComponentSet>(
+    mut w: World<B>, id: Entity, path: str, registry: ComponentRegistry<B>,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Option<ReflectedTake<B>> fails { ComponentError } {
     if !w.contains(id) { fail .NotSpawned }
     let .Some(ty) = registry.types.get_with_type_path(path) else { return .None }
     if registry.get(ty.id) is .Some(component) {
-        let .Some(value) = component.take(mut w, id) else { return .None }
+        let .Some(value) = component.take_observed(mut w, id, dispatch) else { return .None }
         return .Some(.Component(move value))
     }
     let .Some(bundle) = registry.bundle(ty.id) else { return .None }
-    let .Some(values) = bundle.take(mut w, id)? else { return .None }
+    let .Some(values) = w.take_bundle_observed(id, bundle.types, dispatch)? else { return .None }
     .Some(.Bundle(move values))
 }
 
 pub fn World.remove_reflect<B: ComponentSet>(
     mut w: World<B>, id: Entity, path: str, registry: ComponentRegistry<B>
 ) fails { ComponentError } {
+    w.remove_reflect_observed(id, path, registry, { _, _, _ => })?
+}
+
+pub fn World.remove_reflect_observed<B: ComponentSet>(
+    mut w: World<B>, id: Entity, path: str, registry: ComponentRegistry<B>,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { ComponentError } {
     if !w.contains(id) { fail .NotSpawned }
     let .Some(ty) = registry.types.get_with_type_path(path) else { return }
-    if registry.get(ty.id) is .Some(component) { component.remove(mut w, id) }
-    else if registry.bundle(ty.id) is .Some(bundle) { bundle.remove(mut w, id)? }
+    if registry.get(ty.id) is .Some(component) { let _ = component.take_observed(mut w, id, dispatch) }
+    else if registry.bundle(ty.id) is .Some(bundle) { w.remove_bundle_observed(id, bundle.types, dispatch)? }
 }
 
 @derive(Copy, Eq)
@@ -61,13 +82,20 @@ pub fn Commands.remove_reflect<B>(mut queue: Commands<B>, id: Entity, path: str)
 pub fn Commands.apply_with_registry<B: ComponentSet + ReflectComponents>(
     mut queue: Commands<B>, mut w: World<B>, registry: ComponentRegistry<B>
 ) fails { CommandError } {
+    queue.apply_with_registry_observed(mut w, registry, { _, _, _ => })?
+}
+
+pub fn Commands.apply_with_registry_observed<B: ComponentSet + ReflectComponents>(
+    mut queue: Commands<B>, mut w: World<B>, registry: ComponentRegistry<B>,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { CommandError } {
     queue.pending.reverse()
     defer { queue.pending.reverse() }
-    while drain_until_reflect(mut queue, mut w, { _, _, _ => })? is .Some((id, op)) {
+    while drain_until_reflect(mut queue, mut w, dispatch)? is .Some((id, op)) {
         match move op {
             .Insert(packed) => {
                 let value = packed.unpack()
-                match (try w.insert_reflect(id, value, registry)) {
+                match (try w.insert_reflect_observed(id, value, registry, dispatch)) {
                     .Ok(_) => {},
                     .Err(.UnknownType) => fail .Reflection(id, .UnknownType),
                     .Err(.Storage(reason)) => fail .Reflection(id, .Storage(reason)),
@@ -75,7 +103,7 @@ pub fn Commands.apply_with_registry<B: ComponentSet + ReflectComponents>(
                 }
             },
             .Remove(path) => {
-                if (try w.remove_reflect(id, path, registry)) is .Err(reason) {
+                if (try w.remove_reflect_observed(id, path, registry, dispatch)) is .Err(reason) {
                     fail .Reflection(id, .Storage(reason))
                 }
             },

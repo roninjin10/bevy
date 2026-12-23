@@ -109,3 +109,57 @@ test "entity reflection commands preserve resource writes and reject malformed t
     q.discard(mut w)
     assert q.is_empty() && !reserved(w.entities, reserved_id)
 }
+
+test "reflected lifecycle routes component and bundle commands in order with typed operations" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    let w = World.new<SceneData>()?
+    w.register_components()?
+    let actor = w.typed_id(bevy.reflect.TypeId.of<Player>()).get()?
+    let level = w.typed_id(bevy.reflect.TypeId.of<Rank>()).get()?
+    let kinds: Vec<Lifecycle> = [.Add, .Insert, .Discard, .Remove, .Despawn]
+    for kind in kinds { let _ = w.observe_lifecycle(kind, [], [actor, level])? }
+    let q = Commands.new<SceneData>()
+    let id = q.spawn_empty(mut w)?
+    let member = sample_member().member
+    q.insert_reflect(id, bevy.reflect.to_dynamic(member)?)
+    q.insert_reflect(id, bevy.reflect.to_dynamic(member.player)?)
+    q.try_remove(id, actor)
+    q.remove_reflect(id, "bevy.ecs.TeamMember")
+    q.remove_reflect(id, "missing")
+    q.try_despawn(id)
+    let seen: Vec<Lifecycle> = []
+    q.apply_with_registry_observed(mut w, r, { event, keys, world =>
+        assert event.entity == id && world.contains(id)
+        if seen.len() < 2 { assert keys == [actor, level] }
+        else if seen.len() < 6 { assert keys == [actor] }
+        else { assert keys == [level] }
+        seen.push(event.kind)
+    })?
+    assert seen == [.Add, .Insert, .Discard, .Insert, .Discard, .Remove, .Discard, .Remove]
+    assert !w.contains(id)
+}
+
+test "reflected lifecycle dispatch happens after validation and failed writes preserve the command suffix" {
+    let r = ComponentRegistry.new<SceneData>()?
+    ComponentRegistry.register_bundle<SceneData, TeamMember>(mut r)?
+    let w = World.new<SceneData>()?
+    w.register_components()?
+    let actor = w.typed_id(bevy.reflect.TypeId.of<Player>()).get()?
+    let _ = w.observe_lifecycle(.Add, [], [actor])?
+    let id = w.spawn_empty()?
+    let q = Commands.new<SceneData>()
+    q.insert_reflect(id, bevy.reflect.DynamicValue.structure())
+    q.insert_reflect(id, bevy.reflect.to_dynamic(sample_member().member)?)
+    let result = try q.apply_with_registry_observed(mut w, r, { _, _, _ => assert false })
+    assert result is .Err(.Reflection(e, .UnknownType)) && e == id && q.len() == 1
+    let count: u32 = 0
+    q.apply_with_registry_observed(mut w, r, { _, _, _ => count += 1 })?
+    assert count == 1
+    let _ = w.observe_lifecycle(.Remove, [], [actor])?
+    let taken = w.take_reflect_observed(id, "bevy.ecs.TeamMember", r, { event, keys, world =>
+        assert event.kind == .Remove && keys.len() == 2 && world.has_component(id, actor)
+        count += 1
+    })?
+    assert count == 2 && taken is .Some(.Bundle(items)) && items.len() == 2
+}

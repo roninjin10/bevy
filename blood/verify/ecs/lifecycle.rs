@@ -1,9 +1,19 @@
+use bevy_ecs::reflect::{ReflectBundle, ReflectCommandExt};
 use bevy_ecs::{archetype::Archetype, prelude::*};
+use bevy_reflect::{PartialReflect, Reflect, TypePath};
 use std::fmt::Write;
+#[derive(Bundle, Reflect)]
+#[reflect(Bundle)]
+struct Pair {
+    dense: A,
+    sparse: S,
+}
 
-#[derive(Component)]
+#[derive(Component, Reflect)]
+#[reflect(Component)]
 struct A(u32);
-#[derive(Component)]
+#[derive(Component, Reflect)]
+#[reflect(Component)]
 #[component(storage = "SparseSet")]
 struct S(u32);
 #[derive(Resource, Default)]
@@ -15,9 +25,12 @@ fn snapshot(w: &mut World, e: Entity) {
     println!("{a}{s}{}", std::mem::take(&mut w.resource_mut::<Trace>().0));
 }
 fn main() {
+    let types = AppTypeRegistry::default();
+    types.write().register::<Pair>();
     for n in 0..256 {
         let mut w = World::new();
         w.init_resource::<Trace>();
+        w.insert_resource(types.clone());
         let a = w.register_component::<A>();
         let s = w.register_component::<S>();
         let mask = move |arch: Option<&Archetype>| {
@@ -142,5 +155,45 @@ fn main() {
         }
         w.flush();
         snapshot(&mut w, next);
+        let target = if n & 64 == 0 {
+            next
+        } else {
+            w.spawn_empty().id()
+        };
+        let mut cmds = w.commands();
+        let mut entity = cmds.entity(target);
+        if n & 1 != 0 {
+            entity.insert_reflect(Box::new(A(5)));
+        }
+        if n & 2 != 0 {
+            entity.remove_reflect(S::type_path());
+        }
+        if n & 4 != 0 {
+            entity.insert_reflect(
+                Pair {
+                    dense: A(8),
+                    sparse: S(9),
+                }
+                .to_dynamic()
+                .unwrap(),
+            );
+        }
+        if n & 8 != 0 {
+            entity.try_insert(S(3));
+        }
+        if n & 16 != 0 {
+            entity.remove_reflect(A::type_path());
+        }
+        if n & 32 != 0 {
+            entity.remove_reflect(Pair::type_path());
+        }
+        w.flush();
+        snapshot(&mut w, target);
+        if n & 128 != 0 {
+            let _ = w.entity_mut(target).take_reflect(Pair::type_path().into());
+        } else {
+            w.entity_mut(target).remove_reflect(S::type_path().into());
+        }
+        snapshot(&mut w, target);
     }
 }

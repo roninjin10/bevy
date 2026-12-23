@@ -44,11 +44,48 @@ priv fn record_lifecycle(
     trace = "$trace $label$code-$old$new-${lifecycle_values(w, keys, event.entity)}"
 }
 
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct ReflectedPair { dense: Coordinates, sparse: Motion }
+
+priv fn reflected_lifecycle(
+    mut out: Vec<str>, mut w: bevy.ecs.World<GameValue>, registry: bevy.ecs.ComponentRegistry<GameValue>,
+    keys: LifecycleKeys, id: bevy.ecs.Entity, i: u64
+) fails { bevy.ecs.ComponentError, bevy.ecs.CommandError, bevy.reflect.ReflectCloneError } {
+    let commands = bevy.ecs.Commands.new<GameValue>()
+    if i & 1 != 0 { commands.insert_reflect(id, bevy.reflect.to_dynamic(Coordinates { x: 5, y: 0 })?) }
+    if i & 2 != 0 { commands.remove_reflect(id, "parity.Motion") }
+    if i & 4 != 0 {
+        let pair = ReflectedPair { dense: Coordinates { x: 8, y: 0 }, sparse: Motion { dx: 9 } }
+        commands.insert_reflect(id, bevy.reflect.to_dynamic(pair)?)
+    }
+    if i & 8 != 0 { commands.try_insert(id, keys.sparse, .Velocity(Motion { dx: 3 })) }
+    if i & 16 != 0 { commands.remove_reflect(id, "parity.Coordinates") }
+    if i & 32 != 0 { commands.remove_reflect(id, "parity.ReflectedPair") }
+    let trace: str = ""
+    commands.apply_with_registry_observed(mut w, registry, { event, changed, world =>
+        record_lifecycle(mut trace, keys, event, changed, world)
+    })?
+    out.push("${lifecycle_values(w, keys, id)}$trace")
+    trace = ""
+    if i & 128 != 0 {
+        let _ = w.take_reflect_observed(id, "parity.ReflectedPair", registry, { event, changed, world =>
+            record_lifecycle(mut trace, keys, event, changed, world)
+        })?
+    } else {
+        w.remove_reflect_observed(id, "parity.Motion", registry, { event, changed, world =>
+            record_lifecycle(mut trace, keys, event, changed, world)
+        })?
+    }
+    out.push("${lifecycle_values(w, keys, id)}$trace")
+}
+
 priv fn lifecycle_samples(mut out: Vec<str>) fails {
-    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.CommandError, VerificationError
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.CommandError, bevy.reflect.ReflectCloneError, VerificationError
 } {
     let a = bevy.reflect.TypeId.of<Coordinates>()
     let s = bevy.reflect.TypeId.of<Motion>()
+    let registry = bevy.ecs.ComponentRegistry.new<GameValue>()?
+    bevy.ecs.ComponentRegistry.register_bundle<GameValue, ReflectedPair>(mut registry)?
     for i in 0..256 {
         let w = bevy.ecs.World.new<GameValue>()?
         w.register_components()?
@@ -121,11 +158,13 @@ priv fn lifecycle_samples(mut out: Vec<str>) fails {
             record_lifecycle(mut trace, keys, event, changed, world)
         })?
         out.push("${lifecycle_values(w, keys, next)}$trace")
+        let target = if i & 64 == 0 { next } else { w.spawn_empty()? }
+        reflected_lifecycle(mut out, mut w, registry, keys, target, i)?
     }
 }
 
 priv fn lifecycle(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
-    check_ecs_snapshots(data, "lifecycle", 1280, .LifecycleMismatch, { mut out =>
+    check_ecs_snapshots(data, "lifecycle", 1792, .LifecycleMismatch, { mut out =>
         let result: Option<()> = try lifecycle_samples(mut out)
         result
     })?
