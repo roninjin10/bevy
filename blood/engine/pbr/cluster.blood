@@ -1,0 +1,123 @@
+namespace bevy.pbr
+
+pub const MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS: u64 = 204
+pub const CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT: u32 = 3
+pub const MAX_OFFSETS: u64 = 4096
+pub const MAX_INDICES: u64 = 16384
+
+@derive(Copy, Eq)
+pub enum ClusterBinding { Uniform, Storage }
+
+/// Starting offsets for points, spots, rectangles, reflection probes,
+/// irradiance volumes and decals followed by the exclusive end.
+@derive(Copy, Eq)
+pub struct ClusterRanges { pub offsets: [u32; 7] }
+
+pub fn pack_offset_and_counts(offset: u64, points: u32, spots: u32) -> u32 {
+    ((offset & 0x3fff).to_u32() << 18) | ((points & 0x1ff) << 9) | (spots & 0x1ff)
+}
+
+pub struct ViewClusterBindings {
+    priv binding: ClusterBinding
+    priv offsets: Vec<u32> = []
+    priv indices: Vec<u32> = []
+    priv headers: u64 = 0
+    priv count: u64 = 0
+}
+
+priv fn append_zeros(mut words: Vec<u32>, count: u64) {
+    words.reserve(count)
+    for _ in 0..count { words.push(0) }
+}
+
+pub fn ViewClusterBindings.new(binding: ClusterBinding) -> ViewClusterBindings {
+    let b = ViewClusterBindings { binding }
+    if binding == .Uniform {
+        append_zeros(mut b.offsets, MAX_OFFSETS)
+        append_zeros(mut b.indices, MAX_INDICES / 4)
+    }
+    move b
+}
+
+pub fn ViewClusterBindings.n_offsets(b: ViewClusterBindings) -> u64 { b.headers }
+pub fn ViewClusterBindings.n_indices(b: ViewClusterBindings) -> u64 { b.count }
+pub fn ViewClusterBindings.offset_words(b: ViewClusterBindings) -> [u32] from { b } { b.offsets[..] }
+pub fn ViewClusterBindings.index_words(b: ViewClusterBindings) -> [u32] from { b } { b.indices[..] }
+
+pub fn ViewClusterBindings.clear(mut b: ViewClusterBindings) {
+    if b.binding == .Storage {
+        b.indices.clear()
+        b.offsets.clear()
+    } else {
+        for i in 0..b.headers { b.offsets[i] = 0 }
+        for i in 0..((b.count + 3) / 4) { b.indices[i] = 0 }
+    }
+    b.count = 0
+    b.headers = 0
+}
+
+pub fn ViewClusterBindings.reserve_clusters(mut b: ViewClusterBindings, count: u64) -> bool {
+    if b.binding != .Storage || count > std.u32.MAX_U64 - b.headers { return false }
+    append_zeros(mut b.offsets, count * 8)
+    b.headers += count
+    true
+}
+
+pub fn ViewClusterBindings.reserve_indices(mut b: ViewClusterBindings, count: u64) -> bool {
+    if b.binding != .Storage || count > std.u32.MAX_U64 - b.count { return false }
+    append_zeros(mut b.indices, count)
+    b.count += count
+    true
+}
+
+pub fn ViewClusterBindings.push_header(mut b: ViewClusterBindings, c: bevy.light.ClusterableObjectCounts) -> bool {
+    if b.binding == .Uniform {
+        if b.headers >= MAX_OFFSETS { return false }
+        b.offsets[b.headers] = pack_offset_and_counts(b.count, c.point_lights, c.spot_lights)
+    } else {
+        if b.headers >= std.u32.MAX_U64 { return false }
+        for word in [
+            b.count.to_u32(), c.point_lights, c.spot_lights, c.rect_lights,
+            c.reflection_probes, c.irradiance_volumes, c.decals, 0
+        ] { b.offsets.push(word) }
+    }
+    b.headers += 1
+    true
+}
+
+pub fn ViewClusterBindings.push_index(mut b: ViewClusterBindings, value: u32) -> bool {
+    if b.binding == .Uniform {
+        if b.count >= MAX_INDICES { return false }
+        // Bevy ORs the full word. A dummy (all ones) fills the rest of
+        // a uniform word too. Valid uniform light indices are below 204.
+        b.indices[b.count / 4] |= value << (8 * (b.count % 4)).to_u32()
+    } else {
+        if b.count >= std.u32.MAX_U64 { return false }
+        b.indices.push(value)
+    }
+    b.count += 1
+    true
+}
+
+pub fn ViewClusterBindings.push_dummy_index(mut b: ViewClusterBindings) -> bool { b.push_index(std.u32.MAX) }
+
+pub fn ViewClusterBindings.index(b: ViewClusterBindings, i: u64) -> Option<u32> {
+    if i >= b.count { return .None }
+    if b.binding == .Storage { return .Some(b.indices[i]) }
+    .Some((b.indices[i / 4] >> (8 * (i % 4)).to_u32()) & 255)
+}
+
+pub fn ViewClusterBindings.ranges(b: ViewClusterBindings, i: u64) -> Option<ClusterRanges> {
+    if i >= b.headers { return .None }
+    if b.binding == .Uniform {
+        let word = b.offsets[i]
+        let start = word >> 18
+        let spots = start + ((word >> 9) & 0x1ff)
+        let end = spots + (word & 0x1ff)
+        return .Some(ClusterRanges { offsets: [start, spots, end, end, end, end, end] })
+    }
+    let base = i * 8
+    let result = ClusterRanges { offsets: [b.offsets[base], 0, 0, 0, 0, 0, 0] }
+    for j in 1..7 { result.offsets[j] = result.offsets[j - 1].wrapping_add(b.offsets[base + j]) }
+    .Some(result)
+}

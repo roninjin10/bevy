@@ -1,0 +1,164 @@
+namespace bevy.pbr
+
+test "uniform cluster offsets pack 14 bits and two counts, with four light IDs per word" {
+    let bindings = ViewClusterBindings.new(.Uniform)
+    assert bindings.offset_words().len() == 4096 && bindings.index_words().len() == 4096
+    assert bindings.push_header(bevy.light.ClusterableObjectCounts { point_lights: 3, spot_lights: 2 })
+    for i in [7u32, 2, 23, 137, 203] { assert bindings.push_index(i) }
+    assert bindings.push_header(bevy.light.ClusterableObjectCounts { spot_lights: 1 })
+    assert bindings.push_index(19)
+    assert bindings.offset_words()[0] == (3 << 9) | 2
+    assert bindings.offset_words()[1] == (5 << 18) | 1
+    assert bindings.index_words()[0] == 0x89170207 && bindings.index_words()[1] == 0x13cb
+    assert bindings.index(4) == .Some(203) && bindings.index(6).is_none()
+    assert bindings.ranges(1) == .Some(ClusterRanges { offsets: [5, 5, 6, 6, 6, 6, 6] })
+    assert bindings.ranges(2).is_none()
+    bindings.clear()
+    assert bindings.n_indices() == 0 && bindings.n_offsets() == 0
+    assert bindings.offset_words()[0] == 0 && bindings.index_words()[1] == 0
+}
+
+test "storage clusters preserve all six object classes and missing texture slots" {
+    let bindings = ViewClusterBindings.new(.Storage)
+    assert bindings.push_header(bevy.light.ClusterableObjectCounts {
+        point_lights: 2, spot_lights: 1, rect_lights: 1, reflection_probes: 1, irradiance_volumes: 2, decals: 1
+    })
+    for i in [256u32, 512, 64, 32] { assert bindings.push_index(i) }
+    assert bindings.push_dummy_index()
+    for i in [10u32, 33, 5000] { assert bindings.push_index(i) }
+    assert bindings.offset_words() == [0u32, 2, 1, 1, 1, 2, 1, 0]
+    assert bindings.index_words() == [256u32, 512, 64, 32, std.u32.MAX, 10, 33, 5000]
+    assert bindings.ranges(0) == .Some(ClusterRanges { offsets: [0, 2, 3, 4, 5, 7, 8] })
+    bindings.clear()
+    assert bindings.offset_words().is_empty() && bindings.index_words().is_empty()
+    assert bindings.reserve_clusters(2) && bindings.reserve_indices(3)
+    assert bindings.n_indices() == 3 && bindings.n_offsets() == 2
+    assert bindings.offset_words().len() == 16 && bindings.index_words() == [0u32, 0, 0]
+}
+
+test "uniform cluster storage stops at its last complete word" {
+    let bindings = ViewClusterBindings.new(.Uniform)
+    assert !bindings.reserve_indices(1) && !bindings.reserve_clusters(1)
+    for i in 0..4096 {
+        assert bindings.push_header(bevy.light.ClusterableObjectCounts { point_lights: 4 })
+        for j in 0..4 { assert bindings.push_index(((i + j) % 204).to_u32()) }
+    }
+    assert bindings.n_indices() == 16384 && bindings.n_offsets() == 4096
+    assert !bindings.push_header(bevy.light.ClusterableObjectCounts {})
+    assert !bindings.push_index(0) && !bindings.push_dummy_index()
+    assert bindings.ranges(4095) is .Some(last) && last.offsets[6] == 16384
+    assert bindings.index(16383) == .Some(18)
+}
+
+test "CPU extraction maps render entities and leaves missing probe indices in place" {
+    let camera = bevy.camera.Camera {}
+    let point = bevy.ecs.Entity.new(1, 0)?
+    let render_light = bevy.ecs.Entity.new(45, 2)?
+    let probe = bevy.ecs.Entity.new(2, 0)?
+    let decal = bevy.ecs.Entity.new(3, 0)?
+    let render_decal = bevy.ecs.Entity.new(46, 2)?
+    let list = bevy.light.ObjectsInClusterCpu.new()
+    list.add_point_light(point)
+    list.add_reflection_probe(probe)
+    list.add_decal(decal)
+    let grid = bevy.light.Clusters {
+        near: 1.0, far: 20.0, dimensions: bevy.math.UVec3.new(1, 1, 1), clusterable_objects: .Cpu([move list])
+    }
+    let map = Map.new<bevy.ecs.Entity, ClusterMapping>()
+    map.insert(point, ClusterMapping { render: .Some(render_light), light: true })
+    map.insert(probe, ClusterMapping { reflection_probe: true })
+    map.insert(decal, ClusterMapping { render: .Some(render_decal), decal: true })
+    let extracted = extract_clusters(camera, grid, map)?.get()?
+    assert extracted.config.near == 1.0 && extracted.config.far == 20.0
+    let indices = ClusterIndices.new()
+    indices.objects.insert(render_light, 9)
+    indices.objects.insert(render_decal, 27)
+    let bindings = ViewClusterBindings.new(.Storage)
+    assert bindings.prepare(extracted, indices) == ClusterReport { missing: 1 }
+    assert bindings.index_words() == [9u32, std.u32.MAX, 27]
+    assert bindings.ranges(0) == .Some(ClusterRanges { offsets: [0, 1, 1, 1, 2, 2, 3] })
+    indices.reflection_probes.insert(probe, 4)
+    assert bindings.prepare(extracted, indices) == ClusterReport {}
+    assert bindings.index_words() == [9u32, 4, 27]
+    camera.is_active = false
+    assert extract_clusters(camera, grid, map)?.is_none()
+    grid.clusterable_objects = .Gpu
+    camera.is_active = true
+    assert (try extract_clusters(camera, grid, map)) is .Err(.GpuClustering)
+}
+
+test "camera extraction resolves main and render IDs and reads a scaled viewport tile" {
+    let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let id = world.spawn_empty()?
+    let point = world.spawn_empty()?
+    let mapped = bevy.ecs.Entity.new(35, 3)?
+    let p = bevy.camera.PerspectiveProjection {}
+    let camera = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(640, 480) }) }
+    camera.computed.clip_from_view = p.get_clip_from_view()
+    world.insert_lighting(id, .Camera(camera.clone()))?
+    world.insert_lighting(id, .Camera3d(bevy.camera.Camera3d {}))?
+    world.insert_lighting(id, .Projection(.Perspective(p)))?
+    world.insert_lighting(point, .Point(bevy.light.PointLight { range: 10.0 }))?
+    assert world.set_view_visible(point)
+    world.set_cluster_settings(.Some(ClusterCapabilities {}.settings()))
+    world.set_cluster_config(id, .XYZ {
+        dimensions: bevy.math.UVec3.new(4, 2, 3), dynamic_resizing: false,
+        z_config: bevy.light.ClusterZConfig { first_slice_depth: 2.0, far_z_mode: .Constant(32.0) }
+    })?
+    world.update_camera_frusta()
+    world.assign_lights_to_clusters()?
+    let render_ids = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    render_ids.insert(point, mapped)
+    let extracted = extract_view_clusters(world, id, render_ids)?.get()?
+    let bindings = ViewClusterBindings.new(.Uniform)
+    let indices = ClusterIndices.new()
+    indices.objects.insert(mapped, 17)
+    assert bindings.prepare(extracted, indices) == ClusterReport {}
+    assert bindings.n_offsets() == 24
+    let viewport = bevy.camera.Viewport {
+        physical_position: bevy.math.UVec2.new(20, 50), physical_size: bevy.math.UVec2.new(320, 240)
+    }
+    let center = bevy.math.Vec2.new(180.0, 170.0)
+    assert extracted.config.fragment_index(viewport, center, -1.0, false) == .Some(18)
+    assert extracted.config.fragment_index(viewport, center, -4.0, false) == .Some(19)
+    assert extracted.config.fragment_index(viewport, center, -33.0, false) == .Some(20)
+    assert extracted.config.fragment_index(viewport, center, -12.0, true) == .Some(19)
+    let range = bindings.ranges(18).get()?
+    assert bindings.index(range.offsets[0].to_u64()) == .Some(17)
+    assert world.set_disabled(id, true)
+    assert extract_view_clusters(world, id, render_ids)?.is_none()
+    assert world.set_disabled(point, true)
+    assert world.despawn(bevy.ecs.Entity.new(0, 0)?)
+    let unfiltered = extract_view_clusters(world, id, render_ids)?.get()?
+    assert bindings.prepare(unfiltered, indices) == ClusterReport {}
+    assert bindings.index(range.offsets[0].to_u64()) == .Some(17)
+    camera.is_active = false
+    world.insert_lighting(id, .Camera(move camera))?
+    assert extract_view_clusters(world, id, render_ids)?.is_none()
+}
+
+test "cluster capability decisions respect storage thresholds, compute and binding array limits" {
+    let caps = ClusterCapabilities {}
+    let settings = caps.settings()
+    assert !settings.supports_storage_buffers && !settings.clustered_decals_are_usable && settings.gpu_clustering.is_none()
+    caps.compute_shaders = true
+    caps.storage_buffers = 2
+    assert !caps.settings().supports_storage_buffers && caps.settings().gpu_clustering.is_some()
+    caps.storage_buffers = 3
+    caps.texture_binding_array = true
+    caps.non_uniform_indexing = true
+    caps.clustered_decals = true
+    caps.binding_array_elements = 24
+    caps.binding_array_samplers = 23
+    assert !caps.settings().clustered_decals_are_usable
+    caps.binding_array_samplers = 24
+    assert caps.settings().clustered_decals_are_usable && caps.settings().supports_storage_buffers
+    caps.platform = .Simulator
+    assert caps.settings().gpu_clustering.is_none()
+    caps.platform = .Android
+    caps.adapter_name = "Adreno (TM) 610"
+    assert !caps.settings().clustered_decals_are_usable && caps.settings().gpu_clustering.is_none()
+    caps.adapter_name = "Adreno (TM) 642L"
+    assert caps.settings().clustered_decals_are_usable && caps.settings().gpu_clustering.is_none()
+}
+

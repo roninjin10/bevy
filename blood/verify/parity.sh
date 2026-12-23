@@ -18,6 +18,12 @@ mkdir -p .blood/reference
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 
+# Compile Bevy's private, device-independent uniform packing function as-is.
+sed -n -e '/^const CLUSTER_.*: u32 =/p' -e '/^fn pack_offset_and_counts(/,/^}/p' \
+    ../crates/bevy_pbr/src/cluster/mod.rs > .blood/reference/pack.rs
+rustc --edition=2024 verify/cluster_headers.rs -o .blood/reference/cluster_headers
+.blood/reference/cluster_headers > .blood/reference/cluster_headers.bin
+
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
     cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \

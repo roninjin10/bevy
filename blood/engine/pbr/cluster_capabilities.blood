@@ -1,0 +1,50 @@
+namespace bevy.pbr
+
+@derive(Copy, Eq)
+pub enum ClusterPlatform { Android, Simulator, Other }
+
+/// Device limits and shader features used by the clustered forward path.
+/// Defaults describe the uniform-buffer fallback.
+pub struct ClusterCapabilities {
+    pub platform: ClusterPlatform = .Other
+    pub adapter_name: str = ""
+    pub compute_shaders: bool = false
+    pub storage_buffers: u32 = 0
+    pub binding_array_elements: u32 = 0
+    pub binding_array_samplers: u32 = 0
+    pub texture_binding_array: bool = false
+    pub non_uniform_indexing: bool = false
+    pub clustered_decals: bool = false
+}
+
+priv fn adreno_model(c: ClusterCapabilities) -> Option<u32> {
+    let prefix = "Adreno (TM) "
+    if c.platform != .Android || !c.adapter_name.starts_with(prefix) { return .None }
+    let n: u32 = 0
+    for i in prefix.len()..c.adapter_name.len() {
+        let digit = c.adapter_name.byte(i)
+        if digit < 48 || digit > 57 { break }
+        n = n.wrapping_mul(10).wrapping_add((digit - 48).to_u32())
+    }
+    .Some(n)
+}
+
+pub fn ClusterCapabilities.binding_arrays_are_usable(c: ClusterCapabilities) -> bool {
+    if adreno_model(c) is .Some(model) && model <= 610 { return false }
+    // Standard materials require sixteen textures, plus eight per-view probes.
+    c.binding_array_elements >= 24 && c.binding_array_samplers >= 24 &&
+        c.texture_binding_array && c.non_uniform_indexing
+}
+
+pub fn ClusterCapabilities.settings(c: ClusterCapabilities) -> bevy.light.GlobalClusterSettings {
+    let gpu = c.platform == .Other && c.compute_shaders && c.storage_buffers > 0
+    bevy.light.GlobalClusterSettings {
+        supports_storage_buffers: c.storage_buffers >= CLUSTERED_FORWARD_STORAGE_BUFFER_COUNT,
+        clustered_decals_are_usable: c.clustered_decals && c.binding_arrays_are_usable(),
+        gpu_clustering: if gpu {
+            .Some(bevy.light.GlobalClusterGpuSettings { initial_z_slice_list_capacity: 1024, initial_index_list_capacity: 65536 })
+        } else { .None },
+        max_uniform_buffer_clusterable_objects: MAX_UNIFORM_BUFFER_CLUSTERABLE_OBJECTS,
+        view_cluster_bindings_max_indices: MAX_INDICES
+    }
+}

@@ -1,0 +1,151 @@
+namespace bevy.pbr
+
+@derive(Copy, Eq)
+pub struct ExtractedClusterConfig {
+    pub near: f32
+    pub far: f32
+    pub dimensions: bevy.math.UVec3
+}
+
+@derive(Copy)
+pub struct ClusterMapping {
+    pub render: Option<bevy.ecs.Entity> = .None
+    pub light: bool = false
+    pub reflection_probe: bool = false
+    pub irradiance_volume: bool = false
+    pub decal: bool = false
+}
+
+@derive(Copy)
+priv enum ClusterElement {
+    Header(bevy.light.ClusterableObjectCounts)
+    Light(bevy.ecs.Entity)
+    Decal(bevy.ecs.Entity)
+    ReflectionProbe(bevy.ecs.Entity)
+    IrradianceVolume(bevy.ecs.Entity)
+}
+
+pub struct ExtractedClusterableObjects {
+    pub config: ExtractedClusterConfig
+    priv data: Vec<ClusterElement> = []
+    pub unmapped: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ClusterExtractError { GpuClustering }
+
+/// Lights and decals are addressed in the render world. The per-view probe
+/// arrays retain their main-world entity IDs.
+pub fn extract_clusters(
+    camera: bevy.camera.Camera, grid: bevy.light.Clusters, map: Map<bevy.ecs.Entity, ClusterMapping>
+) -> Option<ExtractedClusterableObjects> from {} fails { ClusterExtractError } {
+    if !camera.is_active { return .None }
+    let .Cpu(lists) = grid.clusterable_objects else { fail .GpuClustering }
+    let result = ExtractedClusterableObjects {
+        config: ExtractedClusterConfig { near: grid.near, far: grid.far, dimensions: grid.dimensions }
+    }
+    for list in lists {
+        result.data.push(.Header(list.counts))
+        for id in list.entities() {
+            let .Some(item) = map.get_view(id) else { result.unmapped += 1; continue }
+            if item.render is .Some(render) {
+                if item.decal { result.data.push(.Decal(render)) }
+                else if item.light { result.data.push(.Light(render)) }
+            }
+            if item.reflection_probe { result.data.push(.ReflectionProbe(id)) }
+            if item.irradiance_volume { result.data.push(.IrradianceVolume(id)) }
+        }
+    }
+    .Some(move result)
+}
+
+pub struct ClusterIndices {
+    pub objects: Map<bevy.ecs.Entity, u32>
+    pub reflection_probes: Map<bevy.ecs.Entity, u32>
+    pub irradiance_volumes: Map<bevy.ecs.Entity, u32>
+}
+
+pub fn ClusterIndices.new() -> ClusterIndices {
+    ClusterIndices { objects: Map.new(), reflection_probes: Map.new(), irradiance_volumes: Map.new() }
+}
+
+@derive(Copy, Eq)
+pub struct ClusterReport {
+    pub missing: u64 = 0
+    pub truncated: bool = false
+}
+
+pub fn ViewClusterBindings.prepare(
+    mut b: ViewClusterBindings, extracted: ExtractedClusterableObjects, indices: ClusterIndices
+) -> ClusterReport {
+    b.clear()
+    let report = ClusterReport { missing: extracted.unmapped }
+    for record in extracted.data {
+        let index = match record {
+            .Header(counts) => {
+                if !b.push_header(counts) { report.truncated = true }
+                continue
+            },
+            .Light(id) => indices.objects.lookup(id),
+            .Decal(id) => indices.objects.lookup(id),
+            .ReflectionProbe(id) => indices.reflection_probes.lookup(id),
+            .IrradianceVolume(id) => indices.irradiance_volumes.lookup(id)
+        }
+        if index.is_none() { report.missing += 1 }
+        if !b.push_index(index ?? std.u32.MAX) {
+            report.truncated = true
+            break
+        }
+    }
+    report
+}
+
+/// Resolve mappings once per distinct object, even for lights spanning many cells.
+pub fn extract_view_clusters<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    world: bevy.ecs.World<B>, id: bevy.ecs.Entity, render_ids: Map<bevy.ecs.Entity, bevy.ecs.Entity>
+) -> Option<ExtractedClusterableObjects> from {} fails { ClusterExtractError } {
+    if !world.matches_default_filters(id) { return .None }
+    let .Some(grid) = world.clusters(id) else { return .None }
+    let .Some(value) = world.get_typed(id, bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return .None }
+    let .Camera(camera) = bevy.ecs.LightingComponent.lighting_input<B>(value) else { return .None }
+    if !camera.is_active { return .None }
+    let .Cpu(lists) = grid.clusterable_objects else { fail .GpuClustering }
+    let keys: Vec<bevy.ecs.ComponentId> = []
+    for ty in [bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>(),
+        bevy.reflect.TypeId.of<bevy.light.RectLight>()] {
+        if world.typed_id(ty) is .Some(key) { keys.push(key) }
+    }
+    let map = Map.new<bevy.ecs.Entity, ClusterMapping>()
+    for list in lists[..] {
+        for main in list.entities() {
+            if map.contains(main) || !world.matches_default_filters(main) { continue }
+            let item = ClusterMapping {
+                render: render_ids.lookup(main),
+                decal: world.has_component(main, bevy.ecs.CLUSTERED_DECAL),
+                reflection_probe: world.has_component(main, bevy.ecs.ENVIRONMENT_MAP_LIGHT),
+                irradiance_volume: world.has_component(main, bevy.ecs.IRRADIANCE_VOLUME)
+            }
+            for key in keys {
+                if world.has_component(main, key) { item.light = true }
+            }
+            if item.light || item.decal || item.reflection_probe || item.irradiance_volume { map.insert(main, item) }
+        }
+    }
+    extract_clusters(camera, grid, map)?
+}
+
+pub fn ExtractedClusterConfig.fragment_index(
+    config: ExtractedClusterConfig, viewport: bevy.camera.Viewport, pixel: bevy.math.Vec2, view_z: f32, ortho: bool
+) -> Option<u64> {
+    let d = config.dimensions
+    let size = viewport.physical_size
+    if size.x == 0 || size.y == 0 || d.x == 0 || d.y == 0 || d.z == 0 { return .None }
+    let uv = pixel.sub(viewport.physical_position.as_vec2()).div(size.as_vec2())
+    let xy = uv.mul(bevy.math.Vec2.new(d.x.to_f32(), d.y.to_f32())).as_uvec2()
+    let factors = bevy.light.calculate_cluster_factors(config.near, config.far, d.z.to_f32(), ortho)
+    let z = bevy.light.view_z_to_z_slice(factors, d.z, view_z, ortho)
+    let count = d.x.wrapping_mul(d.y).wrapping_mul(d.z)
+    let row = xy.y.wrapping_mul(d.x).wrapping_add(xy.x)
+    let index = row.wrapping_mul(d.z).wrapping_add(z)
+    .Some(std.num.min(index, count.wrapping_sub(1)).to_u64())
+}
