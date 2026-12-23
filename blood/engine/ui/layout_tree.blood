@@ -11,6 +11,8 @@ pub enum Display { Flex, Grid, Block, None }
 @derive(Eq, bevy.reflect.TypePath)
 pub struct NodeStyle {
     pub display: Display = .Flex
+    pub position_type: PositionType = .Relative
+    pub inset: UiRect = UiRect.all(.Auto)
     pub grid_template_columns: Vec<RepeatedGridTrack> = []
     pub grid_template_rows: Vec<RepeatedGridTrack> = []
     pub grid_auto_columns: Vec<GridTrack> = []
@@ -40,137 +42,6 @@ pub struct NodeStyle {
     pub align_items: AlignItems = .Normal
     pub align_content: JustifyContent = .Normal
     pub rtl: bool = false
-}
-
-@derive(Copy)
-priv struct BoxAxis {
-    min: f32
-    max: Option<f32>
-    size: Option<f32>
-    intrinsic: f32
-    inset: f32
-    margin_start: Option<f32>
-    margin_end: Option<f32>
-}
-
-priv fn BoxAxis.clamped(axis: BoxAxis) -> f32 {
-    (axis.size ?? axis.intrinsic).min(axis.max ?? std.f32.INFINITY).max(axis.min)
-}
-
-priv fn BoxAxis.outer(axis: BoxAxis) -> f32 {
-    axis.clamped() + (axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0)
-}
-
-priv struct BoxMetrics {
-    x: BoxAxis
-    y: BoxAxis
-    border: BorderRect
-    padding: BorderRect
-    gutter: bevy.math.Vec2
-    basis: Option<f32>
-}
-
-priv fn axis_length(
-    v: Val, ctx: ValContext, extent: Option<f32>, calculate: (u64, mut CalcContext) -> f32
-) -> Option<f32> {
-    let .Ok((px, dependent)) = try v.resolve_tracked(ctx, extent ?? 0.0, calculate) else { return .None }
-    if extent.is_none() && dependent { return .None }
-    .Some(px)
-}
-
-priv fn UiRect.physical(
-    r: UiRect, ctx: ValContext, width: Option<f32>, calculate: (u64, mut CalcContext) -> f32
-) -> BorderRect {
-    BorderRect.new(
-        (axis_length(r.left, ctx, width, calculate) ?? 0.0).max(0.0),
-        (axis_length(r.right, ctx, width, calculate) ?? 0.0).max(0.0),
-        (axis_length(r.top, ctx, width, calculate) ?? 0.0).max(0.0),
-        (axis_length(r.bottom, ctx, width, calculate) ?? 0.0).max(0.0)
-    )
-}
-
-priv fn AxisStyle.constraints(
-    axis: AxisStyle, ctx: ValContext, extent: Option<f32>, inset: f32, intrinsic: f32, adjustment: f32,
-    before: Option<f32>, after: Option<f32>, calculate: (u64, mut CalcContext) -> f32
-) -> BoxAxis {
-    let min = axis_length(axis.min, ctx, extent, calculate) ?? 0.0
-    let max = axis_length(axis.max, ctx, extent, calculate)
-    let size = axis_length(axis.preferred, ctx, extent, calculate)
-    BoxAxis {
-        min: (min + adjustment).max(inset),
-        max: if max is .Some(m) { .Some((m + adjustment).max(inset)) } else { .None },
-        size: if size is .Some(s) { .Some((s + adjustment).max(inset)) } else { .None },
-        intrinsic: intrinsic + inset, inset, margin_start: before, margin_end: after
-    }
-}
-
-// A percentage on any margin, border or padding uses the containing
-// block's width, even for a vertical edge.
-priv fn NodeStyle.metrics(
-    style: NodeStyle, ctx: ValContext, parent: Option<bevy.math.Vec2>, row: bool,
-    intrinsic: bevy.math.Vec2, overflow: Overflow, calculate: (u64, mut CalcContext) -> f32
-) -> BoxMetrics {
-    let width: Option<f32> = .None
-    let height: Option<f32> = .None
-    if parent is .Some(size) { width = .Some(size.x); height = .Some(size.y) }
-    let border = style.border.physical(ctx, width, calculate)
-    let padding = style.padding.physical(ctx, width, calculate)
-    let edges = border.add(padding)
-    let inset = edges.min_inset.add(edges.max_inset)
-    let add = if style.box_sizing == .ContentBox { inset } else { ORIGIN }
-    let scrollbar = style.scrollbar_width.max(0.0) * ctx.scale_factor
-    let gutter = bevy.math.Vec2.new(
-        if overflow.y == .Scroll { scrollbar } else { 0.0 },
-        if overflow.x == .Scroll { scrollbar } else { 0.0 }
-    )
-    let x = style.width.constraints(ctx, width, inset.x, intrinsic.x, add.x,
-        axis_length(style.margin.left, ctx, width, calculate), axis_length(style.margin.right, ctx, width, calculate), calculate)
-    let y = style.height.constraints(ctx, height, inset.y, intrinsic.y, add.y,
-        axis_length(style.margin.top, ctx, width, calculate), axis_length(style.margin.bottom, ctx, width, calculate), calculate)
-    if style.aspect_ratio is .Some(r) && r > 0.0 {
-        if x.size is .Some(w) && y.size.is_none() { y.size = .Some((w - add.x) / r + add.y) }
-        if y.size is .Some(h) && x.size.is_none() { x.size = .Some((h - add.y) * r + add.x) }
-    }
-    let base = axis_length(style.basis, ctx, if row { width } else { height }, calculate)
-    let basis: Option<f32> = if base is .Some(px) { .Some(px + (if row { add.x } else { add.y })) } else { .None }
-    BoxMetrics { x, y, border, padding, gutter, basis }
-}
-
-priv fn BoxMetrics.flex_child(m: BoxMetrics, style: NodeStyle, row: bool) -> FlexChild {
-    let a = if row { m.x } else { m.y }
-    let b = if row { m.y } else { m.x }
-    FlexChild {
-        main: FlexItem {
-            basis: (m.basis ?? (a.size ?? a.intrinsic)).max(a.inset), grow: style.grow, shrink: style.shrink,
-            min: a.min, max: a.max, inset: a.inset, margin_start: a.margin_start, margin_end: a.margin_end
-        },
-        cross: FlexCross {
-            size: b.size, intrinsic: b.intrinsic, min: b.min, max: b.max,
-            margin_start: b.margin_start, margin_end: b.margin_end, align_self: style.align_self
-        }
-    }
-}
-
-priv fn NodeStyle.container(
-    style: NodeStyle, ctx: ValContext, size: bevy.math.Vec2, calculate: (u64, mut CalcContext) -> f32
-) -> FlexContainer {
-    FlexContainer {
-        size, gap: style.gap.resolve(ctx, size, calculate).max(ORIGIN),
-        direction: style.direction, wrap: style.wrap, justify: style.justify,
-        align_items: style.align_items, align_content: style.align_content, rtl: style.rtl
-    }
-}
-
-priv fn BoxMetrics.apply(m: BoxMetrics, mut box: LayoutBox) {
-    box.border = m.border
-    box.padding = m.padding
-    box.scrollbar_size = m.gutter
-}
-
-priv fn root_offset(axis: BoxAxis, available: f32) -> f32 {
-    if axis.margin_start is .Some(start) { return start }
-    let remaining = (available - axis.outer()).max(0.0)
-    if axis.margin_end.is_none() { remaining * 0.5 } else { remaining }
 }
 
 // Breadth-first storage keeps siblings contiguous. Reverse iteration
@@ -247,10 +118,8 @@ priv fn layout_rows(world: bevy.ecs.World<UiNode>, ctx: ValContext) -> Vec<Layou
     rows
 }
 
-priv fn LayoutRow.metrics(
-    entry: LayoutRow, size: Option<bevy.math.Vec2>, row: bool, calculate: (u64, mut CalcContext) -> f32
-) -> BoxMetrics {
-    entry.style.metrics(entry.ctx, size, row, entry.intrinsic, entry.overflow, calculate)
+priv fn in_flow(row: LayoutRow) -> bool {
+    !row.hidden && row.style.position_type == .Relative
 }
 
 priv fn measure_flex(rows: [LayoutRow], i: u64, calculate: (u64, mut CalcContext) -> f32) -> bevy.math.Vec2 {
@@ -258,9 +127,9 @@ priv fn measure_flex(rows: [LayoutRow], i: u64, calculate: (u64, mut CalcContext
     let size = ORIGIN
     let count = 0u64
     for j in rows[i].first..rows[i].end {
-        if rows[j].hidden { continue }
-        let m = rows[j].metrics(.None, dir.row(), calculate)
-        let outer = dir.axes(bevy.math.Vec2.new(m.x.outer(), m.y.outer()))
+        if !in_flow(rows[j]) { continue }
+        let m = box_metrics(rows[j], .None, dir.row(), calculate)
+        let outer = dir.axes(bevy.math.Vec2.new(outer_size(m.x), outer_size(m.y)))
         size.x += outer.x
         size.y = size.y.max(outer.y)
         count += 1
@@ -275,10 +144,26 @@ priv fn measure_flex(rows: [LayoutRow], i: u64, calculate: (u64, mut CalcContext
 priv fn LayoutRow.set_root(mut row: LayoutRow, calculate: (u64, mut CalcContext) -> f32) {
     if row.hidden { return }
     let size = row.ctx.physical_size
-    let m = row.metrics(.Some(size), true, calculate)
-    row.box.size = bevy.math.Vec2.new(m.x.clamped(), m.y.clamped())
-    row.box.location = bevy.math.Vec2.new(root_offset(m.x, size.x), root_offset(m.y, size.y))
-    m.apply(mut row.box)
+    // Each Bevy root belongs to a separate one-cell viewport grid.
+    let justify = row.style.justify_self ?? AlignItems.Start
+    let align = row.style.align_self ?? AlignItems.Start
+    if row.style.position_type == .Absolute {
+        let horizontal = StaticArea {
+            start: 0.0, end: size.x, edge: alignment_edge(justify, false, false), safe: justify.is_safe()
+        }
+        let vertical = StaticArea {
+            start: 0.0, end: size.y, edge: alignment_edge(align, false, false), safe: align.is_safe()
+        }
+        place_absolute(mut row, PositionFrame { size, horizontal: .Some(horizontal), vertical: .Some(vertical) }, ORIGIN, calculate)
+        return
+    }
+    let m = box_metrics(row, .Some(size), true, calculate)
+    let x = align_in_area(m.x, FlexPlacement { size: size.x }, justify, false)
+    let y = align_in_area(m.y, FlexPlacement { size: size.y }, align, false)
+    row.box.size = bevy.math.Vec2.new(x.size, y.size)
+    let shift = relative_shift(row, size, false, calculate)
+    row.box.location = bevy.math.Vec2.new(x.start, y.start).add(shift)
+    apply_metrics(m, mut row.box)
 }
 
 priv fn arrange_children(mut rows: Vec<LayoutRow>, i: u64, calculate: (u64, mut CalcContext) -> f32) {
@@ -297,22 +182,28 @@ priv fn arrange_children(mut rows: Vec<LayoutRow>, i: u64, calculate: (u64, mut 
         arrange_grid(mut rows, i, inner, edges.min_inset, origin, calculate)
         return
     }
-    let container = rows[i].style.container(rows[i].ctx, inner, calculate)
+    let container = flex_container(rows[i].style, rows[i].ctx, inner, calculate)
     let children: Vec<FlexChild> = []
     let indices: Vec<u64> = []
     for j in rows[i].first..rows[i].end {
         if rows[j].hidden { continue }
-        let m = rows[j].metrics(.Some(inner), container.direction.row(), calculate)
-        children.push(m.flex_child(rows[j].style, container.direction.row()))
+        if rows[j].style.position_type == .Absolute {
+            let frame = flex_position(rows[i], rows[j].style)
+            place_absolute(mut rows[j], frame, origin, calculate)
+            continue
+        }
+        let m = box_metrics(rows[j], .Some(inner), container.direction.row(), calculate)
+        children.push(flex_child(m, rows[j].style, container.direction.row()))
         indices.push(j)
         rows[j].margin_end = bevy.math.Vec2.new(m.x.margin_end ?? 0.0, m.y.margin_end ?? 0.0)
-        m.apply(mut rows[j].box)
+        apply_metrics(m, mut rows[j].box)
     }
     let boxes = container.arrange(children)
     for k in 0..indices.len() {
         let j = indices[k]
         rows[j].parent_origin = origin
-        rows[j].box.location = boxes[k].location.add(edges.min_inset)
+        let shift = relative_shift(rows[j], inner, container.rtl, calculate)
+        rows[j].box.location = boxes[k].location.add(edges.min_inset).add(shift)
         rows[j].box.size = boxes[k].size
     }
     if !rows[i].overflow.is_scroll_container() { return }
@@ -423,236 +314,4 @@ pub fn compute_ui_layout(
         if store_layout(mut world, rows[i]) { changed += 1 }
     }
     changed
-}
-
-priv struct GridLayout {
-    indices: Vec<u64>
-    plan: GridPlan
-    columns: GridTracks
-    rows: GridTracks
-}
-
-priv fn implicit_tracks(
-    tracks: [GridTrack], size: Option<f32>, ctx: ValContext, calculate: (u64, mut CalcContext) -> f32
-) -> Vec<ResolvedTrack> from {} {
-    let resolved: Vec<ResolvedTrack> = []
-    for track in tracks { resolved.push(track.resolve(size, ctx, calculate)) }
-    move resolved
-}
-
-priv fn BoxAxis.contribution(
-    axis: BoxAxis, lines: GridLines, tracks: GridTemplate, implicit: [ResolvedTrack], scrollable: bool, auto_min: bool
-) -> GridContribution {
-    let outer = axis.outer()
-    let margin = (axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0)
-    let minimum = if axis.size.is_some() { axis.clamped() } else { axis.min }
-    if auto_min && axis.size.is_none() && !scrollable {
-        let auto = false
-        let flex = false
-        let span = lines.end - lines.start
-        for step in 0..span.to_u64() {
-            let style = grid_track_style(tracks, implicit, lines.start + step.to_i32())
-            if style.min == .Auto { auto = true }
-            if style.max is .Fraction(_) { flex = true }
-        }
-        if auto && (span == 1 || !flex) { minimum = axis.clamped() }
-    }
-    GridContribution { lines, minimum: minimum + margin, min_content: outer, max_content: outer, scrollable }
-}
-
-// Grid line numbers are resolved after expanding both templates. Once cells
-// are assigned, column widths supply the containing blocks for row sizing.
-priv fn grid_layout(
-    rows: [LayoutRow], i: u64, inner: Option<bevy.math.Vec2>, offset: bevy.math.Vec2,
-    calculate: (u64, mut CalcContext) -> f32
-) -> GridLayout from {} {
-    let parent = rows[i]
-    let ctx = parent.ctx
-    let gap = parent.style.gap.resolve(ctx, inner ?? ORIGIN, calculate).max(ORIGIN)
-    let x = GridAxis { origin: offset.x, gap: gap.x, align: parent.style.justify, reverse: parent.style.rtl }
-    let y = GridAxis { origin: offset.y, gap: gap.y, align: parent.style.align_content }
-    if inner is .Some(size) { x.size = .Some(size.x); y.size = .Some(size.y) }
-    let columns = x.expand(parent.style.grid_template_columns, ctx, calculate)
-    let tracks = y.expand(parent.style.grid_template_rows, ctx, calculate)
-    let auto_x = implicit_tracks(parent.style.grid_auto_columns, x.size, ctx, calculate)
-    let auto_y = implicit_tracks(parent.style.grid_auto_rows, y.size, ctx, calculate)
-    let indices: Vec<u64> = []
-    let cells: Vec<GridItem> = []
-    for j in parent.first..parent.end {
-        if rows[j].hidden { continue }
-        indices.push(j)
-        cells.push(GridItem { column: rows[j].style.grid_column, row: rows[j].style.grid_row })
-    }
-    let plan = parent.style.grid_auto_flow.place(columns.count(), tracks.count(), cells)
-    let widths: Vec<GridContribution> = []
-    let heights: Vec<GridContribution> = []
-    for k in 0..indices.len() {
-        let child = rows[indices[k]]
-        let m = child.metrics(.None, true, calculate)
-        widths.push(m.x.contribution(plan.areas[k].columns, columns, auto_x,
-            child.overflow.x.is_scroll_container(), child.style.width.min == .Auto))
-    }
-    let horizontal = x.arrange(columns, plan.columns, auto_x, widths)
-    for k in 0..indices.len() {
-        let child = rows[indices[k]]
-        let width = horizontal.span(plan.areas[k].columns).size
-        let m = child.metrics(.Some(bevy.math.Vec2.new(width, 0.0)), true, calculate)
-        heights.push(m.y.contribution(plan.areas[k].rows, tracks, auto_y,
-            child.overflow.y.is_scroll_container(), child.style.height.min == .Auto))
-    }
-    let vertical = y.arrange(tracks, plan.rows, auto_y, heights)
-    GridLayout { indices: move indices, plan: move plan, columns: move horizontal, rows: move vertical }
-}
-
-priv fn align_in_area(axis: BoxAxis, area: FlexPlacement, mode: AlignItems, rtl: bool) -> FlexPlacement {
-    let margins = (axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0)
-    let auto = axis.margin_start.is_none() || axis.margin_end.is_none()
-    let size = axis.clamped()
-    if !auto && axis.size.is_none() && (mode == .Normal || mode == .Stretch) {
-        size = (area.size - margins).min(axis.max ?? std.f32.INFINITY).max(axis.min)
-    }
-    let free = area.size - size - margins
-    let share = if axis.margin_start.is_none() && axis.margin_end.is_none() { 0.5f32 } else { 1.0f32 }
-    let before = axis.margin_start ?? (free.max(0.0) * share)
-    let after = axis.margin_end ?? (free.max(0.0) * share)
-    let align = if free < 0.0 && mode.is_safe() { AlignItems.Start } else { mode }
-    let end = align == .End || align == .EndSafe || align == .FlexEnd || align == .FlexEndSafe
-    let offset = if align == .Center || align == .CenterSafe {
-        (area.size - size + before - after) * 0.5
-    } else if end != rtl { area.size - size - after } else { before }
-    FlexPlacement { start: area.start + offset, size }
-}
-
-priv fn arrange_grid(
-    mut rows: Vec<LayoutRow>, i: u64, size: bevy.math.Vec2, offset: bevy.math.Vec2, origin: bevy.math.Vec2,
-    calculate: (u64, mut CalcContext) -> f32
-) {
-    let grid = grid_layout(rows, i, .Some(size), offset, calculate)
-    let rtl = rows[i].style.rtl
-    for k in 0..grid.indices.len() {
-        let j = grid.indices[k]
-        let area = grid.plan.areas[k]
-        let x = grid.columns.span(area.columns)
-        let y = grid.rows.span(area.rows)
-        let m = rows[j].metrics(.Some(bevy.math.Vec2.new(x.size, y.size)), true, calculate)
-        let inline = rows[j].style.justify_self ?? rows[i].style.justify_items
-        let block = rows[j].style.align_self ?? rows[i].style.align_items
-        let width = align_in_area(m.x, x, inline, rtl)
-        if rows[j].style.aspect_ratio is .Some(r) && r > 0.0 && m.y.size.is_none() {
-            let adjustment = rows[j].style.box_sizing == .ContentBox
-            m.y.size = if adjustment { .Some((width.size - m.x.inset) / r + m.y.inset) } else { .Some(width.size / r) }
-        }
-        let height = align_in_area(m.y, y, block, false)
-        rows[j].parent_origin = origin
-        rows[j].margin_end = bevy.math.Vec2.new(m.x.margin_end ?? 0.0, m.y.margin_end ?? 0.0)
-        rows[j].box.location = bevy.math.Vec2.new(width.start, height.start)
-        rows[j].box.size = bevy.math.Vec2.new(width.size, height.size)
-        m.apply(mut rows[j].box)
-    }
-    if rows[i].overflow.is_scroll_container() { rows[i].box.reversed = IgnoreScroll { x: rtl } }
-}
-
-priv fn LayoutRow.block_item(
-    row: LayoutRow, size: bevy.math.Vec2, justify: AlignItems, calculate: (u64, mut CalcContext) -> f32
-) -> BoxMetrics {
-    let m = row.metrics(.Some(size), true, calculate)
-    let align = row.style.justify_self ?? justify
-    if (align == .Normal || align == .Stretch) && m.x.size.is_none() {
-        m.x.size = .Some(size.x - (m.x.margin_start ?? 0.0) - (m.x.margin_end ?? 0.0))
-        if row.style.aspect_ratio is .Some(r) && r > 0.0 && m.y.size.is_none() {
-            m.y.size = .Some(m.x.clamped() / r)
-        }
-    }
-    move m
-}
-
-priv fn block_content_size(m: BoxMetrics) -> bevy.math.Vec2 {
-    let height = if m.y.size.is_none() { 0.0f32 } else { m.y.clamped() - m.y.inset - m.gutter.y }
-    bevy.math.Vec2.new(m.x.clamped() - m.x.inset - m.gutter.x, height).max(ORIGIN)
-}
-
-// Resolve containing widths from the outside in, then propagate heights
-// from the inside out. Each row is visited at most once per pass.
-priv fn remeasure_blocks(
-    mut rows: Vec<LayoutRow>, roots: u64, calculate: (u64, mut CalcContext) -> f32
-) {
-    let pending: Vec<u64> = []
-    for i in 0..rows.len() {
-        if rows[i].hidden || rows[i].style.display != .Block { continue }
-        if i < roots {
-            let m = rows[i].metrics(.Some(rows[i].ctx.physical_size), true, calculate)
-            rows[i].block_size = .Some(block_content_size(m))
-        }
-        let .Some(size) = rows[i].block_size else { continue }
-        pending.push(i)
-        for j in rows[i].first..rows[i].end {
-            if rows[j].hidden || rows[j].style.display != .Block { continue }
-            let m = rows[j].block_item(size, rows[i].style.justify_items, calculate)
-            rows[j].block_size = .Some(block_content_size(m))
-        }
-    }
-    while pending.try_pop() is .Some(i) {
-        let (measured, margins) = measure_block(rows, i, calculate)
-        rows[i].intrinsic = measured
-        rows[i].margins = margins
-    }
-}
-
-priv fn LayoutRow.block_flow(row: LayoutRow, calculate: (u64, mut CalcContext) -> f32) -> BlockFlow {
-    if !row.block_child || row.overflow.is_scroll_container() || row.style.align_content != .Normal {
-        return BlockFlow {}
-    }
-    let m = row.metrics(.None, true, calculate)
-    let edge = m.padding.add(m.border)
-    BlockFlow {
-        collapse_top: edge.min_inset.y == 0.0,
-        collapse_bottom: edge.max_inset.y == 0.0 && (m.y.size.is_none() || (row.first == row.end && m.y.clamped() == 0.0))
-    }
-}
-
-priv fn measure_block(
-    rows: [LayoutRow], i: u64, calculate: (u64, mut CalcContext) -> f32
-) -> (bevy.math.Vec2, BlockMargins) {
-    let flow = rows[i].block_flow(calculate)
-    let width = 0.0f32
-    for j in rows[i].first..rows[i].end {
-        if rows[j].hidden { continue }
-        let m = if rows[i].block_size is .Some(size) {
-            rows[j].block_item(size, rows[i].style.justify_items, calculate)
-        } else { rows[j].metrics(.None, true, calculate) }
-        width = width.max(m.x.outer())
-        let _ = advance_block(mut flow, rows[j].margins, m.y.margin_start ?? 0.0, m.y.margin_end ?? 0.0, m.y.clamped())
-    }
-    let content = bevy.math.Vec2.new(width, block_height(flow)).max(rows[i].style.intrinsic)
-    (content, block_margins(flow, content.y == 0.0))
-}
-
-priv fn arrange_block(
-    mut rows: Vec<LayoutRow>, i: u64, size: bevy.math.Vec2, offset: bevy.math.Vec2, origin: bevy.math.Vec2,
-    calculate: (u64, mut CalcContext) -> f32
-) {
-    let flow = rows[i].block_flow(calculate)
-    let rtl = rows[i].style.rtl
-    for j in rows[i].first..rows[i].end {
-        if rows[j].hidden { continue }
-        let m = rows[j].block_item(size, rows[i].style.justify_items, calculate)
-        let align = rows[j].style.justify_self ?? rows[i].style.justify_items
-        let auto = m.x.margin_start.is_none() || m.x.margin_end.is_none()
-        let width = align_in_area(m.x, FlexPlacement { size: size.x }, if auto { .Start } else { align }, rtl)
-        let height = m.y.clamped()
-        let y = advance_block(mut flow, rows[j].margins, m.y.margin_start ?? 0.0, m.y.margin_end ?? 0.0, height)
-        rows[j].parent_origin = origin
-        rows[j].margin_end = bevy.math.Vec2.new(m.x.margin_end ?? 0.0, m.y.margin_end ?? 0.0)
-        rows[j].box.location = bevy.math.Vec2.new(width.start, y).add(offset)
-        rows[j].box.size = bevy.math.Vec2.new(width.size, height)
-        m.apply(mut rows[j].box)
-    }
-    let align = rows[i].style.align_content
-    if align != .Normal {
-        let shift = align.spacing(1, size.y - block_height(flow), false).leading
-        for j in rows[i].first..rows[i].end {
-            if !rows[j].hidden { rows[j].box.location.y += shift }
-        }
-    }
-    if rows[i].overflow.is_scroll_container() { rows[i].box.reversed = IgnoreScroll { x: rtl } }
 }

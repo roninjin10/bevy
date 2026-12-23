@@ -1,0 +1,181 @@
+namespace bevy.ui
+
+priv struct GridLayout {
+    explicit_columns: u16
+    explicit_rows: u16
+    indices: Vec<u64>
+    plan: GridPlan
+    columns: GridTracks
+    rows: GridTracks
+}
+
+priv fn implicit_tracks(
+    tracks: [GridTrack], size: Option<f32>, ctx: ValContext, calculate: (u64, mut CalcContext) -> f32
+) -> Vec<ResolvedTrack> from {} {
+    let resolved: Vec<ResolvedTrack> = []
+    for track in tracks { resolved.push(track.resolve(size, ctx, calculate)) }
+    move resolved
+}
+
+priv fn grid_contribution(
+    axis: BoxAxis, lines: GridLines, tracks: GridTemplate, implicit: [ResolvedTrack], scrollable: bool, auto_min: bool
+) -> GridContribution {
+    let outer = outer_size(axis)
+    let margin = (axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0)
+    let minimum = if axis.size.is_some() { clamped_size(axis) } else { axis.min }
+    if auto_min && axis.size.is_none() && !scrollable {
+        let auto = false
+        let flex = false
+        let span = lines.end - lines.start
+        for step in 0..span.to_u64() {
+            let style = grid_track_style(tracks, implicit, lines.start + step.to_i32())
+            if style.min == .Auto { auto = true }
+            if style.max is .Fraction(_) { flex = true }
+        }
+        if auto && (span == 1 || !flex) { minimum = clamped_size(axis) }
+    }
+    GridContribution { lines, minimum: minimum + margin, min_content: outer, max_content: outer, scrollable }
+}
+
+// Grid line numbers are resolved after expanding both templates. Once cells
+// are assigned, column widths supply the containing blocks for row sizing.
+priv fn grid_layout(
+    rows: [LayoutRow], i: u64, inner: Option<bevy.math.Vec2>, offset: bevy.math.Vec2,
+    calculate: (u64, mut CalcContext) -> f32
+) -> GridLayout from {} {
+    let parent = rows[i]
+    let ctx = parent.ctx
+    let gap = parent.style.gap.resolve(ctx, inner ?? ORIGIN, calculate).max(ORIGIN)
+    let x = GridAxis { origin: offset.x, gap: gap.x, align: parent.style.justify, reverse: parent.style.rtl }
+    let y = GridAxis { origin: offset.y, gap: gap.y, align: parent.style.align_content }
+    if inner is .Some(size) { x.size = .Some(size.x); y.size = .Some(size.y) }
+    let columns = x.expand(parent.style.grid_template_columns, ctx, calculate)
+    let tracks = y.expand(parent.style.grid_template_rows, ctx, calculate)
+    let auto_x = implicit_tracks(parent.style.grid_auto_columns, x.size, ctx, calculate)
+    let auto_y = implicit_tracks(parent.style.grid_auto_rows, y.size, ctx, calculate)
+    let indices: Vec<u64> = []
+    let cells: Vec<GridItem> = []
+    for j in parent.first..parent.end {
+        if !in_flow(rows[j]) { continue }
+        indices.push(j)
+        cells.push(GridItem { column: rows[j].style.grid_column, row: rows[j].style.grid_row })
+    }
+    let plan = parent.style.grid_auto_flow.place(columns.count(), tracks.count(), cells)
+    let widths: Vec<GridContribution> = []
+    let heights: Vec<GridContribution> = []
+    for k in 0..indices.len() {
+        let child = rows[indices[k]]
+        let m = box_metrics(child, .None, true, calculate)
+        widths.push(grid_contribution(m.x, plan.areas[k].columns, columns, auto_x,
+            child.overflow.x.is_scroll_container(), child.style.width.min == .Auto))
+    }
+    let horizontal = x.arrange(columns, plan.columns, auto_x, widths)
+    for k in 0..indices.len() {
+        let child = rows[indices[k]]
+        let width = horizontal.span(plan.areas[k].columns).size
+        let m = box_metrics(child, .Some(bevy.math.Vec2.new(width, 0.0)), true, calculate)
+        heights.push(grid_contribution(m.y, plan.areas[k].rows, tracks, auto_y,
+            child.overflow.y.is_scroll_container(), child.style.height.min == .Auto))
+    }
+    let vertical = y.arrange(tracks, plan.rows, auto_y, heights)
+    GridLayout {
+        explicit_columns: columns.count(), explicit_rows: tracks.count(),
+        indices: move indices, plan: move plan, columns: move horizontal, rows: move vertical
+    }
+}
+
+priv fn align_in_area(axis: BoxAxis, area: FlexPlacement, mode: AlignItems, rtl: bool) -> FlexPlacement {
+    let margins = (axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0)
+    let auto = axis.margin_start.is_none() || axis.margin_end.is_none()
+    let size = clamped_size(axis)
+    if !auto && axis.size.is_none() && (mode == .Normal || mode == .Stretch) {
+        size = (area.size - margins).min(axis.max ?? std.f32.INFINITY).max(axis.min)
+    }
+    let free = area.size - size - margins
+    let share = if axis.margin_start.is_none() && axis.margin_end.is_none() { 0.5f32 } else { 1.0f32 }
+    let before = axis.margin_start ?? (free.max(0.0) * share)
+    let after = axis.margin_end ?? (free.max(0.0) * share)
+    let align = if free < 0.0 && mode.is_safe() { AlignItems.Start } else { mode }
+    let end = align == .End || align == .EndSafe || align == .FlexEnd || align == .FlexEndSafe
+    let offset = if align == .Center || align == .CenterSafe {
+        (area.size - size + before - after) * 0.5
+    } else if end != rtl { area.size - size - after } else { before }
+    FlexPlacement { start: area.start + offset, size }
+}
+
+priv fn arrange_grid(
+    mut rows: Vec<LayoutRow>, i: u64, size: bevy.math.Vec2, offset: bevy.math.Vec2, origin: bevy.math.Vec2,
+    calculate: (u64, mut CalcContext) -> f32
+) {
+    let grid = grid_layout(rows, i, .Some(size), offset, calculate)
+    let rtl = rows[i].style.rtl
+    for j in rows[i].first..rows[i].end {
+        if !rows[j].hidden && rows[j].style.position_type == .Absolute {
+            let frame = grid.position_frame(rows[i], rows[j].style)
+            place_absolute(mut rows[j], frame, origin, calculate)
+        }
+    }
+    for k in 0..grid.indices.len() {
+        let j = grid.indices[k]
+        let area = grid.plan.areas[k]
+        let x = grid.columns.span(area.columns)
+        let y = grid.rows.span(area.rows)
+        let m = box_metrics(rows[j], .Some(bevy.math.Vec2.new(x.size, y.size)), true, calculate)
+        let inline = rows[j].style.justify_self ?? rows[i].style.justify_items
+        let block = rows[j].style.align_self ?? rows[i].style.align_items
+        let width = align_in_area(m.x, x, inline, rtl)
+        if rows[j].style.aspect_ratio is .Some(r) && r > 0.0 && m.y.size.is_none() {
+            let adjustment = rows[j].style.box_sizing == .ContentBox
+            m.y.size = if adjustment { .Some((width.size - m.x.inset) / r + m.y.inset) } else { .Some(width.size / r) }
+        }
+        let height = align_in_area(m.y, y, block, false)
+        rows[j].parent_origin = origin
+        rows[j].margin_end = bevy.math.Vec2.new(m.x.margin_end ?? 0.0, m.y.margin_end ?? 0.0)
+        let shift = relative_shift(rows[j], bevy.math.Vec2.new(x.size, y.size), rtl, calculate)
+        rows[j].box.location = bevy.math.Vec2.new(width.start, height.start).add(shift)
+        rows[j].box.size = bevy.math.Vec2.new(width.size, height.size)
+        apply_metrics(m, mut rows[j].box)
+    }
+    if rows[i].overflow.is_scroll_container() { rows[i].box.reversed = IgnoreScroll { x: rtl } }
+}
+
+priv fn positioned_grid_axis(
+    tracks: GridTracks, bounds: GridLines, explicit: u16, placement: GridPlacement, reverse: bool, area: FlexPlacement
+) -> FlexPlacement {
+    if !placement.is_definite() || bounds.start == bounds.end { return area }
+    let lines = placement.resolve(explicit, 0)
+    let a = area.start
+    let b = area.start + area.size
+    if lines.start >= bounds.start && lines.start <= bounds.end {
+        let at_end = lines.start == bounds.end
+        let t = tracks.track(if at_end { bounds.end - 1 } else { lines.start })
+        let edge = if at_end != reverse { t.start + t.size } else { t.start }
+        if reverse { b = edge } else { a = edge }
+    }
+    if lines.end >= bounds.start && lines.end <= bounds.end {
+        let at_start = lines.end == bounds.start
+        let t = tracks.track(if at_start { bounds.start } else { lines.end - 1 })
+        let edge = if at_start != reverse { t.start } else { t.start + t.size }
+        if reverse { a = edge } else { b = edge }
+    }
+    FlexPlacement { start: if reverse { a.min(b) } else { a }, size: (b - a).max(0.0) }
+}
+
+priv fn GridLayout.position_frame(grid: GridLayout, parent: LayoutRow, child: NodeStyle) -> PositionFrame {
+    let frame = containing_block(parent)
+    let x = positioned_grid_axis(grid.columns, grid.plan.columns, grid.explicit_columns, child.grid_column, frame.rtl,
+        FlexPlacement { start: frame.offset.x, size: frame.size.x })
+    let y = positioned_grid_axis(grid.rows, grid.plan.rows, grid.explicit_rows, child.grid_row, false,
+        FlexPlacement { start: frame.offset.y, size: frame.size.y })
+    let justify = child.justify_self ?? parent.style.justify_items
+    let align = child.align_self ?? parent.style.align_items
+    frame.offset = bevy.math.Vec2.new(x.start, y.start)
+    frame.size = bevy.math.Vec2.new(x.size, y.size)
+    frame.horizontal = .Some(StaticArea {
+        start: 0.0, end: x.size, edge: alignment_edge(justify, false, frame.rtl), safe: justify.is_safe()
+    })
+    frame.vertical = .Some(StaticArea {
+        start: 0.0, end: y.size, edge: alignment_edge(align, false, false), safe: align.is_safe()
+    })
+    frame
+}

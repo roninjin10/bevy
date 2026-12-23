@@ -66,3 +66,126 @@ priv fn block_margins(flow: BlockFlow, empty: bool) -> BlockMargins {
         through: empty && flow.at_start && flow.collapse_top && flow.collapse_bottom
     }
 }
+
+priv fn block_item(
+    row: LayoutRow, size: bevy.math.Vec2, justify: AlignItems, calculate: (u64, mut CalcContext) -> f32
+) -> BoxMetrics {
+    let m = box_metrics(row, .Some(size), true, calculate)
+    let align = row.style.justify_self ?? justify
+    if (align == .Normal || align == .Stretch) && m.x.size.is_none() {
+        m.x.size = .Some(size.x - (m.x.margin_start ?? 0.0) - (m.x.margin_end ?? 0.0))
+        if row.style.aspect_ratio is .Some(r) && r > 0.0 && m.y.size.is_none() {
+            m.y.size = .Some(clamped_size(m.x) / r)
+        }
+    }
+    move m
+}
+
+priv fn block_content_size(m: BoxMetrics) -> bevy.math.Vec2 {
+    let height = if m.y.size.is_none() { 0.0f32 } else { clamped_size(m.y) - m.y.inset - m.gutter.y }
+    bevy.math.Vec2.new(clamped_size(m.x) - m.x.inset - m.gutter.x, height).max(ORIGIN)
+}
+
+// Resolve containing widths from the outside in, then propagate heights
+// from the inside out. Each row is visited at most once per pass.
+priv fn remeasure_blocks(
+    mut rows: Vec<LayoutRow>, roots: u64, calculate: (u64, mut CalcContext) -> f32
+) {
+    let pending: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].hidden || rows[i].style.display != .Block { continue }
+        if i < roots {
+            let m = box_metrics(rows[i], .Some(rows[i].ctx.physical_size), true, calculate)
+            rows[i].block_size = .Some(block_content_size(m))
+        }
+        let .Some(size) = rows[i].block_size else { continue }
+        pending.push(i)
+        for j in rows[i].first..rows[i].end {
+            if rows[j].hidden || rows[j].style.display != .Block { continue }
+            let m = block_item(rows[j], size, rows[i].style.justify_items, calculate)
+            rows[j].block_size = .Some(block_content_size(m))
+        }
+    }
+    while pending.try_pop() is .Some(i) {
+        let (measured, margins) = measure_block(rows, i, calculate)
+        rows[i].intrinsic = measured
+        rows[i].margins = margins
+    }
+}
+
+priv fn block_flow(row: LayoutRow, calculate: (u64, mut CalcContext) -> f32) -> BlockFlow {
+    if !row.block_child || row.overflow.is_scroll_container() || row.style.align_content != .Normal {
+        return BlockFlow {}
+    }
+    let m = box_metrics(row, .None, true, calculate)
+    let edge = m.padding.add(m.border)
+    BlockFlow {
+        collapse_top: edge.min_inset.y == 0.0,
+        collapse_bottom: edge.max_inset.y == 0.0 && (m.y.size.is_none() || (row.first == row.end && clamped_size(m.y) == 0.0))
+    }
+}
+
+priv fn measure_block(
+    rows: [LayoutRow], i: u64, calculate: (u64, mut CalcContext) -> f32
+) -> (bevy.math.Vec2, BlockMargins) {
+    let flow = block_flow(rows[i], calculate)
+    let width = 0.0f32
+    for j in rows[i].first..rows[i].end {
+        if !in_flow(rows[j]) { continue }
+        let m = if rows[i].block_size is .Some(size) {
+            block_item(rows[j], size, rows[i].style.justify_items, calculate)
+        } else { box_metrics(rows[j], .None, true, calculate) }
+        width = width.max(outer_size(m.x))
+        let _ = advance_block(mut flow, rows[j].margins, m.y.margin_start ?? 0.0, m.y.margin_end ?? 0.0, clamped_size(m.y))
+    }
+    let content = bevy.math.Vec2.new(width, block_height(flow)).max(rows[i].style.intrinsic)
+    (content, block_margins(flow, content.y == 0.0))
+}
+
+priv fn arrange_block(
+    mut rows: Vec<LayoutRow>, i: u64, size: bevy.math.Vec2, offset: bevy.math.Vec2, origin: bevy.math.Vec2,
+    calculate: (u64, mut CalcContext) -> f32
+) {
+    let flow = block_flow(rows[i], calculate)
+    let rtl = rows[i].style.rtl
+    let static_y = 0.0f32
+    for j in rows[i].first..rows[i].end {
+        if rows[j].hidden { continue }
+        if rows[j].style.position_type == .Absolute {
+            let frame = containing_block(rows[i])
+            let x = offset.x - frame.offset.x
+            let y = offset.y - frame.offset.y + static_y
+            let justify = rows[j].style.justify_self ?? rows[i].style.justify_items
+            let align = rows[j].style.align_self ?? .Normal
+            frame.horizontal = .Some(StaticArea {
+                start: x, end: x + size.x, edge: alignment_edge(justify, false, rtl), safe: justify.is_safe()
+            })
+            frame.vertical = .Some(StaticArea {
+                start: y, end: y, edge: alignment_edge(align, false, false), safe: align.is_safe()
+            })
+            place_absolute(mut rows[j], frame, origin, calculate)
+            continue
+        }
+        let m = block_item(rows[j], size, rows[i].style.justify_items, calculate)
+        let align = rows[j].style.justify_self ?? rows[i].style.justify_items
+        let auto = m.x.margin_start.is_none() || m.x.margin_end.is_none()
+        let width = align_in_area(m.x, FlexPlacement { size: size.x }, if auto { .Start } else { align }, rtl)
+        let height = clamped_size(m.y)
+        let y = advance_block(mut flow, rows[j].margins, m.y.margin_start ?? 0.0, m.y.margin_end ?? 0.0, height)
+        rows[j].parent_origin = origin
+        rows[j].margin_end = bevy.math.Vec2.new(m.x.margin_end ?? 0.0, m.y.margin_end ?? 0.0)
+        static_y = if rows[j].margins.through { y } else { (flow.cursor + flow.pending.value()) }
+        let shift = relative_shift(rows[j], size, rtl, calculate)
+        rows[j].box.location = bevy.math.Vec2.new(width.start, y).add(offset).add(shift)
+        rows[j].box.size = bevy.math.Vec2.new(width.size, height)
+        apply_metrics(m, mut rows[j].box)
+    }
+    let align = rows[i].style.align_content
+    if align != .Normal {
+        let shift = align.spacing(1, size.y - block_height(flow), false).leading
+        for j in rows[i].first..rows[i].end {
+            if in_flow(rows[j]) || (!rows[j].hidden && rows[j].style.inset.top == .Auto && rows[j].style.inset.bottom == .Auto) { rows[j].box.location.y += shift }
+        }
+    }
+    if rows[i].overflow.is_scroll_container() { rows[i].box.reversed = IgnoreScroll { x: rtl } }
+}

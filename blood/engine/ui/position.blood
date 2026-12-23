@@ -1,0 +1,220 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum PositionType { Relative, Absolute }
+
+@derive(Copy, Eq)
+pub enum StaticEdge { Start, Center, End }
+
+@derive(Copy, Eq)
+pub struct StaticArea {
+    pub start: f32
+    pub end: f32
+    pub edge: StaticEdge = .Start
+    pub safe: bool = false
+}
+
+priv fn StaticArea.align(area: StaticArea, size: f32, edge: StaticEdge) -> f32 {
+    match edge {
+        .Start => area.start, .Center => (area.start + area.end - size) * 0.5, .End => area.end - size
+    }
+}
+
+/// Physical offsets and margins on one axis of the containing padding box.
+/// An absent value corresponds to CSS auto.
+@derive(Copy, Eq)
+pub struct PositionAxis {
+    pub extent: f32
+    pub start: Option<f32> = .None
+    pub end: Option<f32> = .None
+    pub margin_start: Option<f32> = .Some(0.0)
+    pub margin_end: Option<f32> = .Some(0.0)
+    pub reverse: bool = false
+    pub vertical: bool = false
+    pub scroll: bool = false
+    pub align: AlignItems = .Normal
+    pub fallback: Option<StaticArea> = .None
+}
+
+pub fn PositionAxis.relative_offset(axis: PositionAxis) -> f32 {
+    if axis.reverse && axis.end is .Some(x) { return -x }
+    axis.start ?? (-(axis.end ?? 0.0))
+}
+
+priv fn PositionAxis.paired(axis: PositionAxis) -> bool { axis.start.is_some() && axis.end.is_some() }
+
+priv fn PositionAxis.edge(axis: PositionAxis, end: bool) -> StaticEdge {
+    if end != axis.reverse { .End } else { .Start }
+}
+
+priv fn PositionAxis.bounds(axis: PositionAxis) -> StaticArea {
+    let area = StaticArea { start: axis.start ?? 0.0, end: axis.extent - (axis.end ?? 0.0) }
+    if area.end < area.start {
+        if axis.start.is_none() || (axis.paired() && axis.reverse) { area.start = area.end }
+        else { area.end = area.start }
+    }
+    area
+}
+
+pub fn PositionAxis.stretch(axis: PositionAxis) -> Option<f32> {
+    if !axis.paired() || (axis.align != .Normal && axis.align != .Stretch) { return .None }
+    let area = axis.bounds()
+    .Some((area.end - area.start - ((axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0))).max(0.0))
+}
+
+priv fn PositionAxis.aligned_start(axis: PositionAxis, area: StaticArea, size: f32) -> f32 {
+    let end = axis.align == .End || axis.align == .EndSafe || axis.align == .FlexEnd || axis.align == .FlexEndSafe
+    let center = axis.align == .Center || axis.align == .CenterSafe
+    let edge = if center { StaticEdge.Center } else { axis.edge(end) }
+    let offset = area.align(size, edge)
+    if size <= area.end - area.start || axis.align == .Normal { return offset }
+    if axis.align.is_safe() { return area.align(size, axis.edge(false)) }
+    // Default overflow alignment may shift towards the containing block.
+    let limit = StaticArea { start: area.start.min(0.0), end: area.end.max(axis.extent) }
+    if axis.scroll {
+        if axis.reverse { limit.start = -std.f32.INFINITY } else { limit.end = std.f32.INFINITY }
+    }
+    if size > limit.end - limit.start { return limit.align(size, axis.edge(false)) }
+    offset.min(limit.end - size).max(limit.start)
+}
+
+pub fn PositionAxis.place(axis: PositionAxis, size: f32) -> f32 {
+    let before = axis.margin_start ?? 0.0
+    let after = axis.margin_end ?? 0.0
+    let outer = size + before + after
+    let area = axis.bounds()
+    if !axis.paired() {
+        if axis.start.is_some() { return area.start + before }
+        if axis.end.is_some() { return area.end - size - after }
+        let base = axis.fallback ?? StaticArea { start: 0.0, end: axis.extent, edge: axis.edge(false) }
+        if base.safe && outer > base.end - base.start { return area.align(outer, axis.edge(false)) + before }
+        return base.align(outer, base.edge) + before
+    }
+    let free = area.end - area.start - size
+    if axis.margin_start.is_none() {
+        if axis.margin_end.is_some() { return area.start + (free - after) }
+        if free < 0.0 && !axis.vertical { return area.start + (if axis.reverse { free } else { 0.0 }) }
+        return area.start + free * 0.5
+    }
+    if axis.margin_end.is_none() { return area.start + before }
+    axis.aligned_start(area, outer) + before
+}
+
+priv fn static_edge(end: bool, reverse: bool) -> StaticEdge {
+    if end != reverse { .End } else { .Start }
+}
+
+priv fn justify_edge(mode: JustifyContent, reverse: bool, rtl: bool) -> StaticEdge {
+    match mode.to_unsafe() {
+        .Center | .SpaceAround | .SpaceEvenly => .Center,
+        .Start => static_edge(false, rtl),
+        .End => static_edge(true, rtl),
+        .FlexEnd => static_edge(true, reverse != rtl),
+        _ => static_edge(false, reverse != rtl)
+    }
+}
+
+priv fn alignment_edge(mode: AlignItems, reverse: bool, rtl: bool) -> StaticEdge {
+    match mode {
+        .Center | .CenterSafe => .Center,
+        .Start | .StartSafe | .Baseline => static_edge(false, rtl),
+        .End | .EndSafe => static_edge(true, rtl),
+        .FlexEnd | .FlexEndSafe => static_edge(true, reverse != rtl),
+        _ => static_edge(false, reverse != rtl)
+    }
+}
+
+@derive(Copy)
+priv struct PositionFrame {
+    size: bevy.math.Vec2
+    offset: bevy.math.Vec2 = ORIGIN
+    horizontal: Option<StaticArea> = .None
+    vertical: Option<StaticArea> = .None
+    rtl: bool = false
+    scroll: Overflow = Overflow {}
+}
+
+
+priv fn relative_shift(
+    row: LayoutRow, size: bevy.math.Vec2, rtl: bool, calculate: (u64, mut CalcContext) -> f32
+) -> bevy.math.Vec2 {
+    let inset = row.style.inset
+    let x = PositionAxis {
+        extent: size.x, reverse: rtl,
+        start: axis_length(inset.left, row.ctx, .Some(size.x), calculate),
+        end: axis_length(inset.right, row.ctx, .Some(size.x), calculate)
+    }
+    let y = PositionAxis {
+        extent: size.y,
+        start: axis_length(inset.top, row.ctx, .Some(size.y), calculate),
+        end: axis_length(inset.bottom, row.ctx, .Some(size.y), calculate)
+    }
+    bevy.math.Vec2.new(x.relative_offset(), y.relative_offset())
+}
+
+priv fn place_absolute(
+    mut row: LayoutRow, frame: PositionFrame, origin: bevy.math.Vec2, calculate: (u64, mut CalcContext) -> f32
+) {
+    let m = box_metrics(row, .Some(frame.size), true, calculate)
+    let inset = row.style.inset
+    let x = PositionAxis {
+        extent: frame.size.x, reverse: frame.rtl, align: row.style.justify_self ?? .Normal,
+        start: axis_length(inset.left, row.ctx, .Some(frame.size.x), calculate),
+        end: axis_length(inset.right, row.ctx, .Some(frame.size.x), calculate),
+        margin_start: m.x.margin_start, margin_end: m.x.margin_end,
+        scroll: frame.scroll.x.is_scroll_container(), fallback: frame.horizontal
+    }
+    let y = PositionAxis {
+        extent: frame.size.y, vertical: true, align: row.style.align_self ?? .Normal,
+        start: axis_length(inset.top, row.ctx, .Some(frame.size.y), calculate),
+        end: axis_length(inset.bottom, row.ctx, .Some(frame.size.y), calculate),
+        margin_start: m.y.margin_start, margin_end: m.y.margin_end,
+        scroll: frame.scroll.y.is_scroll_container(), fallback: frame.vertical
+    }
+    if m.x.size.is_none() { m.x.size = x.stretch() }
+    let both = x.align == .Stretch && y.align == .Stretch && x.stretch().is_some() && y.stretch().is_some()
+    if !both && row.style.aspect_ratio is .Some(r) && r > 0.0 && m.x.size.is_some() && m.y.size.is_none() {
+        m.y.size = .Some(clamped_size(m.x) / r)
+    }
+    if m.y.size.is_none() { m.y.size = y.stretch() }
+    if row.style.aspect_ratio is .Some(r) && r > 0.0 && m.y.size.is_some() && m.x.size.is_none() {
+        m.x.size = .Some(clamped_size(m.y) * r)
+    }
+    let size = bevy.math.Vec2.new(clamped_size(m.x), clamped_size(m.y))
+    row.parent_origin = origin
+    row.box.location = frame.offset.add(bevy.math.Vec2.new(x.place(size.x), y.place(size.y)))
+    row.box.size = size
+    row.margin_end = bevy.math.Vec2.new(m.x.margin_end ?? 0.0, m.y.margin_end ?? 0.0)
+    apply_metrics(m, mut row.box)
+}
+
+priv fn containing_block(row: LayoutRow) -> PositionFrame {
+    let border = row.box.border
+    let gutter = row.box.scrollbar_size
+    let size = row.box.size.sub(border.min_inset).sub(border.max_inset).sub(gutter).max(ORIGIN)
+    let offset = border.min_inset
+    if row.style.rtl { offset.x += gutter.x }
+    PositionFrame { size, offset, scroll: row.overflow, rtl: row.style.rtl }
+}
+
+priv fn flex_position(row: LayoutRow, child: NodeStyle) -> PositionFrame {
+    let frame = containing_block(row)
+    let padding = row.box.padding
+    let x = StaticArea { start: padding.min_inset.x, end: frame.size.x - padding.max_inset.x }
+    let y = StaticArea { start: padding.min_inset.y, end: frame.size.y - padding.max_inset.y }
+    let dir = row.style.direction
+    let cross = child.align_self ?? row.style.align_items
+    let reverse = row.style.wrap == .WrapReverse
+    if dir.row() {
+        x.edge = justify_edge(row.style.justify, dir.reverse(), frame.rtl)
+        y.edge = alignment_edge(cross, reverse, false)
+        y.safe = cross.is_safe()
+    } else {
+        y.edge = justify_edge(row.style.justify, dir.reverse(), false)
+        x.edge = alignment_edge(cross, reverse, frame.rtl)
+        x.safe = cross.is_safe()
+    }
+    frame.horizontal = .Some(x)
+    frame.vertical = .Some(y)
+    frame
+}

@@ -1,0 +1,132 @@
+namespace bevy.ui
+
+@derive(Copy)
+priv struct BoxAxis {
+    min: f32
+    max: Option<f32>
+    size: Option<f32>
+    intrinsic: f32
+    inset: f32
+    margin_start: Option<f32>
+    margin_end: Option<f32>
+}
+
+priv fn clamped_size(axis: BoxAxis) -> f32 {
+    (axis.size ?? axis.intrinsic).min(axis.max ?? std.f32.INFINITY).max(axis.min)
+}
+
+priv fn outer_size(axis: BoxAxis) -> f32 {
+    clamped_size(axis) + (axis.margin_start ?? 0.0) + (axis.margin_end ?? 0.0)
+}
+
+priv struct BoxMetrics {
+    x: BoxAxis
+    y: BoxAxis
+    border: BorderRect
+    padding: BorderRect
+    gutter: bevy.math.Vec2
+    basis: Option<f32>
+}
+
+priv fn axis_length(
+    v: Val, ctx: ValContext, extent: Option<f32>, calculate: (u64, mut CalcContext) -> f32
+) -> Option<f32> {
+    let .Ok((px, dependent)) = try v.resolve_tracked(ctx, extent ?? 0.0, calculate) else { return .None }
+    if extent.is_none() && dependent { return .None }
+    .Some(px)
+}
+
+priv fn UiRect.physical(
+    r: UiRect, ctx: ValContext, width: Option<f32>, calculate: (u64, mut CalcContext) -> f32
+) -> BorderRect {
+    BorderRect.new(
+        (axis_length(r.left, ctx, width, calculate) ?? 0.0).max(0.0),
+        (axis_length(r.right, ctx, width, calculate) ?? 0.0).max(0.0),
+        (axis_length(r.top, ctx, width, calculate) ?? 0.0).max(0.0),
+        (axis_length(r.bottom, ctx, width, calculate) ?? 0.0).max(0.0)
+    )
+}
+
+priv fn AxisStyle.constraints(
+    axis: AxisStyle, ctx: ValContext, extent: Option<f32>, inset: f32, intrinsic: f32, adjustment: f32,
+    before: Option<f32>, after: Option<f32>, calculate: (u64, mut CalcContext) -> f32
+) -> BoxAxis {
+    let min = axis_length(axis.min, ctx, extent, calculate) ?? 0.0
+    let max = axis_length(axis.max, ctx, extent, calculate)
+    let size = axis_length(axis.preferred, ctx, extent, calculate)
+    BoxAxis {
+        min: (min + adjustment).max(inset),
+        max: if max is .Some(m) { .Some((m + adjustment).max(inset)) } else { .None },
+        size: if size is .Some(s) { .Some((s + adjustment).max(inset)) } else { .None },
+        intrinsic: intrinsic + inset, inset, margin_start: before, margin_end: after
+    }
+}
+
+// A percentage on any margin, border or padding uses the containing
+// block's width, even for a vertical edge.
+priv fn NodeStyle.metrics(
+    style: NodeStyle, ctx: ValContext, parent: Option<bevy.math.Vec2>, row: bool,
+    intrinsic: bevy.math.Vec2, overflow: Overflow, calculate: (u64, mut CalcContext) -> f32
+) -> BoxMetrics {
+    let width: Option<f32> = .None
+    let height: Option<f32> = .None
+    if parent is .Some(size) { width = .Some(size.x); height = .Some(size.y) }
+    let border = style.border.physical(ctx, width, calculate)
+    let padding = style.padding.physical(ctx, width, calculate)
+    let edges = border.add(padding)
+    let inset = edges.min_inset.add(edges.max_inset)
+    let add = if style.box_sizing == .ContentBox { inset } else { ORIGIN }
+    let scrollbar = style.scrollbar_width.max(0.0) * ctx.scale_factor
+    let gutter = bevy.math.Vec2.new(
+        if overflow.y == .Scroll { scrollbar } else { 0.0 },
+        if overflow.x == .Scroll { scrollbar } else { 0.0 }
+    )
+    let x = style.width.constraints(ctx, width, inset.x, intrinsic.x, add.x,
+        axis_length(style.margin.left, ctx, width, calculate), axis_length(style.margin.right, ctx, width, calculate), calculate)
+    let y = style.height.constraints(ctx, height, inset.y, intrinsic.y, add.y,
+        axis_length(style.margin.top, ctx, width, calculate), axis_length(style.margin.bottom, ctx, width, calculate), calculate)
+    if style.aspect_ratio is .Some(r) && r > 0.0 {
+        if x.size is .Some(w) && y.size.is_none() { y.size = .Some((w - add.x) / r + add.y) }
+        if y.size is .Some(h) && x.size.is_none() { x.size = .Some((h - add.y) * r + add.x) }
+    }
+    let base = axis_length(style.basis, ctx, if row { width } else { height }, calculate)
+    let basis: Option<f32> = if base is .Some(px) { .Some(px + (if row { add.x } else { add.y })) } else { .None }
+    BoxMetrics { x, y, border, padding, gutter, basis }
+}
+
+priv fn flex_child(m: BoxMetrics, style: NodeStyle, row: bool) -> FlexChild {
+    let a = if row { m.x } else { m.y }
+    let b = if row { m.y } else { m.x }
+    FlexChild {
+        main: FlexItem {
+            basis: (m.basis ?? (a.size ?? a.intrinsic)).max(a.inset), grow: style.grow, shrink: style.shrink,
+            min: a.min, max: a.max, inset: a.inset, margin_start: a.margin_start, margin_end: a.margin_end
+        },
+        cross: FlexCross {
+            size: b.size, intrinsic: b.intrinsic, min: b.min, max: b.max,
+            margin_start: b.margin_start, margin_end: b.margin_end, align_self: style.align_self
+        }
+    }
+}
+
+priv fn flex_container(
+    style: NodeStyle, ctx: ValContext, size: bevy.math.Vec2, calculate: (u64, mut CalcContext) -> f32
+) -> FlexContainer {
+    FlexContainer {
+        size, gap: style.gap.resolve(ctx, size, calculate).max(ORIGIN),
+        direction: style.direction, wrap: style.wrap, justify: style.justify,
+        align_items: style.align_items, align_content: style.align_content, rtl: style.rtl
+    }
+}
+
+priv fn apply_metrics(m: BoxMetrics, mut box: LayoutBox) {
+    box.border = m.border
+    box.padding = m.padding
+    box.scrollbar_size = m.gutter
+}
+
+priv fn box_metrics(
+    entry: LayoutRow, size: Option<bevy.math.Vec2>, row: bool, calculate: (u64, mut CalcContext) -> f32
+) -> BoxMetrics {
+    entry.style.metrics(entry.ctx, size, row, entry.intrinsic, entry.overflow, calculate)
+}

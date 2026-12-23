@@ -338,7 +338,7 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [FlexLine](engine/ui/flex.blood) distributes space across resolved items with weighted shrink, grow, min and max constraints, auto margins and alignment. [FlexContainer](engine/ui/wrap.blood) wraps rows and columns, including reverse and right-to-left layouts. [Rounding](engine/ui/round.blood) uses cumulative edges. Reference fixtures compare [23,040 main-axis placements](verify/ui/flex.rs) and [16,384 full boxes](verify/ui/wrap.rs) against Taffy 0.16.1.
 
-- Set [UiNode.layout_style](engine/ui/layout_tree.blood) to a NodeStyle to compute physical boxes from a hierarchy. The layout pass measures intrinsic content, resolves logical constraints and margins, places children and propagates visible overflow. It runs before pointer hits in UiStack.update_and_pick. The [comparison](verify/ui/flex_tree.rs) checks 8,192 nodes in 2,048 trees. Out-of-flow positioning is still pending.
+- Set [UiNode.layout_style](engine/ui/layout_tree.blood) to a NodeStyle to compute physical boxes from a hierarchy. The layout pass measures intrinsic content, resolves logical constraints and margins, places children and propagates visible overflow. It runs before pointer hits in UiStack.update_and_pick. The [comparison](verify/ui/flex_tree.rs) checks 8,192 nodes in 2,048 trees.
 
 - [GridPlacement](engine/ui/grid.blood) validates nonzero spans and line numbers. GridAutoFlow.place returns implicit extents and half-open cell ranges in source order. It supports explicit overlaps, negative indices, row and column flow and dense backfilling. The [comparison](verify/ui/grid.rs) checks 32,768 items and 4,096 container sizes against Taffy with fixed track sizes.
 
@@ -347,6 +347,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 - Set NodeStyle.display to .Grid for CSS Grid placement, sizing, alignment and nested layouts. Display.None releases the cell and hides descendants. [Mixed Grid and Flexbox trees](verify/ui/grid_tree.rs) compare 24,576 rounded and unrounded boxes, including RTL layout with padding and borders.
 
 - Display.Block places in-flow children vertically. [Collapsing margins](engine/ui/block.blood) preserve positive and negative extrema across empty blocks. The second measurement pass handles aspect ratios and percentage widths in nested blocks. The [comparison](verify/ui/block.rs) covers 4,096 trees plus 1,024 cases inside a single-cell viewport.
+
+- [PositionType](engine/ui/position.blood) selects relative offsets in normal flow or absolute placement inside the containing padding box. Flex alignment, Grid lines, Block flow positions and viewport roots determine the fallback when an inset is automatic. The [comparison](verify/ui/position.rs) checks 24,576 boxes across 8,192 Taffy layouts.
 
 - [spawn_text2d](engine/sprite_render/text2d.blood) builds a world-space hierarchy from an existing layout. The root controls transforms, visibility and despawn. Adjacent glyphs with the same texture and section share one [instanced Metal draw](metal/slices.blood). Spaces contribute to layout without emitting quads. Styles support anchors, explicit bounds, run backgrounds, shadows, strikethroughs and underlines. Rebuild the hierarchy when its text changes.
 

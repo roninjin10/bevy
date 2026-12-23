@@ -1,0 +1,152 @@
+namespace bevy.ui
+
+test "UI positioned relative offsets move the box without displacing siblings" {
+    let inset = PositionAxis { extent: 200.0, start: .Some(15.0), end: .Some(12.0) }
+    assert inset.relative_offset() == 15.0
+    inset.reverse = true
+    assert inset.relative_offset() == -12.0
+    inset.end = .None
+    assert inset.relative_offset() == 15.0
+    inset.start = .None
+    assert inset.relative_offset() == 0.0
+}
+
+test "UI positioned paired insets stretch automatic sizes and resolve negative margin space" {
+    let axis = PositionAxis { extent: 120.0, start: .Some(10.0), end: .Some(30.0) }
+    assert axis.stretch() == .Some(80.0)
+    axis.margin_start = .None
+    axis.margin_end = .None
+    assert axis.place(40.0) == 30.0
+    assert axis.place(100.0) == 10.0
+    axis.reverse = true
+    assert axis.place(100.0) == -10.0
+    axis.reverse = false
+    axis.vertical = true
+    assert axis.place(100.0) == 0.0
+    axis.margin_end = .Some(7.0)
+    assert axis.place(100.0) == -17.0
+    axis.start = .None
+    assert axis.stretch().is_none() && axis.place(100.0) == -17.0
+}
+
+test "UI positioned default alignment shifts an overflowing box into its containing area" {
+    let axis = PositionAxis { extent: 80.0, start: .Some(20.0), end: .Some(10.0), align: .Center }
+    assert axis.stretch().is_none() && axis.place(20.0) == 35.0
+    assert axis.place(76.0) == 4.0 && axis.place(100.0) == 0.0
+    axis.align = .CenterSafe
+    assert axis.place(76.0) == 20.0
+    axis.reverse = true
+    assert axis.place(76.0) == -6.0
+    axis.start = .Some(140.0)
+    axis.reverse = false
+    axis.align = .Normal
+    assert axis.place(20.0) == 140.0 && axis.stretch() == .Some(0.0)
+}
+
+test "UI positioned absolute child uses the padding box and a relative child keeps its place in flow" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(250.0, 180.0) }
+    let root = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        width: AxisStyle { preferred: .Px(210.0) }, padding: UiRect.all(.Px(10.0)), border: UiRect.all(.Px(5.0))
+    }) })?
+    let style = NodeStyle { width: AxisStyle { preferred: .Px(40.0) }, height: AxisStyle { preferred: .Px(20.0) } }
+    let relative = style.clone()
+    relative.inset = UiRect.new(.Percent(10.0), .Px(6.0), .Auto, .Px(2.0))
+    let first = world.spawn(UiNode { layout_style: .Some(move relative) })?
+    let overlay = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        position_type: .Absolute, inset: UiRect.new(.Percent(10.0), .Px(30.0), .Px(3.0), .Auto),
+        height: AxisStyle { preferred: .Px(72.0) }
+    }) })?
+    let second = world.spawn(UiNode { layout_style: .Some(move style) })?
+    for id in [first, overlay, second] { world.add_child(root, id)? }
+    let _ = compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(root)?.computed.size.y == 50.0
+    assert world.get(first)?.global.affine.translation == bevy.math.Vec2.new(53.0, 23.0)
+    assert world.get(second)?.global.affine.translation == bevy.math.Vec2.new(75.0, 25.0)
+    assert world.get(overlay)?.computed.size == bevy.math.Vec2.new(150.0, 72.0)
+    assert world.get(overlay)?.global.affine.translation == bevy.math.Vec2.new(100.0, 44.0)
+}
+
+test "UI positioned static flex alignment and absolute viewport roots ignore in-flow siblings" {
+    let world = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(300.0, 150.0) }
+    let root = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        position_type: .Absolute, inset: UiRect.new(.Px(6.0), .Px(14.0), .Px(5.0), .Px(15.0)),
+        justify: .Center, align_items: .End
+    }) })?
+    let child = world.spawn(UiNode { layout_style: .Some(NodeStyle {
+        position_type: .Absolute, width: AxisStyle { preferred: .Px(40.0) }, height: AxisStyle { preferred: .Px(20.0) }
+    }) })?
+    world.add_child(root, child)?
+    let _ = compute_ui_layout(mut world, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut world, ctx, { _, mut _ => 0.0 })
+    assert world.get(root)?.computed.size == bevy.math.Vec2.new(280.0, 130.0)
+    assert world.get(child)?.global.affine.translation == bevy.math.Vec2.new(146.0, 125.0)
+}
+
+test "UI positioned grid constrains overlays to existing lines without creating implicit tracks" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(200.0, 100.0) }
+    let root = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        display: .Grid, grid_template_columns: [RepeatedGridTrack.px(.Count(2), 50.0)],
+        grid_template_rows: [RepeatedGridTrack.px(.Count(1), 40.0)],
+        padding: UiRect.all(.Px(5.0)), gap: Val2.px(10.0, 0.0)
+    }) })?
+    let overlay = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        position_type: .Absolute, grid_column: GridPlacement.start(2)?, grid_row: GridPlacement.start(1)?,
+        inset: UiRect.all(.Px(4.0))
+    }) })?
+    let outside = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        position_type: .Absolute, grid_column: GridPlacement.start(8)?, inset: UiRect.all(.Px(0.0))
+    }) })?
+    w.add_child(root, overlay)?
+    w.add_child(root, outside)?
+    let _ = compute_ui_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(root)?.computed.size == bevy.math.Vec2.new(120.0, 50.0)
+    assert w.get(overlay)?.computed.size == bevy.math.Vec2.new(42.0, 32.0)
+    assert w.get(overlay)?.global.affine.translation == bevy.math.Vec2.new(90.0, 25.0)
+    assert w.get(outside)?.computed.size == w.get(root)?.computed.size
+}
+
+test "UI positioned block static origin uses the preceding sibling before its relative shift" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(200.0, 100.0) }
+    let root = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        display: .Block, width: AxisStyle { preferred: .Px(120.0) }, padding: UiRect.all(.Px(5.0))
+    }) })?
+    let flow = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        height: AxisStyle { preferred: .Px(14.0) }, margin: UiRect { bottom: .Px(7.0) },
+        inset: UiRect.new(.Auto, .Auto, .Px(20.0), .Auto)
+    }) })?
+    let overlay = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        position_type: .Absolute, width: AxisStyle { preferred: .Px(20.0) }, height: AxisStyle { preferred: .Px(10.0) }
+    }) })?
+    w.add_child(root, flow)?
+    w.add_child(root, overlay)?
+    let _ = compute_ui_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(root)?.computed.size.y == 31.0
+    assert w.get(overlay)?.global.affine.translation == bevy.math.Vec2.new(15.0, 31.0)
+}
+
+test "UI positioned roots honor viewport self alignment before applying insets" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let ctx = ValContext { physical_size: bevy.math.Vec2.new(210.0, 110.0) }
+    let style = NodeStyle {
+        justify_self: .Some(.Center), align_self: .Some(.End),
+        width: AxisStyle { preferred: .Px(40.0) }, height: AxisStyle { preferred: .Px(30.0) }
+    }
+    let normal = w.spawn(UiNode { layout_style: .Some(style.clone()) })?
+    style.position_type = .Absolute
+    let overlay = w.spawn(UiNode { layout_style: .Some(move style) })?
+    let stretch = w.spawn(UiNode { layout_style: .Some(NodeStyle {
+        justify_self: .Some(.Stretch), align_self: .Some(.Stretch), margin: UiRect.all(.Px(5.0))
+    }) })?
+    let _ = compute_ui_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    assert w.get(normal)?.global.affine.translation == bevy.math.Vec2.new(105.0, 95.0)
+    assert w.get(overlay)?.global.affine.translation == w.get(normal)?.global.affine.translation
+    assert w.get(stretch)?.computed.size == bevy.math.Vec2.new(200.0, 100.0)
+}
