@@ -132,6 +132,16 @@ fn main() -> io::Result<()> {
             .first()
             .map_or(255, |v| formats.iter().position(|f| f == v).unwrap() as u8);
         out.write_all(&[stride as u8, compressed as u8, srgb])?;
+        for aspect in [
+            wgpu_types::TextureAspect::All,
+            wgpu_types::TextureAspect::StencilOnly,
+            wgpu_types::TextureAspect::DepthOnly,
+            wgpu_types::TextureAspect::Plane0,
+            wgpu_types::TextureAspect::Plane1,
+            wgpu_types::TextureAspect::Plane2,
+        ] {
+            out.write_all(&[format.components_with_aspect(aspect)])?;
+        }
         for bits in 0..16 {
             out.write_all(&[
                 CompressedImageFormats::from_bits_retain(bits).supports(format) as u8,

@@ -1,0 +1,118 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum ImageFormatSetting { FromExtension, Format(ImageFormat), Guess }
+
+@derive(Copy, Eq)
+pub enum ImageArrayLayout {
+    RowCount { rows: u32 }
+    RowHeight { pixels: u32 }
+    GridCount { columns: u32, rows: u32 }
+    GridSize { tile_width_pixels: u32, tile_height_pixels: u32 }
+}
+
+@derive(Eq)
+pub struct ImageLoaderSettings {
+    pub format: ImageFormatSetting = .FromExtension
+    pub texture_format: Option<TextureFormat> = .None
+    pub is_srgb: bool = true
+    pub sampler: ImageSampler = .Default
+    pub asset_usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+    pub array_layout: Option<ImageArrayLayout> = .None
+    pub expand_grayscale: bool = true
+}
+
+@derive(Eq)
+pub enum ImageLoaderError {
+    Texture(TextureError)
+    InvalidArrayLayout
+    Reinterpretation(TextureReinterpretationError)
+}
+
+@derive(Copy, Eq)
+pub struct ImageLoader { pub supported_compressed_formats: CompressedImageFormats }
+
+pub fn ImageLoader.new(supported_compressed_formats: CompressedImageFormats) -> ImageLoader {
+    ImageLoader { supported_compressed_formats }
+}
+
+pub fn ImageLoader.supported_formats() -> Vec<ImageFormat> { [.Farbfeld, .Png] }
+
+pub fn ImageLoader.extensions() -> Vec<str> {
+    let extensions: Vec<str> = []
+    for format in ImageLoader.supported_formats() {
+        for ext in move format.to_file_extensions() { extensions.push(move ext) }
+    }
+    extensions
+}
+
+pub fn ImageLoader.register(loader: ImageLoader, mut loaders: bevy.asset.AssetLoaders<ImageLoader>) -> bevy.asset.LoaderId {
+    loaders.register(IMAGE_LOADER, ImageLoader.extensions(), loader)
+}
+
+priv fn apply_array(move image: Image, array: ImageArrayLayout) -> Image fails { ImageLoaderError } {
+    match array {
+        .RowCount { rows } => image.reinterpret_stacked_2d_as_array(rows) catch { e => fail .Reinterpretation(e) },
+        .RowHeight { pixels } => {
+            if pixels == 0 { fail .InvalidArrayLayout }
+            let rows = image.height() / pixels
+            image.reinterpret_stacked_2d_as_array(rows) catch { e => fail .Reinterpretation(e) }
+        },
+        .GridCount { columns, rows } => {
+            return image.create_stacked_array_from_2d_grid(rows, columns) catch { e => fail .Reinterpretation(e) }
+        },
+        .GridSize { tile_width_pixels, tile_height_pixels } => {
+            if tile_width_pixels == 0 || tile_height_pixels == 0 { fail .InvalidArrayLayout }
+            let columns = image.width() / tile_width_pixels
+            let rows = image.height() / tile_height_pixels
+            return image.create_stacked_array_from_2d_grid(rows, columns) catch { e => fail .Reinterpretation(e) }
+        }
+    }
+    image
+}
+
+pub fn ImageLoader.load(
+    loader: ImageLoader, path: bevy.asset.AssetPath, data: [u8], settings: ImageLoaderSettings
+) -> Image from {} fails { ImageLoaderError } {
+    let format = match settings.format {
+        .FromExtension => {
+            let ext = path.extension() ?? ""
+            let .Some(f) = ImageFormat.from_extension(ext) else { fail .Texture(.InvalidImageExtension(move ext)) }
+            f
+        },
+        .Format(f) => f,
+        .Guess => {
+            let .Some(f) = ImageFormat.guess(data) else { fail .Texture(.UnknownFormat) }
+            f
+        }
+    }
+    let expand = settings.expand_grayscale && !(settings.texture_format is .Some(f) && f.components() <= 2)
+    let image = from_buffer_inner(
+        data, format, loader.supported_compressed_formats, settings.is_srgb, expand, settings.sampler, settings.asset_usage
+    ) catch { e => fail .Texture(move e) }
+    if settings.texture_format is .Some(f) { image.texture_descriptor.format = f }
+    if settings.array_layout is .Some(array) { return apply_array(move image, array)? }
+    image
+}
+
+pub fn ImageLoaderError.describe(e: ImageLoaderError) -> str {
+    match e {
+        .Texture(.InvalidImageExtension(_)) => "unknown image extension",
+        .Texture(.InvalidImageMimeType(_)) => "unknown image MIME type",
+        .Texture(.UnknownFormat) => "unknown image format",
+        .Texture(.InvalidFarbfeld) => "invalid farbfeld image",
+        .Texture(.Png(reason)) => "PNG decoder failed at $reason",
+        .Texture(.TextureAccess(_)) => "invalid texture data",
+        .InvalidArrayLayout => "invalid array tile dimensions",
+        .Reinterpretation(_) => "cannot reinterpret image as an array"
+    }
+}
+
+pub fn ImageLoader.decode(
+    loader: ImageLoader, path: bevy.asset.AssetPath, data: [u8]
+) -> Result<bevy.asset.LoadedAsset<Image>, str> from {} {
+    match (try loader.load(path, data, ImageLoaderSettings {})) {
+        .Ok(value) => .Ok(bevy.asset.LoadedAsset { value: move value }),
+        .Err(reason) => .Err(reason.describe())
+    }
+}

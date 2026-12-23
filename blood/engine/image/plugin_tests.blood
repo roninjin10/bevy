@@ -23,3 +23,31 @@ test "image plugin installs both fallback assets, reserves the loader and suppli
     assert (try custom.build(mut app, mut images, mut loaders, [])) is .Err(.DuplicatePlugin)
     assert images.drain_events().len() == 2
 }
+
+test "image plugin and memory server share one store through loading, reload and atlas packing" {
+    let app = bevy.app.App.new<u8>()
+    let path = bevy.asset.AssetPath.parse("tile.png")?
+    let assets = bevy.asset.MemoryAssetServer.new<Image, ImageLoader>(bevy.asset.MemorySource.new())
+    defer { assets.deinit() }
+    let plugin = ImagePlugin.default_linear()
+    let slot = plugin.install(mut app, mut assets, CompressedImageFormats {})?
+    assert assets.loaders.by_extension("png") == .Some(slot) && assets.loaders.get(slot).is_some()
+    assert assets.server.assets().len() == 2
+    assets.source.insert(path.path, .Asset, tiny_png(1, 1, 8, 0, 0, [], [], [0, 10]))?
+    let h = assets.load(path)
+    defer { h.release() }
+    assets.update(bevy.ecs.Tick { value: 1 }, ImageLoader.decode)
+    assert assets.server.get(h.id()) is .Some(img) && img.data == .Some([10,10,10,255])
+    assets.source.insert(path.path, .Asset, tiny_png(1, 1, 8, 0, 0, [], [], [0, 20]))?
+    assets.reload(path)
+    assets.update(bevy.ecs.Tick { value: 2 }, ImageLoader.decode)
+    let .Some(updated) = assets.server.assets().get(h.id()) else { assert false; return }
+    let .Some(clear) = assets.server.get(.Uuid(TRANSPARENT_IMAGE_UUID)) else { assert false; return }
+    let builder = TextureAtlasBuilder.new()
+    builder.initial_size(point(2, 1))
+    builder.add_texture(.Some(h.id()), updated)
+    builder.add_texture(.Some(.Uuid(TRANSPARENT_IMAGE_UUID)), clear)
+    let packed = builder.build()?
+    assert packed.image.data == .Some([20,20,20,255, 255,255,255,0])
+    assert (try plugin.install(mut app, mut assets, CompressedImageFormats {})) is .Err(.DuplicatePlugin)
+}

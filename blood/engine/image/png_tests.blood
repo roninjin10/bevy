@@ -1,0 +1,101 @@
+namespace bevy.image
+
+priv fn chunk(mut out: Vec<u8>, kind: u32, payload: [u8]) {
+    let at = out.len()
+    out.resize_u8(at + 8, 0)
+    std.bytes.store_u32_be_slice(mut out, at, payload.len().to_u32())
+    std.bytes.store_u32_be_slice(mut out, at + 4, kind)
+    out.push_bytes(payload)
+    let end = out.len()
+    let crc = std.hash.crc32(out[at + 4..end])
+    out.resize_u8(end + 4, 0)
+    std.bytes.store_u32_be_slice(mut out, end, crc)
+}
+
+priv fn tiny_png(
+    width: u8, height: u8, bits: u8, kind: u8, interlace: u8, palette: [u8], alpha: [u8], raw: [u8]
+) -> Vec<u8> from {} {
+    let out: Vec<u8> = [137,80,78,71,13,10,26,10]
+    chunk(mut out, 0x49484452, [0,0,0,width,0,0,0,height,bits,kind,0,0,interlace])
+    if palette.len() > 0 { chunk(mut out, 0x504c5445, palette) }
+    if alpha.len() > 0 { chunk(mut out, 0x74524e53, alpha) }
+    let data = std.compress.deflate.deflate_zlib(raw)
+    chunk(mut out, 0x49444154, data[0..2])
+    chunk(mut out, 0x49444154, data[2..data.len()])
+    chunk(mut out, 0x49454e44, [])
+    out
+}
+
+test "PNG joins IDAT chunks and unfilters all five predictors with wrapping arithmetic" {
+    let png = tiny_png(3, 5, 8, 0, 0, [], [], [
+        0, 10, 20, 30,
+        1, 250, 10, 20,
+        2, 16, 16, 6,
+        3, 5, 5, 5,
+        4, 0, 0, 0
+    ])
+    let decoded = decode_png(png)?
+    assert decoded.format == .Luma8 && decoded.size == point(3, 5)
+    assert decoded.data == [10,20,30, 250,4,24, 10,20,30, 10,20,30, 10,20,30]
+}
+
+test "PNG expands sub-byte palette indices, per-entry transparency and row padding" {
+    let png = tiny_png(3, 2, 2, 3, 0, [1,2,3, 4,5,6, 7,8,9], [0,128], [0,0x18, 0,0x90])
+    let decoded = decode_png(png)?
+    assert decoded.format == .Rgba8
+    assert decoded.data == [
+        1,2,3,0, 4,5,6,128, 7,8,9,255,
+        7,8,9,255, 4,5,6,128, 1,2,3,0
+    ]
+    let gray = decode_png(tiny_png(3, 1, 2, 0, 0, [], [0,1], [0,0x18]))?
+    assert gray.format == .LumaA8 && gray.data == [0,255, 85,0, 170,255]
+}
+
+test "PNG converts 16-bit big-endian samples and matches full transparent RGB values" {
+    let png = tiny_png(2, 1, 16, 2, 0, [], [1,2,3,4,5,6], [0, 1,2,3,4,5,6, 1,2,3,4,5,7])
+    let decoded = decode_png(png)?
+    assert decoded.format == .Rgba16
+    assert decoded.data == [2,1,4,3,6,5,0,0, 2,1,4,3,7,5,255,255]
+}
+
+test "PNG Adam7 skips empty passes and resets previous scanlines" {
+    let png = tiny_png(3, 3, 8, 0, 1, [], [], [2,1, 2,3, 2,7,9, 2,2, 2,6, 2,4,5,6])
+    assert decode_png(png)?.data == [1,2,3,4,5,6,7,8,9]
+}
+
+test "PNG rejects truncated streams, corrupted chunks, malformed rows and invalid headers" {
+    let png = tiny_png(1, 1, 8, 6, 0, [], [], [0,1,2,3,4])
+    for n in 0..png.len() { assert (try decode_png(png[0..n])) is .Err(_) }
+    png[20] = 9
+    assert (try decode_png(png)) is .Err(.Checksum)
+    assert (try decode_png(tiny_png(0, 1, 8, 2, 0, [], [], []))) is .Err(.Header)
+    assert (try decode_png(tiny_png(1, 1, 4, 2, 0, [], [], []))) is .Err(.Header)
+    assert (try decode_png(tiny_png(1, 1, 8, 0, 0, [], [], [5,0]))) is .Err(.Filter)
+    assert (try decode_png(tiny_png(1, 1, 8, 0, 0, [], [], [0]))) is .Err(.Data)
+    assert (try decode_png(tiny_png(1, 1, 8, 0, 0, [], [], [0,1,2]))) is .Err(.Data)
+    assert (try decode_png(tiny_png(1, 1, 8, 3, 0, [], [], [0,0]))) is .Err(.Palette)
+}
+
+test "PNG rejects invalid alpha keys, palette references and unsupported critical chunks" {
+    assert (try decode_png(tiny_png(1, 1, 8, 0, 0, [], [1], [0,0]))) is .Err(.Transparency)
+    assert (try decode_png(tiny_png(1, 1, 8, 2, 0, [], [1], [0,0,0,0]))) is .Err(.Transparency)
+    assert (try decode_png(tiny_png(1, 1, 8, 6, 0, [], [1], [0,0,0,0,0]))) is .Err(.Transparency)
+    assert (try decode_png(tiny_png(1, 1, 8, 3, 0, [1,2,3], [1,2], [0,0]))) is .Err(.Transparency)
+    assert (try decode_png(tiny_png(1, 1, 8, 3, 0, [1,2,3], [], [0,1]))) is .Err(.Palette)
+    assert (try decode_png(tiny_png(1, 1, 8, 3, 0, [1,2], [], [0,0]))) is .Err(.Palette)
+    let png: Vec<u8> = [137,80,78,71,13,10,26,10]
+    chunk(mut png, 0x49484452, [0,0,0,1,0,0,0,1,8,0,0,0,0])
+    chunk(mut png, 0x58414141, [])
+    assert (try decode_png(png)) is .Err(.CriticalChunk)
+}
+
+test "PNG decodes packed samples, explicit alpha keys and wide gray channels" {
+    let mono = decode_png(tiny_png(4, 1, 1, 0, 0, [], [], [0,0x90]))?
+    assert mono.data == [255,0,0,255]
+    let rgb = decode_png(tiny_png(2, 1, 8, 2, 0, [], [0,1,0,2,0,3], [0,1,2,3,1,2,4]))?
+    assert rgb.format == .Rgba8 && rgb.data == [1,2,3,0,1,2,4,255]
+    let gray = decode_png(tiny_png(1, 1, 16, 0, 0, [], [90,80], [0,90,80]))?
+    assert gray.format == .LumaA16 && gray.data == [80,90,0,0]
+    let colors = decode_png(tiny_png(1, 1, 16, 6, 0, [], [], [0,1,2,3,4,5,6,7,8]))?
+    assert colors.format == .Rgba16 && colors.data == [2,1,4,3,6,5,8,7]
+}

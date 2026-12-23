@@ -1,0 +1,223 @@
+namespace bevy.image
+
+@derive(Copy, Eq, Show)
+pub enum PngError { Signature, Truncated, Header, Checksum, Palette, Transparency, CriticalChunk, Data, Filter, SizeOverflow }
+
+priv struct Png {
+    size: bevy.math.UVec2
+    bits: u64
+    kind: u8
+    channels: u64
+    interlaced: bool
+    palette: Vec<u8> = []
+    alpha: Vec<u8> = []
+    compressed: Vec<u8> = []
+}
+
+priv fn png_header(data: [u8]) -> Png from {} fails { PngError } {
+    if data.len() != 13 { fail .Header }
+    let width = std.bytes.load_u32_be(data, 0)
+    let height = std.bytes.load_u32_be(data, 4)
+    if width == 0 || height == 0 || width > 0x7fffffff || height > 0x7fffffff ||
+        data[10] != 0 || data[11] != 0 || data[12] > 1 { fail .Header }
+    if width.to_u64() * height.to_u64() > 0xffffffff { fail .SizeOverflow }
+    let bits = data[8].to_u64()
+    let kind = data[9]
+    let channels: u64 = match kind { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => fail .Header }
+    if bits != 8 && !(bits == 16 && kind != 3) &&
+        !(channels == 1 && (bits == 1 || bits == 2 || bits == 4)) { fail .Header }
+    Png { size: bevy.math.UVec2.new(width, height), bits, kind, channels, interlaced: data[12] == 1 }
+}
+
+priv fn png_chunk(data: [u8], mut at: u64) -> (u32, [u8]) from { data } fails { PngError } {
+    if data.len() - at < 12 { fail .Truncated }
+    let len = std.bytes.load_u32_be(data, at).to_u64()
+    let kind = std.bytes.load_u32_be(data, at + 4)
+    let start = at + 8
+    let end = start + len
+    if end + 4 > data.len() { fail .Truncated }
+    if std.hash.crc32(data[at + 4..end]) != std.bytes.load_u32_be(data, end) { fail .Checksum }
+    at = end + 4
+    (kind, data[start..end])
+}
+
+// Codes are the four ASCII bytes of the chunk name in network order.
+priv fn png_chunks(data: [u8]) -> Png from {} fails { PngError } {
+    if data.len() < 8 || std.bytes.load_u64_be(data, 0) != 0x89504e470d0a1a0a { fail .Signature }
+    let at: u64 = 8
+    let (tag, header) = png_chunk(data, mut at)?
+    if tag != 0x49484452 { fail .Header }
+    let png = png_header(header)?
+    let started = false
+    let ended = false
+    loop {
+        let (kind, payload) = png_chunk(data, mut at)?
+        if started && kind != 0x49444154 { ended = true }
+        match kind {
+            0x504c5445 => { // PLTE
+                if started || !png.palette.is_empty() || png.kind == 0 || png.kind == 4 || payload.is_empty() ||
+                    payload.len() > 768 || payload.len() % 3 != 0 { fail .Palette }
+                png.palette.push_bytes(payload)
+            },
+            0x74524e53 => { // tRNS
+                if started || !png.alpha.is_empty() { fail .Transparency }
+                match png.kind {
+                    0 => { if payload.len() != 2 { fail .Transparency } },
+                    2 => { if payload.len() != 6 { fail .Transparency } },
+                    3 => { if payload.is_empty() || payload.len() > png.palette.len() / 3 { fail .Transparency } },
+                    _ => fail .Transparency
+                }
+                png.alpha.push_bytes(payload)
+            },
+            0x49444154 => { // IDAT
+                if ended { fail .Data }
+                if png.kind == 3 && png.palette.is_empty() { fail .Palette }
+                started = true
+                png.compressed.push_bytes(payload)
+            },
+            0x49454e44 => { // IEND
+                if !started || !payload.is_empty() { fail .Data }
+                return move png
+            },
+            _ => { if kind & 0x20000000 == 0 { fail .CriticalChunk } }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PngPass { x: u64, y: u64, dx: u64, dy: u64 }
+
+priv fn png_passes(interlaced: bool) -> Vec<PngPass> {
+    if !interlaced { return [PngPass { x: 0, y: 0, dx: 1, dy: 1 }] }
+    [
+        PngPass { x: 0, y: 0, dx: 8, dy: 8 },
+        PngPass { x: 4, y: 0, dx: 8, dy: 8 },
+        PngPass { x: 0, y: 4, dx: 4, dy: 8 },
+        PngPass { x: 2, y: 0, dx: 4, dy: 4 },
+        PngPass { x: 0, y: 2, dx: 2, dy: 4 },
+        PngPass { x: 1, y: 0, dx: 2, dy: 2 },
+        PngPass { x: 0, y: 1, dx: 1, dy: 2 }
+    ]
+}
+
+priv fn png_paeth(a: u8, b: u8, c: u8) -> u8 {
+    let da = (b.to_i32() - c.to_i32()).abs()
+    let db = (a.to_i32() - c.to_i32()).abs()
+    let dc = (a.to_i32() + b.to_i32() - 2 * c.to_i32()).abs()
+    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+}
+
+priv fn unfilter(mut data: Vec<u8>, start: u64, len: u64, step: u64, first: bool) fails { PngError } {
+    let mode = data[start - 1]
+    if mode == 0 { return }
+    for i in 0..len {
+        let p = start + i
+        let a = if i < step { 0u8 } else { data[p - step] }
+        let b = if first { 0u8 } else { data[p - len - 1] }
+        let c = if first || i < step { 0u8 } else { data[p - len - 1 - step] }
+        let delta = match mode {
+            1 => a,
+            2 => b,
+            3 => ((a.to_u16() + b.to_u16()) / 2).to_u8(),
+            4 => png_paeth(a, b, c),
+            _ => fail .Filter
+        }
+        data[p] = data[p].wrapping_add(delta)
+    }
+}
+
+priv fn png_output(png: Png) -> DynamicFormat {
+    let alpha = !png.alpha.is_empty()
+    let wide = png.bits == 16
+    if png.kind == 0 || png.kind == 4 {
+        if png.kind == 4 || alpha { return if wide { .LumaA16 } else { .LumaA8 } }
+        return if wide { .Luma16 } else { .Luma8 }
+    }
+    if png.kind == 6 || alpha { return if wide { .Rgba16 } else { .Rgba8 } }
+    if wide { .Rgb16 } else { .Rgb8 }
+}
+
+priv fn png_index(row: [u8], i: u64, bits: u64) -> u8 {
+    let offset = i * bits
+    let shift = (8 - bits - (offset % 8)).to_u8()
+    let mask = ((1u32 << bits.to_u32()) - 1).to_u8()
+    (row[offset / 8] >> shift) & mask
+}
+
+priv fn png_pixel(png: Png, row: [u8], x: u64, mut pixels: Vec<u8>, dest: u64) fails { PngError } {
+    if png.kind == 3 {
+        let index = png_index(row, x, png.bits).to_u64()
+        if index >= png.palette.len() / 3 { fail .Palette }
+        pixels.copy_from_slice(dest, png.palette, index * 3, 3)
+        if !png.alpha.is_empty() {
+            pixels[dest + 3] = if index < png.alpha.len() { png.alpha[index] } else { 255 }
+        }
+        return
+    }
+    if png.bits < 8 {
+        let sample = png_index(row, x, png.bits)
+        let scale = 255 / ((1u32 << png.bits.to_u32()) - 1)
+        pixels[dest] = (sample.to_u32() * scale).to_u8()
+        if !png.alpha.is_empty() {
+            pixels[dest + 1] = if sample.to_u16() == std.bytes.load_u16_be(png.alpha, 0) { 0 } else { 255 }
+        }
+        return
+    }
+    let width = png.bits / 8
+    let transparent = !png.alpha.is_empty()
+    for channel_index in 0..png.channels {
+        let src = (x * png.channels + channel_index) * width
+        let at = dest + channel_index * width
+        let sample = if width == 1 { row[src].to_u16() } else { std.bytes.load_u16_be(row, src) }
+        if width == 1 { pixels[at] = sample.to_u8() } else { std.bytes.store_u16_le_slice(mut pixels, at, sample) }
+        if transparent && sample != std.bytes.load_u16_be(png.alpha, channel_index * 2) { transparent = false }
+    }
+    if !png.alpha.is_empty() {
+        for k in 0..width { pixels[dest + png.channels * width + k] = if transparent { 0 } else { 255 } }
+    }
+}
+
+priv fn pass_dimensions(png: Png, pass: PngPass) -> (u64, u64, u64) {
+    let w = png.size.x.to_u64()
+    let h = png.size.y.to_u64()
+    if w <= pass.x || h <= pass.y { return (0, 0, 0) }
+    let cols = (w - pass.x + pass.dx - 1) / pass.dx
+    let rows = (h - pass.y + pass.dy - 1) / pass.dy
+    (cols, rows, (cols * png.bits * png.channels + 7) / 8)
+}
+
+priv fn decode_png(data: [u8]) -> DynamicImage from {} fails { PngError } {
+    let png = png_chunks(data)?
+    let passes = png_passes(png.interlaced)
+    let expected: u64 = 0
+    for pass in passes {
+        let (_, rows, bytes) = pass_dimensions(png, pass)
+        expected += rows * (1 + bytes)
+    }
+    let options = std.compress.deflate.Options { max_out: expected }
+    let .Ok(raw) = try std.compress.deflate.inflate_zlib(png.compressed, options) else { fail .Data }
+    if raw.len() != expected { fail .Data }
+    let format = png_output(png)
+    let width = png.size.x.to_u64()
+    let stride = format.sample_bytes() * format.channels()
+    let step = (png.bits * png.channels + 7) / 8
+    let pixels = Vec.zeroed_u8(width * png.size.y.to_u64() * stride)
+    let at: u64 = 0
+    for pass in passes {
+        let (cols, rows, bytes) = pass_dimensions(png, pass)
+        for y in 0..rows {
+            at += 1
+            unfilter(mut raw, at, bytes, step, y == 0)?
+            let out = (pass.y + y * pass.dy) * width + pass.x
+            if pass.dx == 1 && png.bits == 8 && png.kind != 3 && png.alpha.is_empty() {
+                pixels.copy_from_slice(out * stride, raw, at, bytes)
+            } else {
+                for x in 0..cols {
+                    png_pixel(png, raw[at..at + bytes], x, mut pixels, (out + x * pass.dx) * stride)?
+                }
+            }
+            at += bytes
+        }
+    }
+    DynamicImage { size: png.size, format, data: move pixels }
+}

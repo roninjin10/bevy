@@ -1,0 +1,63 @@
+namespace parity
+
+priv fn farbfeld_matches(data: [u8], mut at: u64, i: u64) -> bool {
+    let width = 1 + i % 7
+    let height = 1 + i % 9
+    let input = Vec.zeroed_u8(16 + width * height * 8)
+    std.bytes.store_u64_be_slice(mut input, 0, 0x6661726266656c64)
+    std.bytes.store_u32_be_slice(mut input, 8, width.to_u32())
+    std.bytes.store_u32_be_slice(mut input, 12, height.to_u32())
+    for j in 0..(input.len() - 16) { input[16 + j] = ((17 * i + 31 * j) & 255).to_u8() }
+    let .Ok(image) = try bevy.image.Image.from_buffer(
+        input, .Extension("FF"), bevy.image.CompressedImageFormats {}, false,
+        bevy.image.ImageSampler.nearest(), bevy.asset.RenderAssetUsages { render_world: false }
+    ) else { return false }
+    let .Some(bytes) = image.data else { return false }
+    image.texture_descriptor.format == .Rgba16Unorm && !image.asset_usage.render_world &&
+        image.sampler == bevy.image.ImageSampler.nearest() && match_payload(data, mut at, bytes)
+}
+
+priv fn image_loader_cases(
+    data: [u8]
+) needs { std.sys.Fs, std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() < 4 || std.bytes.load_u32_le(data, 0) != 232 { fail .ImageLoaderMismatch }
+    let loader = bevy.image.ImageLoader.new(bevy.image.CompressedImageFormats {})
+    let at: u64 = 4
+    for i in 0..232 {
+        if at + 4 > data.len() { fail .ImageLoaderMismatch }
+        let length = std.bytes.load_u32_le(data, at).to_u64()
+        at += 4
+        if at + length + 8 > data.len() { fail .ImageLoaderMismatch }
+        let name = std.text.from_utf8_slice(data[at..at + length]) catch { Malformed { .. } => fail .ImageLoaderMismatch }
+        at += length
+        let width = std.bytes.load_u32_le(data, at)
+        let height = std.bytes.load_u32_le(data, at + 4)
+        at += 8
+        if !name.starts_with("../assets/") || name[10..name.len()].contains("..") || !name.ends_with(".png") {
+            fail .ImageLoaderMismatch
+        }
+        let png = std.sys.Fs.read_regular_bounded(name, 16777216)?
+        let .Ok(path) = try bevy.asset.AssetPath.parse(name) else { fail .ImageLoaderMismatch }
+        let settings = bevy.image.ImageLoaderSettings { format: if i % 2 == 0 { .Guess } else { .FromExtension } }
+        let result = try loader.load(path, png, settings)
+        if result is .Err(reason) {
+            std.sys.Stdio.write_out("PNG $name failed: ${reason.describe()}\n")?
+            fail .ImageLoaderMismatch
+        }
+        let .Ok(image) = result else { fail .ImageLoaderMismatch }
+        let .Some(bytes) = image.data else { fail .ImageLoaderMismatch }
+        let start = at
+        if image.width() != width || image.height() != height || image.texture_descriptor.format != .Rgba8UnormSrgb ||
+            !match_payload(data, mut at, bytes) {
+            std.sys.Stdio.write_out("PNG $name differs at pixel byte ${at - start}\n")?
+            fail .ImageLoaderMismatch
+        }
+    }
+    for i in 0..256 {
+        if !farbfeld_matches(data, mut at, i) {
+            std.sys.Stdio.write_out("Farbfeld $i differs at byte $at\n")?
+            fail .ImageLoaderMismatch
+        }
+    }
+    if at != data.len() { fail .ImageLoaderMismatch }
+}

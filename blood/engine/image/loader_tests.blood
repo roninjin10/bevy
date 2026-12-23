@@ -1,0 +1,95 @@
+namespace bevy.image
+
+test "image loader resolves extension, MIME, explicit and guessed types and rejects missing formats" {
+    let bytes = tiny_png(1, 1, 8, 0, 0, [], [], [0, 128])
+    let usage = bevy.asset.RenderAssetUsages { render_world: false }
+    let image = Image.from_buffer(bytes, .MimeType("ImAgE/PnG"), CompressedImageFormats {}, false, ImageSampler.nearest(), usage)?
+    assert image.data == .Some([128,128,128,255]) && image.asset_usage == usage
+    assert image.sampler == ImageSampler.nearest() && image.texture_descriptor.format == .Rgba8Unorm
+    let loader = ImageLoader.new(CompressedImageFormats {})
+    let path = bevy.asset.AssetPath.parse("textures/thing.sheet.PNG#label")?
+    assert loader.load(path, bytes, ImageLoaderSettings {})?.texture_descriptor.format == .Rgba8UnormSrgb
+    let bare = bevy.asset.AssetPath.parse("anonymous")?
+    assert (try loader.load(bare, bytes, ImageLoaderSettings {})) is .Err(.Texture(.InvalidImageExtension(_)))
+    assert (try loader.load(bare, [], ImageLoaderSettings { format: .Guess })) is .Err(.Texture(.UnknownFormat))
+    assert loader.load(bare, bytes, ImageLoaderSettings { format: .Guess })?.data == image.data
+    assert loader.load(bare, bytes, ImageLoaderSettings { format: .Format(.Png) })?.data == image.data
+    let invalid = ImageType.MimeType("image/unknown")
+    assert (try invalid.to_image_format()) is .Err(.InvalidImageMimeType(_))
+}
+
+test "image loader preserves gray samples for two-channel overrides and applies array layout" {
+    let bytes = tiny_png(2, 2, 8, 4, 0, [], [], [0,1,2,3,4, 0,5,6,7,8])
+    let path = bevy.asset.AssetPath.parse("tiles.png")?
+    let loader = ImageLoader.new(CompressedImageFormats {})
+    let options = ImageLoaderSettings { texture_format: .Some(.Rg8Uint), array_layout: .Some(.RowCount { rows: 2 }) }
+    let rows = loader.load(path, bytes, options)?
+    assert rows.texture_descriptor.format == .Rg8Uint && rows.texture_descriptor.size == Extent3d.new(2, 1, 2)
+    assert rows.data == .Some([1,2,3,4,5,6,7,8])
+    options.array_layout = .Some(.RowHeight { pixels: 1 })
+    assert loader.load(path, bytes, options)? == rows
+    options.array_layout = .Some(.GridCount { columns: 2, rows: 1 })
+    options.texture_format = .None
+    options.expand_grayscale = false
+    let columns = loader.load(path, bytes, options)?
+    assert columns.texture_descriptor.format == .Rg8Unorm && columns.data == .Some([1,2,5,6,3,4,7,8])
+    options.array_layout = .Some(.GridSize { tile_width_pixels: 1, tile_height_pixels: 2 })
+    assert loader.load(path, bytes, options)? == columns
+    options.array_layout = .Some(.GridSize { tile_width_pixels: 0, tile_height_pixels: 2 })
+    assert (try loader.load(path, bytes, options)) is .Err(.InvalidArrayLayout)
+    options.array_layout = .Some(.RowCount { rows: 3 })
+    assert (try loader.load(path, bytes, options)) is .Err(.Reinterpretation(.HeightNotDivisibleByLayers { .. }))
+}
+
+test "image loader registers real PNG and farbfeld decoders with a memory asset server" {
+    let source = bevy.asset.MemorySource.new()
+    let path = bevy.asset.AssetPath.parse("tiles.png")?
+    let ff = bevy.asset.AssetPath.parse("color.ff")?
+    let bad = bevy.asset.AssetPath.parse("bad.farbfeld")?
+    source.insert(path.path, .Asset, tiny_png(1, 1, 8, 2, 0, [], [], [0, 42, 43, 44]))?
+    source.insert(ff.path, .Asset, [102,97,114,98,102,101,108,100, 0,0,0,1, 0,0,0,1, 0,1,0,2,0,3,0,4])?
+    source.insert(bad.path, .Asset, [1])?
+    let app = bevy.asset.MemoryAssetServer.new<Image, ImageLoader>(move source)
+    defer { app.deinit() }
+    let _ = ImageLoader.new(CompressedImageFormats {}).register(mut app.loaders)
+    let a = app.load(path)
+    defer { a.release() }
+    let b = app.load(ff)
+    defer { b.release() }
+    let c = app.load(bad)
+    defer { c.release() }
+    app.update(bevy.ecs.Tick { value: 1 }, ImageLoader.decode)
+    assert app.server.get(a.id()) is .Some(v) && v.data == .Some([42,43,44,255])
+    assert app.server.get(b.id()) is .Some(v) && v.data == .Some([1,0,2,0,3,0,4,0])
+    assert app.server.get(c.id()).is_none() && app.server.failures.len() == 1
+}
+
+test "image texture component counts distinguish depth stencil and planar aspects" {
+    let depth = TextureFormat.Depth24PlusStencil8
+    assert depth.components() == 2 && depth.components_with_aspect(.DepthOnly) == 1
+    let nv = TextureFormat.NV12
+    assert nv.components() == 3 && nv.components_with_aspect(.Plane0) == 1 && nv.components_with_aspect(.Plane1) == 2
+}
+
+test "image loader reports its available types and loads grayscale at native precision" {
+    assert ImageLoader.extensions() == ["ff", "farbfeld", "png"]
+    for f in ImageLoader.supported_formats() {
+        for ext in f.to_file_extensions() { assert ImageFormat.from_extension(ext) == .Some(f) }
+        for mime in f.to_mime_types() { assert ImageFormat.from_mime_type(mime) == .Some(f) }
+    }
+    let loader = ImageLoader.new(CompressedImageFormats {})
+    let path = bevy.asset.AssetPath.parse("color.png")?
+    let bytes = tiny_png(1, 1, 16, 4, 0, [], [], [0, 1, 2, 3, 4])
+    let opt = ImageLoaderSettings { expand_grayscale: false }
+    let img = loader.load(path, bytes, opt)?
+    assert img.texture_descriptor.format == .Rg16Unorm && img.data == .Some([2,1,4,3])
+    let gray = loader.load(path, tiny_png(1, 1, 16, 0, 0, [], [], [0, 1, 2]), opt)?
+    assert gray.texture_descriptor.format == .R16Unorm && gray.data == .Some([2,1])
+    let luma = loader.load(path, tiny_png(1, 1, 8, 0, 0, [], [], [0, 128]), opt)?
+    assert luma.texture_descriptor.format == .R8Unorm && luma.data == .Some([128])
+    opt.array_layout = .Some(.RowHeight { pixels: 0 })
+    assert (try loader.load(path, bytes, opt)) is .Err(.InvalidArrayLayout)
+    assert (try loader.load(path, [1,2,3], opt)) is .Err(.Texture(.Png(.Signature)))
+    assert (try Image.from_buffer([], .Format(.Farbfeld), CompressedImageFormats {}, false, .Default,
+        bevy.asset.RenderAssetUsages {})) is .Err(.InvalidFarbfeld)
+}

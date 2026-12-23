@@ -1,0 +1,86 @@
+namespace bevy.image
+
+@derive(Copy, Eq)
+pub enum ImageFormat { Farbfeld, Png }
+
+@derive(Eq)
+pub enum ImageType { MimeType(str), Extension(str), Format(ImageFormat) }
+
+@derive(Eq)
+pub enum TextureError {
+    InvalidImageMimeType(str)
+    InvalidImageExtension(str)
+    UnknownFormat
+    Png(PngError)
+    InvalidFarbfeld
+    TextureAccess(TextureAccessError)
+}
+
+pub fn ImageFormat.to_file_extensions(format: ImageFormat) -> Vec<str> {
+    match format { .Png => ["png"], .Farbfeld => ["ff", "farbfeld"] }
+}
+
+pub fn ImageFormat.to_mime_types(format: ImageFormat) -> Vec<str> {
+    match format { .Png => ["image/png"], .Farbfeld => [] }
+}
+
+pub fn ImageFormat.from_mime_type(mime: str) -> Option<ImageFormat> {
+    if std.text.eq_ignore_ascii_case(mime, "image/png") { .Some(.Png) } else { .None }
+}
+
+pub fn ImageFormat.from_extension(ext: str) -> Option<ImageFormat> {
+    match std.text.ascii_lower_str(ext) {
+        "png" => .Some(.Png),
+        "ff" | "farbfeld" => .Some(.Farbfeld),
+        _ => .None
+    }
+}
+
+pub fn ImageFormat.guess(data: [u8]) -> Option<ImageFormat> {
+    if data.len() < 8 { return .None }
+    match std.bytes.load_u64_be(data, 0) {
+        0x89504e470d0a1a0a => .Some(.Png),
+        0x6661726266656c64 => .Some(.Farbfeld),
+        _ => .None
+    }
+}
+
+pub fn ImageType.to_image_format(kind: ImageType) -> ImageFormat fails { TextureError } {
+    match kind {
+        .Format(format) => format,
+        .Extension(ext) => ImageFormat.from_extension(ext) ?? fail .InvalidImageExtension(ext.clone()),
+        .MimeType(mime) => ImageFormat.from_mime_type(mime) ?? fail .InvalidImageMimeType(mime.clone())
+    }
+}
+
+priv fn farbfeld(data: [u8]) -> DynamicImage from {} fails { TextureError } {
+    if data.len() < 16 || ImageFormat.guess(data) != .Some(.Farbfeld) { fail .InvalidFarbfeld }
+    let size = bevy.math.UVec2.new(std.bytes.load_u32_be(data, 8), std.bytes.load_u32_be(data, 12))
+    let count = size.x.to_u64() * size.y.to_u64()
+    if count > (data.len() - 16) / 8 || count > 0xffffffff { fail .InvalidFarbfeld }
+    let pixels = Vec.zeroed_u8(count * 8)
+    for i in 0..(count * 4) {
+        std.bytes.store_u16_le_slice(mut pixels, i * 2, std.bytes.load_u16_be(data, 16 + i * 2))
+    }
+    DynamicImage { size, format: .Rgba16, data: move pixels }
+}
+
+pub fn Image.from_buffer(
+    data: [u8], kind: ImageType, compressed: CompressedImageFormats, is_srgb: bool,
+    sampler: ImageSampler, usage: bevy.asset.RenderAssetUsages
+) -> Image from {} fails { TextureError } {
+    from_buffer_inner(data, kind.to_image_format()?, compressed, is_srgb, true, sampler, usage)?
+}
+
+priv fn from_buffer_inner(
+    data: [u8], format: ImageFormat, _compressed: CompressedImageFormats, is_srgb: bool,
+    expand_gray: bool, sampler: ImageSampler, usage: bevy.asset.RenderAssetUsages
+) -> Image from {} fails { TextureError } {
+    let pixels = match format {
+        .Png => decode_png(data) catch { e => fail .Png(e) },
+        .Farbfeld => farbfeld(data)?
+    }
+    let image = from_dynamic_inner(move pixels, is_srgb, expand_gray, usage) catch { e => fail .TextureAccess(e) }
+    image.sampler = sampler.clone()
+    image
+}
