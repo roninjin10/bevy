@@ -1,0 +1,93 @@
+namespace bevy.pbr
+
+impl bevy.asset.LinearAsset for StandardMaterial {
+    fn release_asset(move value: Self) { value.release() }
+}
+
+/// Typed identity stored by the ECS. MeshMaterials owns the associated handle.
+@derive(Eq, Hash, bevy.reflect.TypePath)
+pub struct MeshMaterial3d { pub id: bevy.asset.AssetId<bevy.asset.LinearSlot<StandardMaterial>> }
+
+pub fn MeshMaterial3d.default() -> MeshMaterial3d {
+    MeshMaterial3d { id: bevy.asset.AssetId.default_id<bevy.asset.LinearSlot<StandardMaterial>>() }
+}
+
+pub trait MaterialComponent {
+    fn from_material(move m: MeshMaterial3d) -> Self from {}
+    fn as_material(value: Self) -> Option<MeshMaterial3d> from {}
+}
+
+priv linear struct MaterialRow {
+    entity: bevy.ecs.Entity
+    handle: bevy.asset.Handle<bevy.asset.LinearSlot<StandardMaterial>>
+}
+
+pub linear struct MeshMaterials {
+    priv rows: Vec<MaterialRow>
+    priv indices: Map<bevy.ecs.Entity, u64>
+}
+
+pub fn MeshMaterials.new() -> MeshMaterials { MeshMaterials { rows: Vec.new_linear(), indices: Map.new() } }
+
+pub fn MeshMaterials.deinit(move store: MeshMaterials) {
+    let MeshMaterials { rows, .. } = move store
+    for row in move rows {
+        let MaterialRow { handle, .. } = move row
+        handle.release()
+    }
+}
+
+pub fn MeshMaterials.len(store: MeshMaterials) -> u64 { store.rows.len_linear() }
+
+priv fn drop_material(mut store: MeshMaterials, entity: bevy.ecs.Entity) {
+    let .Some(i) = store.indices.remove(entity) else { return }
+    let .Ok(row) = try store.rows.swap_remove(i) else { assert false; return }
+    if i < store.len() { store.indices.insert(store.rows.view_linear()[i].entity, i) }
+    let MaterialRow { handle, .. } = move row
+    handle.release()
+}
+
+pub fn MeshMaterials.insert<B: bevy.ecs.ComponentSet + MaterialComponent>(
+    mut store: MeshMaterials, mut world: bevy.ecs.World<B>, entity: bevy.ecs.Entity,
+    move handle: bevy.asset.Handle<bevy.asset.LinearSlot<StandardMaterial>>
+) -> bool fails { bevy.ecs.ComponentError } {
+    let value = MaterialComponent.from_material<B>(MeshMaterial3d { id: handle.id() })
+    let added = false
+    {
+        errdefer { handle.release() }
+        added = world.insert_typed(entity, move value)?
+    }
+    drop_material(mut store, entity)
+    store.indices.insert(entity, store.len())
+    store.rows.push_linear(MaterialRow { entity, handle: move handle })
+    added
+}
+
+pub fn MeshMaterials.get<B: bevy.ecs.ComponentSet + MaterialComponent>(
+    store: MeshMaterials, world: bevy.ecs.World<B>, entity: bevy.ecs.Entity
+) -> Option<MeshMaterial3d> {
+    let i = store.indices.lookup(entity)?
+    let value = world.get_typed(entity, bevy.reflect.TypeId.of<MeshMaterial3d>())?
+    let m = MaterialComponent.as_material<B>(value)?
+    if m.id != store.rows.view_linear()[i].handle.id() { return .None }
+    .Some(m)
+}
+
+pub fn MeshMaterials.remove<B: bevy.ecs.ComponentSet>(
+    mut store: MeshMaterials, mut world: bevy.ecs.World<B>, entity: bevy.ecs.Entity
+) -> bool {
+    let removed = world.take_typed(entity, bevy.reflect.TypeId.of<MeshMaterial3d>()).is_some()
+    drop_material(mut store, entity)
+    removed
+}
+
+pub fn MeshMaterials.track<B: bevy.ecs.ComponentSet + MaterialComponent>(
+    mut store: MeshMaterials, world: bevy.ecs.World<B>
+) {
+    let i = store.len()
+    while i > 0 {
+        i -= 1
+        let entity = store.rows.view_linear()[i].entity
+        if store.get(world, entity).is_none() { drop_material(mut store, entity) }
+    }
+}

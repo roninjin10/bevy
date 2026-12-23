@@ -1,0 +1,96 @@
+namespace bevy.asset
+
+test "linear assets hold material textures until the final handle and preserve generations" {
+    let images = Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let store = LinearAssets.new<bevy.pbr.StandardMaterial>()
+    defer { store.deinit() }
+    let h = images.add(bevy.image.Image.default())
+    let texture = h.id()
+    let first = store.add(bevy.pbr.StandardMaterial.from_texture(move h))
+    let id = first.id()
+    let other = first.share()
+    first.release()
+    store.track()
+    images.track()
+    assert store.len() == 1 && images.contains(texture)
+    assert store.get(id) is .Some(m) && m.texture(.BaseColor) == .Some(texture)
+    other.release()
+    store.track()
+    images.track()
+    assert store.len() == 0 && !images.contains(texture)
+    let replacement = store.add(bevy.pbr.StandardMaterial.default())
+    defer { replacement.release() }
+    assert replacement.id() != id && store.get(id).is_none()
+    let events = store.drain_events()
+    assert events.len() == 4
+    assert events[0] is .Added(k) && k == id
+    assert events[1] is .Unused(k) && k == id
+    assert events[2] is .Removed(k) && k == id
+    assert events[3] is .Added(k) && k == replacement.id()
+}
+
+test "linear assets retain surviving values when several handles retire in one batch" {
+    let store = LinearAssets.new<bevy.pbr.StandardMaterial>()
+    defer { store.deinit() }
+    let keep = Vec.new_linear<Handle<LinearSlot<bevy.pbr.StandardMaterial>>>()
+    for i in 0..12 {
+        let m = bevy.pbr.StandardMaterial.default()
+        m.properties.depth_bias = i.to_f32()
+        let h = store.add(move m)
+        if i % 3 == 1 { keep.push_linear(move h) } else { h.release() }
+    }
+    store.track()
+    assert store.len() == 4
+    let i = 1
+    for h in move keep {
+        let id = h.id()
+        assert store.get(id) is .Some(m) && m.depth_bias() == i
+        i += 3
+        h.release()
+    }
+    store.track()
+    assert store.len() == 0
+}
+
+test "linear assets replace, reserve and reject stale indices without leaking handles" {
+    let images = Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let store = LinearAssets.new<bevy.pbr.StandardMaterial>()
+    defer { store.deinit() }
+    let stable = AssetId.default_id<LinearSlot<bevy.pbr.StandardMaterial>>()
+    let old = images.add(bevy.image.Image.default())
+    let key = old.id()
+    store.insert(stable, bevy.pbr.StandardMaterial.from_texture(move old))?
+    let pending = store.reserve_handle()
+    let id = pending.id()
+    {
+        errdefer { pending.release() }
+        assert store.len() == 1 && store.get(id).is_none()
+        store.insert(id, bevy.pbr.StandardMaterial.default())?
+    }
+    {
+        let .Some(keep) = store.strong_handle(id) else { pending.release(); assert false; return }
+        defer { keep.release() }
+        pending.release()
+        store.track()
+        assert store.len() == 2
+        store.insert(stable, bevy.pbr.StandardMaterial.default())?
+        images.track()
+        assert !images.contains(key)
+        let events = store.drain_events()
+        assert events.len() == 3 && events[2] is .Modified(k) && k == stable
+        assert store.modify(id, { mut m => m.properties.depth_bias = 4.0 })
+        let .Some(value) = store.remove(stable) else { assert false; return }
+        value.release()
+        assert store.get(id) is .Some(m) && m.depth_bias() == 4
+    }
+    store.track()
+    let missing = images.add(bevy.image.Image.default())
+    let gone = missing.id()
+    let replacement = bevy.pbr.StandardMaterial.from_texture(move missing)
+    assert (try store.insert(id, move replacement)) is .Err(.Removed(_))
+    images.track()
+    assert !images.contains(gone)
+    assert store.len() == 0 && !store.modify(id, { mut _ => })
+}

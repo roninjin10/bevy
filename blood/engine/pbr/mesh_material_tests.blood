@@ -1,0 +1,73 @@
+namespace bevy.pbr
+
+test "mesh material components share a strong asset, track replacements and retire on despawn" {
+    let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let assignments = MeshMaterials.new()
+    defer { assignments.deinit() }
+    let materials = bevy.asset.LinearAssets.new<StandardMaterial>()
+    defer { materials.deinit() }
+    let a = world.spawn_empty()?
+    let b = world.spawn_empty()?
+    let first = materials.add(StandardMaterial.default())
+    let id = first.id()
+    let alias = first.share()
+    {
+        errdefer { alias.release() }
+        assert assignments.insert(mut world, a, move first)?
+    }
+    assert assignments.insert(mut world, b, move alias)?
+    let ty = bevy.reflect.TypeId.of<MeshMaterial3d>()
+    let key = world.typed_id(ty).get()?
+    assert world.is_added(a, key) && world.is_added(b, key)
+    assert world.get_typed(a, ty) is .Some(.MeshMaterial(m)) && m.id == id
+    world.clear_trackers()
+    let second = materials.add(StandardMaterial.default())
+    let next = second.id()
+    assert !assignments.insert(mut world, a, move second)?
+    assert !world.is_added(a, key) && world.is_changed(a, key)
+    assert assignments.get(world, a) is .Some(material) && material.id == next
+    materials.track()
+    assert materials.len() == 2
+    assert world.despawn(b)
+    assignments.track(world)
+    materials.track()
+    assert materials.get(id).is_none() && materials.len() == 1
+    assert assignments.remove(mut world, a)
+    assert !assignments.remove(mut world, a)
+    materials.track()
+    assert materials.len() == 0 && assignments.len() == 0
+}
+
+test "mesh material insertion consumes failed handles and notices direct typed removal" {
+    let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let assignments = MeshMaterials.new()
+    defer { assignments.deinit() }
+    let materials = bevy.asset.LinearAssets.new<StandardMaterial>()
+    defer { materials.deinit() }
+    let id = world.spawn_empty()?
+    let _ = assignments.insert(mut world, id, materials.add(StandardMaterial.default()))?
+    let _ = world.take_typed(id, bevy.reflect.TypeId.of<MeshMaterial3d>())
+    assert assignments.get(world, id).is_none()
+    assignments.track(world)
+    assert assignments.len() == 0
+    assert world.despawn(id)
+    let failed = materials.add(StandardMaterial.default())
+    assert (try assignments.insert(mut world, id, move failed)) is .Err(.NotSpawned)
+    materials.track()
+    assert materials.len() == 0
+}
+
+test "mesh material keys compare by asset identity in render maps" {
+    let store = bevy.asset.LinearAssets.new<StandardMaterial>()
+    defer { store.deinit() }
+    let a = store.add(StandardMaterial.default())
+    defer { a.release() }
+    let b = store.add(StandardMaterial.default())
+    defer { b.release() }
+    let index = Map.new<MeshMaterial3d, u64>()
+    index.insert(MeshMaterial3d { id: a.id() }, 1)
+    index.insert(MeshMaterial3d { id: b.id() }, 2)
+    assert index.lookup(MeshMaterial3d { id: a.id() }) == .Some(1)
+    assert index.lookup(MeshMaterial3d { id: b.id() }) == .Some(2)
+    assert index.lookup(MeshMaterial3d.default()).is_none()
+}

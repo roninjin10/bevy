@@ -1,0 +1,119 @@
+namespace bevy.asset
+
+/// Assets containing strong handles need a deterministic release step.
+pub trait LinearAsset { fn release_asset(move value: Self) }
+
+/// Ordinary asset handles address typed slots in the linear storage.
+@derive(Copy, Eq)
+pub struct LinearSlot<A> { priv row: u64 }
+
+priv linear struct Entry<A> { id: AssetId<LinearSlot<A>>, value: A }
+
+pub linear struct LinearAssets<A> {
+    priv index: Assets<LinearSlot<A>>
+    priv values: Vec<Entry<A>>
+}
+
+pub fn LinearAssets.new<A: ?Discard>() -> LinearAssets<A> {
+    LinearAssets { index: Assets.new<LinearSlot<A>>(), values: Vec.new_linear() }
+}
+
+pub fn LinearAssets.len<A: ?Discard>(a: LinearAssets<A>) -> u64 { a.values.len_linear() }
+
+pub fn LinearAssets.add<A: ?Discard>(mut a: LinearAssets<A>, move value: A) -> Handle<LinearSlot<A>> {
+    let next = a.len()
+    let handle = a.index.add(LinearSlot { row: next })
+    a.values.push_linear(Entry { id: handle.id(), value: move value })
+    move handle
+}
+
+pub fn LinearAssets.reserve_handle<A: ?Discard>(mut a: LinearAssets<A>) -> Handle<LinearSlot<A>> {
+    a.index.reserve_handle()
+}
+
+pub fn LinearAssets.strong_handle<A: ?Discard>(
+    mut a: LinearAssets<A>, id: AssetId<LinearSlot<A>>
+) -> Option<Handle<LinearSlot<A>>> {
+    a.index.strong_handle(id)
+}
+
+pub fn LinearAssets.insert<A: ?Discard + LinearAsset>(
+    mut a: LinearAssets<A>, id: AssetId<LinearSlot<A>>, move value: A
+) fails { InvalidGenerationError } {
+    let row = if a.index.get(id) is .Some(slot) { slot.row } else { a.len() }
+    if (try a.index.insert(id, LinearSlot { row })) is .Err(e) {
+        LinearAsset.release_asset<A>(move value)
+        fail e
+    }
+    // A swap removal moves the newly appended owner into the old slot.
+    let replacing = row < a.len()
+    a.values.push_linear(Entry { id, value: move value })
+    if replacing {
+        let .Ok(old) = try a.values.swap_remove(row) else { assert false; return }
+        let Entry { value: retired, .. } = move old
+        LinearAsset.release_asset<A>(move retired)
+    }
+}
+
+pub fn LinearAssets.modify<A: ?Discard>(
+    mut a: LinearAssets<A>, id: AssetId<LinearSlot<A>>, edit: (mut A) -> () from {} fails E
+) -> bool fails E {
+    let .Some(slot) = a.index.get(id) else { return false }
+    let row = slot.row
+    a.index.events.push(.Modified(id))
+    edit(mut a.values[row].value)?
+    true
+}
+
+priv fn remove_linear_row<A: ?Discard>(mut a: LinearAssets<A>, i: u64) -> Option<A> {
+    let last = a.len() - 1
+    if i < last {
+        let id = a.values.view_linear()[last].id
+        let updated = a.index.modify_untracked(id, { mut slot => slot.row = i })
+        assert updated
+    }
+    let .Ok(row) = try a.values.swap_remove(i) else { assert false; return .None }
+    let Entry { value, .. } = move row
+    .Some(move value)
+}
+
+pub fn LinearAssets.remove<A: ?Discard>(
+    mut a: LinearAssets<A>, id: AssetId<LinearSlot<A>>
+) -> Option<A> {
+    let slot = a.index.remove(id)?
+    remove_linear_row(mut a, slot.row)
+}
+
+pub fn LinearAssets.get<A: ?Discard>(
+    a: LinearAssets<A>, id: AssetId<LinearSlot<A>>
+) -> Option<view A> from { a } {
+    let slot = a.index.get(id)?
+    let rows = a.values.view_linear()
+    .Some(rows[slot.row].value)
+}
+
+pub fn LinearAssets.deinit<A: ?Discard + LinearAsset>(move a: LinearAssets<A>) {
+    let LinearAssets { index, values } = move a
+    for row in move values {
+        let Entry { value, .. } = move row
+        LinearAsset.release_asset<A>(move value)
+    }
+    index.deinit()
+}
+
+pub fn LinearAssets.track<A: ?Discard + LinearAsset>(mut a: LinearAssets<A>) {
+    let removed: Vec<u64> = []
+    track_with(mut a.index, { slot => removed.push(slot.row) })
+    // Remove high rows first. A row swapped into a hole is then always live.
+    removed.sort_unstable_by { x, y => y.cmp(x) }
+    for i in removed {
+        match move remove_linear_row(mut a, i) {
+            .Some(value) => LinearAsset.release_asset<A>(move value),
+            .None => { assert false }
+        }
+    }
+}
+
+pub fn LinearAssets.drain_events<A: ?Discard>(mut a: LinearAssets<A>) -> Vec<AssetEvent<LinearSlot<A>>> {
+    a.index.drain_events()
+}
