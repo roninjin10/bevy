@@ -79,3 +79,81 @@ test "transition schedule stays dormant without the states plugin" {
     app.add_system(.StateTransition, 0)
     app.update(.FixedTimesteps(1), { _, _ => .Err(.SystemFailed) })?
 }
+
+test "app stage schedules flush real commands before dependent queries" {
+    let app = App.new<u8>()
+    let s = bevy.ecs.Schedule.new<u8>()
+    let read = s.add_system(2)
+    let write = s.add_deferred_system(1)
+    s.before(write, read)?
+    s.run_if(write, 3)?
+    app.set_schedule(.Update, move s)?
+    let world = bevy.ecs.World.new<u8>()?
+    let entity = world.spawn(8)?
+    let queue = bevy.ecs.Commands.new()
+    let log: Vec<u8> = []
+    for frame in 0..2 {
+        app.update_scheduled(.FixedTimesteps(0), { stage, event, _ =>
+            assert stage == .Update
+            match event {
+                .Check(_, code) => { log.push(code); return .Ok(frame == 1) },
+                .Run(_, code) => {
+                    log.push(code)
+                    if code == 1 { queue.try_despawn(entity) }
+                    assert world.contains(entity) == (frame == 0 || code == 1)
+                },
+                .ApplyDeferred => { log.push(4); queue.apply(mut world) },
+            }
+            .Ok(true)
+        })?
+    }
+    assert log == [3, 2, 3, 1, 4, 2]
+    assert !world.contains(entity)
+}
+
+test "invalid stage replacements preserve the old schedule and report the stage" {
+    let app = App.new<u8>()
+    app.add_system(.Update, 4)
+    let s = bevy.ecs.Schedule.new<u8>()
+    let node = s.add_system(8)
+    s.before(node, node)?
+    let bad = try app.set_schedule(.Update, move s)
+    assert bad is .Err(.Schedule(.Update, .SelfDependency(_)))
+    let log: Vec<u8> = []
+    app.update(.FixedTimesteps(0), { code, _ => log.push(code); .Ok(()) })?
+    assert log == [4]
+}
+
+test "each fixed step reevaluates conditions using the fixed clock" {
+    let app = App.new<u8>()
+    app.add_time()?
+    let s = bevy.ecs.Schedule.new<u8>()
+    let run = s.add_system(1)
+    s.run_if(run, 2)?
+    app.set_schedule(.FixedUpdate, move s)?
+    let steps: Vec<u64> = []
+    let checks: u64 = 0
+    for _ in 0..2 {
+        app.update_scheduled(.FixedTimesteps(3), { stage, event, time =>
+            assert stage == .FixedUpdate
+            match event {
+                .Check(_, _) => { checks += 1; return .Ok(checks != 2) },
+                .Run(_, _) => steps.push(time.elapsed.low_nanos()),
+                .ApplyDeferred => { assert false },
+            }
+            .Ok(true)
+        })?
+    }
+    assert checks == 3
+    assert steps == [15625000, 46875000]
+}
+
+test "the simple update API rejects missing condition dispatch" {
+    let app = App.new<u8>()
+    let s = bevy.ecs.Schedule.new<u8>()
+    let run = s.add_system(1)
+    s.run_if(run, 2)?
+    app.set_schedule(.Update, move s)?
+    let result: Option<()> = try app.update(.FixedTimesteps(0), { _, _ => assert false; .Ok(()) })
+    assert result.is_none()
+}

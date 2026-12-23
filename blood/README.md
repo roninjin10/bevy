@@ -64,7 +64,7 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Single-threaded schedules](engine/ecs/schedule) compile system dependencies, chains and nested sets into a cached plan. Set predicates run once per schedule run. System predicates still run on skipped members. Deferred systems signal when their queued writes must be applied, including ignored edges, exclusive successors, explicit barriers and optional final synchronization. The verifier checks 288 runs of nine schedules. Ordered traces include predicate calls and the writes visible at each step. Independent systems have no relative order guarantee, so the verifier checks membership for that case.
 
-- [App](engine/app.blood) dispatches typed system identifiers through startup, per-frame and fixed schedules in registration order. The time plugin supports the host clock and deterministic steps. The reference checks 3,293 schedule records across 128 frames, including pause, speed changes and a changed fixed timestep.
+- [App](engine/app.blood) runs the scheduler for each startup, per-frame and fixed stage. Use `add_system` for plain systems or `set_schedule` to install a validated graph. Use `update_scheduled` to dispatch predicates and deferred queues alongside system calls. The simple `update` callback handles system calls only. The time plugin supports the host clock and deterministic steps. The reference checks 3,293 schedule records across 128 frames, including pause, speed changes and a changed fixed timestep.
 
 Resource names identify singleton bundles in a typed World. Removing a value retains its entity and disabled state. The full engine is not yet available.
 

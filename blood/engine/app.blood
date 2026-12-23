@@ -9,7 +9,9 @@ pub enum Stage {
 }
 
 @derive(Copy)
-pub enum AppError { DuplicatePlugin, PluginBuilding, PluginBuildFailed, SystemFailed }
+pub enum AppError { DuplicatePlugin, PluginBuilding, PluginBuildFailed, SystemFailed,
+    Schedule(Stage, bevy.ecs.ScheduleError), NeedsScheduleDispatch(Stage)
+}
 
 @derive(Copy)
 pub enum Step {
@@ -21,7 +23,7 @@ pub enum Step {
 /// S is the application's system type. Store values rather than closures
 /// so dispatch can borrow the world for the duration of each update.
 pub struct App<S> {
-    priv systems: Map<Stage, Vec<S>>
+    priv schedules: Map<Stage, bevy.ecs.Schedule<S>>
     priv plugins: Set<str>
     priv started: bool = false
     priv building: u32 = 0
@@ -36,7 +38,7 @@ pub struct App<S> {
 
 pub fn App.new<S>() -> App<S> {
     App {
-        systems: Map.new()
+        schedules: Map.new()
         plugins: Set.new()
         real: bevy.time.Time.new(bevy.time.Real.new())
         virtual_time: bevy.time.Time.new(bevy.time.Virtual.new())
@@ -46,7 +48,21 @@ pub fn App.new<S>() -> App<S> {
 }
 
 pub fn App.add_system<S>(mut a: App<S>, stage: Stage, move system: S) {
-    a.systems.push_entry(stage, move system)
+    if a.schedules.index_of_opt(stage) is .Some(i) {
+        let schedules = a.schedules.values_view_mut()
+        let _ = schedules[i].add_system(move system)
+    } else {
+        let schedule = bevy.ecs.Schedule.new<S>()
+        let _ = schedule.add_system(move system)
+        a.schedules.insert(stage, move schedule)
+    }
+}
+
+/// Validate before replacing the current stage, so a build error leaves it runnable.
+pub fn App.set_schedule<S>(mut a: App<S>, stage: Stage, move schedule: bevy.ecs.Schedule<S>) fails { AppError } {
+    let result = try schedule.initialize()
+    if result is .Err(reason) { fail .Schedule(stage, reason) }
+    a.schedules.insert(stage, move schedule)
 }
 
 pub fn App.add_plugin<S>(mut a: App<S>, name: str, build: (mut App<S>) -> Result<(), AppError> from {}) fails { AppError } {
@@ -66,12 +82,27 @@ pub fn App.add_time<S>(mut a: App<S>) fails { AppError } {
     a.add_plugin("bevy.time", { mut app => app.time_enabled = true; .Ok(()) })?
 }
 
-priv fn App.run<S: std.Copy>(a: App<S>, stage: Stage, dispatch: (S, bevy.time.Time<bevy.time.Generic>) -> Result<(), AppError> from {}) fails { AppError } {
-    let .Some(systems) = a.systems.get_view(stage) else { return }
-    for i in 0..systems.len() {
-        let id = systems[i]
-        dispatch(id, a.current)?
-    }
+priv fn App.run<S: std.Copy>(
+    mut a: App<S>, stage: Stage, dispatch: (Stage, bevy.ecs.ScheduleEvent<S>, bevy.time.Time<bevy.time.Generic>) -> Result<bool, AppError> from {}
+) fails { AppError } {
+    let .Some(i) = a.schedules.index_of_opt(stage) else { return }
+    let clock = a.current
+    let schedules = a.schedules.values_view_mut()
+    let failure: Option<AppError> = .None
+    let result = try schedules[i].run({ event =>
+        match dispatch(stage, event, clock) {
+            .Ok(enabled) => .Ok(enabled),
+            .Err(reason) => {
+                failure = .Some(reason)
+                match event {
+                    .Run(node, _) | .Check(node, _) => .Err(.DispatchFailed(node)),
+                    .ApplyDeferred => .Err(.ApplyFailed),
+                }
+            },
+        }
+    })
+    if failure is .Some(reason) { fail reason }
+    if result is .Err(reason) { fail .Schedule(stage, reason) }
 }
 
 priv fn App.advance<S>(mut a: App<S>, step: Step) fails { bevy.time.TimeError } {
@@ -94,7 +125,7 @@ priv fn App.advance<S>(mut a: App<S>, step: Step) fails { bevy.time.TimeError } 
     a.current = a.virtual_time.as_generic()
 }
 
-priv fn App.fixed_loop<S: std.Copy>(mut a: App<S>, dispatch: (S, bevy.time.Time<bevy.time.Generic>) -> Result<(), AppError> from {}) fails { AppError, bevy.time.TimeError } {
+priv fn App.fixed_loop<S: std.Copy>(mut a: App<S>, dispatch: (Stage, bevy.ecs.ScheduleEvent<S>, bevy.time.Time<bevy.time.Generic>) -> Result<bool, AppError> from {}) fails { AppError, bevy.time.TimeError } {
     a.fixed.context.accumulate(a.virtual_time.delta)?
     defer { a.current = a.virtual_time.as_generic() }
     while a.fixed.expend()? {
@@ -107,7 +138,7 @@ priv fn App.fixed_loop<S: std.Copy>(mut a: App<S>, dispatch: (S, bevy.time.Time<
     }
 }
 
-pub fn App.update<S: std.Copy>(mut a: App<S>, step: Step, dispatch: (S, bevy.time.Time<bevy.time.Generic>) -> Result<(), AppError> from {}) fails { AppError, bevy.time.TimeError } {
+pub fn App.update_scheduled<S: std.Copy>(mut a: App<S>, step: Step, dispatch: (Stage, bevy.ecs.ScheduleEvent<S>, bevy.time.Time<bevy.time.Generic>) -> Result<bool, AppError> from {}) fails { AppError, bevy.time.TimeError } {
     if a.failed { fail .PluginBuildFailed }
     if a.building != 0 { fail .PluginBuilding }
     if !a.started {
@@ -128,6 +159,18 @@ pub fn App.update<S: std.Copy>(mut a: App<S>, step: Step, dispatch: (S, bevy.tim
     a.run(.SpawnScene, dispatch)?
     a.run(.PostUpdate, dispatch)?
     a.run(.Last, dispatch)?
+}
+
+pub fn App.update<S: std.Copy>(mut a: App<S>, step: Step, dispatch: (S, bevy.time.Time<bevy.time.Generic>) -> Result<(), AppError> from {}) fails { AppError, bevy.time.TimeError } {
+    a.update_scheduled(step, { stage, event, time =>
+        match event {
+            .Run(_, system) => match dispatch(system, time) {
+                .Ok(_) => .Ok(true),
+                .Err(reason) => .Err(reason),
+            },
+            .Check(_, _) | .ApplyDeferred => .Err(.NeedsScheduleDispatch(stage)),
+        }
+    })?
 }
 
 pub fn App.update_now<S: std.Copy>(mut a: App<S>, dispatch: (S, bevy.time.Time<bevy.time.Generic>) -> Result<(), AppError> from {}) needs { std.sys.Clock } fails { AppError, bevy.time.TimeError } {
