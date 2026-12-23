@@ -1,0 +1,86 @@
+namespace bevy.reflect
+
+@derive(Copy, TypePath, GetTypeRegistration)
+@TypePath(module: "audio", name: "Node")
+priv struct AudioNode { gain: f32 }
+
+@derive(Copy, TypePath, GetTypeRegistration)
+@TypePath(module: "scene", name: "Node")
+priv struct SceneNode { x: f32, y: f32 }
+
+@derive(Copy, TypePath, GetTypeRegistration)
+@TypePath(module: "scene", name: "Node")
+priv struct LegacyNode { z: i32 }
+
+test "type registry keeps both full names when short names collide" {
+    let registry = TypeRegistry.empty()
+    let a = TypeId.of<AudioNode>()
+    let b = TypeId.of<SceneNode>()
+    assert registry.is_empty() && !registry.is_ambiguous("Node")
+    assert registry.add_registration(TypeRegistration.of<AudioNode>())
+    assert !registry.add_registration(TypeRegistration.of<AudioNode>())
+    assert registry.contains(a) && !registry.contains(b)
+    if registry.get_with_short_type_path("Node") is .Some(r) { assert r.id == a } else { assert false }
+    assert registry.add_registration(TypeRegistration.of<SceneNode>())
+    assert registry.is_ambiguous("Node") && registry.get_with_short_type_path("Node").is_none()
+    if registry.get_with_type_path("audio.Node") is .Some(r) { assert r.id == a } else { assert false }
+    if registry.get_with_type_path("scene.Node") is .Some(r) { assert r.id == b } else { assert false }
+    assert registry.add_registration(TypeRegistration.of<LegacyNode>())
+    assert registry.len() == 3 && registry.is_ambiguous("Node")
+    if registry.get_with_type_path("scene.Node") is .Some(r) { assert r.id == TypeId.of<LegacyNode>() } else { assert false }
+    if registry.get(b) is .Some(r) { assert r.paths.path == "scene.Node" } else { assert false }
+    assert registry.get_with_type_path("missing").is_none()
+}
+
+test "overwriting a registration reapplies Bevy short name indexing" {
+    let registry = TypeRegistry.empty()
+    registry.overwrite_registration(TypeRegistration.of<AudioNode>())
+    assert !registry.is_ambiguous("Node")
+    registry.overwrite_registration(TypeRegistration.of<AudioNode>())
+    assert registry.is_ambiguous("Node") && registry.len() == 1
+    assert registry.get_with_short_type_path("Node").is_none()
+    assert registry.get_with_type_path("audio.Node").is_some()
+}
+
+@derive(TypePath, GetTypeRegistration)
+priv struct Mixer { clips: Vec<AudioNode>, muted: bool }
+
+@derive(TypePath, GetTypeRegistration)
+priv enum RootNode {
+    Empty
+    Audio(Option<Mixer>)
+    Other { node: SceneNode, volume: f32 }
+}
+
+@derive(TypePath, GetTypeRegistration)
+priv struct Tree { children: Vec<Tree>, node: RootNode }
+
+test "derived registration follows recursive structs and every enum variant once" {
+    let registry = TypeRegistry.empty()
+    TypeRegistry.register<Tree>(mut registry)
+    assert registry.contains(TypeId.of<Tree>())
+    assert registry.contains(TypeId.of<Vec<Tree>>())
+    assert registry.contains(TypeId.of<RootNode>())
+    assert registry.contains(TypeId.of<Option<Mixer>>())
+    assert registry.contains(TypeId.of<Mixer>()) && registry.contains(TypeId.of<Vec<AudioNode>>())
+    assert registry.contains(TypeId.of<AudioNode>()) && registry.contains(TypeId.of<SceneNode>())
+    assert registry.contains(TypeId.of<f32>()) && registry.contains(TypeId.of<bool>())
+    assert registry.len() == 10
+    assert registry.is_ambiguous("Node")
+    TypeRegistry.register<Tree>(mut registry)
+    assert registry.len() == 10 && !registry.is_ambiguous("Tree")
+}
+
+test "adding a single registration suppresses later discovery of its dependencies" {
+    let registry = TypeRegistry.empty()
+    assert registry.add_registration(TypeRegistration.of<Mixer>())
+    registry.register_by_val(Mixer { clips: [], muted: false })
+    assert registry.len() == 1 && !registry.contains(TypeId.of<bool>())
+}
+
+test "default type registry includes native scalar and string types" {
+    let registry = TypeRegistry.new()
+    assert registry.contains(TypeId.of<str>()) && registry.contains(TypeId.of<bool>())
+    assert registry.contains(TypeId.of<i64>()) && registry.contains(TypeId.of<f64>())
+    assert registry.contains(TypeId.of<()>()) && !registry.contains(TypeId.of<Mixer>())
+}

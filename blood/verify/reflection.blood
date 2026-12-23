@@ -1,0 +1,77 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "audio", name: "Node")
+priv struct AudioLayer { level: f32 }
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "scene", name: "Node")
+priv struct SceneLayer { level: f32 }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct Mixer { clips: Vec<AudioLayer>, muted: bool }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv enum Root {
+    Empty
+    Audio(Option<Mixer>)
+    Visual { node: SceneLayer, volume: f32 }
+}
+
+priv fn reflection_snapshot(reg: bevy.reflect.TypeRegistry, mut out: Vec<u8>) {
+    let ids = [
+        bevy.reflect.TypeId.of<AudioLayer>(), bevy.reflect.TypeId.of<SceneLayer>(),
+        bevy.reflect.TypeId.of<Mixer>(), bevy.reflect.TypeId.of<Root>(),
+        bevy.reflect.TypeId.of<f32>(), bevy.reflect.TypeId.of<bool>(),
+        bevy.reflect.TypeId.of<Option<Mixer>>(), bevy.reflect.TypeId.of<Vec<AudioLayer>>()
+    ]
+    let bits: u8 = 0
+    for i in 0..ids.len() {
+        if reg.contains(ids[i]) { bits = bits | (1u8 << i.to_u8()) }
+    }
+    let short: u8 = 0
+    let names = ["Node", "Mixer", "Root", "f32"]
+    for i in 0..names.len() {
+        if reg.is_ambiguous(names[i]) { short = short | (1u8 << i.to_u8()) }
+        if reg.get_with_short_type_path(names[i]).is_some() { short = short | (16u8 << i.to_u8()) }
+    }
+    let full: u8 = 0
+    let paths = ["audio.Node", "scene.Node"]
+    for i in 0..paths.len() {
+        if reg.get_with_type_path(paths[i]) is .Some(entry) && entry.id == ids[i] { full = full | (1u8 << i.to_u8()) }
+    }
+    out.push(reg.len().to_u8())
+    out.push(bits)
+    out.push(short)
+    out.push(full)
+}
+
+priv fn reflection_registry(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let out: Vec<u8> = []
+    for mode in 0..64 {
+        let reg = bevy.reflect.TypeRegistry.empty()
+        if mode & 1 != 0 { let _ = reg.add_registration(bevy.reflect.TypeRegistration.of<Mixer>()) }
+        if mode & 2 != 0 { bevy.reflect.TypeRegistry.register<AudioLayer>(mut reg) }
+        if mode & 4 != 0 { reg.overwrite_registration(bevy.reflect.TypeRegistration.of<SceneLayer>()) }
+        reflection_snapshot(reg, mut out)
+        if mode & 8 != 0 { let _ = reg.add_registration(bevy.reflect.TypeRegistration.of<Root>()) }
+        if mode & 16 != 0 { bevy.reflect.TypeRegistry.register<Mixer>(mut reg) }
+        reflection_snapshot(reg, mut out)
+        bevy.reflect.TypeRegistry.register<Root>(mut reg)
+        reflection_snapshot(reg, mut out)
+        if mode & 32 != 0 { reg.overwrite_registration(bevy.reflect.TypeRegistration.of<AudioLayer>()) }
+        bevy.reflect.TypeRegistry.register<Root>(mut reg)
+        reflection_snapshot(reg, mut out)
+    }
+    assert out.len() == 1024 && data.len() == 1024
+    for i in 0..out.len() {
+        if out[i] == data[i] { continue }
+        let mode = i / 16
+        let phase = (i % 16) / 4
+        let field = i % 4
+        let want = data[i]
+        let got = out[i]
+        std.sys.Stdio.eprintln("registry mode $mode phase $phase field $field expected $want got $got")
+        fail .ReflectionMismatch
+    }
+}
