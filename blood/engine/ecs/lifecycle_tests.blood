@@ -1,0 +1,142 @@
+namespace bevy.ecs
+
+test "lifecycle observers see old data on discard and new data on insert once per matching bundle" {
+    let w = World.new<Gameplay>()?
+    w.register_components()?
+    let motion = w.typed_id(bevy.reflect.TypeId.of<Motion>()).get()?
+    let title = w.typed_id(bevy.reflect.TypeId.of<str>()).get()?
+    let add = w.observe_lifecycle(.Add, [], [motion, title])?
+    let insert = w.observe_lifecycle(.Insert, [], [title, motion])?
+    let discard = w.observe_lifecycle(.Discard, [], [motion, title])?
+    let steps: Vec<Entity> = []
+    let id = w.spawn_typed_observed([.Title("old"), .Speed(Motion { dx: 4 })], { event, keys, world =>
+        assert keys == [title, motion]
+        assert event.old_archetype.is_none() && event.new_archetype.is_some()
+        assert world.find_component(event.entity, title) is .Some(cell) && cell.value is .Title("old")
+        steps.push(event.observer)
+    })?
+    assert steps == [add, insert]
+    let local = w.observe_lifecycle(.Insert, [id], [title])?
+    let other = w.spawn_empty()?
+    let _ = w.observe_lifecycle(.Insert, [other], [title])?
+    w.insert_bundle_observed(id, [.Title("new"), .Position(Coordinates { x: 0, y: 0 })], { event, keys, world =>
+        assert event.old_archetype.is_some() && event.new_archetype.is_some()
+        assert event.old_archetype != event.new_archetype
+        let .Some(cell) = world.find_component(id, title) else { assert false; return }
+        if event.kind == .Discard {
+            assert cell.value is .Title("old") && keys == [title]
+        } else {
+            assert cell.value is .Title("new") && keys.len() == 2 && keys[1] == title
+        }
+        steps.push(event.observer)
+    })?
+    assert steps == [add, insert, discard, insert, local]
+    assert (try w.insert_bundle_observed(id, [.Title("bad"), .Title("duplicate")], { _, _, _ => assert false })) is .Err(.DuplicateType)
+    assert w.find_component(id, title) is .Some(c) && c.value is .Title("new")
+}
+
+test "lifecycle observers distinguish take failures, partial bundle removal and recursive despawn" {
+    let w = World.new<Gameplay>()?
+    w.register_components()?
+    let m = w.typed_id(bevy.reflect.TypeId.of<Motion>()).get()?
+    let t = w.typed_id(bevy.reflect.TypeId.of<str>()).get()?
+    let parent = w.spawn_empty()?
+    let id = w.spawn_typed([.Title("hello"), .Speed(Motion { dx: 12 })])?
+    w.add_child(parent, id)?
+    let discard = w.observe_lifecycle(.Discard, [id], [m, t])?
+    let remove = w.observe_lifecycle(.Remove, [id], [m, t])?
+    let despawn = w.observe_lifecycle(.Despawn, [id], [m, t])?
+    let motion = bevy.reflect.TypeId.of<Motion>()
+    let position = bevy.reflect.TypeId.of<Coordinates>()
+    let trace: Vec<Entity> = []
+    let types = [motion, position]
+    assert w.take_bundle_observed(id, types, { _, _, _ => assert false })?.is_none()
+    w.remove_bundle_observed(id, types, { event, keys, world =>
+        assert event.entity == id && keys == [m]
+        assert event.old_archetype.is_some() && event.new_archetype.is_some()
+        assert world.find_component(id, m) is .Some(cell) && cell.value is .Speed(speed) && speed.dx == 12
+        trace.push(event.observer)
+    })?
+    assert trace == [discard, remove] && !w.has_component(id, m)
+    assert w.despawn_observed(parent, { event, keys, world =>
+        assert event.old_archetype.is_some() && event.new_archetype.is_none()
+        assert event.entity == id && keys == [t]
+        assert world.find_component(id, t) is .Some(cell) && cell.value is .Title("hello")
+        trace.push(event.observer)
+    })
+    assert trace == [discard, remove, despawn, discard, remove]
+    assert !w.contains(discard) && !w.contains(remove) && !w.contains(despawn)
+    assert w.observers.lifecycle.is_empty()
+}
+
+test "lifecycle observers run on command application in FIFO order and see typed spawns as a single operation" {
+    let w = World.new<Gameplay>()?
+    w.register_components()?
+    let title = w.typed_id(bevy.reflect.TypeId.of<str>()).get()?
+    let motion = w.typed_id(bevy.reflect.TypeId.of<Motion>()).get()?
+    let kinds: Vec<Lifecycle> = [.Add, .Insert, .Discard, .Remove, .Despawn]
+    for kind in kinds { let _ = w.observe_lifecycle(kind, [], [title, motion])? }
+    let q = Commands.new<Gameplay>()
+    let id = q.spawn_typed(mut w, [.Title("a"), .Speed(Motion { dx: 1 })])?
+    assert q.len() == 1 && !w.contains(id)
+    q.try_insert_if_new(id, title, .Title("ignored"))
+    q.try_insert(id, title, .Title("b"))
+    q.try_remove(id, motion)
+    q.try_insert_bundle(mut w, id, [.Speed(Motion { dx: 2 }), .Title("c")])?
+    q.try_remove_bundle(mut w, id, [bevy.reflect.TypeId.of<Motion>()])?
+    q.try_despawn(id)
+    q.try_insert(id, title, .Title("stale"))
+    let trace: Vec<Lifecycle> = []
+    q.apply_observed(mut w, { event, keys, world =>
+        assert event.entity == id && world.contains(id)
+        if trace.len() < 2 { assert event.old_archetype.is_none() && keys == [title, motion] }
+        if trace.len() == 2 { assert world.find_component(id, title) is .Some(cell) && cell.value is .Title("a") }
+        if trace.len() == 3 { assert world.find_component(id, title) is .Some(cell) && cell.value is .Title("b") }
+        if trace.len() == 8 { assert keys == [motion, title] }
+        trace.push(event.kind)
+    })?
+    assert trace == [.Add, .Insert, .Discard, .Insert, .Discard, .Remove, .Discard, .Add, .Insert,
+        .Discard, .Remove, .Despawn, .Discard, .Remove]
+    assert !w.contains(id) && q.is_empty()
+}
+
+test "lifecycle observers see no speculative events for discarded or failed deferred commands" {
+    let w = World.new<Gameplay>()?
+    let q = Commands.new<Gameplay>()
+    let discarded = q.spawn_typed(mut w, [.Title("gone")])?
+    q.discard(mut w)
+    let id = q.spawn_typed(mut w, [.Title("kept")])?
+    assert !reserved(w.entities, discarded) && !w.contains(discarded) && id != discarded
+    let key = w.typed_id(bevy.reflect.TypeId.of<str>()).get()?
+    let _ = w.observe_lifecycle(.Insert, [], [key])?
+    let bad = ComponentId { index: 900 }
+    q.try_insert(id, bad, .Title("bad"))
+    q.try_insert(id, key, .Title("next"))
+    let count: u64 = 0
+    let failed = try q.apply_observed(mut w, { _, _, _ => count += 1 })
+    assert failed is .Err(.UnknownComponent(k)) && k == bad && count == 1
+    assert w.find_component(id, key) is .Some(cell) && cell.value is .Title("kept")
+    assert q.len() == 1
+    q.apply_observed(mut w, { _, _, _ => count += 1 })?
+    assert count == 2 && w.find_component(id, key) is .Some(cell) && cell.value is .Title("next")
+}
+
+test "unfiltered lifecycle observers use archetype flags and conditional writes report an empty changed set" {
+    let w = World.new<Gameplay>()?
+    w.register_components()?
+    let key = w.typed_id(bevy.reflect.TypeId.of<str>()).get()?
+    let broad = w.observe_lifecycle(.Add, [], [])?
+    let id = w.spawn_typed_observed([.Title("first")], { _, _, _ => assert false })?
+    let filtered = w.observe_lifecycle(.Add, [], [key])?
+    let q = Commands.new<Gameplay>()
+    q.try_insert_if_new(id, key, .Title("keep"))
+    let count: u64 = 0
+    q.apply_observed(mut w, { event, keys, world =>
+        assert event.observer == broad && keys.is_empty()
+        assert world.find_component(id, key) is .Some(cell) && cell.value is .Title("first")
+        count += 1
+    })?
+    assert count == 1
+    assert w.despawn(filtered)
+    w.insert_bundle_observed(id, [.Title("second")], { _, _, _ => assert false })?
+}

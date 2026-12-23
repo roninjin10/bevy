@@ -1,0 +1,132 @@
+namespace parity
+
+priv struct LifecycleKeys {
+    unfiltered: Vec<bevy.ecs.Entity> = []
+    dense: bevy.ecs.ComponentId
+    sparse: bevy.ecs.ComponentId
+    local: bevy.ecs.Entity = bevy.ecs.PLACEHOLDER
+}
+
+priv fn mask_components(
+    w: bevy.ecs.World<GameValue>, keys: LifecycleKeys, arch: Option<u64>
+) -> u32 {
+    let .Some(i) = arch else { return 9 }
+    let mask: u32 = 0
+    for key in w.archetype_components(i) {
+        if key == keys.dense { mask += 1 }
+        if key == keys.sparse { mask += 2 }
+    }
+    mask
+}
+
+priv fn lifecycle_values(w: bevy.ecs.World<GameValue>, keys: LifecycleKeys, id: bevy.ecs.Entity) -> str from {} {
+    let x: i32 = if w.find_component(id, keys.dense) is .Some(a) && a.value is .Position(p) { p.x } else { 0 }
+    let y: i32 = if w.find_component(id, keys.sparse) is .Some(s) && s.value is .Velocity(v) { v.dx } else { 0 }
+    "$x$y"
+}
+
+priv fn record_lifecycle(
+    mut trace: str, keys: LifecycleKeys, event: bevy.ecs.LifecycleEvent, changed: [bevy.ecs.ComponentId], w: bevy.ecs.World<GameValue>
+) {
+    let label = if keys.unfiltered.contains(event.observer) {
+        match event.kind { .Add => "a", .Insert => "i", .Discard => "d", .Remove => "r", .Despawn => "x" }
+    } else { match event.kind {
+        .Add => "A", .Insert => if event.observer == keys.local { "L" } else { "I" },
+        .Discard => "D", .Remove => "R", .Despawn => "X",
+    } }
+    let code: u32 = 0
+    for key in changed {
+        if key == keys.dense { code = code * 10 + 1 }
+        if key == keys.sparse { code = code * 10 + 2 }
+    }
+    let old = mask_components(w, keys, event.old_archetype)
+    let new = mask_components(w, keys, event.new_archetype)
+    trace = "$trace $label$code-$old$new-${lifecycle_values(w, keys, event.entity)}"
+}
+
+priv fn lifecycle_samples(mut out: Vec<str>) fails {
+    bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.ecs.CommandError, VerificationError
+} {
+    let a = bevy.reflect.TypeId.of<Coordinates>()
+    let s = bevy.reflect.TypeId.of<Motion>()
+    for i in 0..256 {
+        let w = bevy.ecs.World.new<GameValue>()?
+        w.register_components()?
+        let .Some(dense) = w.typed_id(a) else { fail .LifecycleMismatch }
+        let .Some(sparse) = w.typed_id(s) else { fail .LifecycleMismatch }
+        let keys = LifecycleKeys { dense, sparse }
+        let kinds: Vec<bevy.ecs.Lifecycle> = [.Add, .Insert, .Discard, .Remove, .Despawn]
+        for kind in kinds { let _ = w.observe_lifecycle(kind, [], [dense, sparse])? }
+        for kind in kinds { keys.unfiltered.push(w.observe_lifecycle(kind, [], [])?) }
+        let trace: str = ""
+        let initial: Vec<GameValue> = []
+        if i & 2 != 0 { initial.push(.Velocity(Motion { dx: 2 })) }
+        if i & 1 != 0 { initial.push(.Position(Coordinates { x: 1, y: 0 })) }
+        let id = w.spawn_typed_observed(move initial, { event, changed, world =>
+            record_lifecycle(mut trace, keys, event, changed, world)
+        })?
+        out.push("${lifecycle_values(w, keys, id)}$trace")
+        trace = ""
+        if i & 128 != 0 { keys.local = w.observe_lifecycle(.Insert, [id], [dense, sparse])? }
+        let x = GameValue.Position(Coordinates { x: 3, y: 0 })
+        let y = GameValue.Velocity(Motion { dx: 4 })
+        let bundle: Vec<GameValue> = match (i >> 2) & 3 {
+            0 => [x, y], 1 => [y, x], 2 => [x], _ => [y],
+        }
+        w.insert_bundle_observed(id, move bundle, { event, changed, world =>
+            record_lifecycle(mut trace, keys, event, changed, world)
+        })?
+        out.push("${lifecycle_values(w, keys, id)}$trace")
+        trace = ""
+        let op = (i >> 4) & 7
+        if op == 7 {
+            w.insert_bundle_observed(id, [.Position(Coordinates { x: 5, y: 0 })], { event, changed, world =>
+                record_lifecycle(mut trace, keys, event, changed, world)
+            })?
+        } else if op != 0 {
+            let types: Vec<bevy.reflect.TypeId> = match op {
+                1 | 6 => [a.clone()], 2 => [s.clone()], 4 => [a.clone(), s.clone()], _ => [s.clone(), a.clone()],
+            }
+            if op < 4 {
+                w.remove_bundle_observed(id, types, { event, changed, world =>
+                    record_lifecycle(mut trace, keys, event, changed, world)
+                })?
+            } else {
+                let _ = w.take_bundle_observed(id, types, { event, changed, world =>
+                    record_lifecycle(mut trace, keys, event, changed, world)
+                })?
+            }
+        }
+        out.push("${lifecycle_values(w, keys, id)}$trace")
+        trace = ""
+        let _ = w.despawn_observed(id, { event, changed, world =>
+            record_lifecycle(mut trace, keys, event, changed, world)
+        })
+        out.push("${lifecycle_values(w, keys, id)}$trace")
+        trace = ""
+        let commands = bevy.ecs.Commands.new<GameValue>()
+        let pending: Vec<GameValue> = []
+        if i & 1 != 0 { pending.push(.Position(Coordinates { x: 1, y: 0 })) }
+        if i & 2 != 0 { pending.push(.Velocity(Motion { dx: 2 })) }
+        let next = commands.spawn_typed(mut w, move pending)?
+        commands.try_insert_typed(mut w, next, .Position(Coordinates { x: 3, y: 0 }), i & 4 != 0)?
+        if i & 8 != 0 { commands.try_remove(next, sparse) }
+        if i & 16 != 0 {
+            commands.try_insert_bundle(mut w, next, [.Position(Coordinates { x: 5, y: 0 }), .Velocity(Motion { dx: 6 })])?
+        }
+        if i & 32 != 0 { commands.try_remove_bundle(mut w, next, [s.clone(), a.clone()])? }
+        if i & 64 != 0 { commands.try_despawn(next) }
+        if i & 128 != 0 { commands.try_insert(next, sparse, .Velocity(Motion { dx: 7 })) }
+        commands.apply_observed(mut w, { event, changed, world =>
+            record_lifecycle(mut trace, keys, event, changed, world)
+        })?
+        out.push("${lifecycle_values(w, keys, next)}$trace")
+    }
+}
+
+priv fn lifecycle(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "lifecycle", 1280, .LifecycleMismatch, { mut out =>
+        let result: Option<()> = try lifecycle_samples(mut out)
+        result
+    })?
+}

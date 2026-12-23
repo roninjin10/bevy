@@ -22,6 +22,19 @@ priv enum RemovalMode { Take, Discard }
 priv fn extract_bundle<B>(
     mut s: Storage<B>, id: Entity, keys: [ComponentId], mode: RemovalMode
 ) -> Option<Vec<B>> {
+    let .Some(plan) = plan_removal(mut s, id, keys, mode) else { return .None }
+    commit_removal(mut s, id, keys, mode, plan)
+}
+
+priv struct RemovalPlan {
+    source: u64
+    dest: u64
+    present: Set<ComponentId>
+}
+
+priv fn plan_removal<B>(
+    mut s: Storage<B>, id: Entity, keys: [ComponentId], mode: RemovalMode
+) -> Option<RemovalPlan> {
     let source = s.locations[id.index.to_u64()].archetype
     let present = Set.new<ComponentId>()
     for key in keys {
@@ -32,15 +45,21 @@ priv fn extract_bundle<B>(
     let retained = s.archetypes[source].keys.clone()
     retained.retain { k => !present.contains(k) }
     let dest = intern_archetype(mut s, move retained)
+    .Some(RemovalPlan { source, dest, present: move present })
+}
+
+priv fn commit_removal<B>(
+    mut s: Storage<B>, id: Entity, keys: [ComponentId], mode: RemovalMode, plan: RemovalPlan
+) -> Option<Vec<B>> {
     let collect: Displaced<B> = if mode == .Take { .Bundle(Map.new()) } else { .Discard }
-    let dense = match migrate_row(mut s, id, dest, move collect) {
+    let dense = match migrate_row(mut s, id, plan.dest, move collect) {
         .Bundle(values) => move values,
         .Discard => Map.new<ComponentId, B>(),
         .Single(_) => { assert false; return .None },
     }
     let result: Vec<B> = []
     for key in keys {
-        if !present.contains(key) { continue }
+        if !plan.present.contains(key) { continue }
         let _ = s.registry[key.index].removed.write(id)
         if s.registry[key.index].kind == .SparseSet {
             let .Some(cell) = s.registry[key.index].sparse.remove(id) else { assert false; continue }

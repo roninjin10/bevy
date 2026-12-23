@@ -150,7 +150,7 @@ priv fn insert_sorted_key<B>(s: Storage<B>, mut keys: Vec<ComponentId>, key: Com
 }
 
 // Each edge toggles one component. The reverse transition shares the same edge.
-priv fn Storage.destination<B>(mut s: Storage<B>, source: u64, key: ComponentId) -> u64 {
+priv fn component_destination<B>(mut s: Storage<B>, source: u64, key: ComponentId) -> u64 {
     if s.archetypes[source].edges.lookup(key) is .Some(dest) { return dest }
     let keys = s.archetypes[source].keys.clone()
     if keys.contains(key) {
@@ -223,7 +223,7 @@ priv fn pop_row<B>(mut cells: Vec<Stored<B>>, row: u64) -> Option<Stored<B>> {
 // of every retained cell, including its ticks, without cloning application data.
 priv fn Storage.transition<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> Option<Stored<B>> {
     let source = s.locations[id.index.to_u64()].archetype
-    let dest = s.destination(source, key)
+    let dest = component_destination(mut s, source, key)
     let .Single(item) = migrate_row(mut s, id, dest, .Single(.None)) else { assert false; return .None }
     move item
 }
@@ -336,6 +336,20 @@ priv fn write_cell<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move valu
 }
 
 priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(ComponentId, B)>) {
+    let plan = plan_bundle(mut w, id, prepared)
+    commit_bundle(mut w, id, move prepared, plan)
+}
+
+@derive(Copy)
+priv struct BundlePlan {
+    old: u64
+    dest: u64
+    marker: Option<ComponentId>
+}
+
+// Resolve the destination first so discard observers can inspect both
+// archetypes while all values still occupy their original row.
+priv fn plan_bundle<B>(mut w: World<B>, id: Entity, prepared: [(ComponentId, B)]) -> BundlePlan {
     let old = w.storage.locations[id.index.to_u64()].archetype
     let keys = w.storage.archetypes[old].keys.clone()
     let marker: Option<ComponentId> = .None
@@ -347,10 +361,15 @@ priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(Component
         }
         if !keys.contains(key) { insert_sorted_key(w.storage, mut keys, key) }
     }
-    if keys.len() != w.storage.archetypes[old].keys.len() {
-        let dest = intern_archetype(mut w.storage, move keys)
-        let _ = migrate_row(mut w.storage, id, dest, .Discard)
-    }
+    let dest = if keys.len() != w.storage.archetypes[old].keys.len() {
+        intern_archetype(mut w.storage, move keys)
+    } else { old }
+    BundlePlan { old, dest, marker }
+}
+
+priv fn commit_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(ComponentId, B)>, plan: BundlePlan) {
+    let BundlePlan { old, dest, marker } = plan
+    if dest != old { let _ = migrate_row(mut w.storage, id, dest, .Discard) }
     for item in move prepared {
         let (key, value) = move item
         let added = !w.storage.archetypes[old].keys.contains(key)

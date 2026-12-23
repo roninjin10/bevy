@@ -6,8 +6,10 @@ pub enum CommandError {
     Reflection(Entity, ReflectionFailure)
 }
 
+priv enum SpawnPayload<B> { Empty, Value(B), Bundle(Vec<(ComponentId, B)>) }
+
 priv enum Command<B> {
-    Spawn(Entity, Option<B>),
+    Spawn(Entity, SpawnPayload<B>),
     TryDespawn(Entity),
     SetDisabledRecursive(Entity, bool),
     Insert(Entity, ComponentId, B, bool),
@@ -36,13 +38,13 @@ pub fn Commands.append<B: std.Storable>(mut queue: Commands<B>, mut other: Comma
 /// Reserve an ID immediately. Apply or discard this queue on the same world.
 pub fn Commands.spawn_empty<B>(mut queue: Commands<B>, mut w: World<B>) -> Entity fails { EntityError } {
     let id = reserve_id(mut w.entities)?
-    queue.pending.push(.Spawn(id, .None))
+    queue.pending.push(.Spawn(id, .Empty))
     id
 }
 
 pub fn Commands.spawn<B>(mut queue: Commands<B>, mut w: World<B>, move value: B) -> Entity fails { EntityError } {
     let id = reserve_id(mut w.entities)?
-    queue.pending.push(.Spawn(id, .Some(move value)))
+    queue.pending.push(.Spawn(id, .Value(move value)))
     id
 }
 
@@ -102,14 +104,20 @@ priv fn set_tree_disabled<B>(mut w: World<B>, root: Entity, disabled: bool, mut 
 /// A failed write is consumed. A missing reservation keeps the spawn for
 /// retry on its original world. The unexecuted suffix stays in FIFO order.
 pub fn Commands.apply<B>(mut queue: Commands<B>, mut w: World<B>) fails { CommandError } {
+    queue.apply_observed(mut w, { _, _, _ => })?
+}
+
+pub fn Commands.apply_observed<B>(
+    mut queue: Commands<B>, mut w: World<B>, dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { CommandError } {
     queue.pending.reverse()
     defer { queue.pending.reverse() }
-    if drain_until_reflect(mut queue, mut w)? is .Some((id, _)) { fail .Reflection(id, .MissingRegistry) }
+    if drain_until_reflect(mut queue, mut w, dispatch)? is .Some((id, _)) { fail .Reflection(id, .MissingRegistry) }
 }
 
 // The caller reverses the queue once and restores any suffix on failure.
 priv fn drain_until_reflect<B>(
-    mut queue: Commands<B>, mut w: World<B>
+    mut queue: Commands<B>, mut w: World<B>, dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
 ) -> Option<(Entity, ReflectOperation)> from {} fails { CommandError } {
     let stack: Vec<Entity> = []
     while queue.pending.try_pop() is .Some(command) {
@@ -122,36 +130,38 @@ priv fn drain_until_reflect<B>(
                 activate(mut w.entities, id)
                 add_empty_row(mut w.storage, id)
                 match move bundle {
-                    .Some(value) => { let _ = put_component(mut w.storage, id, BUNDLE, move value, w.tick) },
-                    .None => {},
+                    .Value(value) => { let _ = put_component(mut w.storage, id, BUNDLE, move value, w.tick) },
+                    .Empty => {},
+                    .Bundle(items) => {
+                        validate_keys(w, items)?
+                        write_observed(mut w, id, move items, .Spawn, dispatch)
+                    },
                 }
             },
-            .TryDespawn(id) => { let _ = w.despawn(id) },
+            .TryDespawn(id) => { let _ = w.despawn_observed(id, dispatch) },
             .SetDisabledRecursive(root, disabled) => set_tree_disabled(mut w, root, disabled, mut stack),
             .Insert(id, key, value, only_new) => {
-                if !w.contains(id) || (only_new && w.has_component(id, key)) { continue }
-                if (try w.insert_component(id, key, move value)) is .Err(_) { fail .UnknownComponent(key) }
+                if !w.contains(id) { continue }
+                let mode: WriteMode = if only_new { .Keep } else { .Replace }
+                if (try insert_with_mode(mut w, id, key, move value, mode, dispatch)) is .Err(_) { fail .UnknownComponent(key) }
             },
             .InsertBundle(id, bundle) => {
                 if !w.contains(id) { continue }
-                for pair in bundle {
-                    let (key, _) = pair
-                    if w.storage_type(key).is_none() { fail .UnknownComponent(key) }
-                }
-                put_bundle(mut w, id, move bundle)
+                validate_keys(w, bundle)?
+                write_observed(mut w, id, move bundle, .Replace, dispatch)
             },
             .RemoveBundle(id, keys) => {
                 if !w.contains(id) { continue }
                 for key in keys {
                     if w.storage_type(key).is_none() { fail .UnknownComponent(key) }
                 }
-                let _ = extract_bundle(mut w.storage, id, keys, .Discard)
+                let _ = extract_observed_keys(mut w, id, move keys, .Discard, dispatch)
             },
             .Reflect(id, op) => {
                 if !w.contains(id) { fail .EntityDespawned(id) }
                 return .Some((id, move op))
             },
-            .Remove(id, key) => { let _ = w.take_component(id, key) },
+            .Remove(id, key) => { let _ = w.take_component_observed(id, key, dispatch) },
             .WriteMessage(name, value) => { let _ = w.write_message(name, move value) },
             .InsertResource(key, value) => {
                 if (try w.insert_resource(key, move value)) is .Err(_) { fail .TooManyEntities }
@@ -160,4 +170,11 @@ priv fn drain_until_reflect<B>(
         }
     }
     .None
+}
+
+priv fn validate_keys<B>(w: World<B>, bundle: [(ComponentId, B)]) fails { CommandError } {
+    for pair in bundle {
+        let (key, _) = pair
+        if w.storage_type(key).is_none() { fail .UnknownComponent(key) }
+    }
 }

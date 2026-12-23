@@ -1,0 +1,194 @@
+namespace bevy.ecs
+
+@derive(Copy, Eq, Hash)
+pub enum Lifecycle { Add, Insert, Discard, Remove, Despawn }
+
+@derive(Copy, Eq, Hash)
+priv struct LifecycleKey {
+    kind: Lifecycle
+    component: Option<ComponentId>
+}
+
+@derive(Copy)
+pub struct LifecycleEvent {
+    pub observer: Entity
+    pub entity: Entity
+    pub kind: Lifecycle
+    pub old_archetype: Option<u64>
+    pub new_archetype: Option<u64>
+}
+
+/// The component list matches any of its members. A system matched by
+/// several components of one bundle still runs only once for that trigger.
+pub fn World.observe_lifecycle<B>(
+    mut w: World<B>, kind: Lifecycle, targets: [Entity], components: [ComponentId]
+) -> Entity fails { ComponentError, EntityError } {
+    let filters: Vec<LifecycleKey> = []
+    if components.is_empty() { filters.push(LifecycleKey { kind, component: .None }) }
+    for key in components {
+        if w.storage_type(key).is_none() { fail .UnknownComponent }
+        let filter = LifecycleKey { kind, component: .Some(key) }
+        if !filters.contains(filter) { filters.push(filter) }
+    }
+    register_observer(mut w, .Lifecycle(move filters), targets)?
+}
+
+priv fn lifecycle<B>(
+    w: World<B>, kind: Lifecycle, id: Entity, keys: [ComponentId], old: Option<u64>, dest: Option<u64>,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) {
+    if w.observers.lifecycle.is_empty() { return }
+    // Bevy enables a lifecycle trigger on an archetype through component
+    // registrations. Once enabled, unfiltered observers can receive even
+    // an empty changed set, such as an insertion that kept every value.
+    if w.observers.lifecycle.contains(LifecycleKey { kind, component: .None }) {
+        let active = match kind { .Add | .Insert => dest, _ => old }
+        let .Some(index) = active else { return }
+        for key in w.storage.archetypes[index].keys {
+            if w.observers.lifecycle.contains(LifecycleKey { kind, component: .Some(key) }) { break }
+        } else { return }
+    }
+    let seen = Set.new<Entity>()
+    for i in 0..(keys.len() + 1) {
+        let component: Option<ComponentId> = if i == 0 { .None } else { .Some(keys[i - 1]) }
+        let filter = LifecycleKey { kind, component }
+        let .Some(ids) = w.observers.lifecycle.get_view(filter) else { continue }
+        // Unfiltered observers precede entity-specific observers at each level.
+        for targeted in [false, true] {
+            for observer in ids[..] {
+                let .Some(system) = w.observers.systems.get_view(observer) else { continue }
+                if targeted == system.targets.is_empty() { continue }
+                if targeted && !system.targets.contains(id) { continue }
+                if keys.len() > 1 && !seen.insert(observer) { continue }
+                dispatch(LifecycleEvent {
+                    observer, entity: id, kind, old_archetype: old, new_archetype: dest
+                }, keys, w)
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum WriteMode { Spawn, Replace, Keep }
+
+priv fn write_observed<B>(
+    mut w: World<B>, id: Entity, move prepared: Vec<(ComponentId, B)>, mode: WriteMode,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) {
+    if w.observers.lifecycle.is_empty() { put_bundle(mut w, id, move prepared); return }
+    let plan = plan_bundle(mut w, id, prepared)
+    let old: Option<u64> = if mode == .Spawn { .None } else { .Some(plan.old) }
+    let added: Vec<ComponentId> = []
+    let replaced: Vec<ComponentId> = []
+    for pair in prepared {
+        let (key, _) = pair
+        if w.has_component(id, key) { replaced.push(key) } else { added.push(key) }
+    }
+    if plan.marker.is_some() { added.push(IS_RESOURCE) }
+    if mode == .Replace { lifecycle(w, .Discard, id, replaced, old, .Some(plan.dest), dispatch) }
+    commit_bundle(mut w, id, move prepared, plan)
+    lifecycle(w, .Add, id, added, old, .Some(plan.dest), dispatch)
+    added.append_move(move replaced)
+    lifecycle(w, .Insert, id, added, old, .Some(plan.dest), dispatch)
+}
+
+pub fn World.spawn_typed_observed<B: ComponentSet>(
+    mut w: World<B>, move bundle: Vec<B>, dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Entity fails { ComponentError, EntityError } {
+    let prepared = prepare_bundle(mut w, move bundle)?
+    let id = w.spawn_empty()?
+    write_observed(mut w, id, move prepared, .Spawn, dispatch)
+    id
+}
+
+pub fn World.insert_bundle_observed<B: ComponentSet>(
+    mut w: World<B>, id: Entity, move bundle: Vec<B>, dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let prepared = prepare_bundle(mut w, move bundle)?
+    write_observed(mut w, id, move prepared, .Replace, dispatch)
+}
+
+priv fn extract_observed<B: ComponentSet>(
+    mut w: World<B>, id: Entity, types: [bevy.reflect.TypeId], mode: RemovalMode,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Option<Vec<B>> fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let keys = bundle_keys(mut w, types)?
+    extract_observed_keys(mut w, id, move keys, mode, dispatch)
+}
+
+priv fn extract_observed_keys<B>(
+    mut w: World<B>, id: Entity, move keys: Vec<ComponentId>, mode: RemovalMode,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Option<Vec<B>> {
+    if w.observers.lifecycle.is_empty() { return extract_bundle(mut w.storage, id, keys, mode) }
+    let .Some(plan) = plan_removal(mut w.storage, id, keys, mode) else { return .None }
+    keys.retain({ key => plan.present.contains(key) })
+    for kind in [Lifecycle.Discard, Lifecycle.Remove] {
+        lifecycle(w, kind, id, keys, .Some(plan.source), .Some(plan.dest), dispatch)
+    }
+    commit_removal(mut w.storage, id, keys, mode, plan)
+}
+
+pub fn World.remove_bundle_observed<B: ComponentSet>(
+    mut w: World<B>, id: Entity, types: [bevy.reflect.TypeId],
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) fails { ComponentError } {
+    let _ = extract_observed(mut w, id, types, .Discard, dispatch)?
+}
+
+pub fn World.take_bundle_observed<B: ComponentSet>(
+    mut w: World<B>, id: Entity, types: [bevy.reflect.TypeId],
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Option<Vec<B>> fails { ComponentError } {
+    extract_observed(mut w, id, types, .Take, dispatch)?
+}
+
+pub fn World.despawn_observed<B>(
+    mut w: World<B>, id: Entity, dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> bool {
+    despawn_tree(mut w, id, { move err => assert !(err is .EntityDespawned(_)) }, dispatch)
+}
+
+pub fn World.insert_component_observed<B>(
+    mut w: World<B>, id: Entity, key: ComponentId, move value: B,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> bool fails { ComponentError } {
+    insert_with_mode(mut w, id, key, move value, .Replace, dispatch)?
+}
+
+priv fn insert_with_mode<B>(
+    mut w: World<B>, id: Entity, key: ComponentId, move value: B, mode: WriteMode,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> bool fails { ComponentError } {
+    if mode == .Keep && w.has_component(id, key) {
+        if !w.observers.lifecycle.is_empty() {
+            let arch = w.storage.locations[id.index.to_u64()].archetype
+            for kind in [Lifecycle.Add, Lifecycle.Insert] {
+                lifecycle(w, kind, id, [], .Some(arch), .Some(arch), dispatch)
+            }
+        }
+        return false
+    }
+    if w.observers.lifecycle.is_empty() { return w.insert_component(id, key, move value)? }
+    if !w.contains(id) { fail .NotSpawned }
+    if key.index < RESERVED_KEYS || w.storage_type(key).is_none() { fail .UnknownComponent }
+    let added = !w.has_component(id, key)
+    write_observed(mut w, id, [(key, move value)], mode, dispatch)
+    added
+}
+
+pub fn World.take_component_observed<B>(
+    mut w: World<B>, id: Entity, key: ComponentId,
+    dispatch: (LifecycleEvent, [ComponentId], World<B>) -> () from {}
+) -> Option<B> {
+    if !w.observers.lifecycle.is_empty() && (key.index >= RESERVED_KEYS || key == IS_RESOURCE) && w.has_component(id, key) {
+        let old = w.storage.locations[id.index.to_u64()].archetype
+        let dest = component_destination(mut w.storage, old, key)
+        for kind in [Lifecycle.Discard, Lifecycle.Remove] {
+            lifecycle(w, kind, id, [key], .Some(old), .Some(dest), dispatch)
+        }
+    }
+    w.take_component(id, key)
+}

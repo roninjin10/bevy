@@ -1,7 +1,12 @@
 namespace bevy.ecs
 
+priv enum ObserverRoute {
+    Event(bevy.reflect.TypeId)
+    Lifecycle(Vec<LifecycleKey>)
+}
+
 priv struct Observer {
-    event: bevy.reflect.TypeId
+    route: ObserverRoute
     targets: Vec<Entity>
     remaining: u64
 }
@@ -12,10 +17,11 @@ priv struct Observers {
     systems: Map<Entity, Observer>
     global: Map<bevy.reflect.TypeId, Vec<Entity>>
     targeted: Map<Entity, Vec<Entity>>
+    lifecycle: Map<LifecycleKey, Vec<Entity>>
 }
 
 priv fn new_observers() -> Observers {
-    Observers { systems: Map.new(), global: Map.new(), targeted: Map.new() }
+    Observers { systems: Map.new(), global: Map.new(), targeted: Map.new(), lifecycle: Map.new() }
 }
 
 pub fn World.add_observer<B>(mut w: World<B>, event: bevy.reflect.TypeId) -> Entity fails { EntityError } {
@@ -27,6 +33,12 @@ pub fn World.add_observer<B>(mut w: World<B>, event: bevy.reflect.TypeId) -> Ent
 pub fn World.observe<B>(
     mut w: World<B>, event: bevy.reflect.TypeId, targets: [Entity]
 ) -> Entity fails { EntityError } {
+    register_observer(mut w, .Event(event.clone()), targets)?
+}
+
+priv fn register_observer<B>(
+    mut w: World<B>, move route: ObserverRoute, targets: [Entity]
+) -> Entity fails { EntityError } {
     let seen = Set.new<Entity>()
     let unique: Vec<Entity> = []
     for target in targets {
@@ -34,10 +46,13 @@ pub fn World.observe<B>(
         if seen.insert(target) { unique.push(target) }
     }
     let id = w.spawn_empty()?
-    if unique.is_empty() { w.observers.global.push_entry(event.clone(), id) }
+    match route {
+        .Event(event) => { if unique.is_empty() { w.observers.global.push_entry(event.clone(), id) } },
+        .Lifecycle(filters) => { for filter in filters { w.observers.lifecycle.push_entry(filter, id) } },
+    }
     for target in unique { w.observers.targeted.push_entry(target, id) }
     let remaining = unique.len()
-    w.observers.systems.insert(id, Observer { event: event.clone(), targets: move unique, remaining })
+    w.observers.systems.insert(id, Observer { route: move route, targets: move unique, remaining })
     id
 }
 
@@ -49,7 +64,10 @@ priv fn unlink<K: std.Hash + std.Eq>(mut index: Map<K, Vec<Entity>>, move key: K
 
 priv fn remove_observers(mut registry: Observers, entity: Entity, mut pending: Vec<Entity>) {
     if registry.systems.remove(entity) is .Some(system) {
-        if system.targets.is_empty() { unlink(mut registry.global, system.event.clone(), entity) }
+        match system.route {
+            .Event(event) => { if system.targets.is_empty() { unlink(mut registry.global, event.clone(), entity) } },
+            .Lifecycle(filters) => { for filter in filters { unlink(mut registry.lifecycle, filter, entity) } },
+        }
         for target in system.targets { unlink(mut registry.targeted, target, entity) }
     }
     let .Some(watching) = registry.targeted.get_view(entity) else { return }
