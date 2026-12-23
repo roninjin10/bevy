@@ -1,0 +1,70 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "game", name: "Round")
+@bevy.reflect.GetTypeRegistration(tuple_struct)
+priv struct SaveRound { number: u32 }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "game", name: "Actor")
+priv struct SaveActor {
+    name: str
+    enabled: bool
+    actions: Vec<SaveAction>
+    other: Option<bevy.ecs.Entity>
+    point: (i64, u64)
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "game", name: "Action")
+priv enum SaveAction {
+    Ready
+    Dash(f32)
+    Warp { dest: bevy.ecs.Entity, speed: f64 }
+}
+
+priv fn save_scene(i: u32) -> bevy.world_serialization.DynamicWorld fails {
+    bevy.ecs.EntityError, bevy.reflect.ReflectCloneError
+} {
+    let scene = bevy.world_serialization.DynamicWorld {}
+    let id = bevy.ecs.Entity.new(i, i)?
+    if i & 1 != 0 { scene.resources.push(bevy.reflect.to_dynamic(SaveRound { number: i + 100 })?) }
+    let row = bevy.world_serialization.DynamicEntity { entity: id }
+    if i & 2 != 0 { row.components.push(bevy.reflect.to_dynamic(SaveRound { number: i })?) }
+    if i & 4 != 0 {
+        let actions: Vec<SaveAction> = []
+        if i & 8 != 0 { actions.push(.Ready) }
+        if i & 16 != 0 { actions.push(.Dash(0.1)) }
+        if i & 32 != 0 { actions.push(.Warp { dest: bevy.ecs.PLACEHOLDER, speed: -0.0 }) }
+        let actor = SaveActor {
+            name: "P$i '🦀' \"link\"\n"
+            enabled: i & 8 != 0
+            actions: move actions
+            other: if i & 64 != 0 { .Some(id) } else { .None }
+            point: (-i.to_i64(), std.u64.MAX - i.to_u64())
+        }
+        row.components.push(bevy.reflect.to_dynamic(actor)?)
+    }
+    scene.entities.push(move row)
+    if i & 64 != 0 { scene.entities.push(bevy.world_serialization.DynamicEntity { entity: bevy.ecs.PLACEHOLDER }) }
+    move scene
+}
+
+priv fn world_ron(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .WorldRonMismatch }
+    let docs = text.split("\u{1e}")
+    if docs.len() != 129 || !docs[128].is_empty() { fail .WorldRonMismatch }
+    let r = bevy.reflect.TypeRegistry.new()
+    bevy.reflect.TypeRegistry.register<SaveRound>(mut r)
+    bevy.reflect.TypeRegistry.register<SaveActor>(mut r)
+    for i: u32 in 0..128 {
+        let scene: Option<bevy.world_serialization.DynamicWorld> = try save_scene(i)
+        let .Some(world) = move scene else { fail .WorldRonMismatch }
+        let .Ok(got) = try world.serialize(r) else { fail .WorldRonMismatch }
+        let want = docs[i.to_u64()]
+        if got != want {
+            std.sys.Stdio.eprintln("RON world $i expected '$want' got '$got'")
+            fail .WorldRonMismatch
+        }
+    }
+}

@@ -1,0 +1,81 @@
+namespace bevy.reflect
+
+pub enum SerializeError {
+    MissingType
+    Unregistered(str)
+    InvalidShape(str)
+    DepthLimit
+    Write(bevy.ron.WriteError)
+}
+
+priv fn scalar_ron(s: Scalar) -> bevy.ron.Value from {} {
+    match s {
+        .Bool(b) => .Ident(if b { "true" } else { "false" }),
+        .Text(v) => .Text(v.clone()),
+        .Entity(id) => .Text(id.display()),
+        .U8(n) => .Unsigned(n.to_u64()),
+        .U16(n) => .Unsigned(n.to_u64()),
+        .U32(n) => .Unsigned(n.to_u64()),
+        .U64(n) => .Unsigned(n),
+        .I8(n) => .Signed(n.to_i64()),
+        .I16(n) => .Signed(n.to_i64()),
+        .I32(n) => .Signed(n.to_i64()),
+        .I64(n) => .Signed(n),
+        .F32(n) => .Float32(n),
+        .F64(n) => .Float(n),
+    }
+}
+
+priv fn encode_fields(
+    v: DynamicValue, registry: TypeRegistry, depth: u64, tag: str
+) -> bevy.ron.Value from {} fails { SerializeError } {
+    let fields = Map.new<str, bevy.ron.Value>()
+    for i in 0..v.len() {
+        let .Some(name) = v.name_at(i) else { fail .MissingType }
+        fields.insert_str_view(name, encode_value(v.children[i], registry, depth + 1)?)
+    }
+    .Record(tag.clone(), move fields)
+}
+
+priv fn encode_items(
+    v: DynamicValue, registry: TypeRegistry, depth: u64
+) -> Vec<bevy.ron.Value> from {} fails { SerializeError } {
+    let items: Vec<bevy.ron.Value> = []
+    items.reserve(v.len())
+    for child in v.children { items.push(encode_value(child, registry, depth + 1)?) }
+    move items
+}
+
+priv fn encode_value(
+    v: DynamicValue, registry: TypeRegistry, depth: u64
+) -> bevy.ron.Value from {} fails { SerializeError } {
+    if depth >= 128 { fail .DepthLimit }
+    let .Some(ty) = v.represented else { fail .MissingType }
+    let .Some(reg) = registry.get(ty.id) else { fail .Unregistered(ty.paths.path.clone()) }
+    if reg.info.kind() != v.kind() { fail .InvalidShape(ty.paths.path.clone()) }
+    match v.shape {
+        .Opaque(s) => scalar_ron(s),
+        .Struct(_) => encode_fields(v, registry, depth, "")?,
+        .Tuple | .TupleStruct => .Tuple("", encode_items(v, registry, depth)?),
+        .Enum(variant) => match variant.kind {
+            .Unit => .Ident(variant.name.clone()),
+            .Tuple => .Tuple(variant.name.clone(), encode_items(v, registry, depth)?),
+            .Struct => encode_fields(v, registry, depth, variant.name)?,
+        },
+        .List | .Set(_) => .List(encode_items(v, registry, depth)?),
+        .Array => .Tuple("", encode_items(v, registry, depth)?),
+        .Map(index) => {
+            let entries: Vec<(bevy.ron.Value, bevy.ron.Value)> = []
+            let keys = index.indices.keys_view()
+            for i in 0..keys.len() {
+                let key = encode_value(keys[i].value(), registry, depth + 1)?
+                entries.push((move key, encode_value(v.children[i], registry, depth + 1)?))
+            }
+            .Entries(move entries)
+        },
+    }
+}
+
+pub fn DynamicValue.to_ron(v: DynamicValue, registry: TypeRegistry) -> bevy.ron.Value from {} fails { SerializeError } {
+    encode_value(v, registry, 0)?
+}

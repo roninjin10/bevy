@@ -1,0 +1,49 @@
+namespace bevy.world_serialization
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "game", name: "State")
+priv enum SaveState { Ready, Speed(f32), Warp { dest: bevy.ecs.Entity } }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+@bevy.reflect.TypePath(module: "game", name: "Actor")
+priv struct SavedActor {
+    name: str
+    enabled: bool
+    target: Option<bevy.ecs.Entity>
+    actions: Vec<SaveState>
+}
+
+test "world serializer uses sorted wire paths with inline variants and human readable entities" {
+    let r = bevy.reflect.TypeRegistry.empty()
+    bevy.reflect.TypeRegistry.register<SaveState>(mut r)
+    bevy.reflect.TypeRegistry.register<SavedActor>(mut r)
+    let a = bevy.ecs.Entity.new(7, 3)?
+    let actor = SavedActor { name: "Ada", enabled: true, target: .Some(a), actions: [.Ready, .Speed(0.1)] }
+    let scene = DynamicWorld { entities: [DynamicEntity { entity: a, components: [
+        bevy.reflect.to_dynamic(SaveState.Warp { dest: bevy.ecs.PLACEHOLDER })?, bevy.reflect.to_dynamic(actor)?
+    ] }] }
+    let expected = "(\n  resources: {},\n  entities: {\n    \"7v3\": (\n      components: {\n        \"game::Actor\": (\n          name: \"Ada\",\n          enabled: true,\n          target: Some(\"7v3\"),\n          actions: [\n            Ready,\n            Speed(0.1),\n          ],\n        ),\n        \"game::State\": Warp(\n          dest: \"PLACEHOLDER\",\n        ),\n      },\n    ),\n  },\n)"
+    assert scene.serialize(r)? == expected
+}
+
+test "world serializer handles empty worlds and rejects anonymous entries" {
+    let r = bevy.reflect.TypeRegistry.empty()
+    let scene = DynamicWorld {}
+    assert scene.serialize(r)? == "(\n  resources: {},\n  entities: {},\n)"
+    scene.resources.push(bevy.reflect.DynamicValue.structure())
+    assert (try scene.serialize(r)) is .Err(.MissingType)
+}
+
+test "world serializer retains typed map keys sets and tuple scalars" {
+    let r = bevy.reflect.TypeRegistry.empty()
+    bevy.reflect.TypeRegistry.register<Map<bevy.ecs.Entity, (i64, u64)>>(mut r)
+    bevy.reflect.TypeRegistry.register<Set<str>>(mut r)
+    let map = Map.new<bevy.ecs.Entity, (i64, u64)>()
+    map.insert(bevy.ecs.PLACEHOLDER, (std.i64.MIN, std.u64.MAX))
+    let set = Set.new<str>()
+    assert set.insert("hello")
+    let entries = bevy.reflect.to_dynamic(map)?
+    let members = bevy.reflect.to_dynamic(set)?
+    assert entries.to_ron(r)?.pretty_with_indent("  ")? == "{\n  \"PLACEHOLDER\": (-9223372036854775808, 18446744073709551615),\n}"
+    assert members.to_ron(r)?.pretty_with_indent("  ")? == "[\n  \"hello\",\n]"
+}
