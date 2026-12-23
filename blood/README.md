@@ -34,6 +34,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Asset readers](engine/asset/reader.blood) support seeking, borrowed reads and appending the remaining bytes to a buffer. The verifier compares 4,096 operations against Bevy's slice and vector readers. A seek beyond the signed position range returns `InvalidInput` without changing the cursor.
 
+- The [memory source](engine/asset/memory.blood) stores asset files and metadata separately. `bytes` borrows a file, `open` copies a stable snapshot, and buffered writes become visible at flush or close. The reference compares 1,024 operations, including directory membership and file contents after every write, rename and removal. A source has one owner. Thread-shared directory handles are still outstanding.
+
 - [Time](engine/time.blood) covers saturating stopwatches and once and repeating timers, including pause, mode changes, reset, zero periods and multi-period ticks. The reference compares elapsed and remaining time, count, exact fraction bits and flags after 8,192 operations. Run `blood test --engine vm --seeds 512 -k "repeating periods"` to exercise the remainder property.
 
 - [Clocks](engine/clocks.blood) covers real, virtual and fixed steps, typed moments, wrapping, speed and pause, maximum delta, checked arithmetic and nanosecond rounding. Real time uses Blood’s `std.sys.Clock` service.

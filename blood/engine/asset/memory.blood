@@ -1,0 +1,189 @@
+namespace bevy.asset
+
+@derive(Copy, Eq, Hash)
+pub enum FileKind { Asset, Metadata }
+
+@derive(Copy, Eq)
+pub enum MemoryError { NotFound, DirectoryNotEmpty, InvalidPath }
+
+@derive(Eq, Hash)
+priv struct FileKey { name: str, kind: FileKind }
+
+priv struct MemoryFile {
+    path: str
+    bytes: Vec<u8>
+}
+
+priv struct Directory {
+    folders: Set<str>
+    files: Map<FileKey, MemoryFile>
+}
+
+priv fn directory() -> Directory { Directory { folders: Set.new(), files: Map.new() } }
+
+/// A source owns the directory tree. Paths here are local to the source,
+/// so literal '#' and '?' characters are part of the filename.
+pub struct MemorySource { priv dirs: Map<str, Directory> }
+
+pub fn MemorySource.new() -> MemorySource {
+    let dirs = Map.new<str, Directory>()
+    dirs.insert("", directory())
+    MemorySource { dirs: move dirs }
+}
+
+priv fn join_name(dir: str, name: view str) -> str from {} {
+    if dir.is_empty() { return name.to_owned() }
+    if dir == "/" { return "/$name" }
+    "$dir/$name"
+}
+
+priv fn dir_key(path: str) -> str {
+    let result = std.text.Builder.new()
+    if path.starts_with("/") { result.push_str("/") }
+    let at: u64 = 0
+    let separator = false
+    while next_part(path, mut at) is .Some(part) {
+        if separator { result.push_str("/") }
+        result.push_str(path[part.start..part.end])
+        separator = true
+    }
+    result.finish()
+}
+
+priv fn split_file(path: str, kind: FileKind) -> (str, FileKey) fails { MemoryError } {
+    let key = dir_key(path)
+    let split = key.rfind("/") catch { NotFound { .. } => std.u64.MAX }
+    let start = if split == std.u64.MAX { 0u64 } else { split + 1 }
+    let name = key[start..key.len()]
+    if name.is_empty() || name == "." || name == ".." { fail .InvalidPath }
+    let end = if start > 1 { start - 1 } else { start }
+    (key[0..end].clone(), FileKey { name: name.clone(), kind })
+}
+
+pub fn MemorySource.is_directory(source: MemorySource, path: str) -> bool {
+    source.dirs.contains(dir_key(path))
+}
+
+priv fn child_directory(mut source: MemorySource, parent: u64, key: str) -> u64 {
+    if source.dirs.index_of_opt(key) is .Some(i) { return i }
+    let rows = source.dirs.values_view_mut()
+    let _ = rows[parent].folders.insert(key.clone())
+    let i = source.dirs.len()
+    source.dirs.insert_str_view(key, directory())
+    i
+}
+
+priv fn ensure_directory(mut source: MemorySource, path: str) -> u64 {
+    let i: u64 = 0
+    let key = if path.starts_with("/") { "/" } else { "" }
+    if key == "/" { i = child_directory(mut source, i, key) }
+    let at: u64 = 0
+    while next_part(path, mut at) is .Some(part) {
+        key = join_name(key, path[part.start..part.end])
+        i = child_directory(mut source, i, key)
+    }
+    i
+}
+
+pub fn MemorySource.create_directory(mut source: MemorySource, path: str) {
+    let _ = ensure_directory(mut source, path)
+}
+
+pub fn MemorySource.list(source: MemorySource, path: str) -> Vec<str> fails { MemoryError } {
+    let .Some(dir) = source.dirs.get_view(dir_key(path)) else { fail .NotFound }
+    let entries: Vec<str> = []
+    for folder in dir.folders.items_view() { entries.push(folder.clone()) }
+    dir.files.for_each({ key, file => if key.kind == .Asset { entries.push(file.path.clone()) } })
+    move entries
+}
+
+pub fn MemorySource.insert(mut source: MemorySource, path: str, kind: FileKind, move bytes: Vec<u8>) fails { MemoryError } {
+    let (parent, key) = split_file(path, kind)?
+    let i = ensure_directory(mut source, parent)
+    let rows = source.dirs.values_view_mut()
+    rows[i].files.insert(move key, MemoryFile { path: path.clone(), bytes: move bytes })
+}
+
+priv fn memory_file(source: MemorySource, path: str, kind: FileKind) -> view MemoryFile from { source } fails { MemoryError } {
+    let (parent, key) = split_file(path, kind)?
+    let .Some(dir) = source.dirs.get_view(parent) else { fail .NotFound }
+    let .Some(file) = dir.files.get_view(key) else { fail .NotFound }
+    file
+}
+
+pub fn MemorySource.bytes(source: MemorySource, path: str, kind: FileKind) -> [u8] from { source } fails { MemoryError } {
+    let file = memory_file(source, path, kind)?
+    file.bytes.view_of()
+}
+
+pub fn MemorySource.open(source: MemorySource, path: str, kind: FileKind) -> VecReader fails { MemoryError } {
+    let file = memory_file(source, path, kind)?
+    VecReader.new(file.bytes.clone())
+}
+
+pub fn MemorySource.remove(mut source: MemorySource, path: str, kind: FileKind) fails { MemoryError } {
+    let (parent, key) = split_file(path, kind)?
+    let i = ensure_directory(mut source, parent)
+    let rows = source.dirs.values_view_mut()
+    if rows[i].files.remove(key).is_none() && kind == .Asset { fail .NotFound }
+}
+
+pub fn MemorySource.rename(mut source: MemorySource, old: str, new: str, kind: FileKind) fails { MemoryError } {
+    let (parent, key) = split_file(old, kind)?
+    let .Some(i) = source.dirs.index_of_opt(parent) else { fail .NotFound }
+    let (target, dest) = split_file(new, kind)?
+    let rows = source.dirs.values_view_mut()
+    let .Some(file) = rows[i].files.remove(key) else { fail .NotFound }
+    if parent == target && dest == key { return }
+    let j = ensure_directory(mut source, target)
+    let MemoryFile { bytes, .. } = move file
+    let dirs = source.dirs.values_view_mut()
+    dirs[j].files.insert(move dest, MemoryFile { path: new.clone(), bytes: move bytes })
+}
+
+pub fn MemorySource.clear_directory(mut source: MemorySource, path: str) fails { MemoryError } {
+    let .Some(i) = source.dirs.index_of_opt(dir_key(path)) else { fail .NotFound }
+    let rows = source.dirs.values_view_mut()
+    let old = std.mem.replace(mut rows[i], directory())
+    let stack: Vec<Directory> = [move old]
+    while stack.try_pop() is .Some(dir) {
+        for child in dir.folders.items_view() {
+            if source.dirs.remove(child) is .Some(removed) { stack.push(move removed) }
+        }
+    }
+}
+
+pub fn MemorySource.remove_directory(mut source: MemorySource, path: str) fails { MemoryError } {
+    let (parent, _) = split_file(path, .Asset)?
+    let key = dir_key(path)
+    let i = ensure_directory(mut source, parent)
+    let rows = source.dirs.values_view_mut()
+    if !rows[i].folders.remove(key) { fail .NotFound }
+    source.clear_directory(key)?
+    let _ = source.dirs.remove(key)
+}
+
+pub fn MemorySource.remove_empty_directory(mut source: MemorySource, path: str) fails { MemoryError } {
+    let .Some(dir) = source.dirs.get_view(dir_key(path)) else { fail .NotFound }
+    if !dir.folders.is_empty() || !dir.files.is_empty() { fail .DirectoryNotEmpty }
+    source.remove_directory(path)?
+}
+
+pub struct MemoryWriter {
+    priv path: str
+    priv kind: FileKind
+    priv bytes: Vec<u8> = []
+}
+
+pub fn MemoryWriter.new(move path: str, kind: FileKind) -> MemoryWriter { MemoryWriter { path: move path, kind } }
+
+pub fn MemoryWriter.write(mut writer: MemoryWriter, bytes: [u8]) { writer.bytes.push_bytes(bytes) }
+
+pub fn MemoryWriter.flush(writer: MemoryWriter, mut source: MemorySource) fails { MemoryError } {
+    source.insert(writer.path, writer.kind, writer.bytes.clone())?
+}
+
+pub fn MemoryWriter.close(move writer: MemoryWriter, mut source: MemorySource) fails { MemoryError } {
+    let MemoryWriter { path, kind, bytes } = move writer
+    source.insert(path, kind, move bytes)?
+}

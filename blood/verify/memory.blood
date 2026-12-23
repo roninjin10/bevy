@@ -1,0 +1,58 @@
+namespace parity
+
+priv fn file_operation(mut source: bevy.asset.MemorySource, i: u64, file: str, next: str, folder: str) fails { bevy.asset.MemoryError } {
+    let bytes: Vec<u8> = [(1 + i % 250).to_u8(), (i % 256).to_u8()]
+    match (i * 5 + i / 9) % 12 {
+        0 | 1 => source.insert(file, .Asset, move bytes)?,
+        2 | 3 => source.insert(file, .Metadata, move bytes)?,
+        4 => source.remove(file, .Asset)?,
+        5 => source.remove(file, .Metadata)?,
+        6 => source.rename(file, next, .Asset)?,
+        7 => source.rename(file, next, .Metadata)?,
+        8 => source.create_directory(folder),
+        9 => source.remove_empty_directory(folder)?,
+        10 => source.remove_directory(folder)?,
+        _ => source.clear_directory(folder)?,
+    }
+}
+
+priv fn memory_source(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    let files = ["a", "x/b", "x/y/c", "x/y/d", "z/e", "q/#f"]
+    let dirs = ["", "x", "x/y", "z", "q", "x/t"]
+    let source = bevy.asset.MemorySource.new()
+    assert data.len() == 1024 * 37
+    for i in 0..1024 {
+        let slot = (i * 7 + i / 11) % 6
+        let result = try file_operation(mut source, i, files[slot], files[(slot + 1) % 6], dirs[1 + (i / 3) % 5])
+        let row = std.bytes.Bytes.new()
+        row.push_byte(if result is .Ok(_) { 1 } else { 0 })
+        for name in files {
+            for kind in [bevy.asset.FileKind.Asset, .Metadata] {
+                if (try source.open(name, kind)) is .Ok(reader) { row.push_bytes(reader.bytes) }
+                else { row.push_u16_le(0) }
+            }
+        }
+        for name in dirs {
+            let mask: u64 = 0
+            if (try source.list(name)) is .Ok(entries) {
+                mask = 1u64 << 15
+                for entry in entries {
+                    for j in 0..6 {
+                        if dirs[j] == entry { mask = mask | (1u64 << j) }
+                        if files[j] == entry { mask = mask | (1u64 << (6 + j)) }
+                    }
+                }
+            }
+            row.push_u16_le(mask.to_u16())
+        }
+        let actual = row.view_of()
+        assert actual.len() == 37
+        for j in 0..37 {
+            let expected = data[i * 37 + j]
+            if actual[j] != expected {
+                std.sys.Stdio.eprintln("memory source step $i byte $j expected $expected got ${actual[j]}")
+                fail .MemoryMismatch
+            }
+        }
+    }
+}

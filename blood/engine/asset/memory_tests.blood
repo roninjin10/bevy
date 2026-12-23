@@ -1,0 +1,87 @@
+namespace bevy.asset
+
+test "memory files separate metadata and keep already opened bytes stable" {
+    let source = MemorySource.new()
+    assert source.is_directory("")
+    assert (try source.open("a/file", .Asset)) is .Err(.NotFound)
+    source.insert("a//./file", .Asset, [1, 2])?
+    source.insert("a/file", .Metadata, [3])?
+    let reader = source.open("a/file", .Asset)?
+    assert source.list("")? == ["a"]
+    assert source.list("a")? == ["a//./file"]
+    source.insert("a/file", .Asset, [4])?
+    assert reader.read(2) == [1u8, 2]
+    let latest = source.open("a/file", .Asset)?
+    let meta = source.open("a/file", .Metadata)?
+    assert latest.read(9) == [4u8] && meta.read(9) == [3u8]
+    assert source.list("a")? == ["a/file"]
+}
+
+test "memory writer flush publishes a snapshot and close keeps the full buffer" {
+    let source = MemorySource.new()
+    let writer = MemoryWriter.new("x/track", .Asset)
+    writer.write([1, 2])
+    assert !source.is_directory("x")
+    writer.flush(mut source)?
+    writer.write([3])
+    let interim = source.open("x/track", .Asset)?
+    writer.close(mut source)?
+    let final_reader = source.open("x/track", .Asset)?
+    assert interim.read(8) == [1u8, 2]
+    assert final_reader.read(8) == [1u8, 2, 3]
+}
+
+test "directory operations list folders before files and account for hidden metadata" {
+    let source = MemorySource.new()
+    source.insert("x/y/z", .Asset, [12])?
+    source.insert("x/hidden", .Metadata, [13])?
+    source.insert("x/a", .Asset, [14])?
+    assert source.list("x")? == ["x/y", "x/a"]
+    assert (try source.remove_empty_directory("x")) is .Err(.DirectoryNotEmpty)
+    source.remove_directory("x/y")?
+    assert (try source.open("x/y/z", .Asset)) is .Err(.NotFound)
+    source.remove("x/a", .Asset)?
+    assert source.list("x")?.is_empty()
+    assert (try source.remove_empty_directory("x")) is .Err(.DirectoryNotEmpty)
+    source.remove("x/hidden", .Metadata)?
+    source.remove("x/hidden", .Metadata)?
+    source.remove_empty_directory("x")?
+    assert (try source.list("x")) is .Err(.NotFound)
+    assert (try source.remove("missing/leaf", .Asset)) is .Err(.NotFound)
+    assert source.is_directory("missing")
+}
+
+test "directory clearing keeps its root and renames leave unrelated metadata alone" {
+    let source = MemorySource.new()
+    source.insert("a/b", .Asset, [1])?
+    source.insert("a/b", .Metadata, [2])?
+    source.insert("c/d", .Asset, [3])?
+    source.rename("a/b", "c/d", .Asset)?
+    let reader = source.open("c/d", .Asset)?
+    assert reader.read(4) == [1u8]
+    assert (try source.open("a/b", .Asset)) is .Err(.NotFound)
+    source.rename("a/b", "c/d", .Metadata)?
+    let meta = source.open("c/d", .Metadata)?
+    assert meta.read(4) == [2u8]
+    source.create_directory("c/u/v")
+    source.clear_directory("c")?
+    assert source.is_directory("c") && !source.is_directory("c/u")
+    assert source.list("c")?.is_empty()
+    assert (try source.open("c/d", .Metadata)) is .Err(.NotFound)
+    assert (try source.rename("c/d", "b", .Asset)) is .Err(.NotFound)
+}
+
+test "borrowed files keep root and relative components distinct" {
+    let source = MemorySource.new()
+    source.insert("./name", .Asset, [1])?
+    source.insert("/name", .Asset, [2])?
+    source.insert("name", .Asset, [3])?
+    assert source.bytes("./name", .Asset)? == [1u8]
+    assert source.bytes("/name", .Asset)? == [2u8]
+    assert source.bytes("name", .Asset)? == [3u8]
+    assert (try source.insert("a/..", .Asset, [])) is .Err(.InvalidPath)
+    assert (try source.rename("name", "", .Asset)) is .Err(.InvalidPath)
+    assert source.bytes("name", .Asset)? == [3u8]
+    source.rename("./name", "./name", .Asset)?
+    assert (try source.open("./name", .Asset)) is .Err(.NotFound)
+}
