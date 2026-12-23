@@ -1,0 +1,144 @@
+namespace parity
+
+priv fn bounds_asset(i: u64) -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    if i % 11 != 0 {
+        mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+            bevy.math.Vec3.new(-1.0, 2.0, -3.0), bevy.math.Vec3.new(i.to_f32(), 4.0, 0.0), bevy.math.Vec3.new(0.0, -2.0, 3.0)
+        ]))?
+    }
+    move mesh
+}
+
+priv fn bounds_kind(i: u64) -> bevy.mesh.MeshKind {
+    if i % 2 == 0 { .Mesh2d } else { .Mesh3d }
+}
+
+priv fn check_mesh_bounds(
+    w: bevy.ecs.World<u8>, id: bevy.ecs.Entity, kind: bevy.mesh.MeshKind, data: [u8], mut at: u64
+) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(tags) = w.visibility_class(id) else { return false }
+    if !tags.contains(kind.visibility_class()) { return false }
+    let key = kind.component_id()
+    let flags: u8 = 0
+    if w.is_added(id, key) { flags |= 1 }
+    if w.is_changed(id, key) { flags |= 2 }
+    if w.aabb(id).is_some() { flags |= 4 }
+    if w.is_added(id, bevy.ecs.AABB) { flags |= 8 }
+    if w.is_changed(id, bevy.ecs.AABB) { flags |= 16 }
+    if at >= data.len() { return false }
+    if data[at] != flags {
+        std.sys.Stdio.write_out("Expected mesh and AABB flags ${data[at]}, received $flags\n")?
+        return false
+    }
+    at += 1
+    if w.aabb(id) is .Some(box) {
+        for v in [box.center, box.half_extents] {
+            for f in [v.x, v.y, v.z] {
+                if at + 4 > data.len() || std.bytes.load_u32_le(data, at) != f.to_bits() { return false }
+                at += 4
+            }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv enum MeshSystem { Flush, Mark2d, Mark3d, Bounds2d, Bounds3d, Reset, Check, Finish }
+
+priv fn setup_bounds(mut app: bevy.app.App<MeshSystem>, early: bool) fails { bevy.app.AppError } {
+    bevy.camera.VisibilityPlugin.build(mut app, .Reset, .Check, .Finish)?
+    bevy.sprite.SpritePlugin.build(mut app, .Bounds2d)?
+    app.add_system_in_set(.PostUpdate, bevy.asset.ASSET_EVENTS, .Flush)?
+    app.add_system_in_set(.PostUpdate, bevy.camera.CALCULATE_BOUNDS, .Bounds3d)?
+    if early {
+        app.order_sets(.PostUpdate, bevy.camera.CALCULATE_BOUNDS, bevy.mesh.MARK_3D)?
+    } else {
+        app.order_sets(.PostUpdate, bevy.mesh.MARK_3D, bevy.camera.CALCULATE_BOUNDS)?
+    }
+}
+
+priv fn mesh_bounds_run(data: [u8], mut at: u64, early: bool) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let .Ok(w) = try bevy.ecs.World.new<u8>() else { fail .MeshBoundsMismatch }
+    let meshes = bevy.ecs.Meshes.new()
+    defer { meshes.deinit() }
+    let app = bevy.app.App.new<MeshSystem>()
+    if (try setup_bounds(mut app, early)) is .Err(_) { fail .MeshBoundsMismatch }
+    let .Ok(assets) = try bevy.mesh.MeshPlugin.build(mut app, .Mark2d, .Mark3d) else { fail .MeshBoundsMismatch }
+    defer { assets.deinit() }
+    let changes = bevy.asset.AssetChanges.new<bevy.mesh.Mesh>()
+    let events = bevy.ecs.Messages.new<bevy.asset.AssetEvent<bevy.mesh.Mesh>>()
+    let owners = Vec.new_linear<bevy.asset.Handle<bevy.mesh.Mesh>>()
+    defer { for owner in move owners { owner.release() } }
+    for i in 0..64 {
+        let .Ok(mesh) = try bounds_asset(i) else { fail .MeshBoundsMismatch }
+        owners.push_linear(assets.add(move mesh))
+    }
+    let ids: Vec<bevy.ecs.Entity> = []
+    let handles = owners.view_linear()
+    for i in 0..1024 {
+        let .Ok(id) = try w.spawn_empty() else { fail .MeshBoundsMismatch }
+        if (try meshes.insert(mut w, id, bounds_kind(i), handles[i / 2 % 64].share())) is .Err(_) { fail .MeshBoundsMismatch }
+        if i / 128 == 1 && (try w.set_no_auto_aabb(id, true)) is .Err(_) { fail .MeshBoundsMismatch }
+        if i / 128 == 2 && (try w.insert_spatial(id, [.NoFrustumCulling])) is .Err(_) { fail .MeshBoundsMismatch }
+        ids.push(id)
+    }
+    for frame in 0..5 {
+        if frame == 1 {
+            for i in 0..64 {
+                if i % 4 == 3 { continue }
+                let .Ok(found) = try assets.modify(handles[i].id(), { mut mesh =>
+                    if i % 4 == 2 { mesh = bounds_asset(5)? }
+                    else { mesh.translate_by(if i % 4 == 0 { bevy.math.Z } else { bevy.math.ZERO })? }
+                }) else { fail .MeshBoundsMismatch }
+                if !found { fail .MeshBoundsMismatch }
+            }
+        }
+        if frame == 2 {
+            for i in 0..ids.len() {
+                let id = ids[i]
+                let group = i / 128
+                if group == 1 && (try w.set_no_auto_aabb(id, false)) is .Err(_) { fail .MeshBoundsMismatch }
+                if group == 2 { let _ = w.remove_spatial(id, bevy.ecs.NO_FRUSTUM_CULLING) }
+                if group == 3 { let _ = w.remove_spatial(id, bevy.ecs.AABB) }
+                if group == 4 || group == 5 {
+                    let h = handles[if group == 4 { 4 } else { i / 2 % 64 }].share()
+                    if (try meshes.insert(mut w, id, bounds_kind(i), move h)) is .Err(_) { fail .MeshBoundsMismatch }
+                }
+            }
+        }
+        let batch: Vec<bevy.asset.AssetEvent<bevy.mesh.Mesh>> = []
+        let result: Option<()> = try app.update(.FixedTimesteps(0), { system, _ =>
+            match system {
+                .Flush => {
+                    assets.flush_events(mut events, mut changes, w.advance_tick())
+                    batch = events.drain()
+                },
+                .Mark2d => w.mark_meshes_changed(.Mesh2d, batch),
+                .Mark3d => w.mark_meshes_changed(.Mesh3d, batch),
+                .Bounds2d => {
+                    if (try meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)) is .Err(_) { return .Err(.SystemFailed) }
+                },
+                .Bounds3d => {
+                    if (try meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)) is .Err(_) { return .Err(.SystemFailed) }
+                },
+                .Reset | .Check | .Finish => {}
+            }
+            .Ok(())
+        })
+        if result.is_none() { fail .MeshBoundsMismatch }
+        for i in 0..ids.len() {
+            if !check_mesh_bounds(w, ids[i], bounds_kind(i), data, mut at)? {
+                std.sys.Stdio.write_out("Mesh bounds early=$early frame $frame entity $i differs at byte $at\n")?
+                fail .MeshBoundsMismatch
+            }
+        }
+        w.clear_trackers()
+    }
+}
+
+priv fn mesh_bounds_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at: u64 = 0
+    for early in [true, false] { mesh_bounds_run(data, mut at, early)? }
+    if at != data.len() { fail .MeshBoundsMismatch }
+}

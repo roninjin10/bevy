@@ -1,0 +1,174 @@
+namespace bevy.ecs
+
+priv fn bounds_mesh() -> bevy.mesh.Mesh fails { bevy.mesh.MeshAccessError } {
+    let mesh = bevy.mesh.Mesh.new(.TriangleList, bevy.asset.RenderAssetUsages {})
+    mesh.insert_attribute(bevy.mesh.ATTRIBUTE_POSITION, bevy.mesh.VertexAttributeValues.encode<bevy.math.Vec3>([
+        bevy.math.ZERO, bevy.math.X.scale(2.0), bevy.math.Y.scale(4.0)
+    ]))?
+    move mesh
+}
+
+test "mesh components share entities, preserve existing transforms and register visibility classes once on add" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let owner = assets.add(bounds_mesh()?)
+    defer { owner.release() }
+    let id = w.spawn_empty()?
+    w.insert_spatial(id, [.Transform(bevy.transform.Transform { translation: bevy.math.Y }), .Visibility(.Hidden)])?
+    w.clear_trackers()
+    meshes.insert(mut w, id, .Mesh2d, owner.share())?
+    assert w.is_added(id, MESH_2D) && !w.has_component(id, MESH_3D)
+    assert w.mesh_id(id, .Mesh2d) == .Some(owner.id())
+    assert w.global_transform(id).is_some() && w.view_visibility(id).is_some()
+    assert w.transform(id) is .Some(local) && local.translation == bevy.math.Y && !w.is_changed(id, TRANSFORM)
+    assert w.visibility(id) == .Some(.Hidden) && !w.is_changed(id, VISIBILITY)
+    meshes.insert(mut w, id, .Mesh3d, owner.share())?
+    w.clear_trackers()
+    meshes.insert(mut w, id, .Mesh2d, owner.share())?
+    assert w.is_changed(id, MESH_2D) && !w.is_added(id, MESH_2D) && !w.is_changed(id, MESH_3D)
+    assert w.visibility_class(id) is .Some(tags) && tags.len() == 2 &&
+        tags[0] == bevy.reflect.TypeId.of<bevy.mesh.Mesh2d>() && tags[1] == bevy.reflect.TypeId.of<bevy.mesh.Mesh3d>()
+    assert meshes.remove(mut w, id, .Mesh2d) && !meshes.remove(mut w, id, .Mesh2d)
+    assert w.removed(MESH_2D) == [id] && w.mesh_id(id, .Mesh3d) == .Some(owner.id())
+}
+
+test "mesh bounds use asset ticks and distinguish identical writes in 2d and 3d" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let changes = bevy.asset.AssetChanges.new<bevy.mesh.Mesh>()
+    let events = Messages.new<bevy.asset.AssetEvent<bevy.mesh.Mesh>>()
+    let owner = assets.add(bounds_mesh()?)
+    defer { owner.release() }
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    meshes.insert(mut w, a, .Mesh2d, owner.share())?
+    meshes.insert(mut w, b, .Mesh3d, owner.share())?
+    assets.flush_events(mut events, mut changes, w.advance_tick())
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)?
+    assert w.aabb(a) == w.aabb(b) && w.aabb(a) is .Some(box) && box.center == bevy.math.Vec3.new(1.0, 2.0, 0.0)
+    w.clear_trackers()
+    for kind in [bevy.mesh.MeshKind.Mesh2d, bevy.mesh.MeshKind.Mesh3d] {
+        w.mark_meshes_changed(kind, [.Added(owner.id()), .LoadedWithDependencies(owner.id()), .Unused(owner.id()), .Removed(owner.id())])
+    }
+    assert !w.is_changed(a, MESH_2D) && !w.is_changed(b, MESH_3D)
+    w.mark_meshes_changed(.Mesh2d, [.Modified(owner.id()), .Modified(owner.id())])
+    assert w.is_changed(a, MESH_2D) && !w.is_changed(b, MESH_3D)
+    w.mark_meshes_changed(.Mesh3d, [.Modified(owner.id())])
+    assert w.is_changed(a, MESH_2D) && w.is_changed(b, MESH_3D) && !w.is_added(b, MESH_3D)
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)?
+    assert !w.is_changed(a, AABB) && w.is_changed(b, AABB)
+    w.clear_trackers()
+    assert assets.modify(owner.id(), { mut mesh => mesh.translate_by(bevy.math.Z)? })?
+    assets.flush_events(mut events, mut changes, w.advance_tick())
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)?
+    assert w.is_changed(a, AABB) && w.is_changed(b, AABB) && !w.is_changed(a, MESH_2D)
+    assert w.aabb(a) == w.aabb(b) && w.aabb(b) is .Some(moved) && moved.center.z == 1.0
+    w.clear_trackers()
+    meshes.calculate_bounds(mut w, .Mesh3d, assets, changes)?
+    assert !w.is_changed(b, AABB)
+}
+
+test "mesh bounds observe exclusions and recover if a missing asset becomes available" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let sprites = Sprites.new()
+    defer { sprites.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let changes = bevy.asset.AssetChanges.new<bevy.mesh.Mesh>()
+    let id = w.spawn_empty()?
+    let handle = assets.reserve_handle()
+    let key = handle.id()
+    meshes.insert(mut w, id, .Mesh2d, move handle)?
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    assert w.aabb(id).is_none()
+    assets.insert(key, bounds_mesh()?)?
+    w.set_no_auto_aabb(id, true)?
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    assert w.aabb(id).is_none()
+    w.set_no_auto_aabb(id, false)?
+    w.insert_spatial(id, [.NoFrustumCulling])?
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    assert w.aabb(id).is_none()
+    assert w.remove_spatial(id, NO_FRUSTUM_CULLING)
+    sprites.insert(mut w, id, bevy.sprite.Sprite.default())?
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    assert w.aabb(id).is_none()
+    assert sprites.remove(mut w, id)
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    assert w.aabb(id).is_some()
+    let _ = assets.remove(key)
+    meshes.calculate_bounds(mut w, .Mesh2d, assets, changes)?
+    assert w.aabb(id).is_some()
+}
+
+test "mesh owners release handles on replacement, failed insertion and despawn with slot reuse" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let id = w.spawn_empty()?
+    let other = w.spawn_empty()?
+    meshes.insert(mut w, id, .Mesh3d, assets.add(bounds_mesh()?))?
+    meshes.insert(mut w, other, .Mesh2d, assets.add(bounds_mesh()?))?
+    meshes.insert(mut w, id, .Mesh3d, assets.add(bounds_mesh()?))?
+    assets.track()
+    assert assets.len() == 2
+    assert w.despawn(id)
+    assert (try meshes.insert(mut w, id, .Mesh3d, assets.add(bounds_mesh()?))) is .Err(.NotSpawned)
+    let fresh = w.spawn_empty()?
+    meshes.insert(mut w, fresh, .Mesh3d, assets.add(bounds_mesh()?))?
+    meshes.track(w)
+    assets.track()
+    assert assets.len() == 2 && w.mesh_id(id, .Mesh3d).is_none()
+    assert meshes.remove(mut w, fresh, .Mesh3d) && meshes.remove(mut w, other, .Mesh2d)
+    assets.track()
+    assert assets.is_empty()
+}
+
+test "mesh lifecycle exposes old and new IDs and retains unrelated visibility classes" {
+    let w = World.new<u8>()?
+    let meshes = Meshes.new()
+    defer { meshes.deinit() }
+    let assets = bevy.asset.Assets.new<bevy.mesh.Mesh>()
+    defer { assets.deinit() }
+    let id = w.spawn_empty()?
+    let extra = bevy.reflect.TypeId.of<u32>()
+    w.insert_spatial(id, [.VisibilityClass([extra.clone()])])?
+    for kind in [Lifecycle.Add, Lifecycle.Insert, Lifecycle.Discard, Lifecycle.Remove] {
+        let _ = w.observe_lifecycle(kind, [id], [MESH_3D])?
+    }
+    let first = assets.add(bounds_mesh()?)
+    let before = first.id()
+    let steps: Vec<Lifecycle> = []
+    meshes.insert_observed(mut w, id, .Mesh3d, move first, { event, _, world =>
+        assert world.mesh_id(id, .Mesh3d) == .Some(before)
+        assert world.visibility_class(id) is .Some(tags) && tags.len() == 2 && tags[0] == extra
+        steps.push(event.kind)
+    })?
+    let second = assets.add(bounds_mesh()?)
+    let after = second.id()
+    meshes.insert_observed(mut w, id, .Mesh3d, move second, { event, keys, world =>
+        assert keys == [MESH_3D]
+        assert world.mesh_id(id, .Mesh3d) == .Some(if event.kind == .Discard { before } else { after })
+        steps.push(event.kind)
+    })?
+    assert meshes.remove_observed(mut w, id, .Mesh3d, { event, _, world =>
+        assert world.mesh_id(id, .Mesh3d) == .Some(after)
+        steps.push(event.kind)
+    })
+    assert steps == [.Add, .Insert, .Discard, .Insert, .Discard, .Remove]
+    assets.track()
+    assert assets.is_empty()
+}

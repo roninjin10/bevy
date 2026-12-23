@@ -1,0 +1,41 @@
+namespace bevy.mesh
+
+@derive(Copy, Eq)
+priv enum MeshStep { Events, Mark2d, Mark3d, Bounds2d, Bounds3d, Reset, Check, Finish }
+
+test "mesh plugin orders asset readers and preserves either legal 3d bounds order" {
+    for early in [true, false] {
+        let app = bevy.app.App.new<MeshStep>()
+        bevy.sprite.SpritePlugin.build(mut app, .Bounds2d)?
+        bevy.camera.VisibilityPlugin.build(mut app, .Reset, .Check, .Finish)?
+        app.add_system_in_set(.PostUpdate, bevy.camera.CALCULATE_BOUNDS, .Bounds3d)?
+        if early {
+            app.order_sets(.PostUpdate, bevy.camera.CALCULATE_BOUNDS, MARK_3D)?
+        } else {
+            app.order_sets(.PostUpdate, MARK_3D, bevy.camera.CALCULATE_BOUNDS)?
+        }
+        let assets = MeshPlugin.build(mut app, .Mark2d, .Mark3d)?
+        defer { assets.deinit() }
+        let handle = assets.add(Mesh.new(.LineList, bevy.asset.RenderAssetUsages {}))
+        defer { handle.release() }
+        assert assets.contains(handle.id())
+        app.add_system_in_set(.PostUpdate, bevy.asset.ASSET_EVENTS, .Events)?
+        assert app.is_plugin_added("bevy.mesh")
+        let order: Vec<MeshStep> = []
+        app.update(.FixedTimesteps(0), { step, _ => order.push(step); .Ok(()) })?
+        assert order.len() == 8
+        let events = order.find_index({ step => step == .Events }).get()?
+        let mark2 = order.find_index({ step => step == .Mark2d }).get()?
+        let mark3 = order.find_index({ step => step == .Mark3d }).get()?
+        let flat = order.find_index({ step => step == .Bounds2d }).get()?
+        let solid = order.find_index({ step => step == .Bounds3d }).get()?
+        let check = order.find_index({ step => step == .Check }).get()?
+        assert events < mark2 && mark2 < flat && flat < check
+        assert events < mark3 && events < solid && solid < check
+        assert (solid < mark3) == early
+        match (try MeshPlugin.build(mut app, .Mark2d, .Mark3d)) {
+            .Err(e) => { assert e is .DuplicatePlugin },
+            .Ok(extra) => { extra.deinit(); assert false }
+        }
+    }
+}

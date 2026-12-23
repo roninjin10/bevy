@@ -1,0 +1,113 @@
+namespace bevy.ecs
+
+pub const MESH_2D: ComponentId = ComponentId { index: 35 }
+pub const MESH_3D: ComponentId = ComponentId { index: 36 }
+
+priv struct MeshColumns {
+    flat: Map<Entity, Stored<bevy.mesh.Mesh2d>>
+    solid: Map<Entity, Stored<bevy.mesh.Mesh3d>>
+    flat_run: Tick = Tick { value: 0 }
+    solid_run: Tick = Tick { value: 0 }
+}
+
+priv fn new_mesh_columns() -> MeshColumns { MeshColumns { flat: Map.new(), solid: Map.new() } }
+
+priv fn clamp_meshes(mut s: MeshColumns, now: Tick) {
+    let _ = s.flat_run.clamp_age(now)
+    let _ = s.solid_run.clamp_age(now)
+    clamp_column(mut s.flat, now)
+    clamp_column(mut s.solid, now)
+}
+
+priv enum MeshBundle {
+    Instance { kind: bevy.mesh.MeshKind, asset: bevy.asset.AssetId<bevy.mesh.Mesh>, added: bool }
+    Spatial(SpatialComponent)
+}
+
+impl BuiltinComponent for MeshBundle {
+    fn builtin_id(v: Self) -> ComponentId {
+        match v { .Instance { kind, .. } => kind.component_id(), .Spatial(value) => value.key() }
+    }
+
+    fn required_columns(v: Self) -> Vec<Self> {
+        let .Instance { kind, added, .. } = v else { return [] }
+        let classes: Vec<bevy.reflect.TypeId> = []
+        if added { classes.push(kind.visibility_class()) }
+        let result: Vec<Self> = []
+        for value in move render_requirements(move classes) { result.push(.Spatial(move value)) }
+        move result
+    }
+
+    fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
+        match move v {
+            .Spatial(value) => write_spatial(mut columns.spatial, id, move value, now),
+            .Instance { kind, asset, added } => {
+                match kind {
+                    .Mesh2d => put_builtin_value(mut columns.meshes.flat, id, bevy.mesh.Mesh2d { id: asset }, now),
+                    .Mesh3d => put_builtin_value(mut columns.meshes.solid, id, bevy.mesh.Mesh3d { id: asset }, now)
+                }
+                // A pre-existing class list survives insertion. The add hook
+                // runs once, before observers see the completed bundle.
+                if added && columns.spatial.visibility_class.index_of_opt(id) is .Some(i) {
+                    let cells = columns.spatial.visibility_class.values_view_mut()
+                    cells[i].value.push(kind.visibility_class())
+                    cells[i].changed = now
+                }
+            }
+        }
+    }
+}
+
+pub fn World.mesh_2d<B>(w: World<B>, id: Entity) -> Option<bevy.mesh.Mesh2d> {
+    .Some(w.storage.builtins.meshes.flat.get_view(id)?.value.clone())
+}
+
+pub fn World.mesh_3d<B>(w: World<B>, id: Entity) -> Option<bevy.mesh.Mesh3d> {
+    .Some(w.storage.builtins.meshes.solid.get_view(id)?.value.clone())
+}
+
+pub fn World.mesh_id<B>(w: World<B>, id: Entity, kind: bevy.mesh.MeshKind) -> Option<bevy.asset.AssetId<bevy.mesh.Mesh>> {
+    match kind { .Mesh2d => .Some(w.mesh_2d(id)?.id), .Mesh3d => .Some(w.mesh_3d(id)?.id) }
+}
+
+/// Both extraction systems read the same asset messages. Only Modified
+/// touches component change ticks, independently of AssetChanged queries.
+pub fn World.mark_meshes_changed<B>(mut w: World<B>, kind: bevy.mesh.MeshKind, events: [bevy.asset.AssetEvent<bevy.mesh.Mesh>]) {
+    let changed = Set.new<bevy.asset.AssetId<bevy.mesh.Mesh>>()
+    for event in events {
+        if event is .Modified(key) { let _ = changed.insert(key) }
+    }
+    if changed.is_empty() { return }
+    let ids = w.query(Query { filter: .With(kind.component_id()) })
+    for id in ids {
+        let .Some(asset) = w.mesh_id(id, kind) else { continue }
+        if !changed.contains(asset) { continue }
+        match kind {
+            .Mesh2d => put_builtin_value(mut w.storage.builtins.meshes.flat, id, bevy.mesh.Mesh2d { id: asset }, w.tick),
+            .Mesh3d => put_builtin_value(mut w.storage.builtins.meshes.solid, id, bevy.mesh.Mesh3d { id: asset }, w.tick)
+        }
+    }
+}
+
+pub fn Meshes.calculate_bounds<B>(
+    mut meshes: Meshes, mut w: World<B>, kind: bevy.mesh.MeshKind,
+    assets: bevy.asset.Assets<bevy.mesh.Mesh>, changes: bevy.asset.AssetChanges<bevy.mesh.Mesh>
+) fails { ComponentError } {
+    meshes.track(w)
+    let flat = kind == .Mesh2d
+    let since = if flat { w.storage.builtins.meshes.flat_run } else { w.storage.builtins.meshes.solid_run }
+    let key = kind.component_id()
+    let ids = w.query(Query { filter: .All([.With(key), .Without(NO_AUTO_AABB), .Without(NO_FRUSTUM_CULLING)]) })
+    for id in ids {
+        if flat && w.has_component(id, SPRITE) { continue }
+        let .Some(asset) = w.mesh_id(id, kind) else { continue }
+        let old = w.aabb(id)
+        if old.is_some() && !matches_tick(w, id, key, since, false) && !changes.changed(asset, since, w.tick) { continue }
+        let .Some(mesh) = assets.get(asset) else { continue }
+        let .Some(bounds) = mesh.get_aabb() else { continue }
+        if flat && old == .Some(bounds) { continue }
+        apply_builtin(mut w, id, SpatialComponent.Aabb(bounds), { _, _, _ => })?
+    }
+    let now = w.advance_tick()
+    if flat { w.storage.builtins.meshes.flat_run = now } else { w.storage.builtins.meshes.solid_run = now }
+}
