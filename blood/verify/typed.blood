@@ -1,0 +1,101 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath)
+priv struct Coordinates { x: i32, y: i32 }
+
+@derive(Copy, bevy.reflect.TypePath)
+priv struct Motion { dx: i32 }
+
+@derive(bevy.ecs.ComponentSet)
+priv enum GameValue {
+    Position(Coordinates)
+    @bevy.ecs.ComponentSet(sparse)
+    Velocity(Motion)
+    Label(str)
+}
+
+priv fn cell_text(cell: bevy.ecs.Stored<GameValue>) -> str {
+    let value = match cell.value {
+        .Position(p) => { let x = p.x; let y = p.y; "$x,$y" },
+        .Velocity(m) => { let d = m.dx; "$d" },
+        .Label(name) => name.clone(),
+    }
+    let added = cell.added.value
+    let changed = cell.changed.value
+    "$value $added $changed"
+}
+
+priv fn typed_snapshot(
+    world: bevy.ecs.World<GameValue>, ids: [bevy.ecs.Entity], keys: [bevy.ecs.ComponentId],
+    rows: [str], offset: u64
+) needs { std.sys.Stdio } fails { VerificationError } {
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let bits = id.to_bits()
+        let out = std.text.Builder.from_str("$bits")
+        if world.location(id) is .Some(loc) {
+            let arch = loc.archetype
+            let row = loc.archetype_row
+            let table = loc.table
+            let slot = loc.table_row
+            out.push_str("|$arch,$row,$table,$slot")
+            for key in keys {
+                out.push_str("|")
+                if world.find_component(id, key) is .Some(cell) { out.push_str(cell_text(cell)) }
+                else { out.push_str("-") }
+            }
+        } else { out.push_str("|absent") }
+        let got = out.finish()
+        let row = offset + i
+        let want = rows[row]
+        if got != want {
+            std.sys.Stdio.eprintln("typed ECS row $row expected '$want' got '$got'")
+            fail .TypedWorldMismatch
+        }
+    }
+}
+
+priv fn typed_world(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.CommandError, bevy.ecs.QueryError
+} {
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .TypedWorldMismatch }
+    let lines = text.split("\n")
+    let rows = lines.view_of()
+    assert rows.len() == 1025
+    let w = bevy.ecs.World.new<GameValue>()?
+    w.register_components()?
+    let position = bevy.reflect.TypeId.of<Coordinates>()
+    let motion = bevy.reflect.TypeId.of<Motion>()
+    let .Some(p) = w.typed_id(position) else { fail .TypedWorldMismatch }
+    let .Some(m) = w.typed_id(motion) else { fail .TypedWorldMismatch }
+    let .Some(l) = w.typed_id(bevy.reflect.TypeId.of<str>()) else { fail .TypedWorldMismatch }
+    let keys = [p, m, l]
+    let queue = bevy.ecs.Commands.new<GameValue>()
+    for step in 0..128 {
+        let i = step.to_i32()
+        w.clear_trackers()
+        let a = w.spawn_typed([.Position(Coordinates { x: i, y: -i }), .Velocity(Motion { dx: 2 }), .Label("unit$i")])?
+        let b = queue.spawn_typed(mut w, [.Label("other"), .Position(Coordinates { x: 5, y: i })])?
+        queue.try_insert_typed(mut w, a, .Label("ignored"), true)?
+        queue.try_insert_typed(mut w, b, .Velocity(Motion { dx: i - 11 }), false)?
+        let ids = [a, b]
+        typed_snapshot(w, ids, keys, rows, step * 8)?
+        queue.apply(mut w)?
+        typed_snapshot(w, ids, keys, rows, step * 8 + 2)?
+        w.clear_trackers()
+        if i % 2 == 0 { let _ = w.take_typed(a, motion) }
+        if i % 3 == 0 { w.insert_bundle(b, [.Label("new$i"), .Velocity(Motion { dx: -3 })])? }
+        w.join_mut(bevy.ecs.Query {}, p, m, { move _, point, speed =>
+            let .Position(pos) = point else { assert false; return .Label("") }
+            let .Velocity(vel) = speed else { assert false; return .Label("") }
+            .Position(Coordinates { x: pos.x + vel.dx, y: pos.y })
+        })?
+        typed_snapshot(w, ids, keys, rows, step * 8 + 4)?
+        queue.try_despawn(a)
+        queue.try_insert_typed(mut w, a, .Label("stale"), false)?
+        queue.try_remove(b, p)
+        queue.apply(mut w)?
+        typed_snapshot(w, ids, keys, rows, step * 8 + 6)?
+        assert w.despawn(b)
+    }
+}

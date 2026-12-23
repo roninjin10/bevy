@@ -1,0 +1,141 @@
+namespace bevy.ecs
+
+pub struct ComponentDescriptor {
+    pub id: bevy.reflect.TypeId
+    pub storage: StorageType
+}
+
+pub fn ComponentDescriptor.of<T: bevy.reflect.TypePath>(sparse: bool) -> ComponentDescriptor {
+    ComponentDescriptor { id: bevy.reflect.TypeId.of<T>(), storage: if sparse { .SparseSet } else { .Table } }
+}
+
+@derive(Copy)
+pub struct ComponentAttrs { pub sparse: bool = false }
+
+/// Each variant owns a single concrete component. A world can store
+/// several variants on one entity, one per registered payload type.
+@deriver(bevy.ecs.derive_component_set, attrs: bevy.ecs.ComponentAttrs, uses: [bevy.ecs.ComponentDescriptor.of])
+pub trait ComponentSet {
+    fn descriptors() -> Vec<ComponentDescriptor> from {}
+    fn slot(value: Self) -> u64
+}
+
+pub fn derive_component_set(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let b = std.meta.builder(s)
+    let source = std.meta.param(mut b, 0)
+    let arms: Vec<std.meta.MatchArm> = []
+    let items: Vec<std.meta.ListItem> = []
+    let variants = s.variants()
+    if variants.is_empty() { return .Refuse { field: "", reason: "expected an enum of component types" } }
+    for v in variants {
+        if !v.positional || v.fields.len() != 1 {
+            return .Refuse { field: v.name.clone(), reason: "a component variant takes one positional payload" }
+        }
+        let sparse = std.meta.attr_bool(v.attrs, "sparse") catch {
+            std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+        }
+        let flag = std.meta.bool_lit(mut b, sparse)
+        let expr = std.meta.push_expr(mut b, .Call {
+            callee: s.uses[0], has_member: false, member: "", type_args: [v.fields[0].ty],
+            args: [std.meta.read_arg(flag)]
+        })
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "payload", v.fields)
+        let index = std.meta.u64_lit(mut b, items.len())
+        arms.push(std.meta.arm(mut b, pat, index))
+        items.push(.Value { expr })
+    }
+    let descriptors = std.meta.push_expr(mut b, .List { items: move items, clause: .None })
+    let slot = std.meta.match_expr(mut b, source, arms)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "descriptors", overflow: .Default, body: descriptors },
+        std.meta.ImplFn { name: "slot", overflow: .Default, body: slot }
+    ])
+}
+
+/// Resolve component types once per world. The hot insertion path only
+/// looks up a generated integer slot. Type names can be aliases, so
+/// registration uses canonical identity independently of named columns.
+pub fn World.register_components<B: ComponentSet>(mut w: World<B>) fails { ComponentError } {
+    if !w.storage.typed.is_empty() { return }
+    let types = ComponentSet.descriptors<B>()
+    let seen = Set.new<bevy.reflect.TypeId>()
+    for desc in types {
+        if !seen.insert(desc.id.clone()) { fail .DuplicateType }
+    }
+    for desc in move types {
+        let ComponentDescriptor { id, storage } = move desc
+        let key = register_column(mut w.storage, storage)
+        w.storage.typed.insert(move id, key)
+    }
+}
+
+pub fn World.typed_id<B: ComponentSet>(w: World<B>, ty: bevy.reflect.TypeId) -> Option<ComponentId> {
+    w.storage.typed.lookup(ty)
+}
+
+pub fn World.insert_typed<B: ComponentSet>(mut w: World<B>, id: Entity, move value: B) -> bool fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    w.register_components()?
+    let key = typed_key(w, value)?
+    w.insert_component(id, key, move value)?
+}
+
+pub fn World.get_typed<B: ComponentSet>(w: World<B>, id: Entity, ty: bevy.reflect.TypeId) -> Option<view B> from { w } {
+    let .Some(key) = w.typed_id(ty) else { return .None }
+    let .Some(cell) = w.find_component(id, key) else { return .None }
+    .Some(cell.value)
+}
+
+pub fn World.take_typed<B: ComponentSet>(mut w: World<B>, id: Entity, ty: bevy.reflect.TypeId) -> Option<B> {
+    let .Some(key) = w.typed_id(ty) else { return .None }
+    w.take_component(id, key)
+}
+
+priv fn typed_key<B: ComponentSet>(w: World<B>, value: B) -> ComponentId fails { ComponentError } {
+    // The map is populated in schema order and never reordered.
+    let slots = w.storage.typed.values_view()
+    let i = ComponentSet.slot<B>(value)
+    if i >= slots.len() { fail .UnknownComponent }
+    slots[i]
+}
+
+// Validate the entire bundle before reserving an entity, mutating a
+// component, or enqueueing a command. Payloads move without cloning.
+priv fn prepare_bundle<B: ComponentSet>(mut w: World<B>, move bundle: Vec<B>) -> Vec<(ComponentId, B)> fails { ComponentError } {
+    w.register_components()?
+    let seen = Set.new<ComponentId>()
+    let prepared: Vec<(ComponentId, B)> = []
+    for value in move bundle {
+        let key = typed_key(w, value)?
+        if !seen.insert(key) { fail .DuplicateType }
+        prepared.push((key, move value))
+    }
+    move prepared
+}
+
+pub fn World.insert_bundle<B: ComponentSet>(mut w: World<B>, id: Entity, move bundle: Vec<B>) fails { ComponentError } {
+    if !w.contains(id) { fail .NotSpawned }
+    let prepared = prepare_bundle(mut w, move bundle)?
+    put_bundle(mut w, id, move prepared)
+}
+
+pub fn World.spawn_typed<B: ComponentSet>(mut w: World<B>, move bundle: Vec<B>) -> Entity fails { ComponentError, EntityError } {
+    let prepared = prepare_bundle(mut w, move bundle)?
+    let id = w.spawn_empty()?
+    put_bundle(mut w, id, move prepared)
+    id
+}
+
+pub fn Commands.spawn_typed<B: ComponentSet>(mut queue: Commands<B>, mut w: World<B>, move bundle: Vec<B>) -> Entity fails { ComponentError, EntityError } {
+    let prepared = prepare_bundle(mut w, move bundle)?
+    let id = queue.spawn_empty(mut w)?
+    queue.pending.push(.InsertBundle(id, move prepared))
+    id
+}
+
+pub fn Commands.try_insert_typed<B: ComponentSet>(mut queue: Commands<B>, mut w: World<B>, id: Entity, move value: B, only_new: bool) fails { ComponentError } {
+    w.register_components()?
+    let key = typed_key(w, value)?
+    if only_new { queue.try_insert_if_new(id, key, move value) }
+    else { queue.try_insert(id, key, move value) }
+}

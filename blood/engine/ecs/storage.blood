@@ -7,7 +7,7 @@ pub struct ComponentId { priv index: u64 }
 pub enum StorageType { Table, SparseSet }
 
 @derive(Copy, Eq)
-pub enum ComponentError { StorageConflict, UnknownComponent, NotSpawned, MissingComponent }
+pub enum ComponentError { StorageConflict, UnknownComponent, NotSpawned, MissingComponent, DuplicateType }
 
 // Reserved keys occupy a separate namespace from application registrations.
 priv const BUNDLE: ComponentId = ComponentId { index: 0 }
@@ -55,6 +55,7 @@ priv struct Archetype {
 
 priv struct Storage<B> {
     names: Map<str, ComponentId>
+    typed: Map<bevy.reflect.TypeId, ComponentId>
     registry: Vec<Registration<B>>
     archetypes: Vec<Archetype>
     by_keys: Map<Vec<ComponentId>, u64>
@@ -65,7 +66,7 @@ priv struct Storage<B> {
 
 priv fn new_storage<B>() -> Storage<B> {
     let s = Storage<B> {
-        names: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
+        names: Map.new(), typed: Map.new(), registry: [], archetypes: [], by_keys: Map.new()
         tables: [], by_dense: Map.new(), locations: []
     }
     for _ in 0..3 { s.registry.push(Registration { kind: .Table, sparse: Map.new(), removed: Messages.new() }) }
@@ -90,9 +91,14 @@ pub fn World.register_component<B>(mut w: World<B>, name: str, kind: StorageType
         if w.storage_type(key) != .Some(kind) { fail .StorageConflict }
         return key
     }
-    let key = ComponentId { index: w.storage.registry.len() }
-    w.storage.registry.push(Registration { kind, sparse: Map.new(), removed: Messages.new() })
+    let key = register_column(mut w.storage, kind)
     w.storage.names.insert_str_view(name, key)
+    key
+}
+
+priv fn register_column<B>(mut storage: Storage<B>, kind: StorageType) -> ComponentId {
+    let key = ComponentId { index: storage.registry.len() }
+    storage.registry.push(Registration { kind, sparse: Map.new(), removed: Messages.new() })
     key
 }
 
@@ -119,6 +125,15 @@ priv fn Storage.intern<B>(mut s: Storage<B>, move keys: Vec<ComponentId>) -> u64
     index
 }
 
+priv fn insert_sorted_key(mut keys: Vec<ComponentId>, key: ComponentId) {
+    keys.push(key)
+    let i = keys.len() - 1
+    while i > 0 && keys[i - 1].index > key.index {
+        keys.swap(i - 1, i)
+        i -= 1
+    }
+}
+
 // Each edge toggles one component. The reverse transition shares the same edge.
 priv fn Storage.destination<B>(mut s: Storage<B>, source: u64, key: ComponentId) -> u64 {
     if s.archetypes[source].edges.lookup(key) is .Some(dest) { return dest }
@@ -126,12 +141,7 @@ priv fn Storage.destination<B>(mut s: Storage<B>, source: u64, key: ComponentId)
     if keys.contains(key) {
         keys.retain { k => k != key }
     } else {
-        keys.push(key)
-        let i = keys.len() - 1
-        while i > 0 && keys[i - 1].index > key.index {
-            keys.swap(i - 1, i)
-            i -= 1
-        }
+        insert_sorted_key(mut keys, key)
     }
     let dest = s.intern(move keys)
     s.archetypes[source].edges.insert(key, dest)
@@ -197,9 +207,16 @@ priv fn pop_row<B>(mut cells: Vec<Stored<B>>, row: u64) -> Option<Stored<B>> {
 // Sparse changes move only the archetype row. Dense migrations transfer ownership
 // of every retained cell, including its ticks, without cloning application data.
 priv fn Storage.transition<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -> Option<Stored<B>> {
+    let source = s.locations[id.index.to_u64()].archetype
+    let dest = s.destination(source, key)
+    migrate_row(mut s, id, dest, .Some(key))
+}
+
+// A single removal may return one owned cell. Bulk insertion can add
+// several new columns in any position, filled by the caller after migration.
+priv fn migrate_row<B>(mut s: Storage<B>, id: Entity, dest: u64, removing: Option<ComponentId>) -> Option<Stored<B>> {
     let slot = id.index.to_u64()
     let old = s.locations[slot]
-    let dest = s.destination(old.archetype, key)
     s.unlink_archetype(old)
     s.locations[slot].archetype = dest
     s.locations[slot].archetype_row = s.archetypes[dest].ids.len()
@@ -208,16 +225,16 @@ priv fn Storage.transition<B>(mut s: Storage<B>, id: Entity, key: ComponentId) -
     if old.table == table { return .None }
     s.unlink_table(old)
     let removed: Option<Stored<B>> = .None
-    // Column order is canonical. At most one column differs across an edge.
+    // Both column lists are in canonical order.
     let j: u64 = 0
     for i in 0..s.tables[old.table].columns.len() {
         let current = s.tables[old.table].columns[i].key
         let item = pop_row(mut s.tables[old.table].columns[i].cells, old.table_row)
-        if current == key {
+        if removing == .Some(current) {
             removed = move item
         } else {
             let .Some(cell) = move item else { assert false; continue }
-            if s.tables[table].columns[j].key == key { j += 1 }
+            while s.tables[table].columns[j].key.index < current.index { j += 1 }
             assert s.tables[table].columns[j].key == current
             s.tables[table].columns[j].cells.push(move cell)
             j += 1
@@ -265,6 +282,11 @@ priv fn put_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move v
     let arch = s.locations[slot].archetype
     let added = !s.archetypes[arch].keys.contains(key)
     if added { let _ = s.transition(id, key) }
+    write_cell(mut s, id, key, move value, tick, added)
+    added
+}
+
+priv fn write_cell<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move value: B, tick: Tick, added: bool) {
     if s.registry[key.index].kind == .SparseSet {
         if s.registry[key.index].sparse.index_of_opt(id) is .Some(i) {
             let entries = s.registry[key.index].sparse.values_view_mut()
@@ -274,8 +296,8 @@ priv fn put_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move v
             s.registry[key.index].sparse.insert(id, Stored { value: move value, added: tick, changed: tick })
         }
     } else {
-        let loc = s.locations[slot]
-        let .Some(i) = column_index(s.tables[loc.table], key) else { assert false; return false }
+        let loc = s.locations[id.index.to_u64()]
+        let .Some(i) = column_index(s.tables[loc.table], key) else { assert false; return }
         if added {
             s.tables[loc.table].columns[i].cells.push(Stored { value: move value, added: tick, changed: tick })
         } else {
@@ -283,7 +305,24 @@ priv fn put_component<B>(mut s: Storage<B>, id: Entity, key: ComponentId, move v
             s.tables[loc.table].columns[i].cells[loc.table_row].changed = tick
         }
     }
-    added
+}
+
+priv fn put_bundle<B>(mut w: World<B>, id: Entity, move prepared: Vec<(ComponentId, B)>) {
+    let old = w.storage.locations[id.index.to_u64()].archetype
+    let keys = w.storage.archetypes[old].keys.clone()
+    for item in prepared {
+        let (key, _) = item
+        if !keys.contains(key) { insert_sorted_key(mut keys, key) }
+    }
+    if keys.len() != w.storage.archetypes[old].keys.len() {
+        let dest = w.storage.intern(move keys)
+        let _ = migrate_row(mut w.storage, id, dest, .None)
+    }
+    for item in move prepared {
+        let (key, value) = move item
+        let added = !w.storage.archetypes[old].keys.contains(key)
+        write_cell(mut w.storage, id, key, move value, w.tick, added)
+    }
 }
 
 /// Returns true for a new component and false for a replacement.

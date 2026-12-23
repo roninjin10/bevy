@@ -1,0 +1,143 @@
+namespace bevy.ecs
+
+@derive(Copy, bevy.reflect.TypePath)
+@bevy.reflect.TypePath(module: "app", name: "Point")
+priv struct Coordinates { x: i32, y: i32 }
+
+@derive(Copy, bevy.reflect.TypePath)
+@bevy.reflect.TypePath(module: "app", name: "Point")
+priv struct Motion { dx: i32 }
+
+@derive(ComponentSet)
+priv enum Gameplay {
+    Position(Coordinates)
+    @ComponentSet(sparse)
+    Speed(Motion)
+    Title(str)
+}
+
+test "typed ECS routes component variants to separate table and sparse columns" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_empty()?
+    let position = bevy.reflect.TypeId.of<Coordinates>()
+    let motion = bevy.reflect.TypeId.of<Motion>()
+    assert w.typed_id(position).is_none()
+    assert w.insert_typed(a, .Position(Coordinates { x: 2, y: -5 }))?
+    let p = w.typed_id(position).get()?
+    let m = w.typed_id(motion).get()?
+    assert p != m && w.storage_type(p) == .Some(.Table) && w.storage_type(m) == .Some(.SparseSet)
+    let original = w.location(a).get()?
+    assert w.insert_typed(a, .Speed(Motion { dx: 7 }))?
+    assert original.table == w.location(a).get()?.table
+    assert w.insert_typed(a, .Title("unit"))?
+    assert w.component(a, p)?.value is .Position(pos) && pos.x == 2 && pos.y == -5
+    assert w.get_typed(a, motion) is .Some(.Speed(speed)) && speed.dx == 7
+    assert w.get_typed(a, bevy.reflect.TypeId.of<str>()) is .Some(.Title(name)) && name == "unit"
+    assert w.take_typed(a, motion) is .Some(.Speed(v)) && v.dx == 7
+    assert w.get_typed(a, motion).is_none() && w.has_component(a, p)
+}
+
+test "typed ECS keys are world local and independent from user chosen component names" {
+    let w = World.new<Gameplay>()?
+    let other = World.new<Gameplay>()?
+    let raw = w.register_component("app.Point", .Table)?
+    let pos = bevy.reflect.TypeId.of<Coordinates>()
+    w.register_components()?
+    other.register_components()?
+    let key = w.typed_id(pos).get()?
+    assert key != raw && key != other.typed_id(pos).get()?
+    w.register_components()?
+    assert key == w.typed_id(pos).get()?
+    assert w.typed_id(bevy.reflect.TypeId.of<u64>()).is_none()
+}
+
+test "typed ECS replacements track change ticks and stale generations cannot write" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_empty()?
+    let label = bevy.reflect.TypeId.of<str>()
+    assert w.insert_typed(a, .Title("first"))?
+    let key = w.typed_id(label).get()?
+    assert w.is_added(a, key)
+    w.clear_trackers()
+    assert !w.insert_typed(a, .Title("second"))?
+    assert !w.is_added(a, key) && w.is_changed(a, key)
+    assert w.take_typed(a, label) is .Some(.Title(s)) && s == "second"
+    assert w.removed(key).len() == 1
+    assert w.despawn(a)
+    let b = w.spawn_empty()?
+    assert (try w.insert_typed(a, .Title("stale"))) is .Err(.NotSpawned)
+    assert w.get_typed(b, label).is_none()
+}
+
+@derive(ComponentSet)
+priv enum AmbiguousSet { First(str), Second(str) }
+
+test "typed ECS rejects duplicate payload types before registering any columns" {
+    let w = World.new<AmbiguousSet>()?
+    assert (try w.register_components()) is .Err(.DuplicateType)
+    assert w.typed_id(bevy.reflect.TypeId.of<str>()).is_none()
+}
+
+test "typed ECS bundles reject duplicate components before reserving an entity or editing a row" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_typed([.Title("first"), .Speed(Motion { dx: 1 })])?
+    let label = bevy.reflect.TypeId.of<str>()
+    let speed = bevy.reflect.TypeId.of<Motion>()
+    let result = try w.insert_bundle(a, [.Title("updated"), .Speed(Motion { dx: 9 }), .Title("duplicate")])
+    assert result is .Err(.DuplicateType)
+    assert w.get_typed(a, label) is .Some(.Title(t)) && t == "first"
+    assert w.get_typed(a, speed) is .Some(.Speed(m)) && m.dx == 1
+    let before = w.query(Query {}).len()
+    let bad: Option<Entity> = try w.spawn_typed([.Title("a"), .Title("b")])
+    assert bad.is_none() && before == w.query(Query {}).len()
+    w.insert_bundle(a, [.Position(Coordinates { x: 2, y: 8 }), .Title("updated")])?
+    assert w.get_typed(a, label) is .Some(.Title(u)) && u == "updated"
+    assert w.get_typed(a, speed) is .Some(.Speed(v)) && v.dx == 1
+}
+
+test "typed ECS deferred bundles, conditional insertion and removal share world keys" {
+    let w = World.new<Gameplay>()?
+    let commands = Commands.new<Gameplay>()
+    let label = bevy.reflect.TypeId.of<str>()
+    let motion = bevy.reflect.TypeId.of<Motion>()
+    let a = commands.spawn_typed(mut w, [.Speed(Motion { dx: 2 }), .Title("before")])?
+    commands.try_insert_typed(mut w, a, .Title("ignored"), true)?
+    commands.try_insert_typed(mut w, a, .Speed(Motion { dx: -5 }), false)?
+    assert !w.contains(a) && w.get_typed(a, label).is_none()
+    commands.apply(mut w)?
+    assert w.get_typed(a, label) is .Some(.Title(name)) && name == "before"
+    assert w.get_typed(a, motion) is .Some(.Speed(m)) && m.dx == -5
+    commands.try_remove(a, w.typed_id(label).get()?)
+    commands.apply(mut w)?
+    assert w.get_typed(a, label).is_none()
+    let bad: Option<Entity> = try commands.spawn_typed(mut w, [.Title("a"), .Title("b")])
+    assert bad.is_none() && commands.is_empty()
+}
+
+test "typed ECS spawn creates only the final bundle archetype and table" {
+    let w = World.new<Gameplay>()?
+    let a = w.spawn_typed([.Speed(Motion { dx: 2 }), .Title("unit"), .Position(Coordinates { x: 9, y: 4 })])?
+    let loc = w.location(a).get()?
+    assert loc.archetype == 2 && loc.table == 2
+    let q = Commands.new<Gameplay>()
+    let b = q.spawn_typed(mut w, [.Position(Coordinates { x: 2, y: 7 }), .Title("other")])?
+    q.apply(mut w)?
+    let next = w.location(b).get()?
+    assert next.archetype == 3 && next.table == 2 && next.table_row == 1
+}
+
+test "typed ECS bulk migration retains unrelated cells after two new earlier columns" {
+    let w = World.new<Gameplay>()?
+    w.register_components()?
+    let raw = w.register_component("legacy", .Table)?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    assert w.insert_component(a, raw, .Title("kept"))?
+    assert w.insert_component(b, raw, .Title("swapped"))?
+    w.clear_trackers()
+    w.insert_bundle(a, [.Position(Coordinates { x: 1, y: 1 }), .Title("second"), .Speed(Motion { dx: 2 })])?
+    assert w.component(a, raw)?.value is .Title(kept) && kept == "kept"
+    assert w.component(b, raw)?.value is .Title(other) && other == "swapped"
+    assert !w.is_changed(a, raw) && !w.is_changed(b, raw)
+    assert w.location(b).get()?.table_row == 0 && w.location(a).get()?.archetype == 3
+}
