@@ -38,7 +38,7 @@ for suite in \
     reflect_app mapping mapped_components world_filter dynamic_world world_builder world_ron \
     world_reader world_loader world_asset instances spawner world_plugin observers lifecycle \
     observer_conditions mapped_lifecycle world_roots spatial propagation frustum culling \
-    projection viewport window window_app pointer keyboard calibration gamepad conditions images; do
+    projection viewport window window_app pointer keyboard calibration gamepad conditions images targets atlas; do
     set -- "$@" --bin "$suite"
     if [ "$batch_size" -gt 0 ] && [ "$(($# / 2))" -ge "$batch_size" ]; then
         run_reference_batch "$@"

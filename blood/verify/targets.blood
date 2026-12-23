@@ -1,0 +1,61 @@
+namespace parity
+
+priv fn make_target(
+    i: u64, a: bevy.asset.Handle<bevy.image.Image>, b: bevy.asset.Handle<bevy.image.Image>
+) -> bevy.camera.RenderTarget from {} fails { bevy.ecs.EntityError } {
+    if i < 8 { return bevy.camera.RenderTarget.window(.Primary) }
+    if i < 16 { return bevy.camera.RenderTarget.window(.Entity(bevy.ecs.Entity.new((i % 4).to_u32(), 0)?)) }
+    if i < 48 {
+        let scales = [
+            std.f32.from_bits(0x7fc00000), std.f32.from_bits(0xffc10000), -0.0, 0.0, 1.0, 2.0, -1.0, std.f32.INFINITY
+        ]
+        let handle = match (i - 16) / 8 {
+            0 => bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID),
+            1 => bevy.image.transparent_image_handle(),
+            2 => a.share(),
+            _ => b.share()
+        }
+        return bevy.camera.RenderTarget.image(move handle, scales[i % 8])
+    }
+    if i < 56 { return bevy.camera.RenderTarget.texture_view(bevy.camera.ManualTextureViewHandle { id: (i % 6).to_u32() }) }
+    bevy.camera.RenderTarget.without_color(bevy.math.UVec2 { x: (i % 3).to_u32(), y: (i % 5).to_u32() })
+}
+
+priv fn target_cases(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 8384 { fail .RenderTargetMismatch }
+    let assets = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { assets.deinit() }
+    let a = assets.add(bevy.image.Image.default())
+    defer { a.release() }
+    let b = assets.add(bevy.image.Image.transparent())
+    defer { b.release() }
+    let keys: Vec<Option<bevy.camera.RenderTargetKey>> = []
+    let seen = Set.new<Option<bevy.camera.RenderTargetKey>>()
+    let at: u64 = 0
+    for i in 0..64 {
+        let .Ok(target) = try make_target(i, a, b) else { fail .RenderTargetMismatch }
+        defer { target.release() }
+        let primary: Option<bevy.ecs.Entity> = if i % 3 == 0 { .None } else { try bevy.ecs.Entity.new((i % 4).to_u32(), 0) }
+        let key = target.key(primary)
+        if target.as_image().is_some() != (data[at] != 0) || key.is_some() != (data[at+1] != 0) ||
+            seen.insert(key.clone()) != (data[at+2] != 0) { fail .RenderTargetMismatch }
+        if target.normalize(primary) is .Some(resolved) {
+            defer { resolved.release() }
+            if key != .Some(resolved.key()) { fail .RenderTargetMismatch }
+        } else if key.is_some() { fail .RenderTargetMismatch }
+        keys.push(move key)
+        at += 3
+    }
+    for i in 0..64 {
+        for j in 0..64 {
+            let less = if keys[i] is .Some(lhs) {
+                if keys[j] is .Some(rhs) { lhs < rhs } else { false }
+            } else { keys[j].is_some() }
+            if less != (data[at] != 0) || (keys[i] == keys[j]) != (data[at + 1] != 0) {
+                std.sys.Stdio.write_out("Render target pair $i, $j differs\n")?
+                fail .RenderTargetMismatch
+            }
+            at += 2
+        }
+    }
+}

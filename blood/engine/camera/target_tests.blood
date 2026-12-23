@@ -1,0 +1,119 @@
+namespace bevy.camera
+
+test "normalized image target owns its handle until release even after the original camera drops" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    let handle = images.add(bevy.image.Image.default())
+    let id = handle.id()
+    let source = RenderTarget.Image(ImageRenderTarget { handle: move handle })
+    assert source.as_image() is .Some(h) && h.id() == id
+    let .Some(target) = source.normalize(.None) else { source.release(); images.deinit(); assert false; return }
+    source.release()
+    images.track()
+    assert images.contains(id)
+    assert target.key() == .Image { id, scale: bevy.math.FloatOrd.new(1.0) }
+    target.release()
+    images.track()
+    assert images.is_empty()
+    images.deinit()
+}
+
+test "normalized target keys compare and hash scale factors using Bevy float ordering" {
+    let id = bevy.asset.AssetId.default_id<bevy.image.Image>()
+    let a = RenderTargetKey.Image { id, scale: bevy.math.FloatOrd.new(std.f32.from_bits(0x7fc00000)) }
+    let b = RenderTargetKey.Image { id, scale: bevy.math.FloatOrd.new(std.f32.from_bits(0xffc10000)) }
+    let c = RenderTargetKey.Image { id, scale: bevy.math.FloatOrd.new(-0.0) }
+    let d = RenderTargetKey.Image { id, scale: bevy.math.FloatOrd.new(0.0) }
+    assert a == b && a < c && c == d
+    let keys = Set.new<RenderTargetKey>()
+    assert keys.insert(a) && !keys.insert(b)
+    assert keys.insert(c) && !keys.insert(d)
+    assert bevy.asset.AssetIndex.from_bits(0x100000000) > bevy.asset.AssetIndex.from_bits(0xffffffff)
+}
+
+test "normalization distinguishes unresolved primary windows from colorless and manual view targets" {
+    let primary = RenderTarget.default()
+    if primary.normalize(.None) is .Some(unexpected) { unexpected.release(); assert false }
+    assert primary.as_image().is_none()
+    let id = bevy.ecs.PLACEHOLDER
+    assert primary.key(.Some(id)) == .Some(.Window(id))
+    primary.release()
+    let no_color = RenderTarget.None { size: bevy.math.UVec2 { x: 80, y: 45 } }
+    assert no_color.key(.None) == .Some(.None { width: 80, height: 45 })
+    no_color.release()
+    let manual = RenderTarget.TextureView(ManualTextureViewHandle { id: 23 })
+    assert manual.key(.None) == .Some(.TextureView(ManualTextureViewHandle { id: 23 }))
+    manual.release()
+}
+
+
+test "image cameras respond to matching asset changes, ignore removals until dirty and leave viewport pixels unscaled" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let manual = Map.new<ManualTextureViewHandle, ManualTextureView<u64>>()
+    let w = bevy.ecs.World.new<u8>()?
+    let windows = bevy.window.WindowMessages.new()
+    let messages = bevy.ecs.Messages.new<bevy.asset.AssetEvent<bevy.image.Image>>()
+    let changes = RenderTargetChanges.new(windows, messages)
+    let surface = bevy.image.Image.new_target_texture(128, 72, .Rgba8Unorm, .None)?
+    let handle = images.add(move surface)
+    let id = handle.id()
+    let target = RenderTarget.Image(ImageRenderTarget { handle: move handle, scale_factor: 2.0 })
+    defer { target.release() }
+    let c = Camera { viewport: .Some(Viewport { physical_size: bevy.math.UVec2 { x: 64, y: 60 } }) }
+    let p = OrthographicProjection.default_2d()
+    let _ = messages.write_batch(images.drain_events())
+    changes.collect(windows, messages)
+    assert changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})?
+    assert c.logical_target_size() == .Some(bevy.math.Vec2.new(64.0, 36.0))
+    assert p.area.size() == bevy.math.Vec2.new(32.0, 30.0)
+    let _ = messages.write(.Modified(bevy.asset.AssetId.default_id<bevy.image.Image>()))
+    changes.collect(windows, messages)
+    assert !changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})?
+    assert images.modify(id, { mut texture => texture.resize(bevy.image.Extent3d.new(48, 48, 1))? })?
+    let _ = messages.write_batch(images.drain_events())
+    changes.collect(windows, messages)
+    assert changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})?
+    assert c.physical_viewport_size() == .Some(bevy.math.UVec2 { x: 48, y: 48 })
+    changes.collect(windows, messages)
+    assert changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})?
+    assert images.remove(id).is_some()
+    let _ = messages.write_batch(images.drain_events())
+    let _ = messages.write(.LoadedWithDependencies(id))
+    changes.collect(windows, messages)
+    assert !changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})?
+    let result = try changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange { added: true })
+    assert result is .Err(.Image(missing)) && missing == id
+    assert c.logical_target_size() == .Some(bevy.math.Vec2.new(24.0, 24.0))
+}
+
+test "manual, window and colorless targets refresh through the same projection path" {
+    let images = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { images.deinit() }
+    let manual = Map.new<ManualTextureViewHandle, ManualTextureView<u32>>()
+    let w = bevy.ecs.World.new<u8>()?
+    let windows = bevy.window.WindowMessages.new()
+    let messages = bevy.ecs.Messages.new<bevy.asset.AssetEvent<bevy.image.Image>>()
+    let changes = RenderTargetChanges.new(windows, messages)
+    let c = Camera {}
+    let p = OrthographicProjection.default_2d()
+    let primary = RenderTarget.default()
+    defer { primary.release() }
+    assert !changes.update_camera(w, images, manual, primary, mut c, mut p, CameraChange { added: true })?
+    let id = w.spawn_empty()?
+    w.insert_window(id, [.Window(bevy.window.Window {}), .PrimaryWindow])?
+    let _ = windows.created.write(bevy.window.WindowCreated { window: id })
+    changes.collect(windows, messages)
+    assert changes.update_camera(w, images, manual, primary, mut c, mut p, CameraChange {})?
+    assert c.logical_target_size() == .Some(bevy.math.Vec2.new(1280.0, 720.0))
+    let handle = ManualTextureViewHandle { id: 9 }
+    let target = RenderTarget.TextureView(handle)
+    defer { target.release() }
+    assert (try changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})) is .Err(.TextureView(h)) && h == handle
+    manual.insert(handle, ManualTextureView { texture_view: 71u32, size: bevy.math.UVec2 { x: 48, y: 24 } })
+    assert changes.update_camera(w, images, manual, target, mut c, mut p, CameraChange {})?
+    assert p.area.size() == bevy.math.Vec2.new(48.0, 24.0)
+    let depth = RenderTarget.None { size: bevy.math.UVec2 { x: 512, y: 256 } }
+    defer { depth.release() }
+    for _ in 0..2 { assert changes.update_camera(w, images, manual, depth, mut c, mut p, CameraChange {})? }
+    assert c.logical_target_size() == .Some(bevy.math.Vec2.new(512.0, 256.0))
+}

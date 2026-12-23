@@ -1,0 +1,143 @@
+namespace bevy.camera
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct ManualTextureViewHandle { pub id: u32 }
+
+pub linear struct ImageRenderTarget {
+    pub handle: bevy.asset.Handle<bevy.image.Image>
+    pub scale_factor: f32 = 1.0
+}
+
+pub linear enum RenderTarget {
+    Window(bevy.window.WindowRef)
+    Image(ImageRenderTarget)
+    TextureView(ManualTextureViewHandle)
+    None { size: bevy.math.UVec2 }
+}
+
+/// Lightweight, comparable identity. Keep an owning target for the duration
+/// of rendering to prevent indexed image assets from being recycled.
+@derive(Eq, Ord, Hash)
+pub enum RenderTargetKey {
+    Window(bevy.ecs.Entity)
+    Image { id: bevy.asset.AssetId<bevy.image.Image>, scale: bevy.math.FloatOrd }
+    TextureView(ManualTextureViewHandle)
+    None { width: u32, height: u32 }
+}
+
+pub linear struct NormalizedRenderTarget {
+    priv identity: RenderTargetKey
+    priv owner: Option<bevy.asset.Handle<bevy.image.Image>>
+}
+
+pub fn RenderTarget.image(move handle: bevy.asset.Handle<bevy.image.Image>, scale_factor: f32) -> RenderTarget {
+    .Image(ImageRenderTarget { handle: move handle, scale_factor })
+}
+
+pub fn RenderTarget.window(reference: bevy.window.WindowRef) -> RenderTarget { .Window(reference) }
+pub fn RenderTarget.texture_view(handle: ManualTextureViewHandle) -> RenderTarget { .TextureView(handle) }
+pub fn RenderTarget.without_color(size: bevy.math.UVec2) -> RenderTarget { .None { size } }
+
+pub fn RenderTarget.default() -> RenderTarget { .Window(.Primary) }
+
+pub fn RenderTarget.as_image(t: RenderTarget) -> Option<view bevy.asset.Handle<bevy.image.Image>> from { t } {
+    if t is .Image(image) { return .Some(image.handle) }
+    .None
+}
+
+pub fn RenderTarget.key(t: RenderTarget, primary: Option<bevy.ecs.Entity>) -> Option<RenderTargetKey> {
+    match t {
+        .Window(reference) => .Some(.Window(reference.normalize(primary)?.entity())),
+        .Image(image) => .Some(.Image { id: image.handle.id(), scale: bevy.math.FloatOrd.new(image.scale_factor) }),
+        .TextureView(view_id) => .Some(.TextureView(view_id)),
+        .None { size } => .Some(.None { width: size.x, height: size.y })
+    }
+}
+
+pub fn RenderTarget.normalize(t: RenderTarget, primary: Option<bevy.ecs.Entity>) -> Option<NormalizedRenderTarget> from {} {
+    let identity = t.key(primary)?
+    let owner: Option<bevy.asset.Handle<bevy.image.Image>> = if t is .Image(i) { .Some(i.handle.share()) } else { .None }
+    .Some(NormalizedRenderTarget { identity, owner: move owner })
+}
+
+pub fn RenderTarget.release(move t: RenderTarget) {
+    match move t {
+        .Image(image) => { let ImageRenderTarget { handle, .. } = move image; handle.release() },
+        .Window(_) | .TextureView(_) | .None { .. } => {}
+    }
+}
+
+pub fn NormalizedRenderTarget.key(t: NormalizedRenderTarget) -> RenderTargetKey { t.identity.clone() }
+
+pub fn NormalizedRenderTarget.release(move t: NormalizedRenderTarget) {
+    let NormalizedRenderTarget { owner, .. } = move t
+    match move owner { .Some(h) => h.release(), .None => {} }
+}
+
+/// V is the renderer's concrete texture view type.
+@derive(Copy)
+pub struct ManualTextureView<V> {
+    pub texture_view: V
+    pub size: bevy.math.UVec2
+    pub view_format: bevy.image.TextureFormat = .Rgba8UnormSrgb
+}
+
+pub struct RenderTargetChanges {
+    pub windows: WindowChanges
+    priv reader: bevy.ecs.MessageCursor<bevy.asset.AssetEvent<bevy.image.Image>>
+    priv changed: Set<bevy.asset.AssetId<bevy.image.Image>>
+}
+
+pub fn RenderTargetChanges.new(
+    windows: bevy.window.WindowMessages, events: bevy.ecs.Messages<bevy.asset.AssetEvent<bevy.image.Image>>
+) -> RenderTargetChanges {
+    RenderTargetChanges { windows: WindowChanges.new(windows), reader: events.cursor(), changed: Set.new() }
+}
+
+pub fn RenderTargetChanges.collect(
+    mut changes: RenderTargetChanges, windows: bevy.window.WindowMessages,
+    events: bevy.ecs.Messages<bevy.asset.AssetEvent<bevy.image.Image>>
+) {
+    changes.windows.collect(windows)
+    changes.changed.clear()
+    while changes.reader.read_next(events) is .Some(event) {
+        match event {
+            .Added(id) | .Modified(id) => { let _ = changes.changed.insert(id) },
+            .Removed(_) | .Unused(_) | .LoadedWithDependencies(_) => {}
+        }
+    }
+}
+
+priv fn viewport_size(c: Camera) -> Option<bevy.math.UVec2> {
+    if c.viewport is .Some(v) { .Some(v.physical_size) } else { .None }
+}
+
+priv fn camera_dirty(c: Camera, dirty: CameraChange) -> bool {
+    dirty.added || dirty.projection_changed || c.computed.old_viewport_size != viewport_size(c) ||
+        c.computed.old_sub_camera_view != c.sub_camera_view
+}
+
+pub fn RenderTargetChanges.update_camera<B, V, P: CameraProjection>(
+    changes: RenderTargetChanges, w: bevy.ecs.World<B>, images: bevy.asset.Assets<bevy.image.Image>,
+    manual: Map<ManualTextureViewHandle, ManualTextureView<V>>, target: RenderTarget,
+    mut c: Camera, mut projection: P, dirty: CameraChange
+) -> bool fails { MissingRenderTargetInfoError } {
+    let info: RenderTargetInfo = match target {
+        .Window(reference) => {
+            return changes.windows.update_camera(w, reference, mut c, mut projection, dirty)?
+        },
+        .Image(image) => {
+            let id = image.handle.id()
+            if !changes.changed.contains(id) && !camera_dirty(c, dirty) { return false }
+            let .Some(texture) = images.get(id) else { fail .Image(id) }
+            RenderTargetInfo { physical_size: texture.size(), scale_factor: image.scale_factor }
+        },
+        .TextureView(handle) => {
+            let .Some(entry) = manual.get_view(handle) else { fail .TextureView(handle) }
+            RenderTargetInfo { physical_size: entry.size }
+        },
+        .None { size } => RenderTargetInfo { physical_size: size }
+    }
+    c.update_target(mut projection, info, !(target is .Image(_)))
+    true
+}

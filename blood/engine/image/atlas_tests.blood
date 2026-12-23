@@ -1,0 +1,71 @@
+namespace bevy.image
+
+priv fn point(x: u32, y: u32) -> bevy.math.UVec2 { bevy.math.UVec2.new(x, y) }
+
+test "atlas grid includes gaps between cells and offsets only the rectangles" {
+    let layout = TextureAtlasLayout.from_grid(point(10, 12), 3, 2, .Some(point(2, 1)), .Some(point(1, 4)))
+    assert layout.size == point(34, 25) && layout.len() == 6
+    assert layout.textures[0].min == point(1, 4)
+    assert layout.textures[3].min == point(1, 17)
+    assert layout.textures[5].max == point(35, 29)
+    let padding: Option<bevy.math.UVec2> = .Some(point(3, 4))
+    let no_rows = TextureAtlasLayout.from_grid(point(1, 2), 3, 0, padding, .None)
+    let no_columns = TextureAtlasLayout.from_grid(point(1, 2), 0, 3, padding, .None)
+    assert no_rows.is_empty() && no_rows.size == point(3, 0)
+    assert no_columns.is_empty() && no_columns.size == point(0, 14)
+}
+
+test "atlas sources resolve pixel bounds and uv coordinates including missing keys and stale indices" {
+    let layout = TextureAtlasLayout.new_empty(point(32, 16))
+    let sources = TextureAtlasSources.new()
+    let id = bevy.asset.AssetId.default_id<Image>()
+    assert sources.texture_index(id).is_none()
+    let _ = sources.texture_ids.insert(id, 0)
+    assert sources.uv_rect(layout, id).is_none()
+    let rect = bevy.math.URect { min: point(8, 8), max: point(32, 20) }
+    assert layout.add_texture(rect) == 0
+    assert sources.texture_rect(layout, id) == .Some(rect)
+    assert sources.uv_rect(layout, id) == .Some(bevy.math.Rect.new(0.25, 0.5, 1.0, 1.25))
+}
+
+test "atlas handles release missing sources and replaced layouts and keep shared layouts alive" {
+    let layouts = bevy.asset.Assets.new<TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let sources = TextureAtlasSources.new()
+    let id = bevy.asset.AssetId.default_id<Image>()
+    let h = layouts.add(TextureAtlasLayout.from_grid(point(4, 5), 2, 1, .None, .None))
+    match move sources.handle(h.share(), id) {
+        .Some(unexpected) => { unexpected.release(); assert false },
+        .None => {}
+    }
+    let _ = sources.texture_ids.insert(id, 1)
+    let .Some(atlas) = sources.handle(move h, id) else { assert false; return }
+    layouts.track()
+    assert atlas.texture_rect(layouts) is .Some(bounds) && bounds.min == point(4, 0)
+    let missing = atlas.with_index(2)
+    assert missing.texture_rect(layouts).is_none()
+    let changed = missing.with_layout(bevy.asset.Handle.uuid<TextureAtlasLayout>(bevy.asset.DEFAULT_UUID))
+    layouts.track()
+    assert layouts.is_empty() && changed.texture_rect(layouts).is_none() && changed.index == 2
+    changed.release()
+    let first = TextureAtlas.new(layouts.add(TextureAtlasLayout.from_grid(point(8, 8), 1, 1, .None, .None)))
+    assert first.index == 0 && first.texture_rect(layouts).is_some()
+    first.release()
+}
+
+test "atlas plugin provides separate typed layout storage and rejects repeat installation" {
+    let app = bevy.app.App.new<u8>()
+    let plugin = TextureAtlasPlugin {}
+    let layouts = plugin.build(mut app)?
+    defer { layouts.deinit() }
+    assert layouts.is_empty()
+    let layout = layouts.add(TextureAtlasLayout.new_empty(point(0, 0)))
+    let id = layout.id().untyped()
+    assert id.type_id() != bevy.asset.AssetId.default_id<Image>().untyped().type_id()
+    layout.release()
+    let repeated = try plugin.build(mut app)
+    match move repeated {
+        .Ok(other) => { other.deinit(); assert false },
+        .Err(e) => { assert e is .DuplicatePlugin }
+    }
+}
