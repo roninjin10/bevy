@@ -47,5 +47,6 @@ fn main() -> io::Result<()> {
     record::<Pair<Image, Texture>>(&mut out)?;
     record::<Tag<Pair<u8, Image>>>(&mut out)?;
     record::<Pair<Pair<Image, Tag<f32>>, Tag<Tag<Texture>>>>(&mut out)?;
+    record::<(Image, (Texture, u32))>(&mut out)?;
     out.flush()
 }
