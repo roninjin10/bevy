@@ -1,0 +1,94 @@
+namespace bevy.ecs
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, MapEntities)
+priv struct Joint {
+    @MapEntities(entities) start: Entity
+    @MapEntities(entities) end: Entity
+    source: Entity
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, MapEntities)
+priv struct Pin {
+    @MapEntities(entities) target: Entity
+}
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct JointBundle { joint: Joint, pin: Pin, name: str }
+
+@derive(ComponentSet, ReflectComponents)
+priv enum JointData {
+    @ReflectComponents(map_entities)
+    Edge(Joint)
+    @ComponentSet(sparse)
+    @ReflectComponents(immutable, map_entities)
+    Fixed(Pin)
+    Name(str)
+}
+
+test "mapped reflection applies a partial patch before mapping retained fields" {
+    let r = ComponentRegistry.new<JointData>()?
+    let .Some(c) = r.by_path("bevy.ecs.Joint") else { assert false; return }
+    let w = World.new<JointData>()?
+    let id = w.spawn_empty()?
+    let a = Entity.new(100, 1)?
+    let b = Entity.new(100, 2)?
+    let mapper = EntityMapper.new()
+    mapper.set_mapped(a, b)
+    mapper.set_mapped(b, id)
+    let orig = bevy.reflect.to_dynamic(Joint { start: a, end: a, source: b })?
+    assert c.insert(mut w, id, orig)?
+    let key = c.register_component(mut w)?
+    w.clear_trackers()
+    let patch = bevy.reflect.DynamicValue.structure()
+    patch.insert_field("end", bevy.reflect.to_dynamic(b)?)
+    assert !c.apply_or_insert_mapped(mut w, id, patch, mut mapper)?
+    let .Some(.Edge(v)) = c.get(w, id) else { assert false; return }
+    assert v.start == b && v.end == id && v.source == b
+    assert w.is_changed(id, key) && !w.is_added(id, key)
+    assert (try c.apply_or_insert_mapped(mut w, a, orig, mut mapper)) is .Err(.Storage(.NotSpawned))
+}
+
+test "mapped reflection skips remapping when a later field fails to apply" {
+    let r = ComponentRegistry.new<JointData>()?
+    let .Some(c) = r.by_path("bevy.ecs.Joint") else { assert false; return }
+    let w = World.new<JointData>()?
+    let id = w.spawn_empty()?
+    let a = Entity.new(100, 1)?
+    let mapper = EntityMapper.pair(a, id)
+    assert c.insert(mut w, id, bevy.reflect.to_dynamic(Joint { start: id, end: a, source: a })?)?
+    let patch = bevy.reflect.DynamicValue.structure()
+    patch.insert_field("start", bevy.reflect.to_dynamic(a)?)
+    patch.insert_field("end", bevy.reflect.to_dynamic(a.to_bits())?)
+    assert (try c.apply_or_insert_mapped(mut w, id, patch, mut mapper)) is .Err(.Patch(_))
+    let .Some(.Edge(v)) = c.get(w, id) else { assert false; return }
+    assert v.start == a && v.end == a
+}
+
+test "mapped reflection shares unresolved references across mutable and immutable bundle members" {
+    let r = ComponentRegistry.new<JointData>()?
+    ComponentRegistry.register_bundle<JointData, JointBundle>(mut r)?
+    let .Some(bundle) = r.bundle_by_path("bevy.ecs.JointBundle") else { assert false; return }
+    let .Some(pin) = r.by_path("bevy.ecs.Pin") else { assert false; return }
+    let .Some(joint) = r.by_path("bevy.ecs.Joint") else { assert false; return }
+    let w = World.new<JointData>()?
+    let id = w.spawn_empty()?
+    let a = Entity.new(100, 1)?
+    let b = Entity.new(100, 2)?
+    assert pin.insert(mut w, id, bevy.reflect.to_dynamic(Pin { target: id })?)?
+    let key = pin.register_component(mut w)?
+    w.clear_trackers()
+    let src = bevy.reflect.to_dynamic(JointBundle {
+        joint: Joint { start: a, end: b, source: a }, pin: Pin { target: b }, name: "joint"
+    })?
+    let entries = Map.new<Entity, Entity>()
+    entries.insert(a, id)
+    let result: Result<(), ReflectComponentError> = w.map_scene(mut entries, { mut world, mut mapper =>
+        try bundle.apply_or_insert_mapped(mut world, id, src, r, mut mapper)
+    })?
+    assert result is .Ok(())
+    let .Some(dead) = entries.lookup(b) else { assert false; return }
+    assert !w.contains(dead)
+    assert pin.get(w, id) is .Some(.Fixed(p)) && p.target == dead
+    assert joint.get(w, id) is .Some(.Edge(j)) && j.start == id && j.end == dead && j.source == a
+    assert !w.is_added(id, key) && w.is_changed(id, key)
+}

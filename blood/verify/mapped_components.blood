@@ -1,0 +1,81 @@
+namespace parity
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, bevy.ecs.MapEntities)
+priv struct Joint {
+    @bevy.ecs.MapEntities(entities) start: bevy.ecs.Entity
+    @bevy.ecs.MapEntities(entities) end: bevy.ecs.Entity
+    source: bevy.ecs.Entity
+}
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply, bevy.ecs.MapEntities)
+priv struct Pin { @bevy.ecs.MapEntities(entities) target: bevy.ecs.Entity }
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration)
+priv struct Rig { joint: Joint, pin: Pin }
+
+@derive(Copy, bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum RigData {
+    @bevy.ecs.ReflectComponents(map_entities)
+    Edge(Joint)
+    @bevy.ecs.ComponentSet(sparse)
+    @bevy.ecs.ReflectComponents(immutable, map_entities)
+    Fixed(Pin)
+}
+
+priv fn mapped_component_samples(mut out: Vec<str>) fails {
+    VerificationError, bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.ReflectComponentError, bevy.reflect.ReflectCloneError
+} {
+    let r = bevy.ecs.ComponentRegistry.new<RigData>()?
+    bevy.ecs.ComponentRegistry.register_bundle<RigData, Rig>(mut r)?
+    let .Some(pack) = r.bundle_by_path("parity.Rig") else { fail .MappedComponentMismatch }
+    let .Some(component) = r.by_path("parity.Joint") else { fail .MappedComponentMismatch }
+    let .Some(pin) = r.by_path("parity.Pin") else { fail .MappedComponentMismatch }
+    let a = bevy.ecs.Entity.new(901, 0)?
+    let b = bevy.ecs.Entity.new(902, 0)?
+    let c = bevy.ecs.Entity.new(903, 0)?
+    for i in 0..256 {
+        let w = bevy.ecs.World.new<RigData>()?
+        let id = w.spawn_empty()?
+        let next = w.spawn_empty()?
+        let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+        if i & 1 != 0 { table.insert(a, id) }
+        if i & 2 != 0 { table.insert(b, next) }
+        if i & 4 != 0 { let _ = component.insert(mut w, id, bevy.reflect.to_dynamic(Joint { start: a, end: b, source: c })?)? }
+        if i & 8 != 0 { let _ = pin.insert(mut w, id, bevy.reflect.to_dynamic(Pin { target: id })?)? }
+        w.clear_trackers()
+        let rig = bevy.reflect.to_dynamic(Rig {
+            joint: Joint { start: a, end: if i & 16 != 0 { c } else { b }, source: a },
+            pin: Pin { target: if i & 32 != 0 { c } else { a } }
+        })?
+        let inserted: Result<(), bevy.ecs.ReflectComponentError> = w.map_scene(mut table, { mut world, mut mapper =>
+            try pack.apply_or_insert_mapped(mut world, id, rig, r, mut mapper)
+        })?
+        if inserted is .Err(_) { fail .MappedComponentMismatch }
+        let jk = component.register_component(mut w)?
+        let pk = pin.register_component(mut w)?
+        for stage in 0..2 {
+            if stage == 1 {
+                w.clear_trackers()
+                let patch = bevy.reflect.DynamicValue.structure()
+                if i & 64 != 0 { patch.insert_field("end", bevy.reflect.to_dynamic(a)?) }
+                if i & 128 != 0 { patch.insert_field("start", bevy.reflect.to_dynamic(b)?) }
+                let updated: Result<bool, bevy.ecs.ReflectComponentError> = w.map_scene(mut table, { mut world, mut mapper =>
+                    try component.apply_or_insert_mapped(mut world, id, patch, mut mapper)
+                })?
+                if !(updated is .Ok(false)) { fail .MappedComponentMismatch }
+            }
+            let .Some(jt) = w.find_component(id, jk) else { fail .MappedComponentMismatch }
+            let .Some(pt) = w.find_component(id, pk) else { fail .MappedComponentMismatch }
+            let .Edge(j) = jt.value else { fail .MappedComponentMismatch }
+            let .Fixed(p) = pt.value else { fail .MappedComponentMismatch }
+            out.push("${j.start.to_bits()} ${j.end.to_bits()} ${j.source.to_bits()} ${p.target.to_bits()} ${jt.added.value} ${jt.changed.value} ${pt.added.value} ${pt.changed.value} ${table.len()}")
+        }
+    }
+}
+
+priv fn mapped_components(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    check_ecs_snapshots(data, "mapped components", 512, .MappedComponentMismatch, { mut out =>
+        let result: Option<()> = try mapped_component_samples(mut out)
+        result
+    })?
+}

@@ -1,18 +1,19 @@
 namespace bevy.ecs
 
 @derive(Copy)
-pub struct ReflectComponentAttrs { pub immutable: bool = false }
+pub struct ReflectComponentAttrs { pub immutable: bool = false, pub map_entities: bool = false }
 
 /// Generate per-payload operations on the same enum slots as ComponentSet.
 /// Reflection exposes the component itself, without the storage enum tag.
 @deriver(bevy.ecs.derive_reflect_components, attrs: bevy.ecs.ReflectComponentAttrs, uses: [
     bevy.reflect.TypeRegistry.register, bevy.reflect.to_dynamic,
-    bevy.ecs.component_value, bevy.ecs.invalid_component_slot, bevy.ecs.patch_component
+    bevy.ecs.component_value, bevy.ecs.invalid_component_slot, bevy.ecs.patch_component, bevy.ecs.map_payload
 ])
 pub trait ReflectComponents {
     fn immutable_slots() -> Vec<bool> from {}
     fn register_types(mut types: bevy.reflect.TypeRegistry)
     fn snapshot(value: Self) -> bevy.reflect.DynamicValue from {} fails { bevy.reflect.ReflectCloneError }
+    fn remapped(move value: Self, mut mapper: EntityMapper) -> Self from { value }
     fn patched(move value: Self, patch: bevy.reflect.DynamicValue, mut error_out: Option<bevy.reflect.ApplyError>) -> Self from { value }
     fn build(slot: u64, source: bevy.reflect.DynamicValue) -> Self from {} fails { ReflectComponentError }
 }
@@ -22,6 +23,11 @@ pub fn component_value<T: bevy.reflect.FromReflect>(source: bevy.reflect.Dynamic
         .Ok(value) => move value,
         .Err(err) => fail .Construction(move err),
     }
+}
+
+pub fn map_payload<T: MapEntities>(move value: T, mut mapper: EntityMapper) -> T from { value } {
+    map_entities(mut value, mut mapper)
+    move value
 }
 
 pub fn patch_component<T: bevy.reflect.Apply>(
@@ -39,6 +45,7 @@ pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
     let register: Vec<std.meta.Expr> = []
     let read: Vec<std.meta.MatchArm> = []
     let build: Vec<std.meta.MatchArm> = []
+    let remap: Vec<std.meta.MatchArm> = []
     let update: Vec<std.meta.MatchArm> = []
     let variants = s.variants()
     if variants.is_empty() { return .Refuse { field: "", reason: "expected an enum of component types" } }
@@ -68,6 +75,18 @@ pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
         let variant = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: field.name.clone(), value }])
         build.push(std.meta.arm(mut b, slot, variant))
 
+        let selected = std.meta.attr_bool(v.attrs, "map_entities") catch {
+            std.meta.Refused { field, reason } => { return .Refuse { field, reason } }
+        }
+        let mapped = if selected {
+            std.meta.push_expr(mut b, .Call {
+                callee: s.uses[5], has_member: false, member: "", type_args: [field.ty],
+                args: [std.meta.CallArg { convention: .Move, value: payload }, std.meta.inout_arg(source)]
+            })
+        } else { std.meta.push_expr(mut b, .Move { value: payload }) }
+        let output = std.meta.positional_variant(mut b, s.target, v.name, [std.meta.FieldInit { name: field.name.clone(), value: mapped }])
+        remap.push(std.meta.arm(mut b, pattern, output))
+
         let error_out = std.meta.param(mut b, 2)
         let next = std.meta.push_expr(mut b, .Call {
             callee: s.uses[4], has_member: false, member: "", type_args: [field.ty],
@@ -85,10 +104,12 @@ pub fn derive_reflect_components(s: std.meta.Schema) -> std.meta.DerivePlan {
     let snapshot = std.meta.match_expr(mut b, param, read)
     let factory = std.meta.match_expr(mut b, param, build)
     let owned = std.meta.push_expr(mut b, .Move { value: param })
+    let remapped = std.meta.match_expr(mut b, owned, remap)
     let patched = std.meta.match_expr(mut b, owned, update)
     let immutable_slots = std.meta.push_expr(mut b, .List { items: move flags, clause: .None })
     std.meta.emit(b, [
         std.meta.ImplFn { name: "immutable_slots", overflow: .Default, body: immutable_slots },
+        std.meta.ImplFn { name: "remapped", overflow: .Default, body: remapped },
         std.meta.ImplFn { name: "patched", overflow: .Default, body: patched },
         std.meta.ImplFn { name: "register_types", overflow: .Default, body: init },
         std.meta.ImplFn { name: "snapshot", overflow: .Default, body: snapshot },
