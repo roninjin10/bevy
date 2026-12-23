@@ -103,3 +103,88 @@ test "server completion waits for children and notifies them before their parent
     leaf.release()
     server.deinit()
 }
+
+test "handle lookups cannot revive released paths before tracking" {
+    let path = AssetPath.parse("m://pack#Node")?
+    let server = AssetServer.new<str>()
+    let first = server.reserve_path(path)
+    let id = first.id()
+    assert server.is_managed(id) && server.get_path(id) == .Some(path.clone())
+    match server.get_handle(path) {
+        .None => { first.release(); assert false },
+        .Some(copy) => {
+            first.release()
+            assert copy.id() == id && copy.path() == .Some(path.clone())
+            match server.get_id_handle(id) {
+                .None => { assert false },
+                .Some(another) => {
+                    let shared = another.share()
+                    another.release()
+                    assert shared.id() == id
+                    shared.release()
+                },
+            }
+            copy.release()
+        },
+    }
+    assert server.is_managed(id) && server.id_for_path(path) == .Some(id)
+    match server.get_handle(path) {
+        .Some(unexpected) => { unexpected.release(); assert false },
+        .None => {},
+    }
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert !server.is_managed(id) && server.get_path(id).is_none()
+    let replacement = server.reserve_path(path)
+    assert replacement.id() != id
+    match server.get_id_handle(id) {
+        .Some(unexpected) => { unexpected.release(); assert false },
+        .None => {},
+    }
+    replacement.release()
+    server.deinit()
+}
+
+test "runtime assets have handles without paths and UUIDs are unmanaged" {
+    let server = AssetServer.new<u8>()
+    let first = server.add(2)
+    let id = first.id()
+    assert server.is_managed(id) && server.get_path(id).is_none()
+    match server.get_id_handle(id) {
+        .Some(copy) => { assert copy.id() == id && copy.path().is_none(); copy.release() },
+        .None => { assert false },
+    }
+    let uuid = AssetId.default_id<u8>()
+    assert !server.is_managed(uuid) && server.get_path(uuid).is_none()
+    match server.get_id_handle(uuid) {
+        .Some(unexpected) => { unexpected.release(); assert false },
+        .None => {},
+    }
+    first.release()
+    server.deinit()
+}
+
+test "load status distinguishes an available root from ready direct and recursive dependencies" {
+    let server = AssetServer.new<u8>()
+    let root = server.reserve_load()
+    let child = server.reserve_load()
+    let leaf = server.reserve_load()
+    let id = root.id()
+    assert server.load_state(id) == .Loading && !server.is_loaded(id)
+    assert server.complete(id, 1, [child.id()])
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert server.is_loaded(id) && !server.is_loaded_with_direct_dependencies(id)
+    assert server.complete(child.id(), 2, [leaf.id()])
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.is_loaded_with_direct_dependencies(id) && !server.is_loaded_with_dependencies(id)
+    assert server.dependency_load_state(id) == .Loaded && server.recursive_dependency_load_state(id) == .Loading
+    assert server.complete(leaf.id(), 3, [])
+    server.update(bevy.ecs.Tick { value: 3 })
+    assert server.is_loaded_with_dependencies(id)
+    root.release()
+    child.release()
+    leaf.release()
+    server.update(bevy.ecs.Tick { value: 4 })
+    assert server.load_state(id) == .NotLoaded && server.dependency_load_state(id) == .NotLoaded
+    assert server.recursive_dependency_load_state(id) == .NotLoaded && !server.is_loaded_with_dependencies(id)
+    server.deinit()
+}

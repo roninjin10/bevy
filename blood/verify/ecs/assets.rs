@@ -140,6 +140,19 @@ fn main() -> io::Result<()> {
         drop(first);
         let keep = (round % 2 == 0).then(|| copy.clone());
         drop(copy);
+        assert!(server.is_managed(ids[0]));
+        assert_eq!(
+            server.get_path(ids[0]).unwrap(),
+            "units/data.bin#Tree".into()
+        );
+        assert!(server.get_path(ids[1]).is_none());
+        assert!(server.get_id_handle(ids[1]).is_some());
+        assert!(!server.is_managed(uuid));
+        assert!(server.get_id_handle(uuid).is_none());
+        let found = server.get_handle::<Item>("units/./data.bin#Tree");
+        assert_eq!(found.is_some(), keep.is_some());
+        assert_eq!(found, server.get_id_handle(ids[0]));
+        drop(found);
         let replacement = server.add_with_path("units/data.bin#Tree", Item(round + 20));
         assert_eq!(replacement.id(), ids[0]);
         drop(other);

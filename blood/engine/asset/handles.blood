@@ -24,16 +24,30 @@ pub enum AssetId<A> { Index(AssetIndex), Uuid(Uuid) }
 
 pub fn AssetId.default_id<A>() -> AssetId<A> { .Uuid(DEFAULT_UUID) }
 
+// Preserve release order for recycling. Counts let handle lookups check
+// liveness in constant time even before the next tracking pass.
+priv struct PendingDrops {
+    order: Vec<AssetIndex> = []
+    counts: Map<AssetIndex, u64>
+}
+
 priv linear struct DropQueue {
-    events: std.sync.Shared<std.sync.Mutex<Vec<AssetIndex>>>
+    events: std.sync.Shared<std.sync.Mutex<PendingDrops>>
 }
 
 priv fn new_drops() -> DropQueue {
-    DropQueue { events: std.sync.Shared.new_mutex<Vec<AssetIndex>>([]) }
+    DropQueue { events: std.sync.Shared.new_mutex(PendingDrops { counts: Map.new() }) }
 }
 
 priv fn drain_drops(drops: DropQueue) -> Vec<AssetIndex> {
-    std.sync.Shared.with_mutex(drops.events, { mut events => std.mem.take(mut events) })
+    std.sync.Shared.with_mutex(drops.events, { mut events =>
+        events.counts.clear()
+        std.mem.take(mut events.order)
+    })
+}
+
+priv fn pending_releases(drops: DropQueue, index: AssetIndex) -> u64 {
+    std.sync.Shared.with_mutex(drops.events, { mut events => events.counts.lookup(index) ?? 0 })
 }
 
 priv fn close_drops(move drops: DropQueue) {
@@ -80,7 +94,11 @@ pub fn Handle.share<A>(h: Handle<A>) -> Handle<A> {
 
 priv fn notify_drop(move value: Strong) {
     let Strong { index, drops, .. } = move value
-    std.sync.Shared.with_mutex(drops.events, { mut events => events.push(index) })
+    std.sync.Shared.with_mutex(drops.events, { mut events =>
+        events.order.push(index)
+        let count = events.counts.lookup(index) ?? 0
+        events.counts.insert(index, count + 1)
+    })
     close_drops(move drops)
 }
 
