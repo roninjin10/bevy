@@ -1,0 +1,100 @@
+namespace bevy.light
+
+@derive(Copy)
+priv struct SpotCone { direction: bevy.math.Vec3, sin: f32, cos: f32 }
+
+priv fn SpotCone.overlaps(cone: SpotCone, source: bevy.camera.Sphere, cell: bevy.camera.Sphere) -> bool {
+    let offset = source.center.sub(cell.center)
+    let axial = offset.dot(cone.direction)
+    let radial = (offset.length_squared() - axial * axial).sqrt()
+    if cone.cos * radial - axial * cone.sin > cell.radius { return false }
+    axial <= cell.radius + source.radius && axial >= -cell.radius
+}
+
+priv fn assign_object(
+    v: ClusterView, object: ClusterObject, sphere: bevy.camera.Sphere, mut lists: Vec<ObjectsInClusterCpu>,
+    mut cache: Vec<Option<bevy.camera.Sphere>>
+) -> u64 {
+    let (lo, hi) = cluster_bounds(v, sphere.center, object.range)
+    let ndc = v.clip.project_point3(sphere.center)
+    let cell = cluster_cell(v, ndc.xy().extend(sphere.center.z))
+    let z_center: Option<u64> = if ndc.z <= 1.0 { .Some(cell.z.to_u64()) } else { .None }
+    let y_center: Option<u64> = if ndc.y > 1.0 { .None } else if ndc.y < -1.0 { .Some(v.dims.y.to_u64() + 1) }
+        else { .Some(cell.y.to_u64()) }
+    let spot: Option<SpotCone> = if object.kind is .SpotLight { outer_angle, .. } {
+        let (sin, cos) = outer_angle.sin_cos()
+        let back = object.transform.z.try_normalize() ?? bevy.math.Z
+        .Some(SpotCone { direction: v.view.transform_vector3(back).try_normalize() ?? bevy.math.Z, sin, cos })
+    } else { .None }
+    let total: u64 = 0
+    for z in lo.z.to_u64()..(hi.z.to_u64() + 1) {
+        let slice = sphere
+        if z_center != .Some(z) {
+            let plane = if z_center is .Some(c) && z < c { z + 1 } else { z }
+            let .Some(projected) = project_sphere(sphere, bevy.math.Z, v.depths[plane] - sphere.center.z)
+                else { continue }
+            slice = projected
+            slice.center.z = v.depths[plane]
+        }
+        for y in lo.y.to_u64()..(hi.y.to_u64() + 1) {
+            let .Some(row) = cluster_project_row(v, y, y_center, slice) else { continue }
+            let start = lo.x.to_u64()
+            let end = hi.x.to_u64()
+            while start < end && -cluster_distance_x(v, start + 1, row.center) + row.radius <= 0.0 { start += 1 }
+            while end > start && cluster_distance_x(v, end, row.center) + row.radius <= 0.0 { end -= 1 }
+            for x in start..(end + 1) {
+                let index = (y * v.dims.x.to_u64() + x) * v.dims.z.to_u64() + z
+                if spot is .Some(cone) {
+                    if cache[index].is_none() { cache[index] = .Some(cluster_cell_sphere(v, x, y, z)) }
+                    let .Some(bounds) = cache[index] else { continue }
+                    if !cone.overlaps(sphere, bounds) { continue }
+                }
+                add_cluster_object(mut lists[index], object)
+                total += 1
+            }
+        }
+    }
+    total
+}
+
+/// Assign the globally selected objects to one camera's XY tiles and depth
+/// slices. Only clusters reached by spot lights need a cached bounding sphere.
+pub fn Clusters.assign(
+    mut grid: Clusters, camera: bevy.camera.Camera, transform: bevy.transform.GlobalTransform,
+    frustum: bevy.camera.Frustum, layers: bevy.camera.RenderLayers, config: ClusterConfig,
+    settings: GlobalClusterSettings, objects: [ClusterObject]
+) fails { ClusterError } {
+    let factors = grid.prepare(camera, transform, config, settings)?
+    if grid.dimensions.z == 0 { return }
+    grid.last_frame_farthest_z = .Some(0.0)
+    grid.last_frame_total_cluster_index_count = .Some(0)
+    if objects.is_empty() || settings.gpu_clustering.is_some() { return }
+    let .Some(parts) = transform.to_scale_rotation_translation() else { fail .InvalidTransform }
+    let .Some(size) = camera.physical_viewport_size() else { fail .ScreenSize }
+    let clip = camera.clip_from_view()
+    let scale = bevy.math.Vec3.new(1.0 / parts.0.x, 1.0 / parts.0.y, 1.0 / parts.0.z)
+    let largest = scale.x.abs().max(scale.y.abs()).max(scale.z.abs())
+    let v = ClusterView {
+        dims: grid.dimensions, tile: grid.tile_size.as_vec2(), screen: size.as_vec2(),
+        near: grid.near, far: grid.far, factors, ortho: clip.w.w == 1.0,
+        clip, inverse: clip.inverse(), view: transform.inverse().to_matrix(), scale
+    }
+    cluster_build_planes(mut v)
+    let .Cpu(lists) = std.mem.replace(mut grid.clusterable_objects, .Gpu) else { return }
+    let cache = Vec.with_capacity<Option<bevy.camera.Sphere>>(lists.len())
+    for _ in 0..lists.len() { cache.push(.None) }
+    let total: u64 = 0
+    let farthest: f32 = 0.0
+    let row = v.view.row(2)
+    for object in objects {
+        if !layers.intersects(object.layers) { continue }
+        let center = object.transform.translation
+        if !frustum.intersects_sphere(bevy.camera.Sphere { center, radius: object.range }, true) { continue }
+        let sphere = bevy.camera.Sphere { center: v.view.transform_point3(center), radius: object.range * largest }
+        farthest = farthest.max(-row.dot(center.extend(1.0)) + object.range * scale.z)
+        total += assign_object(v, object, sphere, mut lists, mut cache)
+    }
+    grid.last_frame_farthest_z = .Some(farthest)
+    grid.last_frame_total_cluster_index_count = .Some(total)
+    grid.clusterable_objects = .Cpu(move lists)
+}

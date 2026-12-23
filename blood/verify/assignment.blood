@@ -1,0 +1,87 @@
+namespace parity
+
+priv fn assignment(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.ComponentError
+} {
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let ids: Vec<bevy.ecs.Entity> = []
+    for i in 0..16 {
+        let id = w.spawn_empty()?
+        ids.push(id)
+        let radius = 0.65f32 + (i % 5).to_f32() * 0.47
+        if i < 8 {
+            w.insert_lighting(id, .Point(bevy.light.PointLight { range: radius, shadow_maps_enabled: i % 3 == 0 }))?
+        } else {
+            w.insert_lighting(id, .Spot(bevy.light.SpotLight {
+                range: radius, shadow_maps_enabled: i % 3 == 0, outer_angle: 0.4 + (i % 4).to_f32() * 0.15
+            }))?
+        }
+        if i % 7 != 0 { let _ = w.set_view_visible(id) }
+        if i % 5 == 0 { w.insert_spatial(id, [.RenderLayers(bevy.camera.RenderLayers.layer(1))])? }
+    }
+    let grid = bevy.light.Clusters {}
+    let layers = bevy.camera.RenderLayers.default_layers()
+    let config = bevy.light.ClusterConfig.XYZ {
+        dimensions: bevy.math.UVec3.new(6, 5, 4), dynamic_resizing: false,
+        z_config: bevy.light.ClusterZConfig { first_slice_depth: 2.0, far_z_mode: .Constant(18.0) }
+    }
+    let at: u64 = 0
+    for frame in 0..128 {
+        let size = bevy.math.UVec2.new(400 + (frame * 11 % 50).to_u32(), 300 + (frame % 13).to_u32())
+        let camera = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: size }) }
+        camera.computed.clip_from_view = if frame % 2 == 1 {
+            let p = bevy.camera.OrthographicProjection { far: 30.0, scale: 0.025 }
+            p.update(size.x.to_f32(), size.y.to_f32())
+            p.get_clip_from_view()
+        } else {
+            bevy.camera.PerspectiveProjection { aspect_ratio: 1.25 }.get_clip_from_view()
+        }
+        let frustum = bevy.camera.Frustum.from_clip_from_world(camera.clip_from_view())
+        let settings = bevy.light.GlobalClusterSettings {
+            supports_storage_buffers: frame % 4 < 2, clustered_decals_are_usable: false,
+            max_uniform_buffer_clusterable_objects: 10, view_cluster_bindings_max_indices: 16384
+        }
+        for i in 0..ids.len() {
+            let pos = bevy.math.Vec3.new(
+                ((i * 11 + frame * 3) % 53).to_f32() * 0.25 - 6.5,
+                ((i * 17 + frame * 9) % 43).to_f32() * 0.25 - 5.25,
+                ((i * 3 + frame * 11) % 73).to_f32() * 0.25 - 17.0
+            )
+            w.insert_spatial(ids[i], [.GlobalTransform(bevy.transform.GlobalTransform { translation: pos })])?
+        }
+        let objects = w.clusterable_lights(settings)
+        grid.assign(camera, bevy.transform.GlobalTransform {}, frustum, layers, config, settings, objects) catch { _ => { fail .AssignmentMismatch } }
+        if at + 8 > data.len() { fail .AssignmentMismatch }
+        let far = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+        let count = std.bytes.load_u32_le(data, at + 4).to_u64()
+        at += 8
+        let got = grid.last_frame_total_cluster_index_count ?? 0
+        if grid.last_frame_farthest_z != .Some(far) || got != count {
+            let depth = grid.last_frame_farthest_z ?? 0.0
+            std.sys.Stdio.write_out("Cluster frame $frame depth $depth expected $far, references $got expected $count\n")?
+            fail .AssignmentMismatch
+        }
+        let .Cpu(lists) = grid.clusterable_objects else { fail .AssignmentMismatch }
+        if lists.len() != 120 { fail .AssignmentMismatch }
+        for j in 0..lists.len() {
+            if at + 2 > data.len() { fail .AssignmentMismatch }
+            let points = data[at].to_u32()
+            let spots = data[at + 1].to_u32()
+            let counts = lists[j].counts
+            let entities = lists[j].entities()
+            if counts.point_lights != points || counts.spot_lights != spots || entities.len() != (points + spots).to_u64() {
+                std.sys.Stdio.write_out("Cluster frame $frame cell $j expected $points points and $spots spots\n")?
+                fail .AssignmentMismatch
+            }
+            at += 2
+            for id in entities {
+                if at >= data.len() || data[at] >= 16 || id != ids[data[at].to_u64()] {
+                    std.sys.Stdio.write_out("Cluster frame $frame cell $j at $at light membership differs\n")?
+                    fail .AssignmentMismatch
+                }
+                at += 1
+            }
+        }
+    }
+    if at != data.len() { fail .AssignmentMismatch }
+}

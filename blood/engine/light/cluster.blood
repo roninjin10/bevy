@@ -1,0 +1,242 @@
+namespace bevy.light
+
+@derive(Copy, Eq)
+pub struct GlobalClusterGpuSettings {
+    pub initial_z_slice_list_capacity: u64
+    pub initial_index_list_capacity: u64
+}
+
+@derive(Copy, Eq)
+pub struct GlobalClusterSettings {
+    pub supports_storage_buffers: bool
+    pub clustered_decals_are_usable: bool
+    pub gpu_clustering: Option<GlobalClusterGpuSettings> = .None
+    pub max_uniform_buffer_clusterable_objects: u64
+    pub view_cluster_bindings_max_indices: u64
+}
+
+@derive(Copy, Eq)
+pub enum ClusterFarZMode { MaxClusterableObjectRange, Constant(f32) }
+
+@derive(Copy, Eq)
+pub struct ClusterZConfig {
+    pub first_slice_depth: f32 = 5.0
+    pub far_z_mode: ClusterFarZMode = .MaxClusterableObjectRange
+}
+
+@derive(Copy, Eq)
+pub enum ClusterConfig {
+    None
+    Single
+    XYZ { dimensions: bevy.math.UVec3, z_config: ClusterZConfig, dynamic_resizing: bool }
+    FixedZ { total: u32, z_slices: u32, z_config: ClusterZConfig, dynamic_resizing: bool }
+}
+
+pub fn ClusterConfig.default() -> ClusterConfig {
+    .FixedZ { total: 4096, z_slices: 24, z_config: ClusterZConfig {}, dynamic_resizing: true }
+}
+
+@derive(Copy, Eq)
+pub enum ClusterError { ScreenSize, Dimensions, Limit, InvalidTransform }
+
+pub fn ClusterConfig.dimensions_for_screen_size(
+    config: ClusterConfig, size: bevy.math.UVec2
+) -> bevy.math.UVec3 fails { ClusterError } {
+    match config {
+        .None => bevy.math.UVec3.new(0, 0, 0),
+        .Single => bevy.math.UVec3.new(1, 1, 1),
+        .XYZ { dimensions, .. } => dimensions,
+        .FixedZ { total, z_slices, .. } => {
+            let aspect = bevy.math.AspectRatio.try_from_pixels(size.x, size.y) catch { _ => { fail .ScreenSize } }
+            let depth = std.num.min(total, z_slices)
+            if depth == 0 { fail .Dimensions }
+            let per_layer = total.to_f32() / depth.to_f32()
+            let height = (per_layer / aspect.ratio()).sqrt()
+            let xy = bevy.math.Vec2.new(height * aspect.ratio(), height).as_uvec2()
+            if xy.x == 0 { return bevy.math.UVec3.new(1, total / depth, depth) }
+            if xy.y == 0 { return bevy.math.UVec3.new(total / depth, 1, depth) }
+            bevy.math.UVec3.new(xy.x, xy.y, depth)
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ClusterableObjectCounts {
+    pub point_lights: u32 = 0
+    pub spot_lights: u32 = 0
+    pub rect_lights: u32 = 0
+    pub reflection_probes: u32 = 0
+    pub irradiance_volumes: u32 = 0
+    pub decals: u32 = 0
+}
+
+pub struct ObjectsInClusterCpu {
+    priv ids: Vec<bevy.ecs.Entity> = []
+    pub counts: ClusterableObjectCounts = ClusterableObjectCounts {}
+}
+
+pub fn ObjectsInClusterCpu.entities(list: ObjectsInClusterCpu) -> [bevy.ecs.Entity] from { list } { list.ids[..] }
+
+pub fn ObjectsInClusterCpu.clear(mut list: ObjectsInClusterCpu) {
+    list.ids.clear()
+    list.counts = ClusterableObjectCounts {}
+}
+
+pub fn ObjectsInClusterCpu.add_point_light(mut list: ObjectsInClusterCpu, id: bevy.ecs.Entity) {
+    list.ids.push(id)
+    list.counts.point_lights += 1
+}
+
+pub fn ObjectsInClusterCpu.add_spot_light(mut list: ObjectsInClusterCpu, id: bevy.ecs.Entity) {
+    list.ids.push(id)
+    list.counts.spot_lights += 1
+}
+
+pub fn ObjectsInClusterCpu.add_rect_light(mut list: ObjectsInClusterCpu, id: bevy.ecs.Entity) {
+    list.ids.push(id)
+    list.counts.rect_lights += 1
+}
+
+pub fn ObjectsInClusterCpu.add_reflection_probe(mut list: ObjectsInClusterCpu, id: bevy.ecs.Entity) {
+    list.ids.push(id)
+    list.counts.reflection_probes += 1
+}
+
+pub fn ObjectsInClusterCpu.add_irradiance_volume(mut list: ObjectsInClusterCpu, id: bevy.ecs.Entity) {
+    list.ids.push(id)
+    list.counts.irradiance_volumes += 1
+}
+
+pub fn ObjectsInClusterCpu.add_decal(mut list: ObjectsInClusterCpu, id: bevy.ecs.Entity) {
+    list.ids.push(id)
+    list.counts.decals += 1
+}
+
+pub enum ClusterableObjects { Cpu(Vec<ObjectsInClusterCpu>), Gpu }
+
+pub struct Clusters {
+    pub tile_size: bevy.math.UVec2 = bevy.math.UVec2 { x: 0, y: 0 }
+    pub dimensions: bevy.math.UVec3 = bevy.math.UVec3 { x: 0, y: 0, z: 0 }
+    pub near: f32 = 0.0
+    pub far: f32 = 0.0
+    pub last_frame_farthest_z: Option<f32> = .None
+    pub last_frame_total_cluster_index_count: Option<u64> = .None
+    pub clusterable_objects: ClusterableObjects = .Cpu([])
+}
+
+priv fn tile_count(size: u32, count: u32) -> u32 {
+    let n = (size.to_f32() / count.to_f32()).ceil().max(1.0)
+    if n >= 4294967296.0 { return std.u32.MAX }
+    n.to_u32()
+}
+
+pub fn Clusters.update(
+    mut grid: Clusters, size: bevy.math.UVec2, requested: bevy.math.UVec3
+) fails { ClusterError } {
+    if requested.x == 0 || requested.y == 0 || requested.z == 0 { fail .Dimensions }
+    let tile = bevy.math.UVec2.new(tile_count(size.x, requested.x), tile_count(size.y, requested.y))
+    let x = tile_count(size.x, tile.x)
+    let y = tile_count(size.y, tile.y)
+    if x.to_u64() * y.to_u64() > 4096 / requested.z.to_u64() { fail .Limit }
+    grid.tile_size = tile
+    grid.dimensions = bevy.math.UVec3.new(x, y, requested.z)
+}
+
+pub fn Clusters.reset_for_new_frame(mut grid: Clusters, count: u64, settings: GlobalClusterSettings) {
+    if settings.gpu_clustering.is_some() {
+        grid.clusterable_objects = .Gpu
+        return
+    }
+    let lists = match std.mem.replace(mut grid.clusterable_objects, .Gpu) {
+        .Gpu => Vec.with_capacity<ObjectsInClusterCpu>(count),
+        .Cpu(existing) => move existing
+    }
+    if count < lists.len() { lists.truncate(count) }
+    for list in mut lists { list.clear() }
+    if count > lists.len() {
+        lists.reserve(count - lists.len())
+        while lists.len() < count { lists.push(ObjectsInClusterCpu {}) }
+    }
+    grid.clusterable_objects = .Cpu(move lists)
+}
+
+pub fn cluster_far_z(near: f32, far: f32, orthographic: bool) -> f32 {
+    if far > near { far } else if orthographic { near + 1.0 } else { near * 2.0 }
+}
+
+pub fn calculate_cluster_factors(near: f32, far: f32, slices: f32, orthographic: bool) -> bevy.math.Vec2 {
+    if orthographic { return bevy.math.Vec2.new(-near, slices / (near - far)) }
+    let scale = (slices - 1.0) / (far / near).ln()
+    bevy.math.Vec2.new(scale, near.ln() * scale)
+}
+
+priv fn ClusterConfig.depth(config: ClusterConfig) -> ClusterZConfig {
+    match config {
+        .None => ClusterZConfig { first_slice_depth: 0.0, far_z_mode: .Constant(0.0) },
+        .Single => ClusterZConfig { first_slice_depth: 0.0 },
+        .XYZ { z_config, .. } => z_config,
+        .FixedZ { z_config, .. } => z_config
+    }
+}
+
+priv fn ClusterConfig.dynamic(config: ClusterConfig) -> bool {
+    match config {
+        .None | .Single => false,
+        .XYZ { dynamic_resizing, .. } => dynamic_resizing,
+        .FixedZ { dynamic_resizing, .. } => dynamic_resizing
+    }
+}
+
+priv fn Clusters.clear(mut grid: Clusters, settings: GlobalClusterSettings) {
+    grid.tile_size = bevy.math.UVec2.new(1, 1)
+    grid.dimensions = bevy.math.UVec3.new(0, 0, 0)
+    grid.near = 0.0
+    grid.far = 0.0
+    // The disabled-view path in Bevy toggles an existing GPU allocation
+    // when GPU clustering is configured. Active views use reset_for_new_frame.
+    if grid.clusterable_objects is .Gpu {
+        if settings.gpu_clustering.is_some() { grid.clusterable_objects = .Cpu([]) }
+    } else {
+        grid.reset_for_new_frame(0, settings)
+    }
+}
+
+/// Prepare one camera's grid. Previous frame statistics survive disabled
+/// views and are replaced by assignment after processing the visible lights.
+pub fn Clusters.prepare(
+    mut grid: Clusters, camera: bevy.camera.Camera, transform: bevy.transform.GlobalTransform,
+    config: ClusterConfig, settings: GlobalClusterSettings
+) -> bevy.math.Vec2 fails { ClusterError } {
+    let size = camera.physical_viewport_size() ?? bevy.math.UVec2.new(0, 0)
+    if config is .None || size.x == 0 || size.y == 0 {
+        grid.clear(settings)
+        return bevy.math.Vec2.splat(0.0)
+    }
+    let requested = config.dimensions_for_screen_size(size)?
+    let .Some(parts) = transform.to_scale_rotation_translation() else { fail .InvalidTransform }
+    let clip = camera.clip_from_view()
+    let ortho = clip.w.w == 1.0
+    let z = config.depth()
+    let target = match z.far_z_mode {
+        .Constant(value) => value,
+        .MaxClusterableObjectRange => grid.last_frame_farthest_z ?? 1000.0
+    }
+    let first = if ortho { (clip.w.z - 1.0) / clip.z.z }
+        else if requested.z == 1 { z.first_slice_depth.max(target) }
+        else { z.first_slice_depth }
+    let near = first * (1.0 / parts.0.z)
+    let far = cluster_far_z(near, target, ortho)
+    let limit = settings.view_cluster_bindings_max_indices
+    if config.dynamic() && !settings.supports_storage_buffers &&
+        grid.last_frame_total_cluster_index_count is .Some(count) && count > limit {
+        let scale = (limit.to_f32() / count.to_f32()).sqrt()
+        requested.x = (requested.x.to_f32() * scale).floor().max(1.0).to_u32()
+        requested.y = (requested.y.to_f32() * scale).floor().max(1.0).to_u32()
+    }
+    grid.update(size, requested)?
+    grid.near = near
+    grid.far = far
+    let dims = grid.dimensions
+    grid.reset_for_new_frame((dims.x * dims.y * dims.z).to_u64(), settings)
+    calculate_cluster_factors(near, far, dims.z.to_f32(), ortho)
+}

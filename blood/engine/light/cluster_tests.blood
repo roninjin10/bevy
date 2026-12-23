@@ -1,0 +1,120 @@
+namespace bevy.light
+
+priv fn verify_tiles(x: u32, y: u32) fails { ClusterError } {
+    let size = bevy.math.UVec2.new(x, y)
+    let requested = ClusterConfig.default().dimensions_for_screen_size(size)?
+    let grid = Clusters {}
+    grid.update(size, requested)?
+    let dims = grid.dimensions
+    let tile = grid.tile_size
+    assert tile.x * dims.x >= x && tile.y * dims.y >= y
+    assert tile.x * (dims.x - 1) < x && tile.y * (dims.y - 1) < y
+    assert (tile.x - 1) * dims.x < x && (tile.y - 1) * dims.y < y
+    assert dims.x <= x && dims.y <= y && dims.z == 24
+    assert dims.x * dims.y * dims.z <= 4096
+}
+
+test "cluster tiles minimally cover small and thin camera targets" {
+    for i in 1..100 {
+        for j in 1..100 { verify_tiles(i.to_u32(), j.to_u32())? }
+    }
+    for i in 1..10 {
+        for j in 1..5000 {
+            verify_tiles(i.to_u32(), j.to_u32())?
+            verify_tiles(j.to_u32(), i.to_u32())?
+        }
+    }
+}
+
+test "cluster grids reject invalid sizes, clamp excessive depth and preserve the previous layout on error" {
+    let size = bevy.math.UVec2.new(1024, 768)
+    let too_deep = ClusterConfig.FixedZ {
+        total: 4, z_slices: 17, z_config: ClusterZConfig {}, dynamic_resizing: false
+    }
+    assert too_deep.dimensions_for_screen_size(size)? == bevy.math.UVec3.new(1, 1, 4)
+    assert (try too_deep.dimensions_for_screen_size(bevy.math.UVec2.new(0, 4))) is .Err(.ScreenSize)
+    let grid = Clusters {}
+    grid.update(size, bevy.math.UVec3.new(4, 3, 2))?
+    assert (try grid.update(size, bevy.math.UVec3.new(4, 0, 2))) is .Err(.Dimensions)
+    assert (try grid.update(size, bevy.math.UVec3.new(32, 32, 5))) is .Err(.Limit)
+    assert grid.tile_size == bevy.math.UVec2.new(256, 256) && grid.dimensions == bevy.math.UVec3.new(4, 3, 2)
+}
+
+test "cluster depths remain finite with missing or stale light ranges" {
+    for ortho in [false, true] {
+        for near in [-1000.0f32, -0.5, 0.0, 0.1, 5.0, 1000.0] {
+            if !ortho && near <= 0.0 { continue }
+            for stale in [near, near - 1.0, std.f32.from_bits(0x7fc00000)] {
+                let far = cluster_far_z(near, stale, ortho)
+                assert far > near
+                for count in [1.0f32, 24.0] {
+                    let factors = calculate_cluster_factors(near, far, count, ortho)
+                    assert factors.x.is_finite() && factors.y.is_finite()
+                }
+            }
+        }
+    }
+}
+
+test "cluster contents preserve insertion order and reset counts when switching execution modes" {
+    let settings = GlobalClusterSettings {
+        supports_storage_buffers: false, clustered_decals_are_usable: false,
+        max_uniform_buffer_clusterable_objects: 256, view_cluster_bindings_max_indices: 1024
+    }
+    let grid = Clusters {}
+    grid.reset_for_new_frame(2, settings)
+    let a = bevy.ecs.Entity.new(12, 0)?
+    let b = bevy.ecs.Entity.new(13, 0)?
+    let list = ObjectsInClusterCpu {}
+    list.add_point_light(a)
+    list.add_spot_light(b)
+    list.add_rect_light(a)
+    list.add_irradiance_volume(b)
+    list.add_reflection_probe(a)
+    list.add_decal(b)
+    assert list.entities() == [a, b, a, b, a, b]
+    assert list.counts == ClusterableObjectCounts {
+        point_lights: 1, spot_lights: 1, rect_lights: 1, irradiance_volumes: 1, reflection_probes: 1, decals: 1
+    }
+    grid.clusterable_objects = .Cpu([move list])
+    grid.reset_for_new_frame(3, settings)
+    assert grid.clusterable_objects is .Cpu(lists) && lists.len() == 3 &&
+        lists[0].entities().is_empty() && lists[0].counts == ClusterableObjectCounts {}
+    settings.gpu_clustering = .Some(GlobalClusterGpuSettings {
+        initial_z_slice_list_capacity: 16, initial_index_list_capacity: 16
+    })
+    grid.reset_for_new_frame(1, settings)
+    assert grid.clusterable_objects is .Gpu
+    grid.reset_for_new_frame(5, settings)
+    assert grid.clusterable_objects is .Gpu
+    settings.gpu_clustering = .None
+    grid.reset_for_new_frame(4, settings)
+    assert grid.clusterable_objects is .Cpu(cpu) && cpu.len() == 4
+}
+
+test "cluster preparation applies feedback only for resizable uniform buffers and clears a missing viewport" {
+    let grid = Clusters { last_frame_farthest_z: .Some(50.0), last_frame_total_cluster_index_count: .Some(4096) }
+    let settings = GlobalClusterSettings {
+        supports_storage_buffers: false, clustered_decals_are_usable: false,
+        max_uniform_buffer_clusterable_objects: 128, view_cluster_bindings_max_indices: 1024
+    }
+    let config = ClusterConfig.XYZ {
+        dimensions: bevy.math.UVec3.new(12, 8, 4), z_config: ClusterZConfig {}, dynamic_resizing: true
+    }
+    let camera = bevy.camera.Camera {}
+    camera.computed.clip_from_view = bevy.camera.PerspectiveProjection {}.get_clip_from_view()
+    camera.viewport = .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(1200, 800) })
+    let t = bevy.transform.GlobalTransform { z: bevy.math.Z.scale(2.0) }
+    let factors = grid.prepare(camera, t, config, settings)?
+    assert factors == calculate_cluster_factors(2.5, 50.0, 4.0, false)
+    assert grid.dimensions == bevy.math.UVec3.new(6, 4, 4)
+    assert grid.clusterable_objects is .Cpu(lists) && lists.len() == 96
+    settings.supports_storage_buffers = true
+    let _ = grid.prepare(camera, t, config, settings)?
+    assert grid.dimensions == bevy.math.UVec3.new(12, 8, 4)
+    camera.viewport = .None
+    let _ = grid.prepare(camera, t, config, settings)?
+    assert grid.dimensions == bevy.math.UVec3.new(0, 0, 0) && grid.tile_size == bevy.math.UVec2.new(1, 1)
+    assert grid.near == 0.0 && grid.far == 0.0 && grid.last_frame_farthest_z == .Some(50.0)
+    assert grid.clusterable_objects is .Cpu(empty) && empty.is_empty()
+}

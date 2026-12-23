@@ -1,0 +1,58 @@
+namespace parity
+
+priv fn cluster_config(i: u64) -> bevy.light.ClusterConfig {
+    let z = bevy.light.ClusterZConfig { first_slice_depth: 2.0, far_z_mode: .Constant(35.0) }
+    match (i / 2) % 6 {
+        0 => bevy.light.ClusterConfig.default(),
+        1 => .Single,
+        2 => .XYZ { dimensions: bevy.math.UVec3.new(10, 8, 6), z_config: z, dynamic_resizing: true },
+        3 => .FixedZ { total: 256, z_slices: 8, z_config: z, dynamic_resizing: false },
+        4 => .FixedZ { total: 4, z_slices: 7, z_config: z, dynamic_resizing: true },
+        _ => .None
+    }
+}
+
+priv fn clusters(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 40960 { fail .ClusterMismatch }
+    let at: u64 = 0
+    for i in 0..1024 {
+        let size = match i % 13 {
+            0 => bevy.math.UVec2.new(1, (i * 13 + 1).to_u32()),
+            1 => bevy.math.UVec2.new((i * 17 + 21).to_u32(), 2),
+            2 => bevy.math.UVec2.new(0, 0),
+            _ => bevy.math.UVec2.new((i * 109 % 4000 + 1).to_u32(), (i * 43 % 2048 + 1).to_u32())
+        }
+        let ortho = i % 2 == 1
+        let camera = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: size }) }
+        camera.computed.clip_from_view = if ortho { bevy.camera.OrthographicProjection.default_2d().get_clip_from_view() }
+            else { bevy.camera.PerspectiveProjection {}.get_clip_from_view() }
+        let t = bevy.transform.GlobalTransform { z: bevy.math.Z.scale((i % 5 + 1).to_f32() * 0.5) }
+        let settings = bevy.light.GlobalClusterSettings {
+            supports_storage_buffers: i % 7 == 0, clustered_decals_are_usable: false,
+            max_uniform_buffer_clusterable_objects: 64, view_cluster_bindings_max_indices: 1024,
+            gpu_clustering: if i % 9 == 0 {
+                .Some(bevy.light.GlobalClusterGpuSettings { initial_z_slice_list_capacity: 32, initial_index_list_capacity: 64 })
+            } else { .None }
+        }
+        let grid = bevy.light.Clusters {}
+        grid.last_frame_farthest_z = match i % 5 {
+            0 => .None, 1 => .Some(0.0), 2 => .Some(std.f32.from_bits(0x7fc00000)), _ => .Some(72.0)
+        }
+        if i % 5 != 0 { grid.last_frame_total_cluster_index_count = .Some((i % 9 + 1) * 512) }
+        let factors = grid.prepare(camera, t, cluster_config(i), settings) catch { _ => { fail .ClusterMismatch } }
+        let count = match grid.clusterable_objects { .Cpu(lists) => lists.len().to_u32(), .Gpu => std.u32.MAX }
+        let values = [
+            grid.tile_size.x, grid.tile_size.y, grid.dimensions.x, grid.dimensions.y, grid.dimensions.z,
+            grid.near.to_bits(), grid.far.to_bits(), count, factors.x.to_bits(), factors.y.to_bits()
+        ]
+        for field in 0..10 {
+            let got = values[field]
+            let want = std.bytes.load_u32_le(data, at)
+            if got != want {
+                std.sys.Stdio.write_out("Cluster frame $i field $field expected $want got $got\n")?
+                fail .ClusterMismatch
+            }
+            at += 4
+        }
+    }
+}

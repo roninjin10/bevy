@@ -18,7 +18,16 @@ test "light plugin checks shadow casters before hiding offscreen meshes" {
     let camera = w.spawn_empty()?
     let point = w.spawn_empty()?
     let mesh = w.spawn_empty()?
-    w.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+    w.set_cluster_settings(.Some(GlobalClusterSettings {
+        supports_storage_buffers: true, clustered_decals_are_usable: false,
+        max_uniform_buffer_clusterable_objects: 128, view_cluster_bindings_max_indices: 4096
+    }))
+    let main = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(640, 480) }) }
+    main.computed.clip_from_view = bevy.camera.PerspectiveProjection {}.get_clip_from_view()
+    w.insert_lighting(camera, .Camera(main))?
+    w.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+    assert w.clusters(camera).is_some()
+    w.set_cluster_config(camera, .Single)?
     w.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
     w.insert_lighting(point, .Point(PointLight { shadow_maps_enabled: true }))?
     meshes.insert(mut w, mesh, .Mesh3d, handle.share())?
@@ -57,8 +66,52 @@ test "light plugin checks shadow casters before hiding offscreen meshes" {
             .Ok(())
         })?
         assert finished && map.size == 2048
+        assert w.clusters(camera) is .Some(grid) && grid.last_frame_total_cluster_index_count == .Some(1) &&
+            grid.clusterable_objects is .Cpu(cells) && cells.len() == 1 && cells[0].entities() == [point]
         assert w.is_changed(mesh, bevy.ecs.VIEW_VISIBILITY) == (frame != 1)
         assert w.cubemap_visible_entities(point) is .Some(faces) && faces.faces[5].entities.is_empty() == (frame == 2)
     }
+    w.set_cluster_settings(.None)
+    w.set_cluster_config(camera, .None)?
+    w.clear_trackers()
+    w.assign_lights_to_clusters()?
+    assert !w.is_changed(camera, bevy.ecs.CLUSTERS)
+    assert w.despawn(camera) && w.clusters(camera).is_none() && w.cluster_config(camera).is_none()
     assert (try LightPlugin.build(mut app, { step => FrameStep.Light(step) })) is .Err(.DuplicatePlugin)
+}
+
+test "3D cameras keep separate cluster statistics through layer and viewport changes" {
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let light = w.spawn_empty()?
+    w.set_cluster_settings(.Some(GlobalClusterSettings {
+        supports_storage_buffers: true, clustered_decals_are_usable: false,
+        max_uniform_buffer_clusterable_objects: 64, view_cluster_bindings_max_indices: 4096
+    }))
+    let p = bevy.camera.PerspectiveProjection {}
+    let camera = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(128, 96) }) }
+    camera.computed.clip_from_view = p.get_clip_from_view()
+    for id in [a, b] {
+        w.insert_lighting(id, .Camera3d(bevy.camera.Camera3d {}))?
+        w.insert_lighting(id, .Camera(camera.clone()))?
+        w.insert_lighting(id, .Projection(.Perspective(p)))?
+    }
+    w.insert_spatial(b, [.RenderLayers(bevy.camera.RenderLayers.layer(2))])?
+    w.insert_lighting(light, .Spot(SpotLight { range: 10.0 }))?
+    w.insert_spatial(light, [.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(-4.0) })])?
+    assert w.set_view_visible(light)
+    w.propagate_transforms()
+    w.update_camera_frusta()
+    w.assign_lights_to_clusters()?
+    assert w.clusters(a) is .Some(first) && first.last_frame_farthest_z == .Some(14.0) && first.far == 1000.0
+    assert w.clusters(b) is .Some(second) && second.last_frame_farthest_z == .Some(0.0)
+    w.insert_spatial(light, [.RenderLayers(bevy.camera.RenderLayers.layer(2))])?
+    w.assign_lights_to_clusters()?
+    assert w.clusters(a) is .Some(changed) && changed.far == 14.0 && changed.last_frame_farthest_z == .Some(0.0)
+    assert w.clusters(b) is .Some(other) && other.far == 10.0 && other.last_frame_farthest_z == .Some(14.0)
+    camera.viewport = .None
+    w.insert_lighting(b, .Camera(move camera))?
+    w.assign_lights_to_clusters()?
+    assert w.clusters(b) is .Some(clear) && clear.dimensions.z == 0 && clear.last_frame_farthest_z == .Some(14.0)
 }

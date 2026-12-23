@@ -1,0 +1,74 @@
+namespace bevy.ecs
+
+pub fn World.clusterable_lights<B: ComponentSet + LightingComponent>(
+    w: World<B>, settings: bevy.light.GlobalClusterSettings
+) -> Vec<bevy.light.ClusterObject> from {} {
+    if settings.gpu_clustering.is_some() { return [] }
+    let objects: Vec<bevy.light.ClusterObject> = []
+    let marker = w.typed_id(bevy.reflect.TypeId.of<bevy.light.VolumetricLight>())
+    for ty in [bevy.reflect.TypeId.of<bevy.light.PointLight>(), bevy.reflect.TypeId.of<bevy.light.SpotLight>()] {
+        let .Some(key) = w.typed_id(ty) else { continue }
+        let ids = w.query(Query { filter: .All([.With(key), .With(GLOBAL_TRANSFORM), .With(VIEW_VISIBILITY)]) })
+        for id in ids {
+            if !(w.view_visibility(id) is .Some(v) && v.get()) { continue }
+            let .Some(t) = w.global_transform(id) else { continue }
+            let volume = marker is .Some(m) && w.has_component(id, m)
+            let layers = if w.render_layers(id) is .Some(mask) { mask.to_owned() }
+                else { bevy.camera.RenderLayers.default_layers() }
+            match lighting_value(w, id, key) {
+                .Point(p) => objects.push(bevy.light.ClusterObject {
+                    entity: id, transform: bevy.transform.GlobalTransform { translation: t.translation },
+                    range: p.range, layers: move layers,
+                    kind: .PointLight { shadows: p.shadow_maps_enabled, volumetric: volume }
+                }),
+                .Spot(s) => objects.push(bevy.light.ClusterObject {
+                    entity: id, transform: t, range: s.range, layers: move layers,
+                    kind: .SpotLight { shadows: s.shadow_maps_enabled, volumetric: volume, outer_angle: s.outer_angle }
+                }),
+                _ => {}
+            }
+        }
+    }
+    bevy.light.limit_cluster_objects(mut objects, settings)
+    move objects
+}
+
+pub fn World.set_cluster_settings<B>(mut w: World<B>, settings: Option<bevy.light.GlobalClusterSettings>) {
+    w.storage.builtins.shadows.cluster_settings = settings
+}
+
+pub fn World.set_cluster_config<B>(
+    mut w: World<B>, id: Entity, config: bevy.light.ClusterConfig
+) fails { ComponentError } {
+    apply_builtin(mut w, id, ShadowColumn.ClusterConfig(config), { _, _, _ => })?
+}
+
+pub fn World.cluster_config<B>(w: World<B>, id: Entity) -> Option<bevy.light.ClusterConfig> {
+    column_value(w.storage.builtins.shadows.cluster_config, id)
+}
+
+pub fn World.clusters<B>(w: World<B>, id: Entity) -> Option<view bevy.light.Clusters> from { w } {
+    .Some(w.storage.builtins.shadows.clusters.get_view(id)?.value)
+}
+
+pub fn World.assign_lights_to_clusters<B: ComponentSet + LightingComponent>(
+    mut w: World<B>
+) fails { bevy.light.ClusterError } {
+    let .Some(settings) = w.storage.builtins.shadows.cluster_settings else { return }
+    let .Some(key) = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return }
+    let ids = w.query(Query { filter: .All([.With(key), .With(CLUSTERS), .With(FRUSTUM), .With(GLOBAL_TRANSFORM)]) })
+    let objects = w.clusterable_lights(settings)
+    for id in ids {
+        let .Camera(camera) = lighting_value(w, id, key) else { continue }
+        let .Some(transform) = w.global_transform(id) else { continue }
+        let .Some(f) = w.frustum(id) else { continue }
+        let frustum = f.to_owned()
+        let layers = if w.render_layers(id) is .Some(mask) { mask.to_owned() }
+            else { bevy.camera.RenderLayers.default_layers() }
+        let config = w.cluster_config(id) ?? bevy.light.ClusterConfig.default()
+        let .Some(index) = w.storage.builtins.shadows.clusters.index_of_opt(id) else { continue }
+        let grids = w.storage.builtins.shadows.clusters.values_view_mut()
+        grids[index].value.assign(camera, transform, frustum, layers, config, settings, objects)?
+        grids[index].changed = w.tick
+    }
+}

@@ -1,0 +1,148 @@
+namespace bevy.light
+
+priv struct ClusterView {
+    dims: bevy.math.UVec3
+    tile: bevy.math.Vec2
+    screen: bevy.math.Vec2
+    near: f32
+    far: f32
+    ortho: bool
+    factors: bevy.math.Vec2
+    clip: bevy.math.Mat4
+    inverse: bevy.math.Mat4
+    view: bevy.math.Mat4
+    scale: bevy.math.Vec3
+    x_planes: Vec<bevy.shape.HalfSpace> = []
+    y_planes: Vec<bevy.shape.HalfSpace> = []
+    depths: Vec<f32> = []
+}
+
+priv fn ClusterView.depth(v: ClusterView, i: u32) -> f32 {
+    if v.ortho { return -v.near - (v.far - v.near) * i.to_f32() / v.dims.z.to_f32() }
+    if i == 0 { return 0.0 }
+    if v.dims.z == 1 { return -v.far }
+    -v.near * (v.far / v.near).pow((i - 1).to_f32() / (v.dims.z - 1).to_f32())
+}
+
+priv fn cluster_build_planes(mut v: ClusterView) {
+    v.x_planes.reserve(v.dims.x.to_u64() + 1)
+    v.y_planes.reserve(v.dims.y.to_u64() + 1)
+    v.depths.reserve(v.dims.z.to_u64() + 1)
+    for i in 0..(v.dims.x.to_u64() + 1) {
+        let x = i.to_f32() / v.dims.x.to_f32() * 2.0 - 1.0
+        if v.ortho {
+            let p = v.inverse.project_point3(bevy.math.Vec3.new(x, 0.0, 1.0))
+            v.x_planes.push(bevy.shape.HalfSpace.new(bevy.math.X, p.x))
+        } else {
+            let a = v.inverse.project_point3(bevy.math.Vec3.new(x, -1.0, 1.0))
+            let b = v.inverse.project_point3(bevy.math.Vec3.new(x, 1.0, 1.0))
+            let n = a.cross(b)
+            v.x_planes.push(bevy.shape.HalfSpace.new(n, a.dot(n)))
+        }
+    }
+    for i in 0..(v.dims.y.to_u64() + 1) {
+        let y = (1.0 - i.to_f32() / v.dims.y.to_f32()) * 2.0 - 1.0
+        if v.ortho {
+            let p = v.inverse.project_point3(bevy.math.Vec3.new(0.0, y, 1.0))
+            v.y_planes.push(bevy.shape.HalfSpace.new(bevy.math.Y, p.y))
+        } else {
+            let a = v.inverse.project_point3(bevy.math.Vec3.new(1.0, y, 1.0))
+            let b = v.inverse.project_point3(bevy.math.Vec3.new(-1.0, y, 1.0))
+            let n = a.cross(b)
+            v.y_planes.push(bevy.shape.HalfSpace.new(n, a.dot(n)))
+        }
+    }
+    for i in 0..(v.dims.z.to_u64() + 1) { v.depths.push(v.depth(i.to_u32())) }
+}
+
+priv fn clamp_cell(value: f32, count: u32) -> u32 {
+    if !(value > 0.0) { return 0 }
+    if value >= count.to_f32() { return count - 1 }
+    value.to_u32()
+}
+
+priv fn cluster_cell(v: ClusterView, p: bevy.math.Vec3) -> bevy.math.UVec3 {
+    let z = if v.ortho { (p.z - v.factors.x) * v.factors.y }
+        else { (-p.z).ln() * v.factors.x - v.factors.y + 1.0 }
+    bevy.math.UVec3.new(
+        clamp_cell((p.x * 0.5 + 0.5) * v.dims.x.to_f32(), v.dims.x),
+        clamp_cell((p.y * -0.5 + 0.5) * v.dims.y.to_f32(), v.dims.y),
+        clamp_cell(z, v.dims.z)
+    )
+}
+
+// Project both depths of the four XY extrema, keeping Z in view space.
+priv fn cluster_bounds(
+    v: ClusterView, center: bevy.math.Vec3, radius: f32
+) -> (bevy.math.UVec3, bevy.math.UVec3) {
+    let extent = v.scale.abs().scale(radius)
+    let a = center.sub(extent)
+    let b = center.add(extent)
+    let front = -std.f32.from_bits(0x00800000)
+    a.z = a.z.min(front)
+    b.z = b.z.min(front)
+    let p = v.clip.project_point3(a).xy()
+    let q = v.clip.project_point3(a.xy().extend(b.z)).xy()
+    let r = v.clip.project_point3(b.xy().extend(a.z)).xy()
+    let s = v.clip.project_point3(b).xy()
+    let lo = p.min(q).min(r).min(s)
+    let hi = p.max(q).max(r).max(s)
+    let one = cluster_cell(v, lo.extend(a.z))
+    let two = cluster_cell(v, hi.extend(b.z))
+    (
+        bevy.math.UVec3.new(std.num.min(one.x, two.x), std.num.min(one.y, two.y), std.num.min(one.z, two.z)),
+        bevy.math.UVec3.new(std.num.max(one.x, two.x), std.num.max(one.y, two.y), std.num.max(one.z, two.z))
+    )
+}
+
+priv fn ClusterView.corner(v: ClusterView, pixel: bevy.math.Vec2) -> bevy.math.Vec3 {
+    let uv = pixel.div(v.screen)
+    v.inverse.project_point3(bevy.math.Vec3.new(
+        uv.x * 2.0 - 1.0, (1.0 - uv.y) * 2.0 - 1.0, if v.ortho { 0.0 } else { 1.0 }
+    ))
+}
+
+priv fn cluster_cell_sphere(v: ClusterView, x: u64, y: u64, z: u64) -> bevy.camera.Sphere {
+    let p = bevy.math.Vec2.new(x.to_f32(), y.to_f32()).mul(v.tile)
+    let a = v.corner(p)
+    let b = v.corner(p.add(v.tile))
+    let near = v.depths[z]
+    let far = v.depths[z + 1]
+    let box = if v.ortho {
+        a.z = near
+        b.z = far
+        bevy.camera.Aabb.from_min_max(a.min(b), a.max(b))
+    } else {
+        let an = a.scale(near / a.z)
+        let af = a.scale(far / a.z)
+        let bn = b.scale(near / b.z)
+        let bf = b.scale(far / b.z)
+        bevy.camera.Aabb.from_min_max(an.min(af).min(bn).min(bf), an.max(af).max(bn).max(bf))
+    }
+    bevy.camera.Sphere { center: box.center, radius: box.half_extents.length() }
+}
+
+priv fn cluster_distance_x(v: ClusterView, i: u64, center: bevy.math.Vec3) -> f32 {
+    let plane = v.x_planes[i]
+    if v.ortho { return center.x - plane.d() }
+    let n = plane.normal()
+    n.x * center.x + n.z * center.z
+}
+
+priv fn project_sphere(s: bevy.camera.Sphere, normal: bevy.math.Vec3, distance: f32) -> Option<bevy.camera.Sphere> {
+    if distance.abs() > s.radius { return .None }
+    .Some(bevy.camera.Sphere {
+        center: s.center.add(normal.scale(distance)),
+        radius: (s.radius * s.radius - distance * distance).sqrt()
+    })
+}
+
+priv fn cluster_project_row(
+    v: ClusterView, y: u64, center: Option<u64>, sphere: bevy.camera.Sphere
+) -> Option<bevy.camera.Sphere> {
+    if center == .Some(y) { return .Some(sphere) }
+    let plane = v.y_planes[if center is .Some(row) && y < row { y + 1 } else { y }]
+    let n = plane.normal()
+    let d = if v.ortho { plane.d() - sphere.center.y } else { -(sphere.center.y * n.y + sphere.center.z * n.z) }
+    project_sphere(sphere, n, d)
+}

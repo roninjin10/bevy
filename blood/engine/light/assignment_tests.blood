@@ -1,0 +1,46 @@
+namespace bevy.light
+
+test "cluster assignment limits prioritize shadows and volumetric lights before entity order" {
+    let settings = GlobalClusterSettings {
+        supports_storage_buffers: false, clustered_decals_are_usable: false,
+        max_uniform_buffer_clusterable_objects: 3, view_cluster_bindings_max_indices: 32
+    }
+    let objects: Vec<ClusterObject> = []
+    for i in 0..5 {
+        let kind: ClusterableObjectType = if i == 0 { .SpotLight { shadows: true, volumetric: true, outer_angle: 0.5 } }
+            else { .PointLight { shadows: i != 4, volumetric: i == 1 } }
+        objects.push(ClusterObject {
+            entity: bevy.ecs.Entity.new(i.to_u32(), 0)?, kind, transform: bevy.transform.GlobalTransform {},
+            range: 1.0, layers: bevy.camera.RenderLayers.default_layers()
+        })
+    }
+    limit_cluster_objects(mut objects, settings)
+    assert objects.len() == 3 && objects[0].entity == bevy.ecs.Entity.new(1, 0)?
+    assert objects[1].entity == bevy.ecs.Entity.new(3, 0)? && objects[2].entity == bevy.ecs.Entity.new(2, 0)?
+}
+
+test "cluster assignment filters invisible objects and layers and resets statistics on an empty frame" {
+    let w = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let settings = GlobalClusterSettings {
+        supports_storage_buffers: true, clustered_decals_are_usable: false,
+        max_uniform_buffer_clusterable_objects: 0, view_cluster_bindings_max_indices: 1
+    }
+    let id = w.spawn_empty()?
+    w.insert_lighting(id, .Point(PointLight { range: 2.0 }))?
+    w.insert_spatial(id, [.GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(-8.0) })])?
+    assert w.clusterable_lights(settings).is_empty()
+    assert w.set_view_visible(id)
+    let objects = w.clusterable_lights(settings)
+    assert objects.len() == 1 && objects[0].entity == id
+    let camera = bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(320, 240) }) }
+    camera.computed.clip_from_view = bevy.camera.PerspectiveProjection {}.get_clip_from_view()
+    let f = bevy.camera.Frustum.from_clip_from_world(camera.clip_from_view())
+    let t = bevy.transform.GlobalTransform {}
+    let grid = Clusters {}
+    grid.assign(camera, t, f, bevy.camera.RenderLayers.default_layers(), .Single, settings, objects)?
+    assert grid.last_frame_farthest_z == .Some(10.0) && grid.last_frame_total_cluster_index_count == .Some(1)
+    assert grid.clusterable_objects is .Cpu(cells) && cells[0].entities() == [id]
+    grid.assign(camera, t, f, bevy.camera.RenderLayers.layer(1), .Single, settings, objects)?
+    assert grid.last_frame_farthest_z == .Some(0.0) && grid.last_frame_total_cluster_index_count == .Some(0)
+    assert grid.clusterable_objects is .Cpu(next) && next[0].entities().is_empty()
+}
