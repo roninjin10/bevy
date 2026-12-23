@@ -1,0 +1,58 @@
+namespace bevy.gltf
+
+test "renderable glTF preserves shared geometry, material variants and ownership across despawn" {
+    let doc = grove()?
+    let bytes = grove_data()
+    let scene = doc.load_scene(0, Buffers { bin: bytes }, SceneSettings {})?
+    let textures = Vec.new_linear<bevy.asset.Handle<bevy.image.Image>>()
+    defer { for h in move textures { h.release() } }
+    let rendered = scene.into_renderable(textures.view_linear())?
+    defer { rendered.deinit() }
+    let world: view bevy.ecs.World<SceneComponent> = rendered.instance.world
+    let parent = rendered.instance.nodes.lookup(0).get()?
+    let children = world.children(parent)
+    let a = world.children(children[0])[0]
+    let b = world.children(children[1])[0]
+    let c = world.children(children[2])[0]
+    assert rendered.assignments.len() == 3 && rendered.materials.len() == 2 && rendered.geometry.len() == 1
+    let inverted = rendered.assignments.get(world, a).get()?
+    let normal = rendered.assignments.get(world, b).get()?
+    assert inverted != normal && rendered.assignments.get(world, c) == .Some(inverted.clone())
+    assert rendered.materials.get(inverted.id) is .Some(m) && m.properties.cull_mode == .Some(.Front)
+    assert rendered.materials.get(normal.id) is .Some(m) && m.properties.cull_mode == .Some(.Back)
+    assert rendered.instance.world.despawn(a)
+    assert rendered.instance.world.despawn(b)
+    rendered.assignments.track(rendered.instance.world)
+    rendered.materials.track()
+    assert rendered.materials.len() == 1 && rendered.materials.get(inverted.id).is_some()
+}
+
+test "renderable glTF passes resolved external paths and sampler settings in texture order" {
+    let doc = Document.parse("{\"asset\":{\"version\":\"2.0\"},\"images\":[{\"uri\":\"../img/one.png\"},{\"uri\":\"two.png\"}],\"textures\":[{\"source\":1},{\"source\":0}],\"materials\":[{\"normalTexture\":{\"index\":1}}]}")?
+    let path = bevy.asset.AssetPath.parse("models/scene.gltf")?
+    let empty: Vec<u8> = []
+    let images = doc.load_textures(path, Buffers { bin: empty }, TextureSettings {}, { resolved, settings =>
+        assert settings.sampler is .Descriptor(d) && d.address_mode_u == .Repeat
+        assert resolved.display() == if settings.is_srgb { "models/two.png" } else { "img/one.png" }
+        .Some(if settings.is_srgb { bevy.image.Image.default() } else { bevy.image.Image.transparent() })
+    })?
+    assert images.len() == 2 && images[0] == bevy.image.Image.default() && images[1] == bevy.image.Image.transparent()
+    let err = try doc.load_textures(path, Buffers { bin: empty }, TextureSettings {}, { _, _ => .None })
+    assert err is .Err(.External(p)) && p.display() == "models/two.png"
+}
+
+test "renderable glTF identifies missing texture indices before drawing" {
+    provide { std.sys.Host } {
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+        let file = Container.parse(bytes)?
+        let doc = Document.parse(file.json)?
+        let textures = Vec.new_linear<bevy.asset.Handle<bevy.image.Image>>()
+        defer { for h in move textures { h.release() } }
+        let scene = doc.load_scene(0, Buffers { bin: file.bin }, SceneSettings {})?
+        let result = try scene.into_renderable(textures.view_linear())
+        match move result {
+            .Ok(r) => { r.deinit(); assert false },
+            .Err(e) => { assert e is .Texture(.InvalidTexture(0)) }
+        }
+    }
+}

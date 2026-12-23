@@ -1,0 +1,116 @@
+namespace bevy.gltf
+
+/// Imported hierarchy and animation assets after the renderer takes ownership
+/// of the geometry, inverse bind poses, and material handles.
+pub linear struct GltfInstance {
+    pub world: bevy.ecs.World<SceneComponent>
+    pub root: bevy.ecs.Entity
+    pub nodes: Map<u64, bevy.ecs.Entity>
+    pub rig: bevy.ecs.PoseAnimations<u8>
+    priv clips: Vec<bevy.asset.Handle<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>>
+}
+
+pub fn GltfInstance.clip_id(
+    instance: GltfInstance, index: u64
+) -> Option<bevy.asset.AssetId<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>> {
+    if index >= instance.clips.len_linear() { return .None }
+    .Some(instance.clips.view_linear()[index].id())
+}
+
+pub fn GltfInstance.deinit(move instance: GltfInstance) {
+    let GltfInstance { rig, clips, .. } = move instance
+    for clip in move clips { clip.release() }
+    rig.deinit()
+}
+
+pub linear struct RenderableScene {
+    pub instance: GltfInstance
+    pub geometry: bevy.asset.Assets<bevy.mesh.Mesh>
+    pub meshes: bevy.ecs.Meshes
+    pub bindposes: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+    pub assignments: bevy.pbr.MeshMaterials
+    pub materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>
+}
+
+pub fn RenderableScene.deinit(move scene: RenderableScene) {
+    let RenderableScene { instance, geometry, meshes, bindposes, assignments, materials } = move scene
+    instance.deinit()
+    meshes.deinit()
+    geometry.deinit()
+    bindposes.deinit()
+    assignments.deinit()
+    materials.deinit()
+}
+
+pub enum RenderableError { MissingMaterial(GltfMaterialKey), Texture(TextureError), Component(bevy.ecs.ComponentError) }
+
+/// Material keys already include the sign of the node's world scale.
+/// Different primitives with the same key share a single material handle.
+pub fn GltfScene.into_renderable(
+    move scene: GltfScene, textures: [bevy.asset.Handle<bevy.image.Image>]
+) -> RenderableScene from {} fails { RenderableError } {
+    let GltfScene { world, root, nodes, rig, clips, geometry, meshes, bindposes, materials: table, .. } = move scene
+    let result = RenderableScene {
+        instance: GltfInstance { world: move world, root, nodes: move nodes, rig: move rig, clips: move clips },
+        geometry: move geometry, meshes: move meshes, bindposes: move bindposes,
+        assignments: bevy.pbr.MeshMaterials.new(), materials: bevy.asset.LinearAssets.new()
+    }
+    errdefer { result.deinit() }
+    let cache = Map.new<GltfMaterialKey, bevy.asset.AssetId<bevy.asset.LinearSlot<bevy.pbr.StandardMaterial>>>()
+    let ids = result.instance.world.query(bevy.ecs.Query { filter: .With(bevy.ecs.MESH_3D) })
+    for id in ids {
+        let .Some(.Material(entry)) = result.instance.world.get_typed(id, bevy.reflect.TypeId.of<GltfMaterialKey>()) else { continue }
+        let key = entry
+        let handle = if cache.lookup(key) is .Some(asset) {
+            let .Some(h) = result.materials.strong_handle(asset) else { fail .MissingMaterial(key) }
+            move h
+        } else {
+            let .Some(m) = table.get(key) else { fail .MissingMaterial(key) }
+            let value = m.to_standard(textures) catch { e => { fail .Texture(move e) } }
+            let h = result.materials.add(move value)
+            cache.insert(key, h.id())
+            move h
+        }
+        let _ = result.assignments.insert(mut result.instance.world, id, move handle) catch { e => { fail .Component(e) } }
+    }
+    move result
+}
+
+pub enum SceneTextureError { Texture(TextureError), External(bevy.asset.AssetPath) }
+
+/// Decode embedded textures and resolve external references through the caller's
+/// asset source. The result follows texture indices, including repeated images.
+pub fn Document.load_textures(
+    doc: Document, path: bevy.asset.AssetPath, buffers: Buffers, settings: TextureSettings,
+    external: (bevy.asset.AssetPath, bevy.image.ImageLoaderSettings) -> Option<bevy.image.Image> from {}
+) -> Vec<bevy.image.Image> from {} fails { SceneTextureError } {
+    let images: Vec<bevy.image.Image> = []
+    for i in 0..doc.textures.len() {
+        let value = doc.load_texture(i, path, buffers, settings) catch { e => { fail .Texture(move e) } }
+        match move value {
+            .Image(image, _) => images.push(move image),
+            .Path(resolved, options) => {
+                let .Some(image) = external(resolved, options) else { fail .External(move resolved) }
+                images.push(move image)
+            }
+        }
+    }
+    move images
+}
+
+/// Replace a renderer’s initially empty stores as a unit. Their asset indices
+/// must stay paired with the world returned here.
+pub fn RenderableScene.install(
+    move scene: RenderableScene, mut geometry: bevy.asset.Assets<bevy.mesh.Mesh>, mut meshes: bevy.ecs.Meshes,
+    mut bindposes: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>,
+    mut materials: bevy.asset.LinearAssets<bevy.pbr.StandardMaterial>, mut assignments: bevy.pbr.MeshMaterials
+) -> GltfInstance from {} {
+    let RenderableScene { instance, geometry: imported_geometry, meshes: imported_meshes, bindposes: imported_bindposes,
+        assignments: imported_assignments, materials: imported_materials } = move scene
+    std.mem.replace(mut meshes, move imported_meshes).deinit()
+    std.mem.replace(mut geometry, move imported_geometry).deinit()
+    std.mem.replace(mut bindposes, move imported_bindposes).deinit()
+    std.mem.replace(mut assignments, move imported_assignments).deinit()
+    std.mem.replace(mut materials, move imported_materials).deinit()
+    move instance
+}

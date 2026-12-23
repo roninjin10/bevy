@@ -1,0 +1,98 @@
+namespace animated_mesh
+
+priv fn environment(
+    mut world: bevy.ecs.World<bevy.gltf.SceneComponent>, mut scene: bevy_metal.Offscreen3d
+) -> bevy.ecs.Entity
+    fails { bevy.ecs.ComponentError, bevy.ecs.EntityError, bevy.mesh.MeshAccessError, bevy.light.CascadeError } {
+    let camera = world.spawn_empty()?
+    let eye = bevy.transform.Transform { translation: bevy.math.Vec3.new(100.0, 100.0, 150.0) }
+    eye.look_at(bevy.math.Y.scale(20.0), bevy.math.Y)
+    world.insert_lighting(camera, .Camera(bevy.camera.Camera {}))?
+    world.insert_lighting(camera, .Camera3d(bevy.camera.Camera3d {}))?
+    world.insert_lighting(camera, .Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+    world.insert_spatial(camera, [.Transform(eye)])?
+
+    let floor = world.spawn_empty()?
+    let builder = bevy.mesh.PlaneMeshBuilder { plane: bevy.shape.Plane3d { half_size: bevy.math.Vec2.splat(250000.0) } }
+    scene.meshes.insert(mut world, floor, .Mesh3d, scene.geometry.add(builder.build()?))?
+    let green = bevy.pbr.StandardMaterial.from_color(.Srgba(bevy.color.Srgba { red: 0.3, green: 0.5, blue: 0.3 }))
+    let _ = scene.assignments.insert(mut world, floor, scene.materials.add(move green))?
+
+    scene.ambient.brightness = 2000.0
+    let sun = world.spawn_empty()?
+    let rotation = bevy.math.Quat.axis_angle(bevy.math.Y, 1.0).mul(bevy.math.Quat.axis_angle(bevy.math.X, -std.f32.PI / 4.0))
+    world.insert_spatial(sun, [.Transform(bevy.transform.Transform { rotation })])?
+    world.insert_lighting(sun, .Directional(bevy.light.DirectionalLight { shadow_maps_enabled: true }))?
+    let settings = bevy.light.CascadeShadowConfigBuilder { first_cascade_far_bound: 200.0, maximum_distance: 400.0 }
+    world.set_cascade_config(sun, settings.build()?)?
+    camera
+}
+
+priv fn play_run(mut instance: bevy.gltf.GltfInstance) fails { NotFound, bevy.ecs.ComponentError } {
+    let clip = instance.clip_id(2).get()?
+    let graph = bevy.animation.BlendGraph.new<bevy.animation.AnimationClip<bevy.animation.PoseTrack, u8>>()
+    let parent = graph.root()
+    let track = graph.add_clip(clip, 1.0, parent)
+    let handle = instance.rig.assets.graphs.add(move graph)
+    defer { handle.release() }
+    let players = instance.world.query(bevy.ecs.Query { filter: .With(bevy.ecs.ANIMATION_PLAYER) })
+    if players.is_empty() { fail NotFound {} }
+    for id in players {
+        instance.rig.bind(mut instance.world, id, handle.share())?
+        let _ = instance.world.edit_animation_player(id, { mut player =>
+            player.play(track)
+            let _ = player.edit(track, { mut animation => animation.repeat() })
+        })
+    }
+}
+
+/// Sample the run clip from examples/animation/animated_mesh.rs at fixed times.
+priv fn render() -> Vec<bevy.image.DynamicImage>
+    needs { std.sys.Fs, bevy_metal.Metal, bevy.color.ColorMath, bevy.math.Trigonometry }
+    fails { bevy_metal.MetalError, bevy.image.TextureAccessError, bevy.mesh.MeshAccessError,
+        bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.app.AppError, bevy.pbr.LightBufferError,
+        bevy.light.CascadeError, bevy.light.ClusterError, bevy.pbr.SunError, std.sys.IoError, NotFound,
+        bevy.gltf.ContainerError, bevy.gltf.DocumentError, bevy.gltf.SceneTextureError, bevy.gltf.SceneError,
+        bevy.gltf.RenderableError, bevy.ecs.AnimationRunError, bevy.asset.ParseAssetPathError } {
+    let d = bevy_metal.Device.open()?
+    defer { d.release() }
+    let app = bevy.app.App.new<u8>()
+    let bytes = std.sys.Fs.read_regular_bounded("../assets/models/animated/Fox.glb", 262144)?
+    let file = bevy.gltf.Container.parse(bytes)?
+    let doc = bevy.gltf.Document.parse(file.json)?
+    let source = bevy.gltf.Buffers { bin: file.bin }
+    let path = bevy.asset.AssetPath.parse("models/animated/Fox.glb")?
+    let images = doc.load_textures(path, source, bevy.gltf.TextureSettings {}, { _, _ => .None })?
+    let loaded = doc.load_scene_with_trig(0, source, bevy.gltf.SceneSettings {})?
+    let (scene, instance) = d.gltf_3d(mut app, 640, 360, bevy.image.ImagePlugin.default_linear(), move loaded, move images)?
+    defer { scene.release(); instance.deinit() }
+    let camera = environment(mut instance.world, mut scene)?
+    play_run(mut instance)?
+    let frames: Vec<bevy.image.DynamicImage> = []
+    let steps: Vec<bevy.animation.AnimationStep> = [
+        .AdvanceTransitions, .AdvanceAnimations, .ThreadGraphs, .AnimateTargets, .TriggerRootEvents, .ExpireTransitions
+    ]
+    for delta in [0.0f32, 0.125, 0.125] {
+        for step in steps {
+            instance.rig.run_step(mut instance.world, step, delta, { _, _, _, _ => })?
+        }
+        let report = scene.frame(d, mut instance.world, camera)?
+        if report.draws != 2 || report.shadow_draws == 0 { fail NotFound {} }
+        frames.push(bevy.image.DynamicImage { size: bevy.math.UVec2.new(640, 360), format: .Rgba8, data: scene.read()? })
+    }
+    move frames
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let result: Option<Vec<bevy.image.DynamicImage>> = try render()
+        let .Some(frames) = result else { return 1 }
+        for i in 0..frames.len() {
+            let .Ok(bytes) = try frames[i].encode_png() else { return 2 }
+            let path = ".blood/animated_mesh-$i.png"
+            std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => { return 3 } }
+            std.sys.Stdio.write_out("$path\n") catch { std.sys.IoError { .. } => { return 4 } }
+        }
+        0
+    }
+}
