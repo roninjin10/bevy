@@ -1,0 +1,133 @@
+namespace bevy.text
+
+pub const WEIGHT_AXIS: u32 = 0x77676874
+
+@derive(Copy, Eq)
+pub enum VariationError { InvalidAxes, UnsupportedVariation }
+
+@derive(Copy, Eq)
+pub struct VariationAxis {
+    pub tag: u32
+    pub minimum: f32
+    pub default_value: f32
+    pub maximum: f32
+}
+
+/// Normalize in design space, then convert the 16.16 ratio to F2DOT14.
+pub fn VariationAxis.normalize(axis: VariationAxis, value: f32) -> i16 {
+    let center = axis.default_value.to_f64()
+    if value.is_nan() || value == axis.default_value { return 0 }
+    let width = if value < axis.default_value { center - axis.minimum.to_f64() }
+        else { axis.maximum.to_f64() - center }
+    if width <= 0.0 { return 0 }
+    let ratio = ((value.to_f64() - center) / width).max(-1.0).min(1.0)
+    (((ratio * 65536.0).round() + 2.0) / 4.0).floor().to_i32().to_i16()
+}
+
+priv fn axis_value(data: [u8], at: u64) -> f32 {
+    signed_word(data, at).to_f32() + std.bytes.load_u16_be(data, at + 2).to_f32() / 65536.0
+}
+
+priv fn parse_axes(data: [u8]) -> Vec<VariationAxis> from {} fails { VariationError } {
+    let axes: Vec<VariationAxis> = []
+    if data.len() == 0 { return move axes }
+    if data.len() < 16 || std.bytes.load_u16_be(data, 0) != 1 { fail .InvalidAxes }
+    let base = std.bytes.load_u16_be(data, 4).to_u64()
+    let count = std.bytes.load_u16_be(data, 8).to_u64()
+    let size = std.bytes.load_u16_be(data, 10).to_u64()
+    if base < 16 || size < 20 || base + count * size > data.len() { fail .InvalidAxes }
+    for i in 0..count {
+        let at = base + i * size
+        let axis = VariationAxis {
+            tag: std.bytes.load_u32_be(data, at), minimum: axis_value(data, at + 4),
+            default_value: axis_value(data, at + 8), maximum: axis_value(data, at + 12)
+        }
+        if axis.minimum > axis.default_value || axis.default_value > axis.maximum { fail .InvalidAxes }
+        axes.push(axis)
+    }
+    move axes
+}
+
+pub fn FontFace.variation_axes(face: FontFace) -> Vec<VariationAxis> from {} fails { VariationError } {
+    parse_axes(face.fvar)?
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct FontWidth { pub ratio: f32 = 1.0 }
+
+@derive(Copy, Eq, Hash, bevy.reflect.TypePath)
+pub struct FontVariationTag { pub code: u32 }
+
+pub fn FontVariationTag.new(bytes: [u8; 4]) -> FontVariationTag {
+    FontVariationTag { code: std.bytes.load_u32_be(bytes, 0) }
+}
+
+pub const VAR_WEIGHT: FontVariationTag = FontVariationTag { code: WEIGHT_AXIS }
+pub const VAR_WIDTH: FontVariationTag = FontVariationTag { code: 0x77647468 }
+pub const VAR_SLANT: FontVariationTag = FontVariationTag { code: 0x736c6e74 }
+pub const VAR_OPTICAL_SIZE: FontVariationTag = FontVariationTag { code: 0x6f70737a }
+
+@derive(Copy, Eq)
+pub struct VariationSetting { pub tag: FontVariationTag, pub value: f32 }
+
+@derive(Eq)
+pub struct FontVariations { pub entries: Vec<VariationSetting> = [] }
+
+pub struct FontVariationsBuilder { priv settings: FontVariations = FontVariations {} }
+
+pub fn FontVariations.builder() -> FontVariationsBuilder { FontVariationsBuilder {} }
+
+pub fn FontVariationsBuilder.set(mut b: FontVariationsBuilder, tag: FontVariationTag, value: f32) {
+    b.settings.entries.push(VariationSetting { tag, value })
+}
+
+pub fn FontVariationsBuilder.build(move b: FontVariationsBuilder) -> FontVariations { move b.settings }
+
+/// Keep the location in fvar order, including zero coordinates. Different
+/// settings that clamp to the same location can share an atlas.
+priv fn set_location(mut face: FontFace, move coords: Vec<i16>) fails { VariationError } {
+    let hash = std.hash.Fnv64.new()
+    let changed = false
+    for value in coords {
+        if value != 0 { changed = true }
+        let bits = value.to_u16()
+        hash.update([(bits >> 8).to_u8(), bits.to_u8()])
+    }
+    if changed && (face.gvar.len() == 0 || face.avar.len() != 0) { fail .UnsupportedVariation }
+    face.location_key = if changed { hash.finish() | 1 } else { 0 }
+    face.coordinates = move coords
+}
+
+/// Weight and width provide defaults. Explicit settings override them in
+/// declaration order. Tags not present on the requested face are ignored.
+pub fn FontFace.set_variations(
+    mut face: FontFace, weight: FontWeight, width: FontWidth, settings: FontVariations
+) fails { VariationError } {
+    let axes = face.variation_axes()?
+    let coords: Vec<i16> = []
+    for axis in axes {
+        let value = axis.default_value
+        if axis.tag == WEIGHT_AXIS { value = weight.clamp().value.to_f32() }
+        if axis.tag == VAR_WIDTH.code { value = width.ratio * 100.0 }
+        for entry in settings.entries {
+            if axis.tag == entry.tag.code { value = entry.value }
+        }
+        coords.push(axis.normalize(value))
+    }
+    set_location(mut face, move coords)?
+}
+
+/// Select just the weight axis and reset other coordinates to their defaults.
+pub fn FontFace.set_weight(mut face: FontFace, weight: f32) -> bool fails { VariationError } {
+    let axes = face.variation_axes()?
+    let coords: Vec<i16> = []
+    let found = false
+    for axis in axes {
+        if axis.tag == WEIGHT_AXIS { found = true; coords.push(axis.normalize(weight)) }
+        else { coords.push(0) }
+    }
+    if found { set_location(mut face, move coords)? }
+    found
+}
+
+pub fn FontFace.variation_key(face: FontFace) -> u64 { face.location_key }

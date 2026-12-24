@@ -116,16 +116,21 @@ priv fn value_size(format: u64) -> u64 {
     bytes
 }
 
-priv fn pair_adjustment(data: [u8], base: u64, left: u64, right: u64) -> Option<i32> {
+@derive(Copy)
+priv struct PairValue { advance: i32, device: u64 }
+
+priv fn pair_adjustment(data: [u8], base: u64, left: u64, right: u64) -> Option<PairValue> {
     let index = coverage_index(data, base, left)?
     let first = ot_word(data, base + 4)?
     let second = ot_word(data, base + 6)?
     if (first & 4) == 0 || first > 255 || second > 255 { return .None }
     let stride = value_size(first) + value_size(second)
+    let offset_base = base
     let record = match ot_word(data, base)? {
         1 => {
             if index >= ot_word(data, base + 8)? { return .None }
             let pairs = ot_ref(data, base, base + 10 + index * 2)?
+            offset_base = pairs
             let count = ot_word(data, pairs)?
             let j = glyph_record(data, pairs + 2, count, stride + 2, right, false)?
             pairs + 4 + j * (stride + 2)
@@ -140,7 +145,8 @@ priv fn pair_adjustment(data: [u8], base: u64, left: u64, right: u64) -> Option<
         _ => return .None,
     }
     if record + stride > data.len() { return .None }
-    .Some(signed_word(data, record + value_size(first & 3)))
+    let device = if (first & 64) != 0 { ot_ref(data, offset_base, record + value_size(first & 63)) ?? 0 } else { 0u64 }
+    .Some(PairValue { advance: signed_word(data, record + value_size(first & 3)), device })
 }
 
 priv fn lookup_subtable(
@@ -154,19 +160,26 @@ priv fn lookup_subtable(
     .Some(sub + std.bytes.load_u32_be(data, sub + 4).to_u64())
 }
 
-priv fn kerning(data: [u8], lookups: [u64], left: u32, right: u32) -> i32 {
-    let adjustment = 0i32
+priv fn kerning(face: FontFace, lookups: [u64], left: u32, right: u32) -> i32 {
+    let data = face.gpos
+    let adjustment = 0i64
     for lookup in lookups {
         let n = ot_word(data, lookup + 4) ?? 0
         for i in 0..n {
             let .Some(base) = lookup_subtable(data, lookup, i, 2, 9) else { break }
             if pair_adjustment(data, base, left.to_u64(), right.to_u64()) is .Some(delta) {
-                adjustment += delta
+                adjustment += delta.advance.to_i64()
+                if face.location_key != 0 && delta.device != 0 {
+                    let extra = pair_delta(face, delta.device) ?? 0
+                    adjustment += extra.to_i64()
+                }
                 break
             }
         }
     }
-    adjustment
+    if adjustment < -2147483648 { return -2147483648 }
+    if adjustment > 2147483647 { return 2147483647 }
+    adjustment.to_i32()
 }
 
 @derive(Copy)
@@ -242,11 +255,11 @@ priv fn shape_latin(face: FontFace, text: str, settings: SimpleText, scale: f32)
     for j in 0..glyphs.len() {
         if glyphs[j].code == 10 { continue }
         let id = glyphs[j].id
-        let .Some(metric) = face.horizontal(id.to_u16()) else { continue }
+        let .Some(advance) = face.advance_width(id.to_u16()) else { continue }
         let delta = if j + 1 < glyphs.len() && glyphs[j + 1].code != 10 {
-            kerning(face.gpos, pairs, id, glyphs[j + 1].id)
+            kerning(face, pairs, id, glyphs[j + 1].id)
         } else { 0i32 }
-        glyphs[j].advance = (metric.advance.to_i32() + delta).to_f32() * scale + settings.letter_spacing
+        glyphs[j].advance = (advance.to_i64() + delta.to_i64()).to_f32() * scale + settings.letter_spacing
     }
     move glyphs
 }

@@ -1,0 +1,87 @@
+namespace bevy.text
+
+priv fn ot_long(data: [u8], at: u64) -> Option<u64> {
+    if at + 4 > data.len() { return .None }
+    .Some(std.bytes.load_u32_be(data, at).to_u64())
+}
+
+priv fn region_scale(face: FontFace, data: [u8], at: u64, axes: u64) -> Option<f64> {
+    if at + 6 * axes > data.len() || axes != face.coordinates.len() { return .None }
+    let scalar = 1.0f64
+    for axis in 0..axes {
+        let base = at + 6 * axis
+        let start = signed_word(data, base)
+        let peak = signed_word(data, base + 2)
+        let end = signed_word(data, base + 4)
+        if peak == 0 || start > peak || peak > end || (start < 0 && end > 0) { continue }
+        let value = face.coordinates[axis].to_i32()
+        if value == peak { continue }
+        if value <= start || value >= end { return .Some(0.0) }
+        let ratio = if value < peak { (value - start).to_f64() / (peak - start).to_f64() }
+            else { (end - value).to_f64() / (end - peak).to_f64() }
+        scalar = (scalar * ratio * 65536.0).round() / 65536.0
+    }
+    .Some(scalar)
+}
+
+/// ItemVariationStore is shared by GDEF positioning and HVAR metrics. Each
+/// row begins with the wide deltas, followed by its narrow deltas.
+priv fn item_delta(face: FontFace, data: [u8], store: u64, outer: u64, inner: u64) -> Option<i32> {
+    if outer == 65535 && inner == 65535 { return .Some(0) }
+    if ot_word(data, store)? != 1 || outer >= ot_word(data, store + 6)? { return .None }
+    let regions = store + ot_long(data, store + 2)?
+    let axes = ot_word(data, regions)?
+    let count = ot_word(data, regions + 2)?
+    let table = store + ot_long(data, store + 8 + 4 * outer)?
+    if inner >= ot_word(data, table)? { return .None }
+    let format = ot_word(data, table + 2)?
+    let n = ot_word(data, table + 4)?
+    let wide = format & 32767
+    if wide > n { return .None }
+    let bytes = if format >= 32768 { 2u64 } else { 1u64 }
+    let stride = (wide + n) * bytes
+    let at = table + 6 + n * 2 + inner * stride
+    if at + stride > data.len() { return .None }
+    let sum = 0.0f64
+    for i in 0..n {
+        let index = ot_word(data, table + 6 + i * 2)?
+        if index >= count { return .None }
+        let scalar = region_scale(face, data, regions + 4 + index * axes * 6, axes)?
+        let size = if i < wide { bytes * 2 } else { bytes }
+        let value = match size {
+            1 => { let byte = data[at].to_i32(); if byte < 128 { byte } else { byte - 256 } },
+            2 => signed_word(data, at),
+            _ => signed_word(data, at) * 65536 + std.bytes.load_u16_be(data, at + 2).to_i32(),
+        }
+        at += size
+        sum += value.to_f64() * scalar
+    }
+    .Some(sum.round().max(-2147483648.0).min(2147483647.0).to_i32())
+}
+
+priv fn advance_delta(face: FontFace, id: u16) -> Option<i32> {
+    let data = face.hvar
+    if ot_word(data, 0)? != 1 { return .None }
+    let store = ot_long(data, 4)?
+    let mapping = ot_long(data, 8)?
+    if mapping == 0 { return item_delta(face, data, store, 0, id.to_u64()) }
+    if mapping + 4 > data.len() || data[mapping] > 1 { return .None }
+    let long = data[mapping] == 1
+    let format = data[mapping + 1].to_u64()
+    let count = if long { ot_long(data, mapping + 2)? } else { ot_word(data, mapping + 2)? }
+    if count == 0 { return .None }
+    let size = ((format >> 4) & 3) + 1
+    let bits = (format & 15) + 1
+    let index = if id.to_u64() >= count { count - 1 } else { id.to_u64() }
+    let header = if long { 6u64 } else { 4u64 }
+    let at = mapping + header + index * size
+    if at + size > data.len() { return .None }
+    let entry = 0u64
+    for offset in 0..size { entry = entry * 256 + data[at + offset].to_u64() }
+    item_delta(face, data, store, entry >> bits, entry & ((1u64 << bits) - 1))
+}
+
+priv fn pair_delta(face: FontFace, at: u64) -> Option<i32> {
+    if at == 0 || ot_word(face.gpos, at + 4)? != 0x8000 || ot_long(face.gdef, 0)? < 0x00010003 { return .None }
+    item_delta(face, face.gdef, ot_long(face.gdef, 14)?, ot_word(face.gpos, at)?, ot_word(face.gpos, at + 2)?)
+}

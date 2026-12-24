@@ -1,37 +1,63 @@
 namespace parity
 
 priv fn font_pairs(data: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
-    if data.len() != 162240 { fail .FontPairsMismatch }
+    if data.len() != 703040 { fail .FontPairsMismatch }
     let bytes = std.sys.Fs.read_regular_bounded("../assets/fonts/FiraSans-Bold.ttf", 524288)?
     let .Ok(face) = try bevy.text.FontFace.parse(bytes) else { fail .FontPairsMismatch }
-    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     let at = 0u64
     for size in [20.0f32, 35.0, 50.0] {
-        let font = bevy.text.FontAtlasKey.new(3, bevy.text.RasterSettings { size })
-        for a in 0..52 {
-            for b in 0..52 {
-                let pair = alphabet[a..a + 1].clone()
-                pair.push(alphabet[b..b + 1])
-                let .Ok(block) = try face.layout_simple(pair, bevy.text.SimpleText { font }) else { fail .FontPairsMismatch }
-                if block.runs.len() != 1 { fail .FontPairsMismatch }
-                let run: view bevy.text.GlyphRun = block.runs[0]
-                let width = run.geometry.bounds.width()
-                let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
-                let count: u64 = if std.bytes.load_u32_le(data, at + 12) == 0 { 1 } else { 2 }
-                if count != run.glyphs.len() || expected.to_bits() != width.to_bits() {
-                    std.sys.Stdio.write_out("$pair $size expected $count glyphs width $expected got ${run.glyphs.len()} width $width\n")?
-                    fail .FontPairsMismatch
-                }
-                for j in 0..count {
-                    let id = std.bytes.load_u32_le(data, at + 4 + j * 8)
-                    let x = std.bytes.load_u32_le(data, at + 8 + j * 8)
-                    if run.glyphs[j].id != id || run.glyphs[j].position.x.to_bits() != x {
-                        std.sys.Stdio.write_out("$pair $size glyph $j expected $id at ${std.f32.from_bits(x)}\n")?
-                        fail .FontPairsMismatch
-                    }
-                }
-                at += 20
-            }
+        at = compare_pairs(data, at, face, size, 0)?
+    }
+    for path in ["../crates/bevy_feathers/src/assets/fonts/Firava.ttf", "../assets/fonts/MonaSans-VariableFont.ttf"] {
+        let bytes = std.sys.Fs.read_regular_bounded(path, 524288)?
+        let .Ok(face) = try bevy.text.FontFace.parse(bytes) else { fail .FontPairsMismatch }
+        for weight in [400u16, 700, 900] {
+            if (try face.set_weight(weight.to_f32())) != .Ok(true) { fail .FontPairsMismatch }
+            let size = if weight == 400 { 14.0f32 } else if weight == 700 { 23.5 } else { 32.0 }
+            at = compare_pairs(data, at, face, size, weight)?
         }
     }
+    let mona = std.sys.Fs.read_regular_bounded("../assets/fonts/MonaSans-VariableFont.ttf", 524288)?
+    let .Ok(variable) = try bevy.text.FontFace.parse(mona) else { fail .FontPairsMismatch }
+    for ratio in [0.75f32, 0.875, 1.125, 1.25] {
+        let weight = bevy.text.FontWeight { value: 625 }
+        let width = bevy.text.FontWidth { ratio }
+        let .Ok(_) = try variable.set_variations(weight, width, bevy.text.FontVariations {}) else { fail .FontPairsMismatch }
+        at = compare_pairs(data, at, variable, 19.75, 625)?
+    }
+    if at != data.len() { fail .FontPairsMismatch }
+}
+
+priv fn compare_pairs(
+    data: [u8], start: u64, face: bevy.text.FontFace, size: f32, weight: u16
+) -> u64 needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let at = start
+    let font = bevy.text.FontAtlasKey.new(3, bevy.text.RasterSettings { size })
+    for a in 0..52 {
+        for b in 0..52 {
+            let pair = alphabet[a..a + 1].clone()
+            pair.push(alphabet[b..b + 1])
+            let .Ok(block) = try face.layout_simple(pair, bevy.text.SimpleText { font }) else { fail .FontPairsMismatch }
+            if block.runs.len() != 1 { fail .FontPairsMismatch }
+            let run: view bevy.text.GlyphRun = block.runs[0]
+            let width = run.geometry.bounds.width()
+            let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            let count: u64 = if std.bytes.load_u32_le(data, at + 12) == 0 { 1 } else { 2 }
+            if count != run.glyphs.len() || expected.to_bits() != width.to_bits() {
+                std.sys.Stdio.write_out("$pair weight $weight size $size expected $count glyphs width $expected got ${run.glyphs.len()} width $width\n")?
+                fail .FontPairsMismatch
+            }
+            for j in 0..count {
+                let id = std.bytes.load_u32_le(data, at + 4 + j * 8)
+                let x = std.bytes.load_u32_le(data, at + 8 + j * 8)
+                if run.glyphs[j].id != id || run.glyphs[j].position.x.to_bits() != x {
+                    std.sys.Stdio.write_out("$pair weight $weight size $size glyph $j expected $id at ${std.f32.from_bits(x)} got ${run.glyphs[j].id} at ${run.glyphs[j].position.x}\n")?
+                    fail .FontPairsMismatch
+                }
+            }
+            at += 20
+        }
+    }
+    at
 }

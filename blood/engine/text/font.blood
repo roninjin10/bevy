@@ -42,7 +42,14 @@ pub struct FontFace {
     priv long_offsets: bool
     priv glyf: [u8]
     priv gsub: [u8]
+    priv gdef: [u8]
     priv gpos: [u8]
+    priv fvar: [u8]
+    priv gvar: [u8]
+    priv hvar: [u8]
+    priv avar: [u8]
+    priv coordinates: Vec<i16> = []
+    priv location_key: u64 = 0
 }
 
 priv fn signed_word(data: [u8], at: u64) -> i32 {
@@ -69,7 +76,12 @@ pub fn FontFace.parse(data: [u8]) -> FontFace from { data } fails { FontError } 
     let loca = data[..0]
     let glyf = data[..0]
     let gsub = data[..0]
+    let gdef = data[..0]
     let gpos = data[..0]
+    let fvar = data[..0]
+    let gvar = data[..0]
+    let hvar = data[..0]
+    let avar = data[..0]
     let post = data[..0]
     let os2 = data[..0]
     for i in 0..count {
@@ -87,7 +99,12 @@ pub fn FontFace.parse(data: [u8]) -> FontFace from { data } fails { FontError } 
             0x6c6f6361 => loca = table,
             0x676c7966 => glyf = table,
             0x47535542 => gsub = table,
+            0x47444546 => gdef = table,
             0x47504f53 => gpos = table,
+            0x66766172 => fvar = table,
+            0x67766172 => gvar = table,
+            0x48564152 => hvar = table,
+            0x61766172 => avar = table,
             0x706f7374 => post = table,
             0x4f532f32 => os2 = table,
             _ => {},
@@ -119,7 +136,7 @@ pub fn FontFace.parse(data: [u8]) -> FontFace from { data } fails { FontError } 
         underline_thickness: if post.len() >= 12 { signed_word(post, 10) } else { 0 },
         strikeout_position: if os2.len() >= 30 { signed_word(os2, 28) } else { 0 },
         strikeout_size: if os2.len() >= 30 { signed_word(os2, 26) } else { 0 },
-        loca, long_offsets: long, glyf, gsub, gpos
+        loca, long_offsets: long, glyf, gsub, gpos, gdef, fvar, gvar, hvar, avar
     }
 }
 
@@ -130,13 +147,36 @@ pub fn FontFace.outline_data(face: FontFace, id: u16) -> Option<[u8]> from { fac
     .Some(face.glyf[start..end])
 }
 
-pub fn FontFace.horizontal(face: FontFace, id: u16) -> Option<HorizontalMetric> {
+priv fn base_metric(face: FontFace, id: u16) -> Option<HorizontalMetric> {
     if id >= face.glyph_count { return .None }
     let i = id.to_u64()
     let count = face.long_metrics
     let advance = if i < count { 4 * i } else { 4 * (count - 1) }
     let bearing = if i < count { 4 * i + 2 } else { 4 * count + 2 * (i - count) }
-    .Some(HorizontalMetric {
+    let metric = HorizontalMetric {
         advance: std.bytes.load_u16_be(face.metrics, advance), bearing: signed_word(face.metrics, bearing)
-    })
+    }
+    .Some(metric)
+}
+
+/// Shaping only needs the advance. HVAR can provide it without decoding a
+/// single contour. Fonts with no HVAR use the two horizontal phantom points.
+pub fn FontFace.advance_width(face: FontFace, id: u16) -> Option<u16> {
+    let metric = base_metric(face, id)?
+    if face.location_key == 0 { return .Some(metric.advance) }
+    let mapped = advance_delta(face, id)
+    if mapped is .Some(delta) { return .Some(adjusted_advance(metric.advance, delta.to_f32())) }
+    let data = face.outline_data(id)?
+    let n: Option<u64> = try variation_point_count(data)
+    let count = n?
+    let offsets: Option<Vec<bevy.math.Vec2>> = try glyph_deltas(face, id, count)
+    let deltas = offsets?
+    .Some(adjusted_advance(metric.advance, deltas[count + 1].x - deltas[count].x))
+}
+
+pub fn FontFace.horizontal(face: FontFace, id: u16) -> Option<HorizontalMetric> {
+    let metric = base_metric(face, id)?
+    if face.location_key == 0 { return .Some(metric) }
+    let adjusted: Option<HorizontalMetric> = try varied_metric(face, id, metric)
+    adjusted
 }

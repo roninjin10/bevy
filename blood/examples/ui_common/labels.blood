@@ -1,9 +1,12 @@
 namespace ui_example
 
+priv struct LoadedFont { path: str, bytes: Vec<u8> }
+
 /// One set per capture. The font IDs here are local to its atlas.
 priv linear struct LabelFonts {
     assets: bevy.asset.Assets<bevy.text.Font>
     sans: Option<bevy.feathers.FeathersFonts> = .None
+    files: Vec<LoadedFont> = []
     default_bytes: Vec<u8> = []
     mono_bytes: Vec<u8> = []
 }
@@ -34,6 +37,23 @@ priv fn ensure_mono(mut fonts: LabelFonts) needs { std.sys.Fs } fails { std.sys.
     }
 }
 
+priv fn weighted_sans(font: bevy.text.Font, weight: bevy.text.FontWeight) -> bevy.text.FontFace from { font } fails {
+    bevy.text.FontError, bevy.text.FontRunError
+} {
+    let face = font.face()?
+    let .Ok(true) = try face.set_weight(weight.value.to_f32()) else { fail .UnsupportedVariation }
+    move face
+}
+
+priv fn file_index(mut fonts: LabelFonts, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..fonts.files.len() {
+        if fonts.files[i].path == path { return i }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 16777216)?.into_vec()
+    fonts.files.push(LoadedFont { path: path.clone(), bytes: move bytes })
+    fonts.files.len() - 1
+}
+
 priv fn layout_label(
     mut fonts: LabelFonts, label: Label, font: Option<bevy.feathers.InheritableFont>, scale: f32,
     mut images: bevy.asset.Assets<bevy.image.Image>, mut atlas: bevy.text.FontAtlasSet
@@ -44,6 +64,15 @@ priv fn layout_label(
     let info = bevy.text.TextLayoutInfo {}
     let size = label.size
     let bounds = if label.width is .Some(width) { bevy.text.TextBounds.new_horizontal(width*scale) } else { bevy.text.TextBounds {} }
+    if label.file is .Some(file) {
+        let index = file_index(mut fonts, file.path)?
+        let face = bevy.text.FontFace.parse(fonts.files[index].bytes)?
+        let .Ok(_) = try face.set_variations(file.weight, file.width, file.variations) else { fail .UnsupportedVariation }
+        let key = bevy.text.FontAtlasKey.new(5 + index.to_u32(), bevy.text.RasterSettings { size: size * scale })
+        let block = face.layout_simple(label.text, bevy.text.SimpleText { bounds, font: key })?
+        info.update(mut atlas, mut images, face, block)?
+        return move info
+    }
     let mono = false
     if font is .Some(inherited) {
         if inherited.font_size is .Px(px) { size = px }
@@ -54,10 +83,12 @@ priv fn layout_label(
             let .Some(faces) = fonts.sans else { fail .MissingTable }
             let .Some(regular) = fonts.assets.get(faces.regular.id()) else { fail .MissingTable }
             let .Some(keys) = fonts.assets.get(faces.symbols.id()) else { fail .MissingTable }
-            let primary = regular.face()?
+            let primary = weighted_sans(regular, inherited.weight)?
+            let symbols = keys.face()?
+            let fixed = bevy.text.FontFace.parse(fonts.mono_bytes)?
             let fallbacks = [
-                bevy.text.FallbackFace { id: 3,face: keys.face()? },
-                bevy.text.FallbackFace { id: 4,face: bevy.text.FontFace.parse(fonts.mono_bytes)? }
+                bevy.text.FallbackFace { id: 3,face: symbols },
+                bevy.text.FallbackFace { id: 4,face: fixed }
             ]
             let block = primary.layout_with_fallbacks(label.text,bevy.text.SimpleText { bounds,
                 font: bevy.text.FontAtlasKey.new(2,bevy.text.RasterSettings { size: size * scale })
