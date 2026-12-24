@@ -1,0 +1,32 @@
+namespace bevy.remote
+
+/// An application can expose read-only inspection of its main world and
+/// explicitly enable synthetic events for its UI. A deferred response
+/// carries the client token independently of the JSON-RPC request id.
+pub fn BrpServer.handle_with_input<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,mut inputs: InputResponses,
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],client: u64,move request: BrpRequest
+) -> Option<BrpResponse> from { request } {
+    if std.FromName.from_name<InputMethod>(request.method).is_some() {
+        return inputs.submit(mut ui,cameras,client,move request)
+    }
+    let payload = if request.method == "rpc.discover" { discover(server,.Input) } else { dispatch(server,world,reg,request) }
+    .Some(BrpResponse { id: request.id.take(),payload: move payload })
+}
+
+/// Read one request on a caller-owned socket. True means the socket
+/// awaits a reply from after_last. On disconnect, retire its client token.
+pub fn BrpServer.receive_with_input<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,peer: std.os.Fd,world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    mut inputs: InputResponses,mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],client: u64
+) -> bool needs { std.sys.Net } fails { HttpError,std.sys.IoError } {
+    let post = read_post(peer)?
+    let request: Option<BrpRequest> = try BrpRequest.decode(post.body)
+    let .Some(rpc) = move request else {
+        std.sys.Net.send(peer,std.bytes.of_str(http_ok(invalid_request())))?
+        return false
+    }
+    let reply = server.handle_with_input(world,reg,mut inputs,mut ui,cameras,client,move rpc)
+    if reply is .Some(response) { send_reply(peer,response)?; return false }
+    true
+}

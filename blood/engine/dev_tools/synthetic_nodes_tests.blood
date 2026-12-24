@@ -1,0 +1,67 @@
+namespace bevy.dev_tools
+
+test "Synthetic node click waits for scrolling, tracks movement in an offset viewport and falls back after despawn" {
+    let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = ui.spawn_empty()?
+    let camera = ui.spawn_empty()?
+    let cameras = [bevy.picking.PickingCamera {
+        entity: camera,projection: .Orthographic(bevy.camera.OrthographicProjection.default_2d()),
+        transform: bevy.transform.GlobalTransform {},target: .Some(.Window(window)),
+        camera: bevy.camera.Camera { viewport: .Some(bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2.new(200,100),physical_size: bevy.math.UVec2.new(400,300)
+        }) }
+    }]
+    let root = ui.spawn(bevy.ui.UiNode {
+        style: bevy.ui.NodeGeometry { overflow: bevy.ui.Overflow { y: .Scroll } },
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(100.0),content_size: bevy.math.Vec2.new(100.0,400.0) },
+        global: bevy.ui.UiGlobalTransform { affine: bevy.math.Affine2 { translation: bevy.math.Vec2.splat(50.0) } }
+    })?
+    let id = ui.spawn(bevy.ui.UiNode {
+        computed_target: .Some(bevy.ui.ComputedUiTarget { camera: .Some(camera) }),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(20.0) },
+        global: bevy.ui.UiGlobalTransform { affine: bevy.math.Affine2 { translation: bevy.math.Vec2.new(50.0,250.0) } }
+    })?
+    ui.add_child(root,id)?
+    let queue = InputQueue.new()
+    let messages = bevy.window.WindowMessages.new()
+    assert (try queue.click(mut ui,cameras,.Node(id),.Left,0)) is .Err(.ZeroHold)
+    assert (try queue.click(mut ui,cameras,.Node(window),.Left,1)) is .Err(.NotANode(_))
+    assert (try queue.click(mut ui,[],.Node(id),.Left,1)) is .Err(.NotDrawnToWindow(_))
+    assert (try queue.click(mut ui,cameras,.Node(id),.Left,1)) is .Err(.NoWindow(_))
+    ui.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    let release = queue.click(mut ui,cameras,.Node(id),.Left,1)?
+    assert ui.get(root)?.style.scroll.y == 160.0
+    queue.write_ui_input(mut messages,ui,cameras)
+    assert messages.raw.drain().is_empty()
+    assert ui.modify(id,{ mut node,_ => node.global.affine.translation = bevy.math.Vec2.new(60.0,40.0) })
+    queue.write_ui_input(mut messages,ui,cameras)
+    let events = messages.raw.drain()
+    assert events[0] is .CursorMoved(cursor) && cursor.physical_position == bevy.math.DVec2.new(260.0,140.0)
+    let _ = queue.click(mut ui,cameras,.Node(id),.Left,1)?
+    assert ui.despawn(id)
+    for _ in 0..3 { queue.write_ui_input(mut messages,ui,cameras) }
+    assert queue.is_written(release)
+    let rest = messages.raw.drain()
+    assert rest.len() == 3 && rest[2] is .CursorMoved(cursor) && cursor.physical_position == bevy.math.DVec2.new(260.0,140.0)
+}
+
+test "Synthetic node click requires a computed target and one fallback window" {
+    let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = ui.spawn_empty()?
+    ui.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    let queue = InputQueue.new()
+    let unset = ui.spawn(bevy.ui.UiNode {})?
+    assert (try queue.click(mut ui,[],.Node(unset),.Right,1)) is .Err(.NotANode(_))
+    let id = ui.spawn(bevy.ui.UiNode { computed_target: .Some(bevy.ui.ComputedUiTarget {}) })?
+    let _ = queue.click(mut ui,[],.Node(id),.Right,1)?
+    let other = ui.spawn_empty()?
+    ui.insert_window(other,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    assert (try queue.click(mut ui,[],.Node(id),.Right,1)) is .Err(.NoWindow(_))
+    assert ui.modify(id,{ mut node,_ => node.computed_target = .Some(bevy.ui.ComputedUiTarget { camera: .Some(other) }) })
+    let cameras = [bevy.picking.PickingCamera {
+        entity: other,projection: .Orthographic(bevy.camera.OrthographicProjection.default_2d()),
+        transform: bevy.transform.GlobalTransform {},target: .Some(.None { width: 200,height: 300 }),
+        camera: bevy.camera.Camera {}
+    }]
+    assert (try queue.click(mut ui,cameras,.Node(id),.Right,1)) is .Err(.NotDrawnToWindow(_))
+}

@@ -1,0 +1,64 @@
+namespace bevy.remote
+
+test "BRP HTTP watcher keeps one stream alive while serving an independent batch and reports errors until disconnect" {
+    provide { std.sys.Host } {
+        let config = RemoteHttpPlugin { port: 0 }
+        config.headers.insert("X-World","test")?
+        let host = config.listen(false)?
+        defer { host.close() }
+        let client = BrpClient.localhost(host.port)
+        let service = BrpServer {}
+        let w = bevy.ecs.World.new<Sample>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let id = w.spawn_typed([.Flag(false)])?
+        let bits = id.to_bits()
+        let watch = "{\"jsonrpc\":\"2.0\",\"method\":\"world.get_components+watch\",\"params\":{\"entity\":$bits,\"components\":[\"bool\"]},\"id\":\"key\"}"
+        let deadline = std.sys.Clock.now()+3000000000
+        let wire = std.bytes.Bytes.new()
+        {
+            let fd = client.send(watch)?
+            defer { std.sys.Net.close_quiet(move fd) }
+            std.sys.Net.set_nonblocking(fd,true)?
+            while host.stream_count() == 0 && std.sys.Clock.now() < deadline { let _ = host.poll_world(service,w,reg)? }
+            assert host.stream_count() == 1
+            w.clear_trackers()
+            let batch = client.start_post("[$watch,{\"jsonrpc\":\"2.0\",\"method\":\"rpc.discover\"}]")?
+            defer { batch.close() }
+            let body: Option<str> = .None
+            while body.is_none() && std.sys.Clock.now() < deadline {
+                let _ = host.poll_world(service,w,reg)?
+                body = batch.poll_body()?
+            }
+            let .Some(text) = move body else { assert false; return }
+            let answers = std.json.Value.parse(text)?
+            assert answers.at(0)?.get("error")?.get("code")?.as_i64() == .Some(-32600)
+            assert std.text.contains(answers.at(1)?.get("result")?.encode(),"world.list_components+watch")
+            let _ = w.insert_typed(id,.Flag(true))?
+            let _ = host.poll_world(service,w,reg)?
+            w.clear_trackers()
+            assert w.despawn(id)
+            while std.sys.Clock.now() < deadline {
+                let _ = host.poll_world(service,w,reg)?
+                let count = std.sys.Net.recv_upto(fd,mut wire,8192) catch {
+                    e => if e.kind is .WouldBlock { 0u64 } else { fail move e }
+                }
+                if count > 0 && std.text.split(wire.to_str()?,"\n\n").len() >= 4 { break }
+            }
+            assert host.stream_count() == 1
+        }
+        while host.connections() > 0 && std.sys.Clock.now() < deadline { let _ = host.poll_world(service,w,reg)? }
+        assert host.connections() == 0 && host.stream_count() == 0
+        let stream = wire.to_str()?
+        assert std.text.contains(stream,"x-world: test\r\n")
+        assert std.text.contains(stream,"Content-Type: text/event-stream")
+        let parts = std.text.split(stream,"\n\n")
+        assert parts.len() == 4
+        for i in 0..3 {
+            let at = std.text.find(parts[i],"data: ")?+6
+            let reply = BrpResponse.decode(parts[i][at..parts[i].len()])?
+            assert reply.id is .Some(k) && k.as_str() == .Some("key")
+            if i == 2 { assert reply.payload is .Error(e) && e.code == -23401 }
+            else { assert reply.payload is .Result(v) && v.get("components")?.get("bool")?.as_bool() == .Some(i == 1) }
+        }
+    }
+}

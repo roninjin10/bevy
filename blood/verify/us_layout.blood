@@ -1,0 +1,63 @@
+namespace parity
+
+priv fn layout_name(data: [u8],mut at: u64) -> str from {} fails { VerificationError } {
+    if at >= data.len() { fail .LayoutMismatch }
+    let start = at+1
+    at = start+data[at].to_u64()
+    if at > data.len() { fail .LayoutMismatch }
+    let .Ok(text) = try std.bytes.to_str(data[start..at]) else { fail .LayoutMismatch }
+    move text
+}
+
+priv fn us_layout_trace(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError,std.sys.IoError,bevy.ecs.ComponentError,bevy.ecs.EntityError
+} {
+    let w = bevy.ecs.World.new<u32>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    let queue = bevy.dev_tools.InputQueue.new()
+    let messages = bevy.window.WindowMessages.new()
+    let at = 0u64
+    for i in 32..127 {
+        if at >= data.len() { fail .LayoutMismatch }
+        let shifted = data[at] == 1
+        at += 1
+        let code = layout_name(data,mut at)?
+        let typed = ""
+        let _ = std.text.push_scalar(mut typed,i.to_u32())
+        let .Ok(last) = try queue.type_text(w,.None,typed) else { fail .LayoutMismatch }
+        let n = if shifted { 4u64 } else { 2u64 }
+        for frame in 0..n {
+            queue.write_due_input(mut messages,{ _ => .None })
+            let events = messages.raw.drain()
+            if events.len() != 1 { fail .LayoutMismatch }
+            let .KeyboardInput(event) = events[0] else { fail .LayoutMismatch }
+            let shift_frame = shifted && (frame == 0 || frame == 3)
+            let actual = bevy.reflect.VariantName.variant_name(event.key_code)
+            let matches = if shift_frame { actual == "ShiftLeft" } else { actual == code }
+            if !matches || queue.is_written(last) != (frame+1 == n) || event.state.is_pressed() != (frame < n/2) {
+                std.sys.Stdio.write_out("US layout character $i frame $frame code $code shift $shift_frame got $actual\n")?
+                fail .LayoutMismatch
+            }
+        }
+    }
+    for _ in 0..82 {
+        let name = layout_name(data,mut at)?
+        let logical = layout_name(data,mut at)?
+        if at >= data.len() { fail .LayoutMismatch }
+        let .Some(code) = bevy.reflect.FromUnitName.from_unit_name<bevy.input.KeyCode>(name) else { fail .LayoutMismatch }
+        let .Ok(_) = try queue.key(w,.None,code,.None,.None,.Press) else { fail .LayoutMismatch }
+        queue.write_due_input(mut messages,{ _ => .None })
+        let events = messages.raw.drain()
+        if events.len() != 1 { fail .LayoutMismatch }
+        let .KeyboardInput(event) = events[0] else { fail .LayoutMismatch }
+        let got = if event.logical_key is .Character(text) { text.clone() } else { bevy.reflect.VariantName.variant_name(event.logical_key) }
+        let byte = if event.text is .Some(value) && value.len() == 1 { value.byte(0) } else { 0u8 }
+        if logical != got || byte != data[at] || event.text.is_none() != (data[at] == 0) {
+            std.sys.Stdio.write_out("US layout $name expected $logical (${data[at]}) got $got ($byte)\n")?
+            fail .LayoutMismatch
+        }
+        at += 1
+    }
+    if at != data.len() { fail .LayoutMismatch }
+}

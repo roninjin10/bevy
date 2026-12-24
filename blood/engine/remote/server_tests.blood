@@ -1,6 +1,6 @@
 namespace bevy.remote
 
-test "BRP server validates an entire batch before dispatch and keeps response order and IDs" {
+test "BRP server dispatches each batch entry independently and keeps response order and IDs" {
     let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
     let w = bevy.ecs.World.new<Sample>()?
     let server = BrpServer { app_name: "Anvil",render: true }
@@ -14,10 +14,18 @@ test "BRP server validates an entire batch before dispatch and keeps response or
     assert replies.at(1)?.get("id")?.as_u64() == .Some(7)
     assert replies.at(1)?.get("error")?.get("code")?.as_i64() == .Some(-32601)
     assert replies.at(2)?.get("error")?.get("code")?.as_i64() == .Some(-32602)
-    for bad in ["not json","[{\"jsonrpc\":\"2.0\",\"method\":\"app.info\"},{}]"] {
-        let response = BrpResponse.decode(server.handle(w,reg,bad))?
-        assert response.payload is .Error(err) && err.code == -32600
-    }
+    let malformed = BrpResponse.decode(server.handle(w,reg,"not json"))?
+    assert malformed.payload is .Error(err) && err.code == -32600
+    let mixed = "[{\"jsonrpc\":\"2.0\",\"method\":\"app.info\"},{\"jsonrpc\":\"1.0\",\"id\":9},true,{\"jsonrpc\":\"2.0\",\"id\":\"end\",\"method\":\"app.info\"}]"
+    let rows = std.json.Value.parse(server.handle(w,reg,mixed))?
+    assert rows.len() == 4
+    assert rows.at(0)?.get("result")?.get("app_name")?.as_str() == .Some("Anvil")
+    assert rows.at(1)?.get("id")?.as_u64() == .Some(9)
+    assert rows.at(1)?.get("error")?.get("code")?.as_i64() == .Some(-32600)
+    assert rows.at(2)?.get("error")?.get("code")?.as_i64() == .Some(-32600)
+    assert rows.at(3)?.get("id")?.as_str() == .Some("end") && rows.at(3)?.get_view("result").is_some()
+    let bad = BrpResponse.decode(server.handle(w,reg,"{\"id\":\"bad\"}"))?
+    assert bad.id is .Some(value) && value.as_str() == .Some("bad")
     assert server.handle(w,reg,"[]") == "[]"
 }
 

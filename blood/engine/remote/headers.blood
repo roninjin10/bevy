@@ -1,0 +1,60 @@
+namespace bevy.remote
+
+@derive(Copy,Eq)
+pub enum HeaderError { InvalidName,InvalidValue,Reserved }
+
+pub struct Headers { priv values: Map<str,str> = Map.new() }
+pub fn Headers.new() -> Headers { Headers {} }
+
+priv fn header_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if std.text.is_ascii_alnum(b) { continue }
+        match b {
+            33 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 45 | 46 | 94 | 95 | 96 | 124 | 126 => {},
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn header_value(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+    }
+    true
+}
+
+pub fn Headers.insert(mut headers: Headers,name: str,value: str) fails { HeaderError } {
+    if !header_name(name) { fail .InvalidName }
+    if !header_value(value) { fail .InvalidValue }
+    let key = std.text.ascii_lower_str(name)
+    if key == "content-length" || key == "transfer-encoding" || key == "connection" { fail .Reserved }
+    headers.values.insert(move key,value.clone())
+}
+
+priv fn header_block(headers: Headers,content: str,length: Option<u64>) -> str from {} {
+    let out = std.text.Builder.new()
+    out.push_str("HTTP/1.1 200 OK\r\nContent-Type: ")
+    if headers.values.get_view("content-type") is .Some(value) { out.push_str(value) }
+    else { out.push_str(content) }
+    out.push_str("\r\n")
+    if length is .Some(n) { out.push_str("Content-Length: $n\r\n") }
+    for key in headers.values.keys_view() {
+        if key == "content-type" { continue }
+        if headers.values.get_view(key) is .Some(value) { out.push_str("$key: $value\r\n") }
+    }
+    out.push_str("Connection: close\r\n\r\n")
+    out.finish()
+}
+
+pub fn Headers.complete(headers: Headers,body: str) -> str from {} {
+    let prefix = header_block(headers,"application/json",.Some(body.len()))
+    "$prefix$body"
+}
+
+pub fn Headers.event_stream(headers: Headers) -> str from {} {
+    header_block(headers,"text/event-stream",.None)
+}

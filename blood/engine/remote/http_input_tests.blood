@@ -1,0 +1,74 @@
+namespace bevy.remote
+
+// Wait for the kernel to deliver the close before advancing another game
+// frame. A release build can otherwise finish typing before TCP reports EOF.
+priv fn await_peer_close(host: RemoteHttpServer) needs { std.sys.Poll } fails { std.sys.IoError } {
+    assert host.connections() == 1
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    for peer in host.peers.view_linear() {
+        std.sys.Poll.register_fd(mut poll,peer.fd.borrow(),std.sys.Token { raw: peer.id },std.sys.Interest.of(.Readable))?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    assert std.sys.Poll.wait(mut poll,mut events,.Some(3000000000))? > 0
+}
+
+test "BRP HTTP application loop defers input but still responds to inspection and retires disconnected clients" {
+    provide { std.sys.Host } {
+        let host = RemoteHttpPlugin { port: 0 }.listen(false)?
+        defer { host.close() }
+        let client = BrpClient.localhost(host.port)
+        let (ui,_) = input_world()?
+        let messages = bevy.window.WindowMessages.new()
+        let state = bevy.input.InputState.new(messages)
+        let inputs = InputResponses.new()
+        let scene = bevy.ecs.World.new<Sample>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let server = BrpServer {}
+        let held = client.start_call("input.key",.Some(std.json.Value.parse("{\"key_code\":\"KeyA\",\"hold\":100}")?))?
+        defer { held.close() }
+        let read = client.start_call("app.info",.None)?
+        defer { read.close() }
+        let deadline = std.sys.Clock.now()+3000000000
+        while (!held.sent() || !read.sent()) && std.sys.Clock.now() < deadline {
+            assert held.poll_once()?.is_none() && read.poll_once()?.is_none()
+        }
+        assert held.sent() && read.sent()
+        let released = false
+        let inspected = false
+        let frames = 0u64
+        while !held.done() && std.sys.Clock.now() < deadline {
+            messages.send_typed_window_events(mut ui)
+            state.update(messages)
+            if state.keyboard.codes.just_released(.KeyA) { released = true }
+            let _ = host.poll_input(server,scene,reg,mut inputs,mut messages,mut ui,[])?
+            if read.poll_once()? is .Some(reply) {
+                assert reply.payload is .Result(_) && !released
+                inspected = true
+            }
+            if held.poll_once()? is .Some(reply) {
+                assert reply.payload is .Result(.Null) && released && inspected
+            }
+            frames += 1
+        }
+        assert held.done() && frames >= 102 && host.connections() == 0
+        assert !host.respond(0,"late")
+        assert !host.respond(99,"stale")
+        for trial in 0..16 {
+            let pending = InputResponses.new()
+            {
+                let stale = client.send(BrpRequest { method: "input.type",params: .Some(std.json.Value.parse("{\"text\":\"xyz\"}")?) }.encode())?
+                defer { std.sys.Net.close_quiet(move stale) }
+                let until = std.sys.Clock.now()+3000000000
+                while host.pending_count() == 0 && std.sys.Clock.now() < until {
+                    let _ = host.poll_input(server,scene,reg,mut pending,mut messages,mut ui,[])?
+                }
+                assert host.pending_count() == 1
+            }
+            await_peer_close(host)?
+            let stats = host.poll_input(server,scene,reg,mut pending,mut messages,mut ui,[])?
+            assert stats.disconnected == [trial+2] && stats.completed == 0
+            assert host.connections() == 0 && host.pending_count() == 0 && pending.disconnect(trial+2) == 0
+        }
+    }
+}

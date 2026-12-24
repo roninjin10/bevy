@@ -1,0 +1,45 @@
+namespace bevy.remote
+
+priv fn resource_options(request: BrpRequest) -> bevy.dev_tools.ResourceInspectionSettings fails { ProtocolError } {
+    let options = bevy.dev_tools.ResourceInspectionSettings { include_serialized_value: true }
+    let .Some(p) = request.params else { return options }
+    if !p.is_object() { fail .InvalidField }
+    let .Some(raw) = p.get_view("settings") else { return options }
+    if !raw.is_object() { fail .InvalidField }
+    options.full_type_names = setting_bool(raw,"full_type_names",true)?
+    let _ = setting_bool(raw,"include_serialized_value",true)?
+    options
+}
+
+priv fn write_resource_inspection(mut out: std.json.Writer,item: bevy.dev_tools.ResourceInspection) {
+    out.begin_object()
+    out.field_u64("component_id",item.component_id.index_value())
+    out.field_str("name",item.name)
+    out.field_str("value",item.value)
+    out.field_u64("memory_size",item.memory_size.bytes)
+    out.field("serialized_value",item.serialized_value)
+    out.end_object()
+}
+
+priv fn inspect_resources_response<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest,all: bool
+) -> BrpPayload from {} {
+    let .Ok(options) = try resource_options(request) else { return invalid_params() }
+    let out = std.json.Writer.new()
+    if all {
+        out.begin_array()
+        for item in bevy.dev_tools.inspect_all_resources(w,reg,options) { write_resource_inspection(mut out,item) }
+        out.end_array()
+    } else {
+        let .Some(params) = request.params else { return invalid_params() }
+        let .Some(raw) = params.get_view("resource") else { return invalid_params() }
+        let .Some(name) = raw.as_str() else { return invalid_params() }
+        let meta = bevy.dev_tools.ComponentMetadataMap.generate(w,reg,server.labels)
+        let .Some(info) = meta.get_by_name(name) else { return missing_metadata(name) }
+        let .Ok(item) = try bevy.dev_tools.inspect_resource_by_id(w,reg,info.component_id,options) else {
+            return resource_error("Resource `$name` not present")
+        }
+        write_resource_inspection(mut out,item)
+    }
+    json_result(out.finish())
+}

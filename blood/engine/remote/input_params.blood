@@ -1,0 +1,81 @@
+namespace bevy.remote
+
+@derive(Copy,Eq,std.Name,std.FromName,std.Variants)
+priv enum InputMethod {
+    @std.Name(text: "input.click") Click
+    @std.Name(text: "input.key") Key
+    @std.Name(text: "input.type") Type
+}
+
+@derive(Copy,Eq)
+pub enum InputParamError { InvalidClickTarget,ConflictingState }
+
+pub enum BrpInput {
+    Click { target: bevy.dev_tools.ClickTarget,button: bevy.input.MouseButton,hold: u32 }
+    Key { window: Option<bevy.ecs.Entity>,code: bevy.input.KeyCode,logical: Option<bevy.input.Key>,text: Option<str>,action: bevy.dev_tools.KeyAction }
+    Type { window: Option<bevy.ecs.Entity>,text: str }
+}
+
+priv fn input_entity(params: std.json.Value,name: str) -> Option<bevy.ecs.Entity> fails { ProtocolError } {
+    let .Some(v) = params.get_view(name) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(id) = entity_bits(v) else { fail .InvalidField }
+    .Some(id)
+}
+
+priv fn input_target(p: std.json.Value,window: Option<bevy.ecs.Entity>) -> bevy.dev_tools.ClickTarget fails { ProtocolError,InputParamError } {
+    let entity = input_entity(p,"entity")?
+    if p.get_view("position") is .Some(raw) && !raw.is_null() {
+        let .Some(id) = window else { fail .InvalidClickTarget }
+        if entity.is_some() { fail .InvalidClickTarget }
+        let .List { items } = raw else { fail .InvalidField }
+        if items.len() != 2 { fail .InvalidField }
+        let .Some(x) = items[0].as_f64() else { fail .InvalidField }
+        let .Some(y) = items[1].as_f64() else { fail .InvalidField }
+        return .Point { window: id,position: bevy.math.Vec2.new(x.to_f32(),y.to_f32()) }
+    }
+    if window.is_some() { fail .InvalidClickTarget }
+    let .Some(id) = entity else { fail .InvalidClickTarget }
+    .Node(id)
+}
+
+priv fn key_action(p: std.json.Value) -> bevy.dev_tools.KeyAction fails { ProtocolError,InputParamError } {
+    let hold = optional(p,"hold")
+    if p.get_view("state") is .Some(raw) && !raw.is_null() {
+        if hold.is_some() { fail .ConflictingState }
+        if input_unit<bevy.input.ButtonState>(raw)? == .Pressed { return .Press }
+        return .Release
+    }
+    if hold is .Some(n) { return .Tap(input_number(n,std.u32.MAX_U64)?.to_u32()) }
+    .Tap(1)
+}
+
+pub fn BrpInput.decode(request: BrpRequest) -> BrpInput from {} fails { ProtocolError,InputParamError } {
+    let .Some(method) = std.FromName.from_name<InputMethod>(request.method) else { fail .UnknownField }
+    let .Some(p) = request.params else { fail .MissingField }
+    let window = input_entity(p,"window")?
+    match method {
+        .Click => {
+            check_fields(p,["entity","window","position","button","hold"])?
+            let target = input_target(p,window)?
+            let button = if p.get_view("button") is .Some(v) { input_button(v)? } else { bevy.input.MouseButton.Left }
+            let hold = if p.get_view("hold") is .Some(v) { input_number(v,std.u32.MAX_U64)?.to_u32() } else { 1u32 }
+            .Click { target,button,hold }
+        },
+        .Key => {
+            check_fields(p,["key_code","logical_key","text","state","hold","window"])?
+            let .Some(raw) = p.get_view("key_code") else { fail .MissingField }
+            let code = input_code(raw)?
+            let logical: Option<bevy.input.Key> = .None
+            let text: Option<str> = .None
+            if p.get_view("logical_key") is .Some(v) && !v.is_null() { logical = .Some(input_key(v)?) }
+            if p.get_view("text") is .Some(v) && !v.is_null() { text = .Some(input_string(v)?) }
+            .Key { window,code,logical: move logical,text: move text,action: key_action(p)? }
+        },
+        .Type => {
+            check_fields(p,["text","window"])?
+            let .Some(raw) = p.get_view("text") else { fail .MissingField }
+            .Type { window,text: input_string(raw)? }
+        },
+    }
+}

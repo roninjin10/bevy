@@ -1,0 +1,54 @@
+namespace bevy.remote
+
+priv fn missing_metadata(name: str) -> BrpPayload from {} {
+    .Error(BrpError {
+        code: -23405,message: "Component not found in metadata: `$name`",data: .Some(.Str { value: name.clone() })
+    })
+}
+
+priv fn write_metadata(mut out: std.json.Writer,info: bevy.dev_tools.ComponentTypeMetadata) {
+    out.begin_object()
+    out.field_u64("component_id",info.component_id.index_value())
+    out.field_str("name",info.name)
+    out.field_opt("type_path",info.type_path)
+    out.field_u64("memory_size",info.memory_size.bytes)
+    out.field("label_definition_priority",info.label_definition_priority)
+    out.field_bool("mutable",info.mutable)
+    out.field_str("storage_type",if info.storage_type == .Table { "Table" } else { "SparseSet" })
+    out.field_bool("is_send_and_sync",info.is_send_and_sync)
+    out.key("required_components")
+    component_ids(mut out,info.required_components)
+    out.end_object()
+}
+
+priv fn write_metadata_map(mut out: std.json.Writer,meta: bevy.dev_tools.ComponentMetadataMap) {
+    out.begin_object()
+    out.key("map")
+    out.begin_object()
+    for info in meta.map.values_view() {
+        out.key("${info.component_id.index_value()}")
+        write_metadata(mut out,info)
+    }
+    out.end_object()
+    out.end_object()
+}
+
+priv fn metadata_response<B>(
+    server: BrpServer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest,all: bool
+) -> BrpPayload from {} {
+    let meta = bevy.dev_tools.ComponentMetadataMap.generate(w,reg,server.labels)
+    let out = std.json.Writer.new()
+    if all { write_metadata_map(mut out,meta) }
+    else {
+        let .Some(params) = request.params else { return invalid_params() }
+        let .Some(raw) = params.get_view("component") else { return invalid_params() }
+        let .Some(name) = raw.as_str() else { return invalid_params() }
+        let .Some(info) = meta.get_by_name(name) else { return missing_metadata(name) }
+        out.begin_object()
+        out.field_u64("entity_count",info.entity_count(w))
+        out.key("metadata")
+        write_metadata(mut out,info)
+        out.end_object()
+    }
+    json_result(out.finish())
+}

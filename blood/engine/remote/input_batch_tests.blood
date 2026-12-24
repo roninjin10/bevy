@@ -1,0 +1,42 @@
+namespace bevy.remote
+
+test "BRP mixed input batch resumes in order, inspecting the world after each key was consumed" {
+    provide { std.sys.Host } {
+        let host = RemoteHttpPlugin { port: 0 }.listen(false)?
+        defer { host.close() }
+        let client = BrpClient.localhost(host.port)
+        let (ui,_) = input_world()?
+        let messages = bevy.window.WindowMessages.new()
+        let input = bevy.input.InputState.new(messages)
+        let inputs = InputResponses.new()
+        let scene = bevy.ecs.World.new<Sample>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let id = scene.spawn_typed([.Flag(false)])?
+        let bits = id.to_bits()
+        let server = BrpServer {}
+        let down = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"input.key\",\"params\":{\"key_code\":\"KeyA\",\"state\":\"Pressed\"}}"
+        let up = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"input.key\",\"params\":{\"key_code\":\"KeyA\",\"state\":\"Released\"}}"
+        let check = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"world.inspect_component\",\"params\":{\"entity\":$bits,\"component\":\"bool\"}}"
+        let batch = "[$down,$check,{\"id\":8},$up,$check]"
+        let call = client.start_post(batch)?
+        defer { call.close() }
+        let deadline = std.sys.Clock.now()+3000000000
+        let reply: Option<str> = .None
+        while reply.is_none() && std.sys.Clock.now() < deadline {
+            messages.send_typed_window_events(mut ui)
+            input.update(messages)
+            let _ = scene.insert_typed(id,.Flag(input.keyboard.codes.pressed(.KeyA)))?
+            let _ = host.poll_input(server,scene,reg,mut inputs,mut messages,mut ui,[])?
+            reply = call.poll_body()?
+        }
+        let .Some(body) = move reply else { assert false; return }
+        let answers = std.json.Value.parse(body)?
+        assert answers.len() == 5 && host.pending_count() == 0
+        assert answers.at(0)?.get("result")?.is_null()
+        assert answers.at(1)?.get("result")?.get("serialized_value")?.as_bool() == .Some(true)
+        assert answers.at(2)?.get("id")?.as_u64() == .Some(8)
+        assert answers.at(2)?.get("error")?.get("code")?.as_i64() == .Some(-32600)
+        assert answers.at(3)?.get("result")?.is_null()
+        assert answers.at(4)?.get("result")?.get("serialized_value")?.as_bool() == .Some(false)
+    }
+}

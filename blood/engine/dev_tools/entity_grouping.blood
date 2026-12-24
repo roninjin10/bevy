@@ -1,0 +1,101 @@
+namespace bevy.dev_tools
+
+@derive(Copy,Eq,bevy.reflect.FromUnitName,bevy.reflect.VariantName)
+pub enum GroupingStrategy { Hierarchy,ArchetypeSimilarity,Alphabetical,EntityValue,Compound }
+
+pub struct EntityGrouping {
+    pub entities: Vec<bevy.ecs.Entity> = []
+    pub sub_groups: Vec<EntityGrouping> = []
+}
+
+priv fn append_group(group: EntityGrouping,mut result: Vec<bevy.ecs.Entity>) {
+    result.append_copy(group.entities)
+    for child in group.sub_groups { append_group(child,mut result) }
+}
+
+pub fn EntityGrouping.flatten(group: EntityGrouping) -> Vec<bevy.ecs.Entity> from {} {
+    let result: Vec<bevy.ecs.Entity> = []
+    append_group(group,mut result)
+    move result
+}
+
+priv fn alive<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> Set<bevy.ecs.Entity> from {} {
+    let set = Set.new<bevy.ecs.Entity>()
+    for id in ids { if w.contains(id) { let _ = set.insert(id) } }
+    move set
+}
+
+priv struct NameKey { id: bevy.ecs.Entity,name: Option<str> }
+
+priv fn alphabetical_ids<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> Vec<bevy.ecs.Entity> from {} {
+    let keyed = Vec.with_capacity<NameKey>(ids.len())
+    for id in ids {
+        let name: Option<str> = .None
+        if w.name(id) is .Some(label) { name = .Some(std.text.lower(label)) }
+        keyed.push(NameKey { id,name: move name })
+    }
+    keyed.sort_by({ a,b =>
+        if a.name is .Some(x) {
+            let .Some(y) = b.name else { return .Less }
+            if x != y { return x.cmp(y) }
+        } else if b.name.is_some() { return .Greater }
+        a.id.cmp(b.id)
+    })
+    let sorted = Vec.with_capacity<bevy.ecs.Entity>(keyed.len())
+    for entry in keyed { sorted.push(entry.id) }
+    move sorted
+}
+
+pub fn EntityGrouping.alphabetical<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> EntityGrouping from {} {
+    let selected = alive(w,ids)
+    EntityGrouping { entities: alphabetical_ids(w,selected.items_view()) }
+}
+
+pub fn EntityGrouping.entity_value<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> EntityGrouping from {} {
+    let selected = alive(w,ids)
+    let sorted = selected.items()
+    sorted.sort()
+    EntityGrouping { entities: move sorted }
+}
+
+priv fn forest<B>(
+    w: bevy.ecs.World<B>,siblings: [bevy.ecs.Entity],selected: Set<bevy.ecs.Entity>,compound: bool
+) -> Vec<EntityGrouping> from {} {
+    let trees = Vec.with_capacity<EntityGrouping>(siblings.len())
+    let ordered = if compound && siblings.len() > 1 { cluster(w,siblings).flatten() } else { alphabetical_ids(w,siblings) }
+    for id in ordered {
+        let group = EntityGrouping { entities: [id] }
+        if w.children_view(id) is .Some(children) {
+            let included: Vec<bevy.ecs.Entity> = []
+            for i in 0..children.len() {
+                let child = children[i]
+                if selected.contains(child) { included.push(child) }
+            }
+            if !included.is_empty() { group.sub_groups = forest(w,included,selected,compound) }
+        }
+        trees.push(move group)
+    }
+    move trees
+}
+
+pub fn EntityGrouping.hierarchy<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> EntityGrouping from {} {
+    EntityGrouping.generate(w,ids,.Hierarchy)
+}
+
+pub fn EntityGrouping.generate<B>(
+    w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity],strategy: GroupingStrategy
+) -> EntityGrouping from {} {
+    match strategy {
+        .Alphabetical => { return EntityGrouping.alphabetical(w,ids) },
+        .EntityValue => { return EntityGrouping.entity_value(w,ids) },
+        .ArchetypeSimilarity => { return EntityGrouping.archetype_similarity(w,ids) },
+        .Hierarchy | .Compound => {},
+    }
+    let selected = alive(w,ids)
+    let roots: Vec<bevy.ecs.Entity> = []
+    for id in selected.items_view() {
+        if w.parent(id) is .Some(parent) && selected.contains(parent) { continue }
+        roots.push(id)
+    }
+    EntityGrouping { sub_groups: forest(w,roots,selected,strategy == .Compound) }
+}

@@ -1,0 +1,28 @@
+namespace bevy.remote
+
+/// Drive HTTP after Last. Retain the connection for deferred input only,
+/// letting other clients query the world while a button is held.
+pub fn RemoteHttpServer.poll_input<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut host: RemoteHttpServer,server: BrpServer,world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    mut inputs: InputResponses,mut messages: bevy.window.WindowMessages,
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera]
+) -> HttpProgress from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let progress = host.poll({ client,post =>
+        let .Ok(value) = try std.json.Value.parse(post.body) else { return .Some(invalid_request()) }
+        if value.is_array() {
+            return run_input_batch(server,world,reg,mut inputs,mut ui,cameras,client,InputBatch { values: move value })
+        }
+        input_entry(server,world,reg,mut inputs,mut ui,cameras,client,value)
+    })?
+    for id in progress.disconnected { let _ = inputs.disconnect(id) }
+    for item in inputs.after_last(mut messages,ui,cameras) {
+        let body = item.response.encode()
+        if inputs.batches.remove(item.client) is .Some(batch) {
+            batch.replies.push(move body)
+            let .Some(answer) = run_input_batch(server,world,reg,mut inputs,mut ui,cameras,item.client,move batch) else { continue }
+            body = move answer
+        }
+        let _ = host.respond(item.client,move body)
+    }
+    move progress
+}

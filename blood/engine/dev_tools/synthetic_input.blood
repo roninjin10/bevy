@@ -1,0 +1,66 @@
+namespace bevy.dev_tools
+
+@derive(Copy,Eq,Hash)
+pub struct QueuedInputId { priv sequence: u64 }
+
+@derive(Copy,Eq)
+pub enum ClickError { ZeroHold,NotANode(bevy.ecs.Entity),NotDrawnToWindow(bevy.ecs.Entity),NoWindow(bevy.ecs.Entity),NotAWindow(bevy.ecs.Entity) }
+
+priv struct QueuedInput {
+    gap: u32
+    event: bevy.window.WindowEvent
+    node: Option<bevy.ecs.Entity> = .None
+}
+
+pub struct InputQueue {
+    priv pending: std.VecDeque<QueuedInput>
+    priv written: u64 = 0
+}
+
+pub fn InputQueue.new() -> InputQueue { InputQueue { pending: std.VecDeque.new<QueuedInput>() } }
+
+pub fn InputQueue.is_written(queue: InputQueue,id: QueuedInputId) -> bool { id.sequence <= queue.written }
+
+priv fn enqueue(mut queue: InputQueue,move input: QueuedInput) -> QueuedInputId {
+    queue.pending.push_back(move input)
+    QueuedInputId { sequence: queue.written + queue.pending.len() }
+}
+
+priv fn enqueue_click(
+    mut queue: InputQueue,window: bevy.ecs.Entity,node: Option<bevy.ecs.Entity>,position: bevy.math.Vec2,
+    button: bevy.input.MouseButton,hold: u32,gap: u32
+) -> QueuedInputId {
+    let cursor = bevy.window.RawCursorMoved { window,physical_position: position.as_dvec2() }
+    let _ = enqueue(mut queue,QueuedInput { gap,node,event: .CursorMoved(cursor) })
+    let press = bevy.input.MouseButtonInput { window,button,state: .Pressed }
+    let _ = enqueue(mut queue,QueuedInput { gap: 1,event: .MouseButtonInput(press) })
+    let release = bevy.input.MouseButtonInput { window,button,state: .Released }
+    enqueue(mut queue,QueuedInput { gap: hold,event: .MouseButtonInput(release) })
+}
+
+pub fn InputQueue.click_at<B>(
+    mut queue: InputQueue,w: bevy.ecs.World<B>,window: bevy.ecs.Entity,position: bevy.math.Vec2,button: bevy.input.MouseButton,hold: u32
+) -> QueuedInputId fails { ClickError } {
+    if hold == 0 { fail .ZeroHold }
+    if w.window(window).is_none() { fail .NotAWindow(window) }
+    enqueue_click(mut queue,window,.None,position,button,hold,1)
+}
+
+/// Run once after Last. The cursor uses the current center after layout
+/// and falls back to its queued position if the node disappeared.
+pub fn InputQueue.write_due_input(
+    mut queue: InputQueue,mut messages: bevy.window.WindowMessages,locate: (bevy.ecs.Entity) -> Option<bevy.math.Vec2>
+) {
+    let .Some(next) = queue.pending.pop_front() else { return }
+    if next.gap > 1 {
+        next.gap -= 1
+        queue.pending.push_front(move next)
+        return
+    }
+    let QueuedInput { event,node,.. } = move next
+    if node is .Some(id) && event is .CursorMoved(cursor) {
+        if locate(id) is .Some(center) { event = .CursorMoved(bevy.window.RawCursorMoved { window: cursor.window,physical_position: center.as_dvec2() }) }
+    }
+    let _ = messages.raw.write(move event)
+    queue.written += 1
+}

@@ -8,8 +8,8 @@ pub struct BrpStream {
 pub fn ComponentWatch.from_request(request: BrpRequest) -> ComponentWatch from {} fails { ProtocolError } {
     let .Some(params) = request.params else { fail .MissingField }
     let .Some(id) = read_entity(params) else { fail .InvalidField }
-    if request.method == "world.list_components+watch" { return ComponentWatch.list(id) }
-    if request.method != "world.get_components+watch" { fail .InvalidEnvelope }
+    let .Some(method) = std.FromName.from_name<WatchMethod>(request.method) else { fail .InvalidEnvelope }
+    if method == .List { return ComponentWatch.list(id) }
     if params.get_view("components").is_none() { fail .MissingField }
     let strict = false
     if params.get_view("strict") is .Some(raw) {
@@ -24,15 +24,22 @@ pub fn ComponentWatch.from_request(request: BrpRequest) -> ComponentWatch from {
 pub fn BrpStream.open(peer: std.os.Fd,move request: BrpRequest) -> BrpStream from {}
     needs { std.sys.Net } fails { std.sys.IoError,ProtocolError } {
     let watch = ComponentWatch.from_request(request)?
-    std.sys.Net.send(peer,std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"))?
+    std.sys.Net.send(peer,std.bytes.of_str(Headers.new().event_stream()))?
     BrpStream { id: request.id.take(),watch: move watch }
+}
+
+priv fn event_data<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut stream: BrpStream,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) -> Option<str> from {} {
+    let payload = stream.watch.poll(w,reg)?
+    let reply = BrpResponse { id: stream.id.clone(),payload: move payload }
+    .Some("data: ${reply.encode()}\n\n")
 }
 
 pub fn BrpStream.send_update<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
     mut stream: BrpStream,peer: std.os.Fd,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
 ) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
-    let .Some(payload) = stream.watch.poll(w,reg) else { return false }
-    let reply = BrpResponse { id: stream.id.clone(),payload: move payload }
-    std.sys.Net.send(peer,std.bytes.of_str("data: ${reply.encode()}\n\n"))?
+    let .Some(data) = event_data(mut stream,w,reg) else { return false }
+    std.sys.Net.send(peer,std.bytes.of_str(data))?
     true
 }

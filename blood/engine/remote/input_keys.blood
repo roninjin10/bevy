@@ -1,0 +1,71 @@
+namespace bevy.remote
+
+priv fn input_number(v: std.json.Value,limit: u64) -> u64 fails { ProtocolError } {
+    let .Some(n) = v.as_u64() else { fail .InvalidField }
+    if n > limit { fail .InvalidField }
+    n
+}
+
+priv fn input_unit<T: bevy.reflect.FromUnitName>(v: std.json.Value) -> T from {} fails { ProtocolError } {
+    let raw = input_string(v)?
+    let .Some(value) = bevy.reflect.FromUnitName.from_unit_name<T>(raw) else { fail .InvalidField }
+    move value
+}
+
+priv fn input_button(v: std.json.Value) -> bevy.input.MouseButton fails { ProtocolError } {
+    if v.len() == 1 && v.get_view("Other") is .Some(raw) { return .Other(input_number(raw,65535)?.to_u16()) }
+    input_unit<bevy.input.MouseButton>(v)?
+}
+
+priv fn native_code(v: std.json.Value) -> bevy.input.NativeKeyCode fails { ProtocolError } {
+    if v is .Object { keys,values } {
+        if keys.len() != 1 { fail .InvalidField }
+        return match keys[0] {
+            "Android" => .Android(input_number(values[0],std.u32.MAX_U64)?.to_u32()),
+            "Xkb" => .Xkb(input_number(values[0],std.u32.MAX_U64)?.to_u32()),
+            "Windows" => .Windows(input_number(values[0],65535)?.to_u16()),
+            "MacOS" => .MacOS(input_number(values[0],65535)?.to_u16()),
+            _ => { fail .InvalidField },
+        }
+    }
+    input_unit<bevy.input.NativeKeyCode>(v)?
+}
+
+priv fn input_code(v: std.json.Value) -> bevy.input.KeyCode fails { ProtocolError } {
+    if v.len() == 1 && v.get_view("Unidentified") is .Some(raw) { return .Unidentified(native_code(raw)?) }
+    input_unit<bevy.input.KeyCode>(v)?
+}
+
+priv fn input_string(v: std.json.Value) -> str from {} fails { ProtocolError } {
+    let .Some(text) = v.as_str() else { fail .InvalidField }
+    move text
+}
+
+priv fn native_key(v: std.json.Value) -> bevy.input.NativeKey from {} fails { ProtocolError } {
+    if v.len() == 1 && v.get_view("Web") is .Some(raw) { return .Web(input_string(raw)?) }
+    match native_code(v)? {
+        .Unidentified => .Unidentified,
+        .Android(n) => .Android(n),
+        .Xkb(n) => .Xkb(n),
+        .Windows(n) => .Windows(n),
+        .MacOS(n) => .MacOS(n),
+    }
+}
+
+priv fn input_key(v: std.json.Value) -> bevy.input.Key from {} fails { ProtocolError } {
+    if v is .Object { keys,values } {
+        if keys.len() != 1 { fail .InvalidField }
+        return match keys[0] {
+            "Character" => .Character(input_string(values[0])?),
+            "Unidentified" => .Unidentified(native_key(values[0])?),
+            "Dead" => {
+                if values[0].is_null() { return .Dead(.None) }
+                let text = input_string(values[0])?
+                if text.is_empty() || std.text.scalar_len(text.byte(0)) != text.len() { fail .InvalidField }
+                .Dead(.Some(std.text.scalar_at(text,0)))
+            },
+            _ => { fail .InvalidField },
+        }
+    }
+    input_unit<bevy.input.Key>(v)?
+}

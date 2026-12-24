@@ -1,0 +1,97 @@
+namespace bevy.dev_tools
+
+@derive(Copy)
+pub struct SummarySettings {
+    pub include_component_names: bool = true
+    pub include_empty_archetypes: bool = false
+    pub max_archetype_rows: Option<u64> = .Some(15)
+}
+
+pub struct ArchetypeSummary {
+    pub archetype_id: u64
+    pub entity_count: u64
+    pub component_ids: Vec<bevy.ecs.ComponentId>
+    pub component_names: Option<Vec<str>>
+    pub memory_size_per_entity: bevy.utils.MemorySize
+}
+
+pub struct WorldSummary {
+    pub total_entities: u64
+    pub total_archetypes: u64
+    pub empty_archetypes: u64
+    pub total_send_resources: u64
+    pub total_non_send_resources: u64
+    pub archetype_summaries: Vec<ArchetypeSummary>
+    pub max_archetype_rows: Option<u64>
+}
+
+pub fn ArchetypeSummary.signature_short(row: ArchetypeSummary) -> str from {} {
+    let .Some(names) = row.component_names else { return "#${row.archetype_id}" }
+    let components: Vec<str> = []
+    for name in names { components.push(bevy.reflect.shorten(std.text.replace(name,"::","."))) }
+    components.sort()
+    "${std.text.join(components,", ")} (#${row.archetype_id})"
+}
+
+pub fn WorldSummary.display(summary: WorldSummary) -> str from {} {
+    let out = std.text.Builder.new()
+    let send = summary.total_send_resources
+    let local = summary.total_non_send_resources
+    out.push_str("Summary:\nEntity count: ${summary.total_entities}\n")
+    out.push_str("Archetype count: ${summary.total_archetypes} (${summary.empty_archetypes} empty)\n")
+    out.push_str("Resource count: ${send+local} ($send `Send` + $local non-`Send`)\nArchetypes:\n")
+    let limit = summary.max_archetype_rows.unwrap_or(std.u64.MAX)
+    let n = summary.archetype_summaries.len()
+    for i in 0..n {
+        if i == limit { out.push_str("... and ${n-limit} more archetypes."); break }
+        let row = summary.archetype_summaries[i]
+        out.push_str("${i+1}. ${row.signature_short()} (${row.entity_count} entities, ${row.memory_size_per_entity.display()} per entity)\n")
+    }
+    out.finish()
+}
+
+priv fn layout<B>(w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.ComponentId) -> bevy.ecs.ComponentLayout from {} {
+    if w.component_type_id(id) is .Some(ty) && reg.get(ty) is .Some(component) {
+        return bevy.ecs.ComponentLayout { path: component_name(w,reg.types,id),bytes: component.size }
+    }
+    if id == bevy.ecs.IS_RESOURCE {
+        return bevy.ecs.ComponentLayout { path: "bevy.ecs.IsResource",bytes: std.mem.size_of<bevy.ecs.ComponentId>() }
+    }
+    w.untyped_layout(id)
+}
+
+pub fn summarize<B>(w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,settings: SummarySettings) -> WorldSummary from {} {
+    let rows: Vec<ArchetypeSummary> = []
+    let empty = 0u64
+    for index in 0..w.archetype_count() {
+        let count = w.archetype_entities(index).len()
+        if count == 0 {
+            empty += 1
+            if !settings.include_empty_archetypes { continue }
+        }
+        let bytes = 0u64
+        let names: Vec<str> = []
+        let ids: Vec<bevy.ecs.ComponentId> = []
+        for id in w.archetype_components(index) {
+            let info = layout(w,reg,id)
+            bytes += info.bytes
+            ids.push(id)
+            if settings.include_component_names { names.push(move info.path) }
+        }
+        rows.push(ArchetypeSummary {
+            archetype_id: index,entity_count: count,component_ids: move ids,
+            component_names: if settings.include_component_names { .Some(move names) } else { .None },
+            memory_size_per_entity: bevy.utils.MemorySize.new(bytes)
+        })
+    }
+    rows.sort_by({ a,b =>
+        if a.entity_count != b.entity_count { return b.entity_count.cmp(a.entity_count) }
+        if a.component_ids.len() != b.component_ids.len() { return a.component_ids.len().cmp(b.component_ids.len()) }
+        a.archetype_id.cmp(b.archetype_id)
+    })
+    WorldSummary {
+        total_entities: w.entity_count(),total_archetypes: w.archetype_count(),empty_archetypes: empty,
+        total_send_resources: w.resource_entries().len(),total_non_send_resources: 0,
+        archetype_summaries: move rows,max_archetype_rows: settings.max_archetype_rows
+    }
+}

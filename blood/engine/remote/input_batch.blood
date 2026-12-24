@@ -1,0 +1,41 @@
+namespace bevy.remote
+
+/// Suspend at the first deferred call. Subsequent inspections in a batch
+/// must see the effects of the frame that read that input.
+priv struct InputBatch {
+    values: std.json.Value
+    next: u64 = 0
+    replies: Vec<str> = []
+}
+
+priv fn input_entry<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    mut inputs: InputResponses,mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],
+    client: u64,value: std.json.Value
+) -> Option<str> from {} {
+    let .Ok(rpc) = try decode_request(value) else {
+        let id: Option<std.json.Value> = try value.get("id")
+        return .Some(invalid_rpc(move id))
+    }
+    let reply = server.handle_with_input(world,reg,mut inputs,mut ui,cameras,client,move rpc)
+    if reply is .Some(response) { return .Some(response.encode()) }
+    .None
+}
+
+priv fn run_input_batch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    mut inputs: InputResponses,mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],
+    client: u64,move batch: InputBatch
+) -> Option<str> from {} {
+    while batch.next < batch.values.len() {
+        let index = batch.next
+        batch.next += 1
+        let .Some(value) = batch.values.at_view(index) else { return .Some(invalid_request()) }
+        let .Some(answer) = input_entry(server,world,reg,mut inputs,mut ui,cameras,client,value) else {
+            inputs.batches.insert(client,move batch)
+            return .None
+        }
+        batch.replies.push(move answer)
+    }
+    .Some("[${std.text.join(batch.replies,",")}]")
+}

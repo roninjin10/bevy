@@ -1,0 +1,62 @@
+namespace bevy.dev_tools
+
+@derive(Copy,Eq)
+pub enum ClickTarget { Node(bevy.ecs.Entity),Point { window: bevy.ecs.Entity,position: bevy.math.Vec2 } }
+
+priv fn target_camera(node: bevy.ui.UiNode) -> Option<bevy.ecs.Entity> {
+    if node.computed_target is .Some(target) { return target.camera }
+    .None
+}
+
+priv fn center(node: bevy.ui.UiNode,cameras: [bevy.picking.PickingCamera]) -> bevy.math.Vec2 {
+    let point = node.global.affine.translation
+    let .Some(id) = target_camera(node) else { return point }
+    for camera in cameras {
+        if camera.entity == id && camera.camera.physical_viewport_rect() is .Some(rect) { return point.add(rect.min.as_vec2()) }
+    }
+    point
+}
+
+priv fn click_window(
+    ui: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,node: bevy.ui.UiNode,cameras: [bevy.picking.PickingCamera]
+) -> bevy.ecs.Entity fails { ClickError } {
+    if target_camera(node) is .Some(target) {
+        for camera in cameras {
+            if camera.entity != target { continue }
+            let .Some(.Window(window)) = camera.target else { fail .NotDrawnToWindow(id) }
+            if ui.window(window).is_none() { fail .NoWindow(id) }
+            return window
+        }
+        fail .NotDrawnToWindow(id)
+    }
+    let .Some(window) = primary_window(ui) else { fail .NoWindow(id) }
+    if ui.window(window).is_none() { fail .NoWindow(id) }
+    window
+}
+
+pub fn InputQueue.click(
+    mut queue: InputQueue,mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],
+    target: ClickTarget,button: bevy.input.MouseButton,hold: u32
+) -> QueuedInputId fails { ClickError } {
+    if hold == 0 { fail .ZeroHold }
+    let id = match target {
+        .Point { window,position } => { return queue.click_at(ui,window,position,button,hold)? },
+        .Node(entity) => entity,
+    }
+    let .Ok(node) = try ui.get(id) else { fail .NotANode(id) }
+    if node.computed_target.is_none() { fail .NotANode(id) }
+    let window = click_window(ui,id,node,cameras)?
+    let pos = center(node,cameras)
+    let moved = bevy.ui.ScrollIntoView.new(id).apply(mut ui)
+    enqueue_click(mut queue,window,.Some(id),pos,button,hold,if moved == 0 { 1 } else { 2 })
+}
+
+pub fn InputQueue.write_ui_input(
+    mut queue: InputQueue,mut messages: bevy.window.WindowMessages,ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera]
+) {
+    queue.write_due_input(mut messages,{ id =>
+        let .Ok(node) = try ui.get(id) else { return .None }
+        if node.computed_target.is_none() { return .None }
+        .Some(center(node,cameras))
+    })
+}

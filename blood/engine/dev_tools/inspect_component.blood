@@ -1,0 +1,71 @@
+namespace bevy.dev_tools
+
+@derive(Copy,Eq,bevy.reflect.FromUnitName)
+pub enum ComponentDetailLevel { Names,Values }
+
+@derive(Copy)
+pub struct ComponentInspectionSettings {
+    pub detail_level: ComponentDetailLevel = .Values
+    pub full_type_names: bool = true
+    pub store_reflected_value: bool = false
+    pub include_serialized_value: bool = false
+}
+
+@derive(Copy,Eq)
+pub enum ComponentInspectionError { ComponentNotFound(bevy.ecs.ComponentId),ComponentIdNotRegistered(bevy.ecs.ComponentId) }
+
+pub struct ComponentInspection {
+    pub entity: bevy.ecs.Entity
+    pub component_id: bevy.ecs.ComponentId
+    pub name: str
+    pub type_path: Option<str>
+    pub memory_size: bevy.utils.MemorySize
+    pub value: Option<str> = .None
+    pub reflected_value: Option<bevy.reflect.DynamicValue> = .None
+    pub serialized_value: Option<std.json.Value> = .None
+}
+
+priv fn snapshot<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,entity: bevy.ecs.Entity,meta: ComponentTypeMetadata
+) -> Option<bevy.reflect.DynamicValue> from {} {
+    if meta.component_id == bevy.ecs.NAME {
+        let name = w.name(entity)?
+        return .Some(bevy.reflect.DynamicValue.scalar(.Text(name.to_owned())))
+    }
+    let .Some(ty) = meta.type_id else { return .None }
+    let column = reg.get(ty)?
+    let .Ok(data) = try column.reflect(w,entity) else { return .None }
+    move data
+}
+
+priv fn json_snapshot(data: bevy.reflect.DynamicValue,types: bevy.reflect.TypeRegistry) -> Option<std.json.Value> from {} {
+    let .Ok(text) = try data.typed_json(types) else { return .None }
+    let json: Option<std.json.Value> = try std.json.Value.parse(text)
+    move json
+}
+
+pub fn inspect_component<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,entity: bevy.ecs.Entity,meta: ComponentTypeMetadata,
+    settings: ComponentInspectionSettings
+) -> ComponentInspection from {} fails { ComponentInspectionError } {
+    let key = meta.component_id
+    if w.storage_type(key).is_none() { fail .ComponentIdNotRegistered(key) }
+    if !w.has_component(entity,key) { fail .ComponentNotFound(key) }
+    let result = ComponentInspection {
+        entity,component_id: key,name: meta.name.clone(),type_path: meta.type_path.clone(),memory_size: meta.memory_size
+    }
+    if settings.detail_level == .Names && !settings.store_reflected_value && !settings.include_serialized_value { return move result }
+    if snapshot(w,reg,entity,meta) is .Some(data) {
+        if settings.detail_level == .Values {
+            result.value = .Some(if settings.full_type_names { data.display() } else { data.display_short() })
+        }
+        if settings.include_serialized_value {
+            result.serialized_value = json_snapshot(data,reg.types)
+            if key == bevy.ecs.NAME && w.name(entity) is .Some(text) { result.serialized_value = .Some(.Str { value: text.to_owned() }) }
+        }
+        if settings.store_reflected_value { result.reflected_value = .Some(move data) }
+    } else if settings.detail_level == .Values {
+        result.value = .Some(if meta.type_id.is_none() { "Dynamic Type" } else { "<Unreflectable: ${meta.name}>" })
+    }
+    move result
+}

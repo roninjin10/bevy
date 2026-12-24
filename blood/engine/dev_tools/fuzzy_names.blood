@@ -1,0 +1,73 @@
+namespace bevy.dev_tools
+
+priv struct NameMatcher<T> {
+    query: str
+    chars: Vec<std.text.Char>
+    threshold: f64
+    matches: Vec<(f64,T)> = []
+}
+
+priv fn name_matcher<T>(query: str,threshold: f64) -> NameMatcher<T> from {} {
+    let name = std.text.lower(std.text.trim(query))
+    let chars = scalars(name)
+    NameMatcher { query: move name,chars: move chars,threshold }
+}
+
+priv fn NameMatcher.add<T: std.Copy>(mut matcher: NameMatcher<T>,path: str,id: T) -> bool {
+    let short = bevy.reflect.shorten(std.text.replace(path,"::","."))
+    let label = std.text.lower(std.text.trim(short))
+    if label == matcher.query {
+        matcher.matches.clear()
+        matcher.matches.push((1.0,id))
+        return true
+    }
+    let score = similarity(matcher.chars,scalars(label))
+    if score >= matcher.threshold { matcher.matches.push((score,id)) }
+    false
+}
+
+priv fn NameMatcher.finish<T>(move matcher: NameMatcher<T>) -> Vec<(f64,T)> from { matcher } {
+    let NameMatcher { matches,.. } = move matcher
+    matches.sort_by({ a,b =>
+        if a.0 > b.0 { return .Less }
+        if a.0 < b.0 { return .Greater }
+        .Equal
+    })
+    move matches
+}
+
+pub fn fuzzy_match_entity_label(
+    labels: [(EntityLabel,bevy.ecs.Entity)],query: str,threshold: f64
+) -> Vec<(f64,bevy.ecs.Entity)> from {} {
+    let matcher = name_matcher<bevy.ecs.Entity>(query,threshold)
+    for (label,id) in labels { if matcher.add(label.label,id) { break } }
+    matcher.finish()
+}
+
+pub fn component_name<B>(
+    w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,id: bevy.ecs.ComponentId
+) -> str from {} {
+    if w.component_type_id(id) is .Some(ty) && types.get(ty) is .Some(entry) { return entry.paths.path.clone() }
+    if id == bevy.ecs.IS_RESOURCE { return "bevy.ecs.IsResource" }
+    let layout = w.untyped_layout(id)
+    move layout.path
+}
+
+pub fn fuzzy_match_component_name<B>(
+    w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,query: str,threshold: f64
+) -> Vec<(f64,bevy.ecs.ComponentId)> from {} {
+    let matcher = name_matcher<bevy.ecs.ComponentId>(query,threshold)
+    for id in w.registered_components() { if matcher.add(component_name(w,types,id),id) { break } }
+    matcher.finish()
+}
+
+pub fn fuzzy_match_resource_name<B>(
+    w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,query: str,threshold: f64
+) -> Vec<(f64,bevy.ecs.ComponentId)> from {} {
+    let matcher = name_matcher<bevy.ecs.ComponentId>(query,threshold)
+    for owner in w.resource_entries() {
+        let name = if owner.name is .Some(label) { label.clone() } else { component_name(w,types,owner.component) }
+        if matcher.add(name,owner.component) { break }
+    }
+    matcher.finish()
+}

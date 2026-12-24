@@ -1,0 +1,89 @@
+namespace bevy.reflect
+
+priv struct DisplayWriter {
+    out: std.text.Builder = std.text.Builder.new()
+    ancestry: Vec<TypeId> = []
+    short: bool
+}
+
+priv fn indent(mut writer: DisplayWriter,depth: u64) {
+    for _ in 0..depth { writer.out.push_str("  ") }
+}
+
+priv fn show_type(mut writer: DisplayWriter,v: DynamicValue,fallback: str) {
+    if v.represented is .Some(t) { writer.out.push_str(if writer.short { t.paths.short_path } else { t.paths.path }) }
+    else { writer.out.push_str(fallback) }
+}
+
+priv fn show_scalar(s: Scalar) -> str from {} {
+    if s is .Entity(id) { return id.display() }
+    let .Ok(text) = try scalar_ron(s).compact() else { return "<Opaque>" }
+    if s is .Text(_) { return std.text.replace(text,"\\'","'") }
+    move text
+}
+
+priv fn show_value(mut writer: DisplayWriter,v: DynamicValue,depth: u64) {
+    if v.represented is .Some(t) {
+        if writer.ancestry.contains(t.id) {
+            show_type(mut writer,v,"")
+            writer.out.push_str(" { ... }")
+            return
+        }
+        writer.ancestry.push(t.id.clone())
+    }
+    show_body(mut writer,v,depth)
+    if v.represented.is_some() { let _ = writer.ancestry.try_pop() }
+}
+
+priv fn show_body(mut writer: DisplayWriter,v: DynamicValue,depth: u64) {
+    let open = "("
+    let close = ")"
+    match v.shape {
+        .Opaque(s) => { writer.out.push_str(show_scalar(s)); return },
+        .Description(_) => { show_type(mut writer,v,"<Opaque>"); return },
+        .Tuple => {},
+        .TupleStruct => show_type(mut writer,v,"<Unknown TupleStruct>"),
+        .List | .Array => { open = "["; close = "]" },
+        .Map(_) | .Set(_) => { open = "{"; close = "}" },
+        .Struct(_) => {
+            show_type(mut writer,v,"<Unknown Struct>")
+            open = " {"
+            close = "}"
+        },
+        .Enum(variant) => {
+            show_type(mut writer,v,"<Unknown Enum>")
+            writer.out.push_str("::")
+            if variant.name.is_empty() { writer.out.push_str("<unnamed>") } else { writer.out.push_str(variant.name) }
+            if variant.kind == .Unit { return }
+            if variant.kind == .Struct { open = " {"; close = "}" }
+        },
+    }
+    writer.out.push_str(open)
+    if v.len() > 0 {
+        writer.out.push_str("\n")
+        for i in 0..v.len() {
+            indent(mut writer,depth+1)
+            if v.shape is .Map(index) {
+                let keys = index.indices.keys_view()
+                show_value(mut writer,keys[i].value(),depth+1)
+                writer.out.push_str(": ")
+            } else if v.name_at(i) is .Some(name) {
+                writer.out.push_str(name)
+                writer.out.push_str(": ")
+            }
+            show_value(mut writer,v.children[i],depth+1)
+            writer.out.push_str(",\n")
+        }
+        indent(mut writer,depth)
+    }
+    writer.out.push_str(close)
+}
+
+priv fn display_value(v: DynamicValue,short: bool) -> str from {} {
+    let writer = DisplayWriter { short }
+    show_value(mut writer,v,0)
+    writer.out.finish()
+}
+
+pub fn DynamicValue.display(v: DynamicValue) -> str from {} { display_value(v,false) }
+pub fn DynamicValue.display_short(v: DynamicValue) -> str from {} { display_value(v,true) }

@@ -1,0 +1,65 @@
+namespace bevy.remote
+
+test "BRP input full TCP round trip acknowledges a key only after the window consumed its release" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let client = BrpClient.localhost(std.sys.Net.local_port(listener)?)
+        let (ui,_) = input_world()?
+        let inputs = InputResponses.new()
+        let messages = bevy.window.WindowMessages.new()
+        let state = bevy.input.InputState.new(messages)
+        let server = BrpServer {}
+        let world = bevy.ecs.World.new<Sample>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let call = client.start_call("input.key",.Some(std.json.Value.parse("{\"key_code\":\"KeyA\"}")?))?
+        defer { call.close() }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move peer) }
+        let stop = std.sys.Clock.now()+2000000000
+        while !call.sent() && std.sys.Clock.now() < stop { assert call.poll_once()?.is_none() }
+        assert call.sent()
+        assert server.receive_with_input(peer,world,reg,mut inputs,mut ui,[],47)?
+        for frame in 0..3 {
+            messages.send_typed_window_events(mut ui)
+            state.update(messages)
+            assert state.keyboard.codes.pressed(.KeyA) == (frame == 1)
+            assert state.keyboard.keys.pressed(.Character("a")) == (frame == 1)
+            assert call.poll_once()?.is_none()
+            let replies = inputs.after_last(mut messages,ui,[])
+            if frame == 2 {
+                assert replies.len() == 1 && replies[0].client == 47
+                assert state.keyboard.codes.just_released(.KeyA)
+                send_reply(peer,replies[0].response)?
+            } else { assert replies.is_empty() }
+        }
+        let result: Option<BrpResponse> = .None
+        while result.is_none() && std.sys.Clock.now() < stop { result = call.poll_once()? }
+        assert result is .Some(reply) && reply.payload is .Result(.Null)
+    }
+}
+
+test "BRP input opt in advertises the three methods and leaves read only sessions unchanged" {
+    let s = BrpServer {}
+    let world = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let (ui,_) = input_world()?
+    let inputs = InputResponses.new()
+    for name in ["rpc.discover","app.info","missing","input.type"] {
+        let req = BrpRequest { method: name.clone(),id: .Some(std.json.Value.parse("5")?) }
+        let .Some(response) = s.handle_with_input(world,reg,mut inputs,mut ui,[],0,move req) else { assert false; return }
+        assert response.id is .Some(id) && id.as_u64() == .Some(5)
+        match name {
+            "rpc.discover" => {
+                let .Result(doc) = response.payload else { assert false; return }
+                assert doc.get("methods")?.len() == std.Variants.values<ReadMethod>().len()+3
+                for key in ["input.type","input.key","input.click"] { assert std.text.contains(doc.encode(),key) }
+            },
+            "app.info" => { assert response.payload is .Result(_) },
+            "missing" => { assert response.payload is .Error(e) && e.code == -32601 },
+            _ => { assert response.payload is .Error(e) && e.code == -32602 },
+        }
+    }
+    let query = BrpRequest { method: "input.key" }
+    assert dispatch(s,world,reg,query) is .Error(e) && e.code == -32601
+}

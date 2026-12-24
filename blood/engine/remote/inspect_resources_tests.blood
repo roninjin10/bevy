@@ -1,0 +1,36 @@
+namespace bevy.remote
+
+test "BRP inspect resources serializes the current value and lists every registered resource entity" {
+    let w = bevy.ecs.World.new<Config>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Config>()?
+    let s = BrpServer {}
+    w.register_components()?
+    let get = "world.inspect_resource"
+    let single = read_method(get,"{\"resource\":\"i64\",\"settings\":{\"include_serialized_value\":false}}")?
+    let .Result(absent) = dispatch(s,w,reg,single) else { assert false; return }
+    assert absent.get("value")?.as_str() == .Some("<Resource not present>") && absent.get("serialized_value")?.is_null()
+    let _ = w.insert_typed_resource(.Counter(47))?
+    let _ = w.insert_typed_resource(.Stats(Health { current: 7,max: 8 }))?
+    let .Result(counter) = dispatch(s,w,reg,single) else { assert false; return }
+    assert counter.get("serialized_value")?.as_u64() == .Some(47)
+    assert counter.get("name")?.as_str() == .Some("i64") && counter.get_view("type_id").is_none()
+    let all = BrpRequest { method: "world.inspect_all_resources" }
+    let .Result(items) = dispatch(s,w,reg,all) else { assert false; return }
+    assert items.len() == 3
+    let found = false
+    for i in 0..items.len() {
+        let item = items.at(i)?
+        if item.get("name")?.as_str() == .Some("game.Health") {
+            assert item.get("serialized_value")?.get("current")?.as_u64() == .Some(7)
+            found = true
+        }
+    }
+    assert found
+    let short = read_method(get,"{\"resource\":\"game.Health\",\"settings\":{\"full_type_names\":false}}")?
+    let .Result(health) = dispatch(s,w,reg,short) else { assert false; return }
+    assert health.get("value")?.as_str() is .Some(text) && text.starts_with("Health {")
+    let missing = read_method(get,"{\"resource\":\"bad\"}")?
+    assert dispatch(s,w,reg,missing) is .Error(e) && e.code == -23405
+    let invalid = read_method(get,"{\"resource\":\"i64\",\"settings\":{\"include_serialized_value\":0}}")?
+    assert dispatch(s,w,reg,invalid) is .Error(e) && e.code == -32602
+}

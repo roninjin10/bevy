@@ -1,0 +1,45 @@
+namespace bevy.remote
+
+test "BRP HTTP listeners keep a partial POST from blocking other clients and close pending sockets" {
+    provide { std.sys.Host } {
+        let config = RemoteHttpPlugin { port: 0,render_port: 0 }
+        assert RemoteHttpPlugin {}.address.text() == "127.0.0.1"
+        assert RemoteHttpPlugin {}.port == 15702 && RemoteHttpPlugin {}.render_port == 15703
+        config.headers.insert("X-World","main")?
+        let host = config.listen(false)?
+        defer { host.close() }
+        let render = config.listen(true)?
+        defer { render.close() }
+        assert host.port != 0 && host.port != render.port
+        let idle = host.poll({ _,_ => .None })?
+        assert idle.accepted == 0 && idle.received == 0
+        let slow = std.sys.Net.connect(std.sys.SocketAddr.localhost(host.port),.None)?
+        defer { std.sys.Net.close_quiet(move slow) }
+        std.sys.Net.send(slow,std.bytes.of_str("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{"))?
+        let client = BrpClient.localhost(host.port)
+        let call = client.start_call("app.info",.None)?
+        defer { call.close() }
+        let world = bevy.ecs.World.new<Sample>()?
+        let registry = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let service = BrpServer { app_name: "Orbit" }
+        let stop = std.sys.Clock.now()+3000000000
+        let response: Option<BrpResponse> = .None
+        let received = 0u64
+        while response.is_none() && std.sys.Clock.now() < stop {
+            response = call.poll_once()?
+            let progress = host.poll({ _,post => .Some(service.handle(world,registry,post.body)) })?
+            received += progress.received
+        }
+        assert received == 1 && host.connections() == 1
+        assert response is .Some(reply) && reply.payload is .Result(doc) && doc.get("app_name")?.as_str() == .Some("Orbit")
+        std.sys.Net.send(slow,std.bytes.of_str("}"))?
+        while host.connections() > 0 && std.sys.Clock.now() < stop {
+            let _ = host.poll({ _,post => .Some(post.body.clone()) })?
+        }
+        assert host.connections() == 0
+        let wire = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(slow,mut wire,4096)? > 0 {}
+        let text = wire.to_str()?
+        assert std.text.contains(text,"x-world: main\r\n") && text.ends_with("\r\n\r\n{}")
+    }
+}

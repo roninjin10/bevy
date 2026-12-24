@@ -1,0 +1,105 @@
+namespace bevy.remote
+
+priv fn input_world() -> (bevy.ecs.World<bevy.ui.UiNode>,bevy.ecs.Entity) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = ui.spawn_empty()?
+    ui.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    (move ui,window)
+}
+
+test "BRP input click replies after the release frame and keeps clients with equal request ids separate" {
+    let (ui,window) = input_world()?
+    let id = ui.spawn(bevy.ui.UiNode { computed_target: .Some(bevy.ui.ComputedUiTarget {}) })?
+    let inputs = InputResponses.new()
+    let messages = bevy.window.WindowMessages.new()
+    let bits = id.to_bits()
+    let win = window.to_bits()
+    let node = read_method("input.click","{\"entity\":$bits,\"hold\":3}")?
+    let point = read_method("input.click","{\"window\":$win,\"position\":[5.0,6.0],\"button\":\"Right\"}")?
+    node.id = .Some(std.json.Value.parse("7")?)
+    point.id = .Some(std.json.Value.parse("7")?)
+    assert inputs.submit(mut ui,[],20,move node).is_none()
+    assert inputs.submit(mut ui,[],21,move point).is_none()
+    for ran in 9..19 {
+        let answers = inputs.after_last(mut messages,ui,[])
+        let _ = messages.raw.drain()
+        if ran == 14 || ran == 17 {
+            assert answers.len() == 1
+            assert answers[0].client == (if ran == 14 { 20u64 } else { 21u64 })
+            assert answers[0].response.encode() == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}"
+        } else { assert answers.is_empty() }
+    }
+}
+
+test "BRP input key responses follow the upstream tap, press, type and custom numpad frames" {
+    let (ui,_) = input_world()?
+    let inputs = InputResponses.new()
+    let messages = bevy.window.WindowMessages.new()
+    let requests = [
+        read_method("input.key","{\"key_code\":\"KeyA\"}")?,
+        read_method("input.key","{\"key_code\":\"ShiftLeft\",\"state\":\"Pressed\"}")?,
+        read_method("input.type","{\"text\":\"a\"}")?,
+        read_method("input.key","{\"key_code\":\"NumpadAdd\",\"logical_key\":{\"Character\":\"+\"},\"text\":\"+\",\"hold\":2}")?,
+    ]
+    let client = 0u64
+    for request in move requests {
+        assert inputs.submit(mut ui,[],client,move request).is_none()
+        client += 1
+    }
+    let frames = [11u64,12,14,17]
+    let count = 0u64
+    for ran in 9..19 {
+        let answers = inputs.after_last(mut messages,ui,[])
+        for reply in answers {
+            assert count < frames.len() && ran == frames[count] && reply.client == count
+            assert reply.response.payload is .Result(.Null)
+            count += 1
+        }
+    }
+    assert count == 4
+}
+
+test "BRP input failures are immediate and do not delay valid input" {
+    let (ui,_) = input_world()?
+    let inputs = InputResponses.new()
+    let messages = bevy.window.WindowMessages.new()
+    inputs.has_window_events = false
+    let unavailable = inputs.submit(mut ui,[],1,read_method("input.type","{}")?)
+    assert unavailable is .Some(response) && response.payload is .Error(e) && e.code == -32603
+    inputs.has_window_events = true
+    let requests = [
+        read_method("input.click","{}")?,
+        read_method("input.click","{\"entity\":1}")?,
+        read_method("input.type","{\"text\":\"\"}")?,
+        read_method("input.key","{\"key_code\":\"KeyA\",\"hold\":0}")?,
+        read_method("input.key","{\"key_code\":\"KeyA\",\"state\":\"Pressed\",\"hold\":1}")?,
+        read_method("input.key","{\"key_code\":\"NumpadAdd\"}")?,
+        read_method("input.key","{\"key_code\":\"NotAKey\"}")?,
+    ]
+    for incoming in move requests {
+        let request = move incoming
+        request.id = .Some(std.json.Value.parse("9")?)
+        let .Some(reply) = inputs.submit(mut ui,[],1,move request) else { assert false; return }
+        assert reply.id is .Some(id) && id.as_u64() == .Some(9)
+        assert reply.payload is .Error(e) && e.code == -32602
+    }
+    assert inputs.after_last(mut messages,ui,[]).is_empty()
+    assert messages.raw.drain().is_empty()
+}
+
+test "BRP input disconnect removes just the client replies leaving events in order" {
+    let (ui,_) = input_world()?
+    let inputs = InputResponses.new()
+    let messages = bevy.window.WindowMessages.new()
+    for client in [4u64,5,4] {
+        assert inputs.submit(mut ui,[],client,read_method("input.type","{\"text\":\"a\"}")?).is_none()
+    }
+    assert inputs.disconnect(4) == 2
+    assert inputs.disconnect(4) == 0
+    for i in 0..7 {
+        let replies = inputs.after_last(mut messages,ui,[])
+        if i == 4 { assert replies.len() == 1 && replies[0].client == 5 }
+        else { assert replies.is_empty() }
+    }
+    assert messages.raw.drain().len() == 6
+}

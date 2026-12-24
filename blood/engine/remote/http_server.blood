@@ -1,0 +1,160 @@
+namespace bevy.remote
+
+pub const DEFAULT_PORT: u16 = 15702
+pub const DEFAULT_RENDER_PORT: u16 = 15703
+pub const DEFAULT_ADDR: std.sys.IpAddr = .V4(std.sys.Ipv4Addr.LOCALHOST)
+
+pub struct RemoteHttpPlugin {
+    pub address: std.sys.IpAddr = DEFAULT_ADDR
+    pub port: u16 = DEFAULT_PORT
+    pub render_port: u16 = DEFAULT_RENDER_PORT
+    pub headers: Headers = Headers.new()
+    pub max_clients: u64 = 128
+}
+
+priv linear struct HttpPeer {
+    fd: std.os.Fd
+    id: u64
+    rx: HttpReader = HttpReader { request: true }
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    pending: bool = false
+    streaming: bool = false
+}
+
+pub linear struct RemoteHttpServer {
+    pub port: u16
+    priv listener: std.os.Fd
+    priv peers: Vec<HttpPeer>
+    priv ready: Map<u64,str> = Map.new()
+    priv streams: Map<u64,HttpWatch> = Map.new()
+    priv next_id: u64 = 0
+    priv max_clients: u64
+    priv headers: Headers
+}
+
+pub struct HttpProgress {
+    pub accepted: u64 = 0
+    pub received: u64 = 0
+    pub completed: u64 = 0
+    pub disconnected: Vec<u64> = []
+    pub invalid: u64 = 0
+}
+
+pub fn RemoteHttpPlugin.listen(config: RemoteHttpPlugin,render: bool) -> RemoteHttpServer from {}
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.from_ip(config.address,if render { config.render_port } else { config.port })
+    let listener = std.sys.Net.listen(address,std.sys.ListenOptions {})?
+    errdefer { std.sys.Net.close_quiet(move listener) }
+    std.sys.Net.set_nonblocking(listener,true)?
+    let port = std.sys.Net.local_port(listener)?
+    RemoteHttpServer {
+        port,listener: move listener,peers: Vec.new_linear<HttpPeer>(),max_clients: config.max_clients,headers: config.headers.clone()
+    }
+}
+
+pub fn RemoteHttpServer.connections(host: RemoteHttpServer) -> u64 { host.peers.len_linear() }
+
+priv fn close_peer(move peer: HttpPeer) needs { std.sys.Net } {
+    let HttpPeer { fd,.. } = move peer
+    std.sys.Net.close_quiet(move fd)
+}
+
+pub fn RemoteHttpServer.close(move host: RemoteHttpServer) needs { std.sys.Net } {
+    let RemoteHttpServer { listener,peers,.. } = move host
+    std.sys.Net.close_quiet(move listener)
+    for peer in move peers { close_peer(move peer) }
+}
+
+priv fn accept_http(mut host: RemoteHttpServer) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let n = 0u64
+    while n < 16 && host.connections() < host.max_clients {
+        let fd = std.sys.Net.accept_nonblocking(host.listener) catch {
+            e => {
+                if e.kind is .WouldBlock || e.is_interrupted() { return n }
+                fail move e
+            }
+        }
+        host.peers.push_linear(HttpPeer { fd: move fd,id: host.next_id })
+        host.next_id = host.next_id.wrapping_add(1)
+        n += 1
+    }
+    n
+}
+
+@derive(Copy,Eq)
+priv enum HttpStep { Keep,Sent,Closed }
+
+priv fn advance_peer(
+    mut peer: HttpPeer,headers: Headers,mut stats: HttpProgress,handle: (u64,HttpPost) -> Option<str> from {}
+) -> HttpStep needs { std.sys.Net } fails { std.sys.IoError } {
+    if peer.tx.len() > 0 {
+        peer.sent += std.sys.Net.send_from(peer.fd,peer.tx,peer.sent)?
+        if peer.sent < peer.tx.len() { return .Keep }
+        if !peer.streaming { return .Sent }
+        peer.sent = 0
+        peer.tx = std.bytes.Bytes.new()
+        return .Keep
+    }
+    let n = std.sys.Net.recv_upto(peer.fd,mut peer.rx.buffer,65536)?
+    if n == 0 || peer.pending { return .Closed }
+    let .Ok(body) = try peer.rx.response(false) else { stats.invalid += 1; return .Closed }
+    let .Some(text) = move body else { return .Keep }
+    let post = HttpPost { path: peer.rx.path.clone(),host: peer.rx.host.clone(),body: move text }
+    peer.rx = HttpReader { request: true }
+    stats.received += 1
+    if handle(peer.id,post) is .Some(result) { peer.tx.push_str(headers.complete(result)) }
+    else { peer.pending = true }
+    .Keep
+}
+
+/// Advance each connection by at most one read or write per frame.
+/// A handler can defer the response until the application has consumed it.
+pub fn RemoteHttpServer.poll(
+    mut host: RemoteHttpServer,handle: (u64,HttpPost) -> Option<str> from {}
+) -> HttpProgress from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let stats = HttpProgress { accepted: accept_http(mut host)? }
+    if host.connections() == 0 { return move stats }
+    let active = std.mem.replace(mut host.peers,Vec.new_linear<HttpPeer>())
+    for entry in move active {
+        let peer = move entry
+        if peer.pending && host.ready.remove(peer.id) is .Some(body) {
+            peer.tx.push_str(host.headers.complete(body))
+            peer.pending = false
+        }
+        if peer.pending && peer.tx.len() == 0 && host.streams.remove(peer.id) is .Some(state) {
+            peer.streaming = true
+            if state.queue.pop_front() is .Some(chunk) { peer.tx.push_str(chunk) }
+            host.streams.insert(peer.id,move state)
+        }
+        if peer.streaming && !host.streams.contains(peer.id) {
+            stats.disconnected.push(peer.id)
+            close_peer(move peer)
+            continue
+        }
+        let step = advance_peer(mut peer,host.headers,mut stats,handle) catch {
+            e => if e.kind is .WouldBlock || e.is_interrupted() { HttpStep.Keep } else { HttpStep.Closed }
+        }
+        if step == .Keep { host.peers.push_linear(move peer) }
+        else {
+            if step == .Sent { stats.completed += 1 } else { stats.disconnected.push(peer.id) }
+            let _ = host.streams.remove(peer.id)
+            close_peer(move peer)
+        }
+    }
+    move stats
+}
+
+pub fn RemoteHttpServer.pending_count(host: RemoteHttpServer) -> u64 {
+    let n = 0u64
+    for peer in host.peers.view_linear() { if peer.pending && !host.streams.contains(peer.id) && !host.ready.contains(peer.id) { n += 1 } }
+    n
+}
+
+pub fn RemoteHttpServer.respond(mut host: RemoteHttpServer,client: u64,move body: str) -> bool {
+    if host.streams.contains(client) || host.ready.contains(client) { return false }
+    for peer in host.peers.view_linear() {
+        if peer.id == client && peer.pending { host.ready.insert(client,move body); return true }
+    }
+    false
+}

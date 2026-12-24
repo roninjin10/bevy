@@ -6,6 +6,7 @@ pub struct BrpServer {
     pub app_name: str = "bevy"
     pub render: bool = false
     pub address: Option<str> = .None
+    pub labels: bevy.dev_tools.LabelResolutionRegistry = bevy.dev_tools.LabelResolutionRegistry.defaults()
     pub schedules: BrpSchedules = BrpSchedules {}
     pub diagnostics: bevy.diagnostic.DiagnosticsStore = bevy.diagnostic.DiagnosticsStore.new()
 }
@@ -17,6 +18,13 @@ priv fn dispatch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
         return .Error(BrpError { code: -32601,message: "Method `${request.method}` not found" })
     }
     match method {
+        .InspectResource => inspect_resources_response(server,w,reg,request,false),
+        .InspectAllResources => inspect_resources_response(server,w,reg,request,true),
+        .Inspect => inspect_response(server,w,reg,request,false),
+        .InspectComponent => inspect_response(server,w,reg,request,true),
+        .ComponentMetadata => metadata_response(server,w,reg,request,true),
+        .InspectType => metadata_response(server,w,reg,request,false),
+        .Summarize => summary_response(w,reg,request),
         .ListDiagnostics | .GetDiagnostics => diagnostics_response(server.diagnostics,request,method == .ListDiagnostics),
         .ListSchedules => list_schedules(server.schedules),
         .ScheduleGraph => schedule_graph(server.schedules,request),
@@ -47,8 +55,10 @@ priv fn dispatch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
     }
 }
 
-priv fn invalid_request() -> str {
-    BrpResponse { payload: .Error(BrpError { code: -32600,message: "Invalid Request" }) }.encode()
+priv fn invalid_request() -> str { invalid_rpc(.None) }
+
+priv fn invalid_rpc(move id: Option<std.json.Value>) -> str from {} {
+    BrpResponse { id: move id,payload: .Error(BrpError { code: -32600,message: "Invalid Request" }) }.encode()
 }
 
 pub fn BrpServer.handle<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
@@ -57,25 +67,25 @@ pub fn BrpServer.handle<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
     handle_batch(text,{ request => dispatch(server,w,reg,request) })
 }
 
+priv fn respond_to_value(value: std.json.Value,handle: (BrpRequest) -> BrpPayload from {}) -> str from {} {
+    let .Ok(request) = try decode_request(value) else {
+        let id: Option<std.json.Value> = try value.get("id")
+        return invalid_rpc(move id)
+    }
+    let payload = handle(request)
+    BrpResponse { id: request.id.take(),payload: move payload }.encode()
+}
+
 priv fn handle_batch(text: str,handle: (BrpRequest) -> BrpPayload from {}) -> str from {} {
     let .Ok(value) = try std.json.Value.parse(text) else { return invalid_request() }
-    let batch: Vec<BrpRequest> = []
-    if value is .List { items } {
-        for i in 0..items.len() {
-            let .Ok(request) = try decode_request(items[i]) else { return invalid_request() }
-            batch.push(move request)
-        }
-    } else {
-        let .Ok(request) = try decode_request(value) else { return invalid_request() }
-        batch.push(move request)
-    }
-    let replies: Vec<str> = []
-    for request in move batch {
-        let payload = handle(request)
-        let reply = BrpResponse { id: request.id.take(),payload: move payload }
-        replies.push(reply.encode())
-    }
-    if value.is_array() { "[${std.text.join(replies,",")}]" } else { replies[0].clone() }
+    handle_value(value,handle)
+}
+
+priv fn handle_value(value: std.json.Value,handle: (BrpRequest) -> BrpPayload from {}) -> str from {} {
+    let .List { items } = value else { return respond_to_value(value,handle) }
+    let replies = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() { replies.push(respond_to_value(items[i],handle)) }
+    "[${std.text.join(replies,",")}]"
 }
 
 pub fn BrpServer.serve_one<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(

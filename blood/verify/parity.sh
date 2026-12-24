@@ -40,6 +40,23 @@ diagnostic=../crates/bevy_inspector/src/diagnostic_list.rs
     sed -n '/^fn bucket_means(/,/^fn write_rows(/p' "$diagnostic" | sed '$d'
 } > .blood/reference/diagnostic_list.rs
 cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin diagnostic_list > .blood/reference/diagnostic_list.bin
+# Compile the pinned developer-tools matcher, substituting only the two input types.
+sed -n '/^pub fn fuzzy_match_entity_label(/,/^}$/p' ../crates/bevy_dev_tools/src/inspection/fuzzy_name_matching.rs > .blood/reference/inspection_names.rs
+cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin inspection_names > .blood/reference/inspection_names.bin
+# Exercise the pinned US layout with the declared input variants as local fixture types.
+layout=../crates/bevy_dev_tools/src/synthetic_input/us_layout.rs
+{
+    printf '%s\n' '#[derive(Clone, Copy, Debug, PartialEq)] enum KeyCode { Unmapped,'
+    grep -Eo 'KeyCode::[A-Za-z0-9_]+' "$layout" | LC_ALL=C sort -u | sed 's/^KeyCode:://;s/$/,/'
+    printf '%s\n' '}' '#[derive(Debug)] enum Key { Character(String),'
+    grep -Eo 'Key::[A-Za-z0-9_]+' "$layout" | LC_ALL=C sort -u | grep -v '^Key::Character$' | sed 's/^Key:://;s/$/,/'
+    printf '%s\n' '}' 'const CODES: &[KeyCode] = &['
+    grep -Eo 'KeyCode::[A-Za-z0-9_]+' "$layout" | LC_ALL=C sort -u | sed 's/$/,/'
+    printf '%s\n' '];' 'mod layout { use super::{Key,KeyCode};'
+    sed -n '/^const PRINTABLE:/,$p' "$layout"
+    printf '%s\n' '}'
+} > .blood/reference/us_layout.rs
+cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin us_layout > .blood/reference/us_layout.bin
 # Exercise Bevy's real debug stepping resource with all four-frame action sequences.
 cargo run --quiet --locked --manifest-path verify/stepping/Cargo.toml --bin stepping > .blood/reference/stepping.bin
 if [ "$clean_target" = 1 ]; then

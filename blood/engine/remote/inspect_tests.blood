@@ -1,0 +1,53 @@
+namespace bevy.remote
+
+test "BRP inspect returns entity labels, spawn ticks and serialized components with partial settings" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let s = BrpServer {}
+    let id = w.spawn_typed([.Health(Health { current: 7,max: 8 })])?
+    w.insert_input(id,[.Name("Player")])?
+    let bits = id.to_bits()
+    let request = read_method("world.inspect","{\"entity\":$bits}")?
+    let .Result(doc) = dispatch(s,w,reg,request) else { assert false; return }
+    assert doc.get("label")?.get("label")?.as_str() == .Some("Player")
+    assert doc.get("label")?.get("origin")?.as_str() == .Some("Custom")
+    assert doc.get("spawn_details")?.get("tick")?.as_u64() == .Some(w.spawn_tick(id).get()?.value.to_u64())
+    assert doc.get("entity")?.as_u64() == .Some(bits)
+    let rows = doc.get("components")?
+    assert rows.len() == 2
+    let found = false
+    for i in 0..rows.len() {
+        let row = rows.at(i)?
+        if row.get("name")?.as_str() != .Some("game.Health") { continue }
+        found = true
+        assert row.get("type_path")?.as_str() == .Some("game.Health")
+        assert row.get("serialized_value")?.get("current")?.as_u64() == .Some(7)
+        assert row.get("value")?.as_str() == .Some("game.Health {\n  current: 7,\n  max: 8,\n}")
+    }
+    assert found
+    let limited = read_method("world.inspect","{\"entity\":$bits,\"settings\":{\"include_components\":false}}")?
+    let .Result(small) = dispatch(s,w,reg,limited) else { assert false; return }
+    assert small.get("components")?.is_null() && small.get("total_memory_size")?.is_null()
+    assert small.get("label")?.get("label")?.as_str() == .Some("Player")
+    assert w.despawn(id)
+    assert dispatch(s,w,reg,request) is .Error(e) && e.code == -23401
+}
+
+test "BRP inspect component always requests typed JSON even for names only" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let s = BrpServer {}
+    let id = w.spawn_typed([.Health(Health { current: 7,max: 8 })])?
+    let bits = id.to_bits()
+    let method = "world.inspect_component"
+    let item = read_method(method,"{\"entity\":$bits,\"component\":\"game.Health\",\"settings\":{\"detail_level\":\"Names\",\"include_serialized_value\":false}}")?
+    let .Result(row) = dispatch(s,w,reg,item) else { assert false; return }
+    assert row.get("value")?.is_null()
+    assert row.get("serialized_value")?.get("max")?.as_u64() == .Some(8)
+    let wrong = read_method(method,"{\"entity\":$bits,\"component\":\"game.Health\",\"settings\":{\"detail_level\":\"Wrong\"}}")?
+    assert dispatch(s,w,reg,wrong) is .Error(e) && e.code == -32602
+    let missing = read_method(method,"{\"entity\":$bits,\"component\":\"game.Missing\"}")?
+    assert dispatch(s,w,reg,missing) is .Error(e) && e.code == -23405
+    assert w.despawn(id)
+    assert dispatch(s,w,reg,item) is .Error(e) && e.code == -23403
+}

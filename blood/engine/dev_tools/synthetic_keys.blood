@@ -1,0 +1,102 @@
+namespace bevy.dev_tools
+
+@derive(Copy,Eq)
+pub enum KeyAction { Tap(u32),Press,Release }
+
+@derive(Copy,Eq)
+pub enum KeyError { ZeroHold,EmptyText,UnknownKey(bevy.input.KeyCode),NoPrimaryWindow,NotAWindow(bevy.ecs.Entity) }
+
+// One US layout for both physical-key lookup and typing.
+priv const PRINTABLE: [(bevy.input.KeyCode,str,str);47] = [
+    (.Backquote,"`","~"),(.Minus,"-","_"),(.Equal,"=","+"),(.BracketLeft,"[","{"),
+    (.BracketRight,"]","}"),(.Backslash,"\\","|"),(.Semicolon,";",":"),(.Quote,"'","\""),
+    (.Comma,",","<"),(.Period,".",">"),(.Slash,"/","?"),(.Digit0,"0",")"),
+    (.Digit1,"1","!"),(.Digit2,"2","@"),(.Digit3,"3","#"),(.Digit4,"4","$$"),
+    (.Digit5,"5","%"),(.Digit6,"6","^"),(.Digit7,"7","&"),(.Digit8,"8","*"),
+    (.Digit9,"9","("),(.KeyA,"a","A"),(.KeyB,"b","B"),(.KeyC,"c","C"),
+    (.KeyD,"d","D"),(.KeyE,"e","E"),(.KeyF,"f","F"),(.KeyG,"g","G"),
+    (.KeyH,"h","H"),(.KeyI,"i","I"),(.KeyJ,"j","J"),(.KeyK,"k","K"),
+    (.KeyL,"l","L"),(.KeyM,"m","M"),(.KeyN,"n","N"),(.KeyO,"o","O"),
+    (.KeyP,"p","P"),(.KeyQ,"q","Q"),(.KeyR,"r","R"),(.KeyS,"s","S"),
+    (.KeyT,"t","T"),(.KeyU,"u","U"),(.KeyV,"v","V"),(.KeyW,"w","W"),
+    (.KeyX,"x","X"),(.KeyY,"y","Y"),(.KeyZ,"z","Z")
+]
+
+priv fn logical_key(code: bevy.input.KeyCode) -> (bevy.input.Key,Option<str>) fails { KeyError } {
+    if code == .Space { return (.Space,.Some(" ")) }
+    for (key,plain,_) in PRINTABLE {
+        if key == code { return (.Character(plain.clone()),.Some(plain.clone())) }
+    }
+    let named: bevy.input.Key = match code {
+        .Enter => .Enter,
+        .Tab => .Tab,
+        .Escape => .Escape,
+        .Backspace => .Backspace,
+        .Delete => .Delete,
+        .Insert => .Insert,
+        .Home => .Home,
+        .End => .End,
+        .PageUp => .PageUp,
+        .PageDown => .PageDown,
+        .ArrowUp => .ArrowUp,
+        .ArrowDown => .ArrowDown,
+        .ArrowLeft => .ArrowLeft,
+        .ArrowRight => .ArrowRight,
+        .ShiftLeft | .ShiftRight => .Shift,
+        .ControlLeft | .ControlRight => .Control,
+        .AltLeft | .AltRight => .Alt,
+        .SuperLeft | .SuperRight => .Super,
+        .F1 => .F1,
+        .F2 => .F2,
+        .F3 => .F3,
+        .F4 => .F4,
+        .F5 => .F5,
+        .F6 => .F6,
+        .F7 => .F7,
+        .F8 => .F8,
+        .F9 => .F9,
+        .F10 => .F10,
+        .F11 => .F11,
+        .F12 => .F12,
+        _ => { fail .UnknownKey(code) },
+    }
+    (move named,.None)
+}
+
+priv fn keyboard_window<B>(w: bevy.ecs.World<B>,window: Option<bevy.ecs.Entity>) -> bevy.ecs.Entity fails { KeyError } {
+    if window is .Some(id) {
+        if w.window(id).is_none() { fail .NotAWindow(id) }
+        return id
+    }
+    let .Some(primary) = primary_window(w) else { fail .NoPrimaryWindow }
+    primary
+}
+
+priv fn primary_window<B>(w: bevy.ecs.World<B>) -> Option<bevy.ecs.Entity> {
+    let ids = w.query(bevy.ecs.Query { filter: .With(bevy.ecs.PRIMARY_WINDOW) })
+    if ids.len() == 1 { .Some(ids[0]) } else { .None }
+}
+
+priv fn enqueue_key(mut queue: InputQueue,move event: bevy.input.KeyboardInput,action: KeyAction) -> QueuedInputId {
+    let gap = 1u32
+    if action is .Tap(hold) {
+        let _ = enqueue(mut queue,QueuedInput { gap,event: .KeyboardInput(event.clone()) })
+        gap = hold
+    }
+    if action != .Press { event.state = .Released }
+    enqueue(mut queue,QueuedInput { gap,event: .KeyboardInput(move event) })
+}
+
+pub fn InputQueue.key<B>(
+    mut queue: InputQueue,w: bevy.ecs.World<B>,target: Option<bevy.ecs.Entity>,code: bevy.input.KeyCode,
+    move logical: Option<bevy.input.Key>,move text: Option<str>,action: KeyAction
+) -> QueuedInputId fails { KeyError } {
+    if action == .Tap(0) { fail .ZeroHold }
+    let window = keyboard_window(w,target)?
+    let key = if move logical is .Some(value) { move value } else {
+        let (value,plain) = logical_key(code)?
+        if text.is_none() { text = move plain }
+        move value
+    }
+    enqueue_key(mut queue,bevy.input.KeyboardInput { window,key_code: code,logical_key: move key,state: .Pressed,text: move text,repeat: false },action)
+}

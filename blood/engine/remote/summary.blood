@@ -1,0 +1,56 @@
+namespace bevy.remote
+
+priv fn setting_bool(settings: std.json.Value,name: str,fallback: bool) -> bool fails { ProtocolError } {
+    let .Some(raw) = settings.get_view(name) else { return fallback }
+    let .Some(b) = raw.as_bool() else { fail .InvalidField }
+    b
+}
+
+priv fn summary_settings(request: BrpRequest) -> bevy.dev_tools.SummarySettings fails { ProtocolError } {
+    let settings = bevy.dev_tools.SummarySettings {}
+    let .Some(p) = request.params else { return settings }
+    if !p.is_object() { fail .InvalidField }
+    let .Some(v) = p.get_view("settings") else { return settings }
+    if !v.is_object() { fail .InvalidField }
+    settings.include_empty_archetypes = setting_bool(v,"include_empty_archetypes",settings.include_empty_archetypes)?
+    settings.include_component_names = setting_bool(v,"include_component_names",settings.include_component_names)?
+    if v.get_view("max_archetype_rows") is .Some(limit) {
+        if !limit.is_null() && limit.as_u64().is_none() { fail .InvalidField }
+        settings.max_archetype_rows = limit.as_u64()
+    }
+    settings
+}
+
+priv fn component_ids(mut out: std.json.Writer,ids: [bevy.ecs.ComponentId]) {
+    out.begin_array()
+    for id in ids { out.u64(id.index_value()) }
+    out.end_array()
+}
+
+priv fn summary_response<B>(w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest) -> BrpPayload from {} {
+    let .Ok(settings) = try summary_settings(request) else { return invalid_params() }
+    let report = bevy.dev_tools.summarize(w,reg,settings)
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("total_entities",report.total_entities)
+    out.field_u64("total_archetypes",report.total_archetypes)
+    out.field_u64("empty_archetypes",report.empty_archetypes)
+    out.field_u64("total_send_resources",report.total_send_resources)
+    out.field_u64("total_non_send_resources",report.total_non_send_resources)
+    out.key("archetype_summaries")
+    out.begin_array()
+    for row in report.archetype_summaries {
+        out.begin_object()
+        out.field_u64("archetype_id",row.archetype_id)
+        out.field_u64("entity_count",row.entity_count)
+        out.key("component_ids")
+        component_ids(mut out,row.component_ids)
+        out.field("component_names",row.component_names)
+        out.field_u64("memory_size_per_entity",row.memory_size_per_entity.bytes)
+        out.end_object()
+    }
+    out.end_array()
+    out.field("max_archetype_rows",report.max_archetype_rows)
+    out.end_object()
+    json_result(out.finish())
+}

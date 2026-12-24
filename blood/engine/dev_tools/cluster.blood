@@ -1,0 +1,60 @@
+namespace bevy.dev_tools
+
+priv struct Cluster {
+    signature: Set<bevy.ecs.ComponentId>
+    group: EntityGrouping
+}
+
+priv fn distance(a: Set<bevy.ecs.ComponentId>,b: Set<bevy.ecs.ComponentId>) -> f32 {
+    if a.is_empty() && b.is_empty() { return 0.0 }
+    let overlap = 0u64
+    for key in a.items_view() { if b.contains(key) { overlap += 1 } }
+    1.0-overlap.to_f32()/(a.len()+b.len()-overlap).to_f32()
+}
+
+/// Traverse pairs in lexicographic order. Keeping the first equal
+/// distance implements Bevy's lower-index tie breaker.
+priv fn closest(clusters: [Cluster]) -> (u64,u64) {
+    let best = 2.0f32
+    let low = 0u64
+    let high = 1u64
+    for i in 0..clusters.len() {
+        for j in (i+1)..clusters.len() {
+            let score = distance(clusters[i].signature,clusters[j].signature)
+            if score < best { best = score; low = i; high = j }
+        }
+    }
+    (low,high)
+}
+
+priv fn cluster<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> EntityGrouping from {} {
+    let bins = Map.new<u64,Vec<bevy.ecs.Entity>>()
+    for id in ids {
+        if w.location(id) is .Some(loc) { bins.push_entry(loc.archetype,id) }
+    }
+    let order = bins.keys()
+    order.sort()
+    let clusters = Vec.with_capacity<Cluster>(order.len())
+    for index in order {
+        let keys = Set.new<bevy.ecs.ComponentId>()
+        for key in w.archetype_components(index) { let _ = keys.insert(key) }
+        let members = bins.take_or(index,[])
+        let group = EntityGrouping { entities: alphabetical_ids(w,members) }
+        clusters.push(Cluster { signature: move keys,group: move group })
+    }
+    while clusters.len() > 1 {
+        let (low,high) = closest(clusters)
+        let .Some(right) = clusters.try_remove(high) else { assert false; break }
+        let .Some(left) = clusters.try_remove(low) else { assert false; break }
+        let shared = Set.intersection(move left.signature,move right.signature)
+        let group = EntityGrouping { sub_groups: [move left.group,move right.group] }
+        clusters.push(Cluster { signature: move shared,group: move group })
+    }
+    if clusters.try_pop() is .Some(last) { return move last.group }
+    EntityGrouping {}
+}
+
+pub fn EntityGrouping.archetype_similarity<B>(w: bevy.ecs.World<B>,ids: [bevy.ecs.Entity]) -> EntityGrouping from {} {
+    let selected = alive(w,ids)
+    cluster(w,selected.items_view())
+}

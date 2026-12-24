@@ -1,0 +1,53 @@
+namespace bevy.remote
+
+priv struct HttpWatch {
+    stream: BrpStream
+    queue: std.VecDeque<str> = std.VecDeque.new<str>()
+}
+
+pub fn RemoteHttpServer.stream_count(host: RemoteHttpServer) -> u64 { host.streams.len() }
+
+/// Serve read methods and component event streams. Poll the world once
+/// per subscription per frame, even when an earlier send is still pending.
+pub fn RemoteHttpServer.poll_world<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut host: RemoteHttpServer,server: BrpServer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) -> HttpProgress from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let opened = Map.new<u64,BrpStream>()
+    let progress = host.poll({ client,post =>
+        let .Ok(value) = try std.json.Value.parse(post.body) else { return .Some(invalid_request()) }
+        if !value.is_array() && (try decode_request(value)) is .Ok(request) &&
+            std.FromName.from_name<WatchMethod>(request.method).is_some() {
+            let .Ok(watch) = try ComponentWatch.from_request(request) else {
+                let error = BrpError { code: -32602,message: "Invalid watch parameters" }
+                return .Some(BrpResponse { id: request.id.take(),payload: .Error(move error) }.encode())
+            }
+            opened.insert(client,BrpStream { id: request.id.take(),watch: move watch })
+            return .None
+        }
+        .Some(handle_value(value,{ request =>
+            if std.FromName.from_name<WatchMethod>(request.method).is_some() {
+                return .Error(BrpError { code: -32600,message: "Streaming can not be used in batch requests" })
+            }
+            if request.method == "rpc.discover" { return discover(server,.Watch) }
+            dispatch(server,w,reg,request)
+        }))
+    })?
+    for peer in host.peers.view_linear() {
+        if !peer.pending { continue }
+        if opened.remove(peer.id) is .Some(stream) {
+            let state = HttpWatch { stream: move stream }
+            let head = host.headers.event_stream()
+            let first = event_data(mut state.stream,w,reg) ?? ""
+            state.queue.push_back("$head$first")
+            host.streams.insert(peer.id,move state)
+            continue
+        }
+        let .Some(state) = host.streams.remove(peer.id) else { continue }
+        if event_data(mut state.stream,w,reg) is .Some(chunk) {
+            if state.queue.len() >= 8 { continue }
+            state.queue.push_back(move chunk)
+        }
+        host.streams.insert(peer.id,move state)
+    }
+    move progress
+}

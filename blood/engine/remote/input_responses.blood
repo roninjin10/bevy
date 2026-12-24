@@ -1,0 +1,98 @@
+namespace bevy.remote
+
+priv struct PendingInput {
+    client: u64
+    id: Option<std.json.Value>
+    last: bevy.dev_tools.QueuedInputId
+}
+
+pub struct InputReply { pub client: u64,pub response: BrpResponse }
+
+pub struct InputResponses {
+    pub has_window_events: bool = true
+    priv batches: Map<u64,InputBatch> = Map.new()
+    priv pending: std.VecDeque<PendingInput>
+    priv queue: bevy.dev_tools.InputQueue
+}
+
+pub fn InputResponses.new() -> InputResponses {
+    InputResponses { pending: std.VecDeque.new<PendingInput>(),queue: bevy.dev_tools.InputQueue.new() }
+}
+
+priv fn queue_input(
+    mut q: bevy.dev_tools.InputQueue,mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],move input: BrpInput
+) -> bevy.dev_tools.QueuedInputId fails { bevy.dev_tools.KeyError,bevy.dev_tools.ClickError } {
+    match move input {
+        .Click { target,button,hold } => q.click(mut ui,cameras,target,button,hold)?,
+        .Type { window,text } => q.type_text(ui,window,text)?,
+        .Key { window,code,logical,text,action } => q.key(ui,window,code,move logical,move text,action)?,
+    }
+}
+
+priv fn input_problem(move id: Option<std.json.Value>,move message: str) -> Option<BrpResponse> from { id,message } {
+    .Some(BrpResponse { id: move id,payload: .Error(BrpError { code: -32602,message: move message }) })
+}
+
+pub fn InputResponses.submit(
+    mut inputs: InputResponses,mut ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],
+    client: u64,move request: BrpRequest
+) -> Option<BrpResponse> from { request } {
+    let id = request.id.take()
+    if !inputs.has_window_events {
+        return .Some(BrpResponse { id: move id,payload: .Error(BrpError {
+            code: -32603,message: "the app can't receive input: it has no `WindowEvent` messages"
+        }) })
+    }
+    let input = BrpInput.decode(request) catch {
+        InputParamError.InvalidClickTarget => { return input_problem(move id,"a click takes an `entity`, or a `window` and a `position`") },
+        InputParamError.ConflictingState => { return input_problem(move id,"a key takes a `state` or a `hold`, not both") },
+        ProtocolError.InvalidEnvelope | ProtocolError.InvalidVersion | ProtocolError.UnknownField |
+        ProtocolError.DuplicateField | ProtocolError.MissingField | ProtocolError.InvalidField => {
+            return input_problem(move id,"Invalid parameters")
+        },
+    }
+    let last = queue_input(mut inputs.queue,mut ui,cameras,move input) catch {
+        bevy.dev_tools.ClickError.ZeroHold => { return input_problem(move id,"a click is held for at least one frame") },
+        bevy.dev_tools.ClickError.NotANode(e) => { return input_problem(move id,"${e.display()} is not a UI node") },
+        bevy.dev_tools.ClickError.NotDrawnToWindow(e) => { return input_problem(move id,"${e.display()} is not drawn to a window") },
+        bevy.dev_tools.ClickError.NoWindow(e) => { return input_problem(move id,"${e.display()} has no window to be drawn in") },
+        bevy.dev_tools.ClickError.NotAWindow(e) | bevy.dev_tools.KeyError.NotAWindow(e) => { return input_problem(move id,"${e.display()} is not a window") },
+        bevy.dev_tools.KeyError.ZeroHold => { return input_problem(move id,"a key is held for at least one frame") },
+        bevy.dev_tools.KeyError.EmptyText => { return input_problem(move id,"there is no text to type") },
+        bevy.dev_tools.KeyError.NoPrimaryWindow => { return input_problem(move id,"there is no primary window") },
+        bevy.dev_tools.KeyError.UnknownKey(code) => {
+            let name = bevy.reflect.VariantName.variant_name(code)
+            return input_problem(move id,"$name has no logical key on a US keyboard; give one explicitly")
+        },
+    }
+    inputs.pending.push_back(PendingInput { client,id: move id,last })
+    .None
+}
+
+/// Call after Last, before the next frame. An event is acknowledged one
+/// frame after it was written, once the window systems could read it.
+pub fn InputResponses.after_last(
+    mut inputs: InputResponses,mut messages: bevy.window.WindowMessages,
+    ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera]
+) -> Vec<InputReply> from {} {
+    let replies: Vec<InputReply> = []
+    while inputs.pending.front() is .Some(next) && inputs.queue.is_written(next.last) {
+        let .Some(item) = inputs.pending.pop_front() else { break }
+        let PendingInput { client,id,.. } = move item
+        replies.push(InputReply { client,response: BrpResponse { id: move id,payload: .Result(.Null) } })
+    }
+    inputs.queue.write_ui_input(mut messages,ui,cameras)
+    move replies
+}
+
+/// Remove a client's responders. Keep queued button releases so the
+/// application's input state remains consistent.
+pub fn InputResponses.disconnect(mut inputs: InputResponses,client: u64) -> u64 {
+    let _ = inputs.batches.remove(client)
+    let n = inputs.pending.len()
+    for _ in 0..n {
+        let .Some(item) = inputs.pending.pop_front() else { break }
+        if item.client != client { inputs.pending.push_back(move item) }
+    }
+    n-inputs.pending.len()
+}
