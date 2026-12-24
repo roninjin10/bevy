@@ -1,0 +1,60 @@
+namespace bevy.inspector
+
+test "Inspector remote sync spawns children first, tracks only selected changes and reverses parents in one poll" {
+    let c = RemoteConnection.new()
+    let source = RemoteSource { host: "local",port: 15702 }
+    assert c.bind(.Some(source.clone()))
+    connect_demo(mut c,0)?
+    let a = bevy.ecs.Entity.new(5,1)?
+    let b = bevy.ecs.Entity.new(6,0)?
+    let selected: Option<InspectableEntity> = .Some(InspectableEntity { entity: a,source: .Remote(source.clone()) })
+    let registry = bevy.ecs.ComponentRegistry.new<Data>()?
+    let remote = RemoteWorld.new<Data>()?
+    let child = PolledRow { entity: a,reflected: true,components: TreeComponents { parent: .Some(b) } }
+    let parent = PolledRow { entity: b,reflected: true }
+    let _ = c.snapshot.set([child.clone(),parent.clone()],true)
+    let first = remote.sync(mut c,registry,mut selected)?
+    assert first.tree && first.selection && !first.reset && remote.world().parent(a) == .Some(b)
+    let _ = c.snapshot.set([child.clone(),parent.clone()],true)
+    assert remote.sync(mut c,registry,mut selected)? == MirrorChanges {}
+    parent.components.name = .Some("Calypso")
+    let _ = c.snapshot.set([child.clone(),parent.clone()],true)
+    let change = remote.sync(mut c,registry,mut selected)?
+    assert change.tree && !change.selection
+    child.components.parent = .None
+    parent.components.parent = .Some(a)
+    let _ = c.snapshot.set([parent.clone(),child.clone()],true)
+    assert remote.sync(mut c,registry,mut selected)?.selection
+    assert remote.world().parent(b) == .Some(a) && remote.world().parent(a).is_none()
+    let _ = c.snapshot.set([move parent],true)
+    assert remote.sync(mut c,registry,mut selected)?.selection
+    assert remote.contains(b) && !remote.contains(a)
+}
+
+test "Inspector remote sync rebuilds a restarted world, requests full data and keeps a selection from a different source" {
+    let c = RemoteConnection.new()
+    let source = RemoteSource { host: "local",port: 15702 }
+    assert c.bind(.Some(source.clone()))
+    connect_demo(mut c,0)?
+    let old = bevy.ecs.Entity.new(9,5)?
+    let fresh = bevy.ecs.Entity.new(9,0)?
+    let remote = RemoteWorld.new<Data>()?
+    remote.index_limit = 100
+    let registry = bevy.ecs.ComponentRegistry.new<Data>()?
+    let sel: Option<InspectableEntity> = .Some(InspectableEntity { entity: old,source: .Remote(move source) })
+    let request = c.poll(at_ms(0)).get()?
+    assert c.finish(request.id,.Rows([PolledRow { entity: old,reflected: true }]),at_ms(0))
+    let _ = remote.sync(mut c,registry,mut sel)?
+    assert remote.contains(old) && sel.is_some()
+    let poll = c.poll(at_ms(500)).get()?
+    assert poll.kind == .Tree
+    assert c.finish(poll.id,.Rows([PolledRow { entity: fresh,reflected: true }]),at_ms(500))
+    let result = remote.sync(mut c,registry,mut sel)?
+    assert result.reset && result.restarted && result.tree && result.selection && sel.is_none()
+    assert remote.index_limit == 100 && remote.contains(fresh) && !remote.contains(old)
+    assert c.poll(at_ms(1000)).get()?.kind == .Full
+    sel = .Some(InspectableEntity { entity: fresh })
+    c.snapshot.clear()
+    assert remote.sync(mut c,registry,mut sel)?.reset
+    assert sel.is_some() && remote.entities().is_empty()
+}

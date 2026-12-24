@@ -1,0 +1,58 @@
+namespace bevy.ecs
+
+test "System stepping evaluates conditions while paused and advances past a rejected system" {
+    let s = Schedule.new<u8>()
+    let group = s.add_set()
+    let a = s.add_system(1)
+    let b = s.add_system(2)
+    s.in_set(a,group)?
+    s.in_set(b,group)?
+    s.chain([a,b])?
+    s.run_if(group,3)?
+    s.run_if(a,4)?
+    let step = Stepping.new()
+    step.add_schedule("Main")
+    step.enable()
+    for frame in 0..3 {
+        if frame != 0 { step.step_frame() }
+        step.begin_frame()
+        let log: Vec<u8> = []
+        s.run_stepped(mut step,"Main",{ event =>
+            match event {
+                .Check(_,code) => { log.push(code); .Ok(code == 3) },
+                .Run(_,code) => { log.push(code); .Ok(true) },
+                .ApplyDeferred => .Err(.ApplyFailed),
+            }
+        })?
+        if frame == 2 { assert log == [3,4,2] }
+        else { assert log == [3,4] }
+    }
+}
+
+test "System stepping gives deferred barriers a cursor and leaves skipped system ticks unchanged" {
+    let w = World.new<u8>()?
+    let s = Schedule.new<u8>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_system(2)
+    s.before(a,b)?
+    s.set_apply_final_deferred(false)
+    let executor = Executor.new<u8,u8>(move s)?
+    let step = Stepping.new()
+    step.add_schedule("Update")
+    step.enable()
+    let log: Vec<u8> = []
+    for frame in 0..4 {
+        if frame != 0 { step.step_frame() }
+        step.begin_frame()
+        executor.run_stepped(mut w,mut step,"Update",{ _,_,_ => .Ok(true) },{ _,code,mut world,mut queue =>
+            if code == 1 { queue.insert_resource("ready",7) }
+            else { assert world.resource_entity("ready").is_some() }
+            log.push(code)
+            .Ok(())
+        })?
+        if frame == 0 { assert log.is_empty() && w.read_change_tick().value == 1 }
+        if frame == 1 { assert log == [1] && executor.pending_count() == 1 && w.resource_entity("ready").is_none() }
+        if frame == 2 { assert log == [1] && executor.pending_count() == 0 && w.resource("ready")? == 7 }
+        if frame == 3 { assert log == [1,2] && step.cursor().is_none() }
+    }
+}

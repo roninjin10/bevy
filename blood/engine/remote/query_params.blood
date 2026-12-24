@@ -1,0 +1,85 @@
+namespace bevy.remote
+
+@derive(Eq)
+pub enum NamePathSegment { Name(str),Index(u64) }
+
+@derive(Eq)
+pub struct BrpQueryParams {
+    pub components: Vec<str> = []
+    pub option: Vec<str> = []
+    pub all: bool = false
+    pub has: Vec<str> = []
+    pub with: Vec<str> = []
+    pub without: Vec<str> = []
+    pub name_path: Vec<NamePathSegment> = []
+    pub strict: bool = false
+}
+
+priv fn paths(data: std.json.Value,key: str) -> Vec<str> from {} fails { ProtocolError } {
+    let .Some(value) = data.get_view(key) else { return [] }
+    let .List { items } = value else { fail .InvalidField }
+    let out = Vec.with_capacity<str>(items.len())
+    for i in 0..items.len() {
+        let .Some(path) = items[i].as_str() else { fail .InvalidField }
+        out.push(move path)
+    }
+    move out
+}
+
+pub fn BrpQueryParams.decode(params: std.json.Value) -> BrpQueryParams from {} fails { ProtocolError } {
+    let .Some(data) = params.get_view("data") else { fail .MissingField }
+    if !data.is_object() { fail .InvalidField }
+    let result = BrpQueryParams { components: paths(data,"components")?,has: paths(data,"has")? }
+    if data.get_view("option") is .Some(v) && v.as_str() == .Some("all") { result.all = true }
+    else { result.option = paths(data,"option")? }
+    if params.get_view("strict") is .Some(v) {
+        let .Some(strict) = v.as_bool() else { fail .InvalidField }
+        result.strict = strict
+    }
+    if params.get_view("filter") is .Some(filter) {
+        if !filter.is_object() { fail .InvalidField }
+        result.with = paths(filter,"with")?
+        result.without = paths(filter,"without")?
+        if filter.get_view("name_path") is .Some(path) {
+            let .List { items } = path else { fail .InvalidField }
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(name) { result.name_path.push(.Name(move name)) }
+                else if i > 0 && items[i].as_u64() is .Some(index) { result.name_path.push(.Index(index)) }
+                else { fail .InvalidField }
+            }
+        }
+    }
+    move result
+}
+
+/// Keep one bit per ancestor. A name accepts any preceding match above
+/// it. An index requires the preceding match at exactly its parent.
+pub fn matches_name_path<B>(w: bevy.ecs.World<B>,id: bevy.ecs.Entity,path: [NamePathSegment]) -> bool {
+    if path.is_empty() { return true }
+    let chain: Vec<bevy.ecs.Entity> = []
+    let current: Option<bevy.ecs.Entity> = .Some(id)
+    while current is .Some(node) {
+        chain.push(node)
+        current = w.parent(node)
+    }
+    if chain.len() < path.len() { return false }
+    let matched = Vec.with_capacity<bool>(chain.len())
+    for _ in chain { matched.push(false) }
+    for j in 0..path.len() {
+        let above = j == 0
+        let direct = false
+        let i = chain.len()
+        while i > 0 {
+            i -= 1
+            let previous = matched[i]
+            matched[i] = match path[j] {
+                .Name(name) => above && w.name(chain[i]) is .Some(s) && s == name,
+                .Index(index) => direct && w.children_view(chain[i+1]) is .Some(children) &&
+                    index < children.len() && children[index] == chain[i],
+            }
+            direct = previous
+            above = above || previous
+        }
+    }
+    matched[0]
+}

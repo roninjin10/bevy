@@ -1,0 +1,47 @@
+namespace bevy.inspector
+
+test "Inspector TCP session performs the handshake and full query, then times out and cancels the next socket" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let source = RemoteSource { host: "127.0.0.1",port: std.sys.Net.local_port(listener)? }
+        let session = RemoteSession.new()
+        defer { session.close() }
+        assert session.bind(.Some(source.clone())) && !session.bind(.Some(source.clone()))
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let labels = bevy.dev_tools.LabelResolutionRegistry.new()
+        let w = bevy.ecs.World.new<Data>()?
+        let id = w.spawn_empty()?
+        w.insert_input(id,[.Name("Studio")])?
+        let server = bevy.remote.BrpServer {}
+        let deadline = std.sys.Clock.now()+3000000000
+        for i in 0..3 {
+            let now = if i == 2 { at_ms(500) } else { at_ms(0) }
+            while !session.sent() && std.sys.Clock.now() < deadline { session.tick(reg,labels,now) }
+            assert session.sent()
+            let peer = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close_quiet(move peer) }
+            if i < 2 {
+                server.serve_one(peer,w,reg)?
+                while session.sent() && std.sys.Clock.now() < deadline { session.tick(reg,labels,now) }
+                assert session.connection.state is .Connected(_)
+                if i == 1 { assert session.connection.snapshot.shown() == [id] }
+            } else {
+                let _ = bevy.remote.read_post(peer)?
+                session.tick(reg,labels,at_ms(10499))
+                assert session.sent()
+                session.tick(reg,labels,at_ms(10500))
+                assert !session.sent() && session.connection.state is .Failed(_)
+                let bytes = std.bytes.Bytes.new()
+                assert std.sys.Net.recv_upto(peer,mut bytes,128)? == 0
+                assert session.connection.snapshot.shown().is_empty()
+            }
+        }
+        session.tick(reg,labels,at_ms(12499))
+        assert !session.connection.is_polling()
+        session.tick(reg,labels,at_ms(12500))
+        assert session.connection.is_polling()
+        assert session.bind(.None)
+        assert session.connection.state == .Disconnected && !session.connection.is_polling()
+    }
+}

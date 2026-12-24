@@ -1,0 +1,44 @@
+namespace bevy.remote
+
+priv fn read_method(method: str,params: str) -> BrpRequest from {} fails { std.json.Bad } {
+    BrpRequest { method: method.clone(),params: .Some(std.json.Value.parse(params)?) }
+}
+
+test "BRP get components returns a flat strict result or separates absent and unknown component errors" {
+    let s = BrpServer {}
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let id = w.spawn_typed([.Health(Health { current: 3,max: 4 })])?
+    let bits = id.to_bits()
+    let method = "world.get_components"
+    let request = read_method(method,"{\"entity\":$bits,\"components\":[\"game.Health\",\"bool\",\"missing\"]}")?
+    let .Result(out) = dispatch(s,w,r,request) else { assert false; return }
+    assert out.get("components")?.get("game.Health")?.get("current")?.as_i64() == .Some(3)
+    assert out.get("errors")?.get("bool")?.get("code")?.as_i64() == .Some(-23403)
+    assert out.get("errors")?.get("missing")?.get("code")?.as_i64() == .Some(-23402)
+    let strict = read_method(method,"{\"entity\":$bits,\"components\":[\"game.Health\"],\"strict\":true}")?
+    assert dispatch(s,w,r,strict) is .Result(data) && data.len() == 1 && data.get_view("game.Health").is_some()
+    let missing = read_method(method,"{\"entity\":$bits,\"components\":[\"bool\"],\"strict\":true}")?
+    assert dispatch(s,w,r,missing) is .Error(e) && e.code == -23403
+    assert w.despawn(id)
+    assert dispatch(s,w,r,strict) is .Error(e) && e.code == -23401
+    for bad in ["{}","{\"entity\":1}","{\"components\":[],\"entity\":0}","{\"entity\":1,\"components\":null}"] {
+        assert dispatch(s,w,r,read_method(method,bad)?) is .Error(e) && e.code == -32602
+    }
+}
+
+test "BRP list components sorts world types including unused ones and restricts entity lists to present fields" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let id = w.spawn_typed([.Health(Health { current: 4,max: 5 })])?
+    w.insert_input(id,[.Name("Flame")])?
+    let s = BrpServer {}
+    let method = "world.list_components"
+    let .Result(registered) = dispatch(s,w,r,BrpRequest { method: method.clone() }) else { assert false; return }
+    assert std.text.contains(registered.encode(),"i64")
+    let query = read_method(method,"{\"entity\":${id.to_bits()}}")?
+    let .Result(names) = dispatch(s,w,r,query) else { assert false; return }
+    assert names.len() == 2 && names.at(0)?.as_str() == .Some(NAME_PATH) && names.at(1)?.as_str() == .Some("game.Health")
+    assert w.despawn(id)
+    assert dispatch(s,w,r,query) is .Error(e) && e.code == -23401
+}

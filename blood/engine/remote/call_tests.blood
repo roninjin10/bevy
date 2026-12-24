@@ -1,0 +1,43 @@
+namespace bevy.remote
+
+test "BRP nonblocking call yields on an unanswered request and resumes across two writes" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let client = BrpClient.localhost(port)
+        let call = client.start_call("app.info",.None)?
+        defer { call.close() }
+        let peer = std.sys.Net.accept(listener)?
+        defer { std.sys.Net.close_quiet(move peer) }
+        let stop = std.sys.Clock.now()+2000000000
+        while !call.sent() && std.sys.Clock.now() < stop { assert call.poll_once()?.is_none() }
+        assert call.sent()
+        let post = read_post(peer)?
+        assert BrpRequest.decode(post.body)?.method == "app.info"
+        for _ in 0..3 { assert call.poll_once()?.is_none() }
+        let wire = std.bytes.of_str(http_ok("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"ok\"}"))
+        std.sys.Net.send(peer,wire[0..wire.len()-3])?
+        assert call.poll_once()?.is_none()
+        std.sys.Net.send(peer,wire[wire.len()-3..wire.len()])?
+        let result: Option<BrpResponse> = .None
+        while result.is_none() && std.sys.Clock.now() < stop { result = call.poll_once()? }
+        assert result is .Some(reply) && reply.payload is .Result(value) && value.as_str() == .Some("ok")
+        assert call.done()
+        assert call.poll_once()?.is_none()
+    }
+}
+
+test "BRP nonblocking call closes a pending socket before a response is available" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let client = BrpClient.localhost(std.sys.Net.local_port(listener)?)
+        let call = client.start_call("world.query",.None)?
+        let peer = std.sys.Net.accept(listener) catch { e => { call.close(); fail move e } }
+        defer { std.sys.Net.close_quiet(move peer) }
+        call.close()
+        let bytes = std.bytes.Bytes.new()
+        assert std.sys.Net.recv_upto(peer,mut bytes,128)? == 0
+    }
+}

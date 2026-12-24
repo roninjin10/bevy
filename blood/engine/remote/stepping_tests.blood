@@ -1,0 +1,43 @@
+namespace bevy.remote
+
+test "BRP stepping queues commands, names the next system and serializes cursor exhaustion as null" {
+    let server = BrpServer {}
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let step = bevy.ecs.Stepping.new()
+    let s = bevy.ecs.Schedule.new<u8>()
+    let first = s.add_system(1)
+    let second = s.add_system(2)
+    s.chain([first,second])?
+    step.add_schedule("Game")
+    let log: Vec<u8> = []
+    for i in 0..5 {
+        let verb = match i {
+            0 => "stepping.enable",1 => "stepping.step_frame",2 => "stepping.continue_frame",
+            3 => "stepping.disable",_ => "stepping.step_frame",
+        }
+        let body = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$verb\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stepping.status\"},{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"app.info\"}]"
+        let wire = server.handle_with_stepping(w,reg,mut step,{ _,node => if node == first { "one" } else { "two" } },body)
+        let batch = std.json.Value.parse(wire)?
+        assert batch.at(0)?.get("result")?.is_null()
+        assert batch.at(2)?.get("result")?.get("app_name")?.as_str() == .Some("bevy")
+        let status = batch.at(1)?.get("result")?
+        assert status.get("enabled")?.as_bool() == .Some(i > 0 && i < 4)
+        let cursor = status.get("cursor")?
+        if i == 1 || i == 2 {
+            assert status.get("schedules")?.encode() == "[\"Game\"]"
+            assert cursor.get("schedule")?.as_str() == .Some("Game")
+            assert cursor.get("system")?.as_str() == .Some(if i == 1 { "one" } else { "two" })
+        } else { assert cursor.is_null() }
+        step.begin_frame()
+        log.clear()
+        s.run_stepped(mut step,"Game",{ event =>
+            if event is .Run(_,system) { log.push(system) }
+            .Ok(true)
+        })?
+        if i == 0 { assert log.is_empty() }
+        if i == 1 { assert log == [1] }
+        if i == 2 { assert log == [2] }
+        if i >= 3 { assert log == [1,2] }
+    }
+}

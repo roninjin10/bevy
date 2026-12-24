@@ -1,0 +1,57 @@
+namespace bevy.remote
+
+priv struct ChunkReader {
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    remaining: Option<u64> = .None
+    trailers: bool = false
+    scanned: u64 = 0
+    overhead: u64 = 0
+}
+
+priv fn chunk_length(line: [u8]) -> u64 fails { HttpError } {
+    let end = std.bytes.find_byte_opt(line,59) ?? line.len()
+    if end == 0 { fail .InvalidHttp }
+    let at = 0u64
+    let parsed: Option<u64> = try std.bytes.parse_u64(line[0..end],16,mut at)
+    let .Some(size) = parsed else { fail .InvalidHttp }
+    if at != end { fail .InvalidHttp }
+    size
+}
+
+priv fn read_chunks(mut reader: ChunkReader,buf: std.bytes.Bytes,mut at: u64,limit: u64) -> Option<str> from {} fails { HttpError } {
+    let end = buf.len()
+    loop {
+        if reader.remaining is .Some(n) {
+            if end-at < n || end-at-n < 2 { return .None }
+            if buf.byte(at+n) != 13 || buf.byte(at+n+1) != 10 { fail .InvalidHttp }
+            reader.data.push_bytes(buf.view_range(at,at+n))
+            at += n+2
+            reader.overhead += 2
+            reader.remaining = .None
+        }
+        let pos = at+reader.scanned
+        while pos+1 < end {
+            if buf.byte(pos) == 13 && buf.byte(pos+1) == 10 { break }
+            pos += 1
+        }
+        reader.scanned = pos-at
+        if reader.overhead+reader.scanned > HEADER_LIMIT { fail .TooLarge }
+        if pos+1 >= end { return .None }
+        reader.overhead += reader.scanned+2
+        reader.scanned = 0
+        let line = buf.view_range(at,pos)
+        at = pos+2
+        if reader.trailers {
+            if line.is_empty() {
+                if end != at { fail .InvalidHttp }
+                let .Ok(body) = try reader.data.to_str() else { fail .InvalidText }
+                return .Some(move body)
+            }
+            if std.bytes.find_byte_opt(line,58).is_none() { fail .InvalidHttp }
+            continue
+        }
+        let size = chunk_length(line)?
+        if size > limit-reader.data.len() { fail .TooLarge }
+        if size == 0 { reader.trailers = true } else { reader.remaining = .Some(size) }
+    }
+}

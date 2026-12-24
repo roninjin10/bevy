@@ -1,0 +1,58 @@
+namespace bevy.remote
+
+pub struct BrpError {
+    pub code: i16
+    pub message: str
+    pub data: Option<std.json.Value> = .None
+}
+
+pub enum BrpPayload { Result(std.json.Value),Error(BrpError) }
+
+pub struct BrpResponse {
+    pub id: Option<std.json.Value> = .None
+    pub payload: BrpPayload
+}
+
+priv fn brp_error(value: std.json.Value) -> BrpError from {} fails { ProtocolError } {
+    let .Some(number) = value.get_view("code") else { fail .MissingField }
+    let .Some(code) = number.as_i64() else { fail .InvalidField }
+    if code < -32768 || code > 32767 { fail .InvalidField }
+    let .Some(text) = value.get_view("message") else { fail .MissingField }
+    let .Some(message) = text.as_str() else { fail .InvalidField }
+    BrpError { code: code.to_i16(),message: move message,data: optional(value,"data") }
+}
+
+pub fn BrpResponse.decode(text: str) -> BrpResponse from {} fails { std.json.Bad,ProtocolError } {
+    let value = std.json.Value.parse(text)?
+    envelope(value,["jsonrpc","result","error","id"])?
+    let id: Option<std.json.Value> = try value.get("id")
+    if value.get_view("error") is .Some(detail) {
+        if value.get_view("result").is_some() { fail .DuplicateField }
+        return BrpResponse { id: move id,payload: .Error(brp_error(detail)?) }
+    }
+    let .Some(result) = value.get_view("result") else { fail .MissingField }
+    BrpResponse { id: move id,payload: .Result(result.to_owned()) }
+}
+
+pub fn BrpResponse.encode(response: BrpResponse) -> str from {} {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("jsonrpc")
+    w.str("2.0")
+    if response.id is .Some(id) { w.key("id"); w.value(id) }
+    match response.payload {
+        .Result(value) => { w.key("result"); w.value(value) },
+        .Error(problem) => {
+            w.key("error")
+            w.begin_object()
+            w.key("code")
+            w.value(problem.code)
+            w.key("message")
+            w.str(problem.message)
+            if problem.data is .Some(data) { w.key("data"); w.value(data) }
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.finish()
+}

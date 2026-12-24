@@ -1,0 +1,34 @@
+namespace bevy.remote
+
+test "BRP HTTP chunked replies join UTF-8 bytes across chunks and parse trailers incrementally" {
+    let rx = HttpReader { limit: 6 }
+    rx.buffer.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n2;foo=a\r\n")
+    let utf = std.bytes.of_str("雪abc")
+    rx.buffer.push_bytes(utf[0..2])
+    assert rx.response(false)?.is_none()
+    rx.buffer.push_str("\r\n4\r\n")
+    rx.buffer.push_bytes(utf[2..6])
+    assert rx.response(false)?.is_none()
+    let suffix = "\r\n0\r\nX-Meta: yes\r\n\r\n"
+    for i in 0..suffix.len() {
+        rx.buffer.push_byte(suffix.byte(i))
+        let result = rx.response(false)?
+        if i + 1 == suffix.len() { assert result == .Some("雪abc") } else { assert result.is_none() }
+    }
+}
+
+test "BRP HTTP chunked replies reject mixed framing, malformed chunk sizes, missing delimiters and unbounded payloads" {
+    for data in ["0\r\n","1\r\nx\r\n", "G\r\nx\r\n0\r\n\r\n","1\r\nabc0\r\n\r\n","0\r\n\r\ntail","0\r\nbad\r\n\r\n"] {
+        let rx = HttpReader {}
+        rx.buffer.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$data")
+        assert (try rx.response(true)) is .Err(.InvalidHttp)
+    }
+    for header in ["Content-Length: 0","Transfer-Encoding: chunked"] {
+        let rx = HttpReader {}
+        rx.buffer.push_str("HTTP/1.1 200 OK\r\n$header\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+        assert (try rx.response(false)) is .Err(.InvalidHttp)
+    }
+    let rx = HttpReader { limit: 15 }
+    rx.buffer.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nF\r\n")
+    assert (try rx.response(false)) is .Err(.TooLarge)
+}

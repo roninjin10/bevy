@@ -1,0 +1,60 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq,std.Name)
+pub enum SteppingCall {
+    Status
+    @std.Name(text: "enable") Pause
+    @std.Name(text: "disable") Resume
+    StepFrame
+    ContinueFrame
+}
+
+pub fn SteppingCall.method(call: SteppingCall) -> str { "stepping.${std.Name.name(call)}" }
+
+@derive(Eq)
+pub struct SteppingCursor { pub schedule: str,pub system: str }
+
+@derive(Eq)
+pub enum SteppingStatus { Unknown,Unavailable,Known { paused: bool,cursor: Option<SteppingCursor> } }
+
+pub fn SteppingStatus.active(status: SteppingStatus,call: SteppingCall) -> bool {
+    let .Known { paused,.. } = status else { return false }
+    if call == .Pause { !paused } else { paused }
+}
+
+pub fn SteppingStatus.caption(status: SteppingStatus) -> str from {} {
+    match status {
+        .Unavailable => "Stepping unavailable",
+        .Known { cursor: .Some(item),.. } => "${item.schedule} / ${item.system}",
+        _ => "",
+    }
+}
+
+priv fn decode_status(value: std.json.Value) -> Option<SteppingStatus> from {} {
+    let enabled = value.get_view("enabled")?.as_bool()?
+    let .List { items } = value.get_view("schedules")? else { return .None }
+    for i in 0..items.len() { if !items[i].is_str() { return .None } }
+    let cursor: Option<SteppingCursor> = .None
+    if value.get_view("cursor") is .Some(raw) && !raw.is_null() {
+        cursor = .Some(SteppingCursor {
+            schedule: raw.get_view("schedule")?.as_str()?,
+            system: raw.get_view("system")?.as_str()?
+        })
+    }
+    .Some(.Known { paused: enabled,cursor: move cursor })
+}
+
+/// Acknowledging a queued action requests a fresh status read. Only
+/// stepping.status can tell us where the debugger stopped.
+pub fn SteppingStatus.finish(mut status: SteppingStatus,call: SteppingCall,payload: bevy.remote.BrpPayload) -> bool {
+    match payload {
+        .Result(value) => {
+            if call != .Status { return true }
+            if decode_status(value) is .Some(answer) { status = move answer }
+        },
+        .Error(problem) => {
+            if problem.code == -32601 || problem.code == -23501 { status = .Unavailable }
+        },
+    }
+    false
+}

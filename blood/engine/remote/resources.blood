@@ -1,0 +1,35 @@
+namespace bevy.remote
+
+priv fn list_resources<B: bevy.ecs.ComponentSet>(reg: bevy.ecs.ComponentRegistry<B>) -> BrpPayload from {} {
+    let names: Vec<str> = []
+    for desc in bevy.ecs.ComponentSet.descriptors<B>() {
+        if desc.resource && reg.types.get(desc.id) is .Some(entry) { names.push(entry.paths.path.clone()) }
+    }
+    names.sort()
+    let out = std.json.Writer.new()
+    out.value(names)
+    json_result(out.finish())
+}
+
+priv fn resource_error(move message: str) -> BrpPayload from { message } {
+    .Error(BrpError { code: -23501,message: move message })
+}
+
+priv fn get_resource<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
+) -> BrpPayload from {} {
+    let .Some(params) = request.params else { return invalid_params() }
+    let .Some(raw) = params.get_view("resource") else { return invalid_params() }
+    let .Some(path) = raw.as_str() else { return invalid_params() }
+    let .Some(component) = reg.by_path(path) else { return resource_error("Unknown resource type: `$path`") }
+    if !component.resource { return resource_error("Resource `$path` isn't reflectable") }
+    let .Some(key) = w.typed_id(component.id) else { return resource_error("Resource not registered: `$path`") }
+    let .Some(id) = w.resource_entity_by_id(key) else { return resource_error("Resource entity does not exist.") }
+    if !component.contains(w,id) {
+        return .Error(BrpError { code: -23502,message: "Resource `$path` not present in the world" })
+    }
+    let failed = "Resource `$path` could not be serialized"
+    let .Ok(.Some(value)) = try component.reflect(w,id) else { return resource_error(move failed) }
+    let .Ok(json) = try value.typed_json(reg.types) else { return resource_error(move failed) }
+    json_result("{\"value\":$json}")
+}

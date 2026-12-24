@@ -1,0 +1,92 @@
+namespace bevy.remote
+
+pub struct BrpClient {
+    pub host: str
+    pub port: u16
+    pub path: str = "/"
+    priv next: u64 = 1
+}
+
+pub fn BrpClient.new(host: str,port: u16) -> BrpClient from {} { BrpClient { host: host.clone(),port } }
+
+pub fn BrpClient.localhost(port: u16) -> BrpClient { BrpClient.new("127.0.0.1",port) }
+
+priv fn authority(client: BrpClient) -> str from {} {
+    if std.text.contains(client.host,":") { "[${client.host}]:${client.port}" }
+    else { "${client.host}:${client.port}" }
+}
+
+pub fn BrpClient.url(client: BrpClient) -> str from {} { "http://${authority(client)}${client.path}" }
+
+pub fn BrpClient.request(mut client: BrpClient,method: str,move params: Option<std.json.Value>) -> BrpRequest from { params } {
+    let id = client.next
+    client.next = id.wrapping_add(1)
+    BrpRequest { method: method.clone(),id: .Some(std.json.Value.from_u64(id)),params: move params }
+}
+
+priv fn valid_path(path: str) -> bool {
+    path.starts_with("/") && std.text.skip_bytes(path,0,{ b => b > 32 && b < 127 && b != 35 }) == path.len()
+}
+
+priv fn valid_authority(host: str) -> bool {
+    !host.is_empty() && std.text.skip_bytes(host,0,{ b =>
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) ||
+        b == 45 || b == 46 || b == 58 || b == 91 || b == 93 || b == 95
+    }) == host.len()
+}
+
+pub fn BrpClient.post(client: BrpClient,body: str) -> str from {} fails { HttpError } {
+    if !valid_path(client.path) || !valid_authority(client.host) { fail .InvalidTarget }
+    "POST ${client.path} HTTP/1.1\r\nHost: ${authority(client)}\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+priv fn resolve_address(client: BrpClient) -> std.sys.SocketAddr needs { std.sys.Dns } fails { HttpError,std.sys.DnsError } {
+    if (try std.sys.IpAddr.parse(client.host)) is .Ok(ip) { return std.sys.SocketAddr.from_ip(ip,client.port) }
+    for address in std.sys.Dns.resolve(client.host)? {
+        if (try std.sys.IpAddr.parse(address)) is .Ok(ip) { return std.sys.SocketAddr.from_ip(ip,client.port) }
+    }
+    fail .InvalidTarget
+}
+
+pub fn BrpClient.send(client: BrpClient,body: str) -> std.os.Fd from {}
+    needs { std.sys.Net,std.sys.Dns } fails { HttpError,std.sys.IoError,std.sys.DnsError } {
+    let post = client.post(body)?
+    let fd = std.sys.Net.connect(resolve_address(client)?,.None)?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd,std.bytes.of_str(post))?
+    move fd
+}
+
+pub struct HttpPost { pub path: str,pub host: str,pub body: str }
+
+priv fn read_body(fd: std.os.Fd,mut rx: HttpReader) -> str from {} needs { std.sys.Net } fails { HttpError,std.sys.IoError } {
+    loop {
+        let n = std.sys.Net.recv_upto(fd,mut rx.buffer,65536)?
+        if rx.response(n == 0)? is .Some(body) { return move body }
+    }
+}
+
+pub fn read_post(fd: std.os.Fd) -> HttpPost from {} needs { std.sys.Net } fails { HttpError,std.sys.IoError } {
+    let rx = HttpReader { request: true }
+    let body = read_body(fd,mut rx)?
+    HttpPost { path: move rx.path,host: move rx.host,body: move body }
+}
+
+pub fn send_reply(fd: std.os.Fd,response: BrpResponse) needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(fd,std.bytes.of_str(http_ok(response.encode())))?
+}
+
+pub fn read_reply(fd: std.os.Fd) -> BrpResponse from {}
+    needs { std.sys.Net } fails { HttpError,std.sys.IoError,std.json.Bad,ProtocolError } {
+    let rx = HttpReader {}
+    BrpResponse.decode(read_body(fd,mut rx)?)?
+}
+
+pub fn BrpClient.call(mut client: BrpClient,method: str,move params: Option<std.json.Value>) -> BrpPayload from {}
+    needs { std.sys.Net,std.sys.Dns } fails { HttpError,std.sys.IoError,std.sys.DnsError,std.json.Bad,ProtocolError } {
+    let request = client.request(method,move params)
+    let fd = client.send(request.encode())?
+    defer { std.sys.Net.close_quiet(move fd) }
+    let reply = read_reply(fd)?
+    move reply.payload
+}

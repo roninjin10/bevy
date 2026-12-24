@@ -1,0 +1,128 @@
+namespace bevy.remote
+
+pub const NAME_PATH: str = "bevy_ecs::name::Name"
+pub const PARENT_PATH: str = "bevy_ecs::hierarchy::ChildOf"
+pub const CHILDREN_PATH: str = "bevy_ecs::hierarchy::Children"
+pub const RESOURCE_PATH: str = "bevy_ecs::resource::IsResource"
+
+priv fn known_component<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,path: str
+) -> bool {
+    if path == NAME_PATH || path == PARENT_PATH || path == CHILDREN_PATH || path == RESOURCE_PATH { return true }
+    let .Some(component) = reg.by_path(path) else { return false }
+    w.typed_id(component.id).is_some()
+}
+
+priv fn present<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.Entity,path: str
+) -> bool {
+    match path {
+        p if p == NAME_PATH => w.name(id).is_some(),
+        p if p == PARENT_PATH => w.parent(id).is_some(),
+        p if p == CHILDREN_PATH => w.children_view(id).is_some(),
+        p if p == RESOURCE_PATH => w.is_resource_entity(id),
+        _ => reg.by_path(path) is .Some(component) && component.contains(w,id),
+    }
+}
+
+priv fn write_component<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut out: std.json.Writer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.Entity,path: str
+) -> bool {
+    if !present(w,reg,id,path) { return false }
+    match path {
+        p if p == NAME_PATH => { if w.name(id) is .Some(name) { out.field_str(path,name) } },
+        p if p == PARENT_PATH => { if w.parent(id) is .Some(parent) { out.field_u64(path,parent.to_bits()) } },
+        p if p == CHILDREN_PATH => {
+            if w.children_view(id) is .Some(children) {
+                out.key(path)
+                out.begin_array()
+                for i in 0..children.len() { out.u64(children[i].to_bits()) }
+                out.end_array()
+            }
+        },
+        p if p == RESOURCE_PATH => {
+            if w.is_resource_entity(id) { out.key(path); out.begin_object(); out.end_object() }
+        },
+        _ => {
+            let .Some(component) = reg.by_path(path) else { return false }
+            let .Ok(.Some(value)) = try component.reflect(w,id) else { return false }
+            let .Ok(json) = try value.typed_json(reg.types) else { return false }
+            return (try out.field_raw(path,json)).is_ok()
+        },
+    }
+    true
+}
+
+priv fn query_match<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.Entity,params: BrpQueryParams
+) -> bool {
+    for path in params.components { if !present(w,reg,id,path) { return false } }
+    for path in params.with { if !present(w,reg,id,path) { return false } }
+    for path in params.without { if present(w,reg,id,path) { return false } }
+    matches_name_path(w,id,params.name_path)
+}
+
+priv fn query_paths<B: bevy.ecs.ComponentSet>(params: BrpQueryParams,reg: bevy.ecs.ComponentRegistry<B>) -> Set<str> from {} {
+    let paths = Set.new<str>()
+    for path in params.components { let _ = paths.insert(path.clone()) }
+    if params.all {
+        for path in [NAME_PATH,PARENT_PATH,CHILDREN_PATH,RESOURCE_PATH] { let _ = paths.insert(path.clone()) }
+        for descriptor in bevy.ecs.ComponentSet.descriptors<B>() {
+            if reg.types.get(descriptor.id) is .Some(entry) { let _ = paths.insert(entry.paths.path.clone()) }
+        }
+    } else {
+        for path in params.option { let _ = paths.insert(path.clone()) }
+    }
+    move paths
+}
+
+priv fn json_result(text: str) -> BrpPayload from {} {
+    let .Ok(value) = try std.json.Value.parse(text) else { return .Error(BrpError { code: -32603,message: "invalid response data" }) }
+    .Result(move value)
+}
+
+priv fn first_unknown<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,paths: [str]
+) -> Option<str> from {} {
+    for path in paths { if !known_component(w,reg,path) { return .Some(path.clone()) } }
+    .None
+}
+
+pub fn BrpQueryParams.run<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    params: BrpQueryParams,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) -> BrpPayload from {} {
+    if params.strict {
+        let missing = first_unknown(w,reg,params.components)
+        if missing.is_none() { missing = first_unknown(w,reg,params.option) }
+        if missing.is_none() { missing = first_unknown(w,reg,params.has) }
+        if missing.is_none() { missing = first_unknown(w,reg,params.without) }
+        if missing.is_none() { missing = first_unknown(w,reg,params.with) }
+        if missing is .Some(path) {
+            return .Error(BrpError { code: -23402,message: "Component `$path` isn't registered or used in the world" })
+        }
+    }
+    let read = query_paths(params,reg)
+    let has = Set.new<str>()
+    for path in params.has { let _ = has.insert(path.clone()) }
+    let out = std.json.Writer.new()
+    out.begin_array()
+    w.visit(bevy.ecs.Query {},{ move id =>
+        if !query_match(w,reg,id,params) { return true }
+        out.begin_object()
+        out.field_u64("entity",id.to_bits())
+        out.key("components")
+        out.begin_object()
+        for path in read.items_view() { let _ = write_component(mut out,w,reg,id,path) }
+        out.end_object()
+        if !has.is_empty() {
+            out.key("has")
+            out.begin_object()
+            for path in has.items_view() { out.field_bool(path,present(w,reg,id,path)) }
+            out.end_object()
+        }
+        out.end_object()
+        true
+    })
+    out.end_array()
+    json_result(out.finish())
+}

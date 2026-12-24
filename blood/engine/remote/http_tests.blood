@@ -1,0 +1,41 @@
+namespace bevy.remote
+
+test "BRP HTTP frames preserve byte lengths across every boundary in a Unicode body" {
+    let body = "{\"name\":\"雪🐝\"}"
+    let wire = http_ok(body)
+    assert wire == "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n$body"
+    let bytes = std.bytes.of_str(wire)
+    for i in 0..bytes.len() {
+        let rx = HttpReader {}
+        rx.buffer.push_bytes(bytes[0..i])
+        assert rx.response(false)?.is_none()
+        rx.buffer.push_bytes(bytes[i..bytes.len()])
+        assert rx.response(false)? == .Some(body.clone())
+    }
+    let rx = HttpReader {}
+    rx.buffer.push_str("HTTP/1.0 200 OK\r\nX-Value: 1\r\n\r\n$body")
+    assert rx.response(false)?.is_none()
+    assert rx.response(true)? == .Some(body.clone())
+}
+
+test "BRP HTTP rejects incomplete, ambiguous and oversized responses and surfaces status" {
+    for s in ["","HTTP/1.1","HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nContent-length: 2\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}",
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}{}",
+        "HTTP/1.1 200 OK\r\nmissing colon\r\n\r\n{}"] {
+        let rx = HttpReader {}
+        rx.buffer.push_str(s)
+        assert (try rx.response(true)) is .Err(.InvalidHttp)
+    }
+    let bad = HttpReader {}
+    bad.buffer.push_str("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+    assert (try bad.response(false)) is .Err(.Status(404))
+    let big = HttpReader { limit: 8 }
+    big.buffer.push_str("HTTP/1.1 200 OK\r\nCONTENT-LENGTH: 9\r\n\r\n")
+    assert (try big.response(false)) is .Err(.TooLarge)
+    let invalid = HttpReader {}
+    invalid.buffer.push_str("HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+    invalid.buffer.push_byte(255)
+    assert (try invalid.response(false)) is .Err(.InvalidText)
+}

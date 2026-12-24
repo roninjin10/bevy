@@ -1,0 +1,47 @@
+namespace bevy.inspector
+
+test "Inspector connection form round trips IPv6 and accepts each Bevy port only when requested" {
+    let local = InspectorSources.local()
+    let address = ConnectionAddress.read(local)
+    assert address.host == "127.0.0.1" && address.main == "15702" && address.render == "15703"
+    for invalid in ["","   ","[]"," [] "] {
+        address.host = invalid.clone()
+        assert address.parse(.Both).is_none()
+    }
+    address.host = "  [::1]  "
+    address.main = "+80"
+    address.render = "65536"
+    assert address.parse(.Both).is_none()
+    let main = address.parse(.Main).get()?
+    assert main.sources.len() == 1
+    let host = RemoteSource { host: "::1",port: 80 }
+    assert main.sources.contains(.Remote(host.clone())) && host.address() == "[::1]:80"
+    address.render = "65535"
+    let both = address.parse(.Both).get()?
+    assert both.sources.len() == 2
+    assert both.sources.contains(.Remote(RemoteSource { host: "::1",port: 65535,subapp: .Render }))
+    let display = ConnectionAddress.read(both)
+    assert display.host == "[::1]" && display.main == "80" && display.render == "65535"
+    address.host = " localhost "
+    for invalid in ["-1"," 80","80 ","1_0","65536","++1","0x80","+",""] {
+        address.main = invalid.clone()
+        assert address.parse(.Main).is_none()
+    }
+    address.main = "0"
+    let zero = address.parse(.Main).get()?
+    assert zero.sources.contains(.Remote(RemoteSource { host: "localhost",port: 0 }))
+}
+
+test "Inspector connection status distinguishes subapps and truncates failures after eighty Unicode scalars" {
+    let app = RemoteSource { host: "127.0.0.1",port: 15702 }
+    assert app.status_text(.Disconnected) == "Connecting to 127.0.0.1:15702"
+    assert app.status_text(.Connecting) == "Connecting to 127.0.0.1:15702"
+    let info = AppInfo { app_name: "demo",bevy_version: "0.20.0-dev" }
+    assert app.status_text(.Connected(info.clone())) == "Connected to demo (0.20.0-dev)"
+    info.sub_app = "render"
+    assert app.status_text(.Connected(move info)) == "Connected to demo (0.20.0-dev), render"
+    let short = std.text.repeat("界",79)
+    short.push("🌐")
+    assert app.status_text(.Failed(short.clone())) == "Retrying 127.0.0.1:15702: $short"
+    assert app.status_text(.Failed("${short}!")) == "Retrying 127.0.0.1:15702: ${short}..."
+}

@@ -1,0 +1,62 @@
+namespace bevy.inspector
+
+/// Own the in-flight socket separately from the poll state so replaying a
+/// captured response and talking to a live app follow the same transitions.
+pub linear struct RemoteSession {
+    pub connection: RemoteConnection = RemoteConnection.new()
+    priv call: Option<bevy.remote.BrpCall> = .None
+    priv types: PollTypes = PollTypes {}
+}
+
+pub fn RemoteSession.new() -> RemoteSession { RemoteSession {} }
+
+pub fn RemoteSession.close(move session: RemoteSession) needs { std.sys.Net } {
+    let RemoteSession { call,.. } = move session
+    close_call(move call)
+}
+
+pub fn RemoteSession.bind(mut session: RemoteSession,move source: Option<RemoteSource>) -> bool needs { std.sys.Net } {
+    if !session.connection.bind(move source) { return false }
+    close_call(session.call.take())
+    session.types = PollTypes {}
+    true
+}
+
+pub fn RemoteSession.sent(session: RemoteSession) -> bool {
+    session.call is .Some(active) && active.sent()
+}
+
+priv fn advance_call(mut session: RemoteSession,now: bevy.time.Duration) needs { std.sys.Net,std.sys.Poll } {
+    let .Some(call) = session.call.take() else { return }
+    let .Some(request) = session.connection.pending else { call.close(); return }
+    let outcome: Option<Option<bevy.remote.BrpResponse>> = try call.poll_once()
+    if outcome is .Some(.None) && now.minus(request.started).secs < 10 {
+        close_call(std.mem.replace(mut session.call,.Some(move call)))
+        return
+    }
+    call.close()
+    match outcome {
+        .Some(.None) => {},
+        .Some(.Some(response)) => {
+            if !receive_reply(mut session.connection,request,response,session.types,now) {
+                let _ = session.connection.finish(request.id,.Failed("invalid response: mismatched request id"),now)
+            }
+        },
+        .None => { let _ = session.connection.finish(request.id,.Failed("failed to read remote response"),now) },
+    }
+}
+
+pub fn RemoteSession.tick<B: bevy.ecs.ComponentSet>(
+    mut session: RemoteSession,registry: bevy.ecs.ComponentRegistry<B>,labels: bevy.dev_tools.LabelResolutionRegistry,now: bevy.time.Duration
+) needs { std.sys.Net,std.sys.Poll,std.sys.Dns } {
+    advance_call(mut session,now)
+    let .Some(request) = session.connection.poll(now) else { return }
+    let .Some(source) = session.connection.source() else { return }
+    let client = bevy.remote.BrpClient.new(source.host,source.port)
+    if request.kind == .Full { session.types = PollTypes.resolve(registry,labels) }
+    let active: Option<bevy.remote.BrpCall> = try client.start_post(request.encode(session.types))
+    if active.is_none() {
+        let _ = session.connection.finish(request.id,.Failed("failed to connect to the remote app"),now)
+    }
+    close_call(std.mem.replace(mut session.call,move active))
+}

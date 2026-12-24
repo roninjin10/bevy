@@ -1,0 +1,75 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub enum ConnectionTarget { Main,Both }
+
+@derive(Eq)
+pub struct ConnectionAddress {
+    pub host: str = "127.0.0.1"
+    pub main: str = "15702"
+    pub render: str = "15703"
+}
+
+pub fn RemoteSource.display_host(remote: RemoteSource) -> str from {} {
+    if std.text.contains(remote.host,":") { "[${remote.host}]" } else { remote.host.clone() }
+}
+
+pub fn RemoteSource.address(remote: RemoteSource) -> str from {} {
+    "${remote.display_host()}:${remote.port}"
+}
+
+pub fn ConnectionAddress.read(sources: InspectorSources) -> ConnectionAddress from {} {
+    let form = ConnectionAddress {}
+    for source in sources.sources.items_view() {
+        let .Remote(remote) = source else { continue }
+        form.host = remote.display_host()
+        if remote.subapp == .Main { form.main = "${remote.port}" }
+        else { form.render = "${remote.port}" }
+    }
+    move form
+}
+
+priv fn port_number(raw: str) -> Option<u16> {
+    let start = if std.text.starts_with(raw,"+") { 1u64 } else { 0u64 }
+    if start == raw.len() { return .None }
+    if std.text.skip_bytes(raw,start,{ b => b >= 48 && b <= 57 }) != raw.len() { return .None }
+    let value: Option<u16> = try std.num.parse_u16(raw[start..raw.len()])
+    value
+}
+
+/// Parse only the requested endpoints so a stale render port cannot block
+/// a main-world connection. Keep unbracketed hosts internally.
+pub fn ConnectionAddress.parse(form: ConnectionAddress,target: ConnectionTarget) -> Option<InspectorSources> from {} {
+    let host = std.text.trim(form.host)
+    if std.text.starts_with(host,"[") && std.text.ends_with(host,"]") { host = host[1..host.len()-1].clone() }
+    if host.is_empty() { return .None }
+    let main = port_number(form.main)?
+    if target == .Main { return .Some(InspectorSources.remote_main(host,main)) }
+    .Some(InspectorSources.remote(host,main,port_number(form.render)?))
+}
+
+@derive(Eq)
+pub struct AppInfo { pub app_name: str,pub bevy_version: str,pub sub_app: str = "" }
+
+@derive(Eq)
+pub enum RemoteConnectionState { Disconnected,Connecting,Connected(AppInfo),Failed(str) }
+
+priv fn status_error(message: str) -> str from {} {
+    let count = 0u64
+    for (offset,_) in std.text.char_indices(message) {
+        if count == 80 { return "${message[0..offset]}..." }
+        count += 1
+    }
+    message.clone()
+}
+
+pub fn RemoteSource.status_text(remote: RemoteSource,state: RemoteConnectionState) -> str from {} {
+    match state {
+        .Connecting | .Disconnected => "Connecting to ${remote.address()}",
+        .Connected(info) => {
+            let label = "Connected to ${info.app_name} (${info.bevy_version})"
+            if info.sub_app.is_empty() { move label } else { "$label, ${info.sub_app}" }
+        },
+        .Failed(message) => "Retrying ${remote.address()}: ${status_error(message)}"
+    }
+}

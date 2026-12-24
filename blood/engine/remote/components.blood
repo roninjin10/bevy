@@ -1,0 +1,93 @@
+namespace bevy.remote
+
+priv fn invalid_params() -> BrpPayload { .Error(BrpError { code: -32602,message: "Invalid parameters" }) }
+
+priv fn component_error<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.Entity,path: str
+) -> BrpError from {} {
+    if reg.by_path(path).is_none() && !known_component(w,reg,path) {
+        if reg.types.get_with_type_path(path).is_some() {
+            return BrpError { code: -23402,message: "Component `$path` isn't reflectable" }
+        }
+        return BrpError { code: -23402,message: "Unknown component type: `$path`" }
+    }
+    if !present(w,reg,id,path) {
+        return BrpError { code: -23403,message: "Component `$path` not present in Entity ${id.display()}" }
+    }
+    BrpError { code: -23402,message: "Component `$path` could not be serialized" }
+}
+
+priv fn get_components<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.Entity,requested: [str],strict: bool
+) -> BrpPayload from {} {
+    let out = std.json.Writer.new()
+    let errors = Map.new<str,BrpError>()
+    let written = Set.new<str>()
+    if !strict {
+        out.begin_object()
+        out.key("components")
+    }
+    out.begin_object()
+    for path in requested {
+        if !written.insert(path.clone()) { continue }
+        if write_component(mut out,w,reg,id,path) { continue }
+        let err = component_error(w,reg,id,path)
+        if strict { return .Error(move err) }
+        errors.insert(path.clone(),move err)
+    }
+    out.end_object()
+    if !strict {
+        out.key("errors")
+        out.begin_object()
+        let keys = errors.keys_view()
+        let values = errors.values_view()
+        for i in 0..keys.len() {
+            out.key(keys[i])
+            out.begin_object()
+            out.field_i64("code",values[i].code.to_i64())
+            out.field_str("message",values[i].message)
+            out.end_object()
+        }
+        out.end_object()
+        out.end_object()
+    }
+    json_result(out.finish())
+}
+
+priv fn list_components<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,entity: Option<bevy.ecs.Entity>
+) -> BrpPayload from {} {
+    let names = query_paths(BrpQueryParams { all: true },reg).items()
+    if entity is .Some(id) { names.retain { path => present(w,reg,id,path) } }
+    names.sort()
+    let out = std.json.Writer.new()
+    out.value(names)
+    json_result(out.finish())
+}
+
+priv fn component_request<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
+) -> BrpPayload from {} {
+    let listing = request.method == "world.list_components"
+    let .Some(params) = request.params else {
+        if listing { return list_components(w,reg,.None) }
+        return invalid_params()
+    }
+    let .Some(raw) = params.get_view("entity") else { return invalid_params() }
+    let .Some(bits) = raw.as_u64() else { return invalid_params() }
+    let .Ok(id) = try bevy.ecs.Entity.from_bits(bits) else { return invalid_params() }
+    let strict = false
+    let requested: Vec<str> = []
+    if !listing {
+        if params.get_view("components").is_none() { return invalid_params() }
+        let .Ok(items) = try paths(params,"components") else { return invalid_params() }
+        requested = move items
+        if params.get_view("strict") is .Some(flag) {
+            let .Some(value) = flag.as_bool() else { return invalid_params() }
+            strict = value
+        }
+    }
+    if !w.contains(id) { return .Error(BrpError { code: -23401,message: "Entity ${id.display()} not found" }) }
+    if listing { return list_components(w,reg,.Some(id)) }
+    get_components(w,reg,id,requested,strict)
+}

@@ -1,0 +1,53 @@
+namespace bevy.inspector
+
+test "Remote stepping polls once per second and refreshes immediately after pause, independently of tree requests" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let connection = RemoteConnection.new()
+        let source = RemoteSource { host: "127.0.0.1",port: std.sys.Net.local_port(listener)? }
+        assert connection.bind(.Some(move source))
+        let remote = RemoteStepping.new()
+        defer { remote.close() }
+        remote.tick(connection,at_ms(0))
+        assert !remote.busy()
+        connect_demo(mut connection,0)?
+        let deadline = std.sys.Clock.now()+3000000000
+        for i in 0..4 {
+            let ms: u64 = if i == 0 { 0 } else if i == 3 { 1100 } else { 100 }
+            if i == 1 {
+                remote.tick(connection,at_ms(99))
+                assert !remote.busy() && remote.status.active(.Pause)
+                remote.request(.Pause)
+            }
+            if i == 3 {
+                remote.tick(connection,at_ms(1099))
+                assert !remote.busy() && remote.status.active(.StepFrame)
+            }
+            while !remote.sent() && std.sys.Clock.now() < deadline { remote.tick(connection,at_ms(ms)) }
+            assert remote.sent()
+            let peer = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close_quiet(move peer) }
+            let request = bevy.remote.BrpRequest.decode(bevy.remote.read_post(peer)?.body)?
+            let payload: bevy.remote.BrpPayload = if i == 1 {
+                assert request.method == "stepping.enable"
+                .Result(.Null)
+            } else {
+                assert request.method == "stepping.status"
+                if i == 3 { .Error(bevy.remote.BrpError { code: -32601,message: "unknown" }) }
+                else { .Result(std.json.Value.parse("{\"enabled\":${i == 2},\"schedules\":[]}")?) }
+            }
+            bevy.remote.send_reply(peer,bevy.remote.BrpResponse { id: request.id.take(),payload: move payload })?
+            while remote.sent() && std.sys.Clock.now() < deadline { remote.tick(connection,at_ms(ms)) }
+            if i == 1 { assert remote.status.active(.Pause) }
+            assert !connection.is_polling()
+        }
+        assert remote.status == .Unavailable
+        remote.request(.Resume)
+        remote.tick(connection,at_ms(5000))
+        assert !remote.busy()
+        assert connection.bind(.None)
+        remote.tick(connection,at_ms(5100))
+        assert remote.status == .Unknown
+    }
+}

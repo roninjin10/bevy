@@ -1,0 +1,76 @@
+namespace bevy.remote
+
+/// Own a single HTTP exchange. Resolve the endpoint once when starting,
+/// then let the application drive the socket a bounded amount per frame.
+pub linear struct BrpCall {
+    priv fd: std.os.Fd
+    priv connecting: bool
+    priv tx: std.bytes.Bytes
+    priv offset: u64 = 0
+    priv rx: HttpReader = HttpReader {}
+    priv finished: bool = false
+}
+
+pub fn BrpClient.start_call(mut client: BrpClient,method: str,move params: Option<std.json.Value>) -> BrpCall from {}
+    needs { std.sys.Net,std.sys.Dns } fails { HttpError,std.sys.IoError,std.sys.DnsError } {
+    let request = client.request(method,move params)
+    client.start_post(request.encode())?
+}
+
+pub fn BrpClient.start_post(client: BrpClient,body: str) -> BrpCall from {}
+    needs { std.sys.Net,std.sys.Dns } fails { HttpError,std.sys.IoError,std.sys.DnsError } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(client.post(body)?)
+    let start = std.sys.Net.connect_start(resolve_address(client)?)?
+    match move start {
+        .Connected { fd } => BrpCall { fd: move fd,connecting: false,tx: move tx },
+        .InProgress { fd } => BrpCall { fd: move fd,connecting: true,tx: move tx },
+    }
+}
+
+pub fn BrpCall.sent(call: BrpCall) -> bool { call.offset == call.tx.len() }
+pub fn BrpCall.done(call: BrpCall) -> bool { call.finished }
+
+pub fn BrpCall.close(move call: BrpCall) needs { std.sys.Net } {
+    let BrpCall { fd,.. } = move call
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn ready_to_send(fd: std.os.Fd) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll,fd.borrow(),std.sys.Token { raw: 1 },std.sys.Interest.of(.Writable))?
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut poll,mut events,.Some(0))? > 0
+}
+
+priv fn progress(mut call: BrpCall) -> Option<bool>
+    needs { std.sys.Net,std.sys.Poll } fails { std.sys.IoError } {
+    if call.connecting {
+        if !ready_to_send(call.fd)? { return .None }
+        std.sys.Net.connect_finish(call.fd)?
+        call.connecting = false
+    }
+    if !call.sent() {
+        call.offset += std.sys.Net.send_from(call.fd,call.tx,call.offset)?
+        return .None
+    }
+    let n = std.sys.Net.recv_upto(call.fd,mut call.rx.buffer,65536)?
+    .Some(n == 0)
+}
+
+pub fn BrpCall.poll_once(mut call: BrpCall) -> Option<BrpResponse> from {}
+    needs { std.sys.Net,std.sys.Poll } fails { HttpError,std.sys.IoError,std.json.Bad,ProtocolError } {
+    if call.finished { return .None }
+    errdefer { call.finished = true }
+    let eof = progress(mut call) catch {
+        err => {
+            if err.kind is .WouldBlock || err.is_interrupted() { return .None }
+            fail move err
+        }
+    }
+    let .Some(ended) = eof else { return .None }
+    let .Some(text) = call.rx.response(ended)? else { return .None }
+    call.finished = true
+    .Some(BrpResponse.decode(text)?)
+}

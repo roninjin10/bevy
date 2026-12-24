@@ -1,0 +1,78 @@
+namespace bevy.inspector
+
+priv struct ReportedComponents {
+    labels: Vec<str> = []
+    detected: Vec<str> = []
+    ids: Vec<bevy.ecs.ComponentId> = []
+}
+
+pub struct RemoteWorld<B> {
+    priv mirror: bevy.ecs.World<B>
+    priv records: Map<bevy.ecs.Entity,ReportedComponents> = Map.new()
+    /// Dense ECS storage must not grow without bound on a single network ID.
+    pub index_limit: u32 = 1048576
+}
+
+pub fn RemoteWorld.new<B>() -> RemoteWorld<B> fails { bevy.ecs.EntityError } {
+    RemoteWorld<B> { mirror: bevy.ecs.World.new<B>()? }
+}
+
+pub fn RemoteWorld.world<B>(remote: RemoteWorld<B>) -> view bevy.ecs.World<B> from { remote } { remote.mirror }
+
+pub fn RemoteWorld.contains<B>(remote: RemoteWorld<B>,id: bevy.ecs.Entity) -> bool { remote.records.contains(id) }
+
+pub fn RemoteWorld.entities<B>(remote: RemoteWorld<B>) -> [bevy.ecs.Entity] from { remote } { remote.records.keys_view() }
+
+pub fn RemoteWorld.reported<B>(remote: RemoteWorld<B>,id: bevy.ecs.Entity) -> Option<view Vec<bevy.ecs.ComponentId>> from { remote } {
+    let record = remote.records.get_view(id)?
+    .Some(record.ids)
+}
+
+pub fn RemoteWorld.spawn<B>(mut remote: RemoteWorld<B>,id: bevy.ecs.Entity) -> bool fails { bevy.ecs.PlacementError } {
+    if remote.contains(id) { return false }
+    remote.mirror.spawn_pinned(id,remote.index_limit,4096)?
+    remote.records.insert(id,ReportedComponents {})
+    true
+}
+
+pub fn RemoteWorld.despawn<B>(mut remote: RemoteWorld<B>,id: bevy.ecs.Entity) -> bool {
+    if remote.records.remove(id).is_none() { return false }
+    remote.mirror.detach_all_children(id)
+    remote.mirror.despawn_no_free(id)
+}
+
+priv fn reported_ids<B: bevy.ecs.ComponentSet>(
+    mut w: bevy.ecs.World<B>,registry: bevy.ecs.ComponentRegistry<B>,paths: [str],mut ids: Vec<bevy.ecs.ComponentId>
+) fails { bevy.ecs.ComponentError } {
+    for path in paths {
+        if registry.by_path(path) is .Some(component) { ids.push(component.register_component(mut w)?) }
+    }
+}
+
+pub fn RemoteWorld.write<B: bevy.ecs.ComponentSet>(
+    mut remote: RemoteWorld<B>,registry: bevy.ecs.ComponentRegistry<B>,id: bevy.ecs.Entity,move data: TreeComponents
+) -> bool fails { bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let .Some(old) = remote.records.get_view(id) else { return false }
+    let changed = false
+    let parent = data.parent
+    if parent is .Some(p) && (p == id || !remote.contains(p)) { parent = .None }
+    let previous = remote.mirror.parent(id)
+    if parent != previous {
+        if parent is .Some(p) { remote.mirror.add_child(p,id)? }
+        else if previous is .Some(p) { let _ = remote.mirror.detach_child(p,id) }
+        changed = true
+    }
+    if data.name is .Some(name) {
+        if !(remote.mirror.name(id) is .Some(current) && current == name) {
+            remote.mirror.insert_input(id,[.Name(name.clone())])?
+            changed = true
+        }
+    } else if remote.mirror.remove_input_component(id,bevy.ecs.NAME) { changed = true }
+    if old.labels == data.labels && !(data.detected is .Some(d) && d != old.detected) { return changed }
+    let detected = data.detected.take() ?? old.detected.clone()
+    let ids: Vec<bevy.ecs.ComponentId> = []
+    reported_ids(mut remote.mirror,registry,data.labels,mut ids)?
+    reported_ids(mut remote.mirror,registry,detected,mut ids)?
+    remote.records.insert(id,ReportedComponents { labels: move data.labels,detected: move detected,ids: move ids })
+    true
+}

@@ -1,0 +1,93 @@
+namespace bevy.inspector
+
+priv const NAME_PATH: str = "bevy_ecs::name::Name"
+priv const PARENT_PATH: str = "bevy_ecs::hierarchy::ChildOf"
+priv const RESOURCE_PATH: str = "bevy_ecs::resource::IsResource"
+
+priv fn remote_entity(value: std.json.Value) -> Option<bevy.ecs.Entity> {
+    let bits = value.as_u64()?
+    let result: Option<bevy.ecs.Entity> = try bevy.ecs.Entity.from_bits(bits)
+    result
+}
+
+priv fn read_labels(types: PollTypes,data: std.json.Value) -> TreeComponents from {} {
+    let result = TreeComponents {}
+    let .Object { keys,values } = data else { return result }
+    for i in 0..keys.len() {
+        let path = keys[i]
+        if path == NAME_PATH { result.name = values[i].as_str() }
+        else if path == PARENT_PATH { result.parent = remote_entity(values[i]) }
+        else if (try types.read.binary_search(path)).is_ok() { result.labels.push(path.clone()) }
+    }
+    result.labels.sort()
+    move result
+}
+
+/// Keep names, relationships and the registered label paths only. Presence
+/// counts even when a component has no value usable for an entity label.
+pub fn PollTypes.rows(types: PollTypes,value: std.json.Value,full: bool) -> Vec<PolledRow> from {}
+    fails { bevy.remote.ProtocolError } {
+    let .List { items } = value else { fail .InvalidField }
+    let rows = Vec.with_capacity<PolledRow>(items.len())
+    for i in 0..items.len() {
+        let item = items[i]
+        let .Some(raw) = item.get_view("entity") else { fail .MissingField }
+        let .Some(entity) = remote_entity(raw) else { fail .InvalidField }
+        let .Some(data) = item.get_view("components") else { fail .MissingField }
+        if !data.is_object() { fail .InvalidField }
+        let detected: Vec<str> = []
+        if item.get_view("has") is .Some(has) {
+            let .Object { keys,values } = has else { fail .InvalidField }
+            for j in 0..keys.len() {
+                if values[j].as_bool() == .Some(true) { detected.push(keys[j].clone()) }
+            }
+        }
+        if data.get_view(RESOURCE_PATH).is_some() { continue }
+        let reflected = data.len() != 0 || !detected.is_empty()
+        let components = read_labels(types,data)
+        if full {
+            detected.sort()
+            components.detected = .Some(move detected)
+        }
+        rows.push(PolledRow { entity,components: move components,reflected })
+    }
+    move rows
+}
+
+priv fn app_info(value: std.json.Value) -> Option<AppInfo> from {} {
+    .Some(AppInfo {
+        app_name: value.get_view("app_name")?.as_str()?,
+        bevy_version: value.get_view("bevy_version")?.as_str()?,
+        sub_app: value.get_view("sub_app")?.as_str()?
+    })
+}
+
+pub fn RemoteConnection.receive(mut c: RemoteConnection,text: str,types: PollTypes,now: bevy.time.Duration) -> bool {
+    let .Some(request) = c.pending else { return false }
+    let parsed: Option<bevy.remote.BrpResponse> = try bevy.remote.BrpResponse.decode(text)
+    let .Some(response) = move parsed else {
+        return c.finish(request.id,.Failed("invalid response: malformed BRP envelope"),now)
+    }
+    receive_reply(mut c,request,response,types,now)
+}
+
+priv fn receive_reply(
+    mut c: RemoteConnection,request: PollRequest,response: bevy.remote.BrpResponse,types: PollTypes,now: bevy.time.Duration
+) -> bool {
+    let .Some(id) = response.id else { return false }
+    if id.as_u64() != .Some(request.id) { return false }
+    let reply: PollReply = match response.payload {
+        .Error(problem) => .Failed("remote error ${problem.code}: ${problem.message}"),
+        .Result(value) => {
+            if request.kind == .Info {
+                if app_info(value) is .Some(info) { .Info(move info) }
+                else { .Failed("invalid response: malformed app.info result") }
+            } else {
+                let rows: Option<Vec<PolledRow>> = try types.rows(value,request.kind == .Full)
+                if move rows is .Some(data) { .Rows(move data) }
+                else { .Failed("invalid response: malformed world.query result") }
+            }
+        }
+    }
+    c.finish(request.id,move reply,now)
+}

@@ -1,0 +1,100 @@
+namespace bevy.reflect
+
+priv fn json_scalar(mut w: std.json.Writer,s: Scalar) {
+    match s {
+        .Text(v) => w.str(v),
+        .Entity(id) => w.u64(id.to_bits()),
+        .Bool(v) => w.bool(v),
+        .U8(v) => w.value(v),
+        .U16(v) => w.value(v),
+        .U32(v) => w.value(v),
+        .U64(v) => w.value(v),
+        .I8(v) => w.value(v),
+        .I16(v) => w.value(v),
+        .I32(v) => w.value(v),
+        .I64(v) => w.value(v),
+        .F32(v) => { if v.is_finite() { w.f32(v) } else { w.null() } },
+        .F64(v) => { if v.is_finite() { w.f64(v) } else { w.null() } },
+    }
+}
+
+priv fn json_key(key: Key) -> str from {} {
+    match key {
+        .Text(v) => v.clone(),
+        .Entity(id) => "${id.to_bits()}",
+        .Bool(v) => "$v",
+        .U8(v) => "$v",
+        .U16(v) => "$v",
+        .U32(v) => "$v",
+        .U64(v) => "$v",
+        .I8(v) => "$v",
+        .I16(v) => "$v",
+        .I32(v) => "$v",
+        .I64(v) => "$v",
+    }
+}
+
+priv fn json_fields(mut w: std.json.Writer,v: DynamicValue,reg: TypeRegistry,depth: u64) fails { SerializeError } {
+    w.begin_object()
+    for i in 0..v.len() {
+        let .Some(name) = v.name_at(i) else { fail .MissingType }
+        w.key(name)
+        json_value(mut w,v.children[i],reg,depth+1)?
+    }
+    w.end_object()
+}
+
+priv fn json_items(mut w: std.json.Writer,v: DynamicValue,reg: TypeRegistry,depth: u64,newtype: bool) fails { SerializeError } {
+    if newtype && v.len() == 1 {
+        json_value(mut w,v.children[0],reg,depth+1)?
+        return
+    }
+    w.begin_array()
+    for child in v.children { json_value(mut w,child,reg,depth+1)? }
+    w.end_array()
+}
+
+priv fn json_value(mut w: std.json.Writer,v: DynamicValue,reg: TypeRegistry,depth: u64) fails { SerializeError } {
+    if depth >= 128 { fail .DepthLimit }
+    let .Some(ty) = v.represented else { fail .MissingType }
+    let .Some(info) = reg.get_type_info(ty.id) else { fail .Unregistered(ty.paths.path.clone()) }
+    if info.kind() != v.kind() { fail .InvalidShape(ty.paths.path.clone()) }
+    match v.shape {
+        .Opaque(s) => json_scalar(mut w,s),
+        .Description(_) => fail .InvalidShape(ty.paths.path.clone()),
+        .Struct(_) => json_fields(mut w,v,reg,depth)?,
+        .TupleStruct => json_items(mut w,v,reg,depth,true)?,
+        .Tuple | .Array | .List | .Set(_) => json_items(mut w,v,reg,depth,false)?,
+        .Map(index) => {
+            w.begin_object()
+            let keys = index.indices.keys_view()
+            for i in 0..keys.len() {
+                w.key(json_key(keys[i]))
+                json_value(mut w,v.children[i],reg,depth+1)?
+            }
+            w.end_object()
+        },
+        .Enum(variant) => {
+            if ty.id.canonical.starts_with("std.Option<") {
+                if variant.name == "None" { w.null() }
+                else if variant.name == "Some" && v.len() == 1 { json_value(mut w,v.children[0],reg,depth+1)? }
+                else { fail .InvalidShape(ty.paths.path.clone()) }
+            } else if variant.kind == .Unit { w.str(variant.name) }
+            else {
+                w.begin_object()
+                w.key(variant.name)
+                if variant.kind == .Struct { json_fields(mut w,v,reg,depth)? }
+                else { json_items(mut w,v,reg,depth,true)? }
+                w.end_object()
+            }
+        },
+    }
+}
+
+/// Bevy's typed serializer omits the outer type path. BRP supplies it as
+/// the component key and serializes entity references as their packed bits.
+pub fn DynamicValue.typed_json(v: DynamicValue,reg: TypeRegistry) -> str from {} fails { SerializeError } {
+    let w = std.json.Writer.new()
+    json_value(mut w,v,reg,0)?
+    w.finish()
+}

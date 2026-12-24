@@ -1,0 +1,43 @@
+namespace bevy.remote
+
+test "BRP loopback client sends typed JSON on a custom path and reads both success and remote errors" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let client = BrpClient.localhost(port)
+        client.path = "/inspector"
+        assert client.url() == "http://127.0.0.1:$port/inspector"
+        for i in 1..3 {
+            let request = client.request("app.info",.None)
+            let fd = client.send(request.encode())?
+            defer { std.sys.Net.close_quiet(move fd) }
+            let peer = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close_quiet(move peer) }
+            let inbound = read_post(peer)?
+            assert inbound.path == "/inspector" && inbound.host == "127.0.0.1:$port"
+            let received = BrpRequest.decode(inbound.body)?
+            assert received.method == "app.info" && received.params.is_none()
+            assert received.id is .Some(value) && value.as_u64() == .Some(i)
+            let payload: BrpPayload = if i == 1 { .Result(std.json.Value.parse("{\"name\":\"Studio\"}")?) }
+                else { .Error(BrpError { code: -32601,message: "unavailable" }) }
+            let response = BrpResponse { id: received.id.take(),payload: move payload }
+            send_reply(peer,response)?
+            let reply = read_reply(fd)?
+            if i == 1 { assert reply.payload is .Result(v) && v.get("name")?.as_str() == .Some("Studio") }
+            else { assert reply.payload is .Error(e) && e.code == -32601 && e.message == "unavailable" }
+        }
+    }
+}
+
+test "BRP loopback client brackets IPv6 and rejects invalid HTTP targets before opening a socket" {
+    let client = BrpClient { host: "::1",port: 15702 }
+    assert client.url() == "http://[::1]:15702/"
+    for path in ["relative","/foo bar","/\r\nHost: x","/a#b"] {
+        client.path = path.clone()
+        assert (try client.post("{}")) is .Err(.InvalidTarget)
+    }
+    client.path = "/"
+    client.host = "a\r\nHost: bad"
+    assert (try client.post("{}")) is .Err(.InvalidTarget)
+}

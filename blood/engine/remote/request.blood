@@ -1,0 +1,64 @@
+namespace bevy.remote
+
+@derive(Copy,Eq)
+pub enum ProtocolError { InvalidEnvelope,InvalidVersion,UnknownField,DuplicateField,MissingField,InvalidField }
+
+pub struct BrpRequest {
+    pub method: str
+    pub id: Option<std.json.Value> = .None
+    pub params: Option<std.json.Value> = .None
+}
+
+priv fn envelope(value: std.json.Value,allowed: [str]) fails { ProtocolError } {
+    let .Object { keys,values: _ } = value else { fail .InvalidEnvelope }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let known = for field in allowed { if field == key { break true } } else { false }
+        if !known { fail .UnknownField }
+        if !seen.insert(key.clone()) { fail .DuplicateField }
+    }
+    let .Some(version) = value.get_view("jsonrpc") else { fail .MissingField }
+    if version.as_str() != .Some("2.0") { fail .InvalidVersion }
+}
+
+priv fn optional(value: std.json.Value,key: str) -> Option<std.json.Value> from {} {
+    let v = value.get_view(key)?
+    if v.is_null() { .None } else { .Some(v.to_owned()) }
+}
+
+pub fn BrpRequest.decode(text: str) -> BrpRequest from {} fails { std.json.Bad,ProtocolError } {
+    let value = std.json.Value.parse(text)?
+    decode_request(value)?
+}
+
+priv fn decode_request(value: std.json.Value) -> BrpRequest from {} fails { ProtocolError } {
+    envelope(value,["jsonrpc","method","id","params"])?
+    let .Some(raw) = value.get_view("method") else { fail .MissingField }
+    let .Some(method) = raw.as_str() else { fail .InvalidField }
+    BrpRequest { method: move method,id: optional(value,"id"),params: optional(value,"params") }
+}
+
+priv fn request_writer(method: str,id: Option<std.json.Value>) -> std.json.Writer from {} {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc","2.0")
+    w.field_str("method",method)
+    w.field_opt("id",id)
+    move w
+}
+
+pub fn BrpRequest.encode(request: BrpRequest) -> str from {} {
+    let w = request_writer(request.method,request.id)
+    w.field_opt("params",request.params)
+    w.end_object()
+    w.finish()
+}
+
+/// Serialize typed method parameters straight into the request.
+pub fn encode_request<T: std.Json>(method: str,id: Option<std.json.Value>,params: T) -> str from {} {
+    let w = request_writer(method,id)
+    w.field("params",params)
+    w.end_object()
+    w.finish()
+}

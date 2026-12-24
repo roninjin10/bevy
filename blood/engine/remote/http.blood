@@ -1,0 +1,109 @@
+namespace bevy.remote
+
+@derive(Copy,Eq)
+pub enum HttpError { InvalidHttp,TooLarge,Status(u16),InvalidText,InvalidTarget }
+
+priv const HEADER_LIMIT: u64 = 32768
+
+pub fn http_ok(body: str) -> str from {} {
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+pub struct HttpReader {
+    priv request: bool = false
+    priv path: str = ""
+    priv host: str = ""
+    pub buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub limit: u64 = 16777216
+    priv cursor: u64 = 0
+    priv start: u64 = 0
+    priv chunks: Option<ChunkReader> = .None
+    priv length: Option<u64> = .None
+}
+
+priv fn decimal(raw: str) -> u64 fails { HttpError } {
+    if raw.is_empty() { fail .InvalidHttp }
+    for i in 0..raw.len() {
+        if raw.byte(i) < 48 || raw.byte(i) > 57 { fail .InvalidHttp }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    let .Some(n) = parsed else { fail .InvalidHttp }
+    n
+}
+
+priv fn parse_head(mut rx: HttpReader,head: str) fails { HttpError } {
+    let lines = std.text.split(head,"\r\n")
+    let status = std.text.split(lines[0]," ")
+    if rx.request {
+        if status.len() != 3 || status[0] != "POST" || !valid_path(status[1]) || status[2] != "HTTP/1.1" {
+            fail .InvalidHttp
+        }
+        rx.path = status[1].clone()
+    } else {
+        if status.len() < 2 || (status[0] != "HTTP/1.1" && status[0] != "HTTP/1.0") || status[1].len() != 3 {
+            fail .InvalidHttp
+        }
+        let code = decimal(status[1])?
+        if code != 200 { fail .Status(code.to_u16()) }
+    }
+    for i in 1..lines.len() {
+        let .Ok(pair) = try std.text.split_once(lines[i],":") else { fail .InvalidHttp }
+        if pair.before.is_empty() || pair.before != std.text.trim(pair.before) { fail .InvalidHttp }
+        let name = std.text.ascii_lower_str(pair.before)
+        if rx.request && name == "host" {
+            if !rx.host.is_empty() { fail .InvalidHttp }
+            rx.host = std.text.trim(pair.after)
+            if !valid_authority(rx.host) { fail .InvalidHttp }
+        }
+        if name == "transfer-encoding" {
+            if rx.chunks.is_some() || rx.length.is_some() || std.text.ascii_lower_str(std.text.trim(pair.after)) != "chunked" {
+                fail .InvalidHttp
+            }
+            rx.chunks = .Some(ChunkReader {})
+        }
+        if name == "content-length" {
+            if rx.length.is_some() || rx.chunks.is_some() { fail .InvalidHttp }
+            let n = decimal(std.text.trim(pair.after))?
+            if n > rx.limit { fail .TooLarge }
+            rx.length = .Some(n)
+        }
+    }
+    if rx.request && (rx.host.is_empty() || (rx.length.is_none() && rx.chunks.is_none())) { fail .InvalidHttp }
+}
+
+/// A call has one response. Scan each header byte once and decode UTF-8
+/// only after the body is complete, even if a scalar straddles TCP reads.
+pub fn HttpReader.response(mut rx: HttpReader,eof: bool) -> Option<str> from {} fails { HttpError } {
+    let end = rx.buffer.len()
+    if rx.start == 0 {
+        while rx.cursor + 4 <= end {
+            let i = rx.cursor
+            if i >= HEADER_LIMIT { fail .TooLarge }
+            rx.cursor += 1
+            if rx.buffer.byte(i) != 13 || rx.buffer.byte(i+1) != 10 ||
+                rx.buffer.byte(i+2) != 13 || rx.buffer.byte(i+3) != 10 { continue }
+            let .Ok(head) = try rx.buffer.to_str_range(0,i) else { fail .InvalidHttp }
+            parse_head(mut rx,head)?
+            rx.start = i+4
+            break
+        }
+        if rx.start == 0 {
+            if eof { fail .InvalidHttp }
+            return .None
+        }
+    }
+    if rx.chunks.take() is .Some(chunks) {
+        let result = read_chunks(mut chunks,rx.buffer,mut rx.start,rx.limit)?
+        if eof && result.is_none() { fail .InvalidHttp }
+        rx.chunks = .Some(move chunks)
+        return move result
+    }
+    let n = end-rx.start
+    if n > rx.limit { fail .TooLarge }
+    if rx.length is .Some(expected) {
+        if n > expected || (eof && n < expected) { fail .InvalidHttp }
+        if n < expected { return .None }
+    } else if !eof { return .None }
+    let .Ok(text) = try rx.buffer.to_str_range(rx.start,end) else { fail .InvalidText }
+    .Some(move text)
+}

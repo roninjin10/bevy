@@ -1,0 +1,45 @@
+namespace bevy.inspector
+
+test "Inspector BRP rows sort label paths, distinguish full detections, and omit resource entities" {
+    let types = PollTypes { read: ["demo::A","demo::Z"],has: ["demo::Marker"] }
+    let json = std.json.Value.parse("[{\"entity\":4294967275,\"components\":{\"bevy_ecs::name::Name\":\"Cube\",\"bevy_ecs::hierarchy::ChildOf\":4294967292,\"demo::Z\":{},\"demo::Other\":null,\"demo::A\":1}},{\"entity\":12,\"components\":{\"bevy_ecs::resource::IsResource\":null}},{\"entity\":13,\"components\":{},\"has\":{\"demo::Marker\":true,\"absent\":false,\"wrong\":1}},{\"entity\":14,\"components\":{}}]")?
+    for full in [false,true] {
+        let rows = types.rows(json,full)?
+        assert rows.len() == 3
+        let cube = rows[0]
+        assert cube.entity == bevy.ecs.Entity.new(20,0)? && cube.reflected
+        assert cube.components.parent == .Some(bevy.ecs.Entity.new(3,0)?) && cube.components.name == .Some("Cube")
+        assert cube.components.labels == ["demo::A","demo::Z"]
+        assert rows[1].reflected && !rows[2].reflected
+        if full {
+            assert cube.components.detected is .Some(empty) && empty.is_empty()
+            assert rows[1].components.detected is .Some(found) && found == ["demo::Marker"]
+        } else {
+            assert cube.components.detected.is_none() && rows[1].components.detected.is_none()
+        }
+    }
+}
+
+test "Inspector BRP poll handles malformed fields, mismatched responses and server errors without leaking stale rows" {
+    let types = PollTypes {}
+    let data = types.rows(std.json.Value.parse("[{\"entity\":1,\"components\":{\"bevy_ecs::name::Name\":3,\"bevy_ecs::hierarchy::ChildOf\":0}}]")?,false)?
+    assert data[0].reflected && data[0].components.name.is_none() && data[0].components.parent.is_none()
+    for bad in ["{}","[1]","[{}]","[{\"entity\":0,\"components\":{}}]","[{\"entity\":1,\"components\":2}]","[{\"entity\":1,\"components\":{},\"has\":null}]"] {
+        let value = std.json.Value.parse(bad)?
+        assert (try types.rows(value,true)).is_err()
+    }
+    let c = RemoteConnection.new()
+    assert c.bind(.Some(RemoteSource { host: "local",port: 1 }))
+    let now = bevy.time.Duration {}
+    let _ = c.poll(now).get()?
+    assert !c.receive("{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}",types,now)
+    assert c.is_polling()
+    assert c.receive("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"app_name\":\"Studio\",\"bevy_version\":\"dev\",\"sub_app\":\"render\"}}",types,now)
+    assert c.state is .Connected(info) && info.app_name == "Studio" && info.sub_app == "render"
+    let _ = c.poll(now).get()?
+    assert c.receive("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":[{\"entity\":32,\"components\":{\"Tag\":{}}}]}",types,now)
+    assert c.snapshot.shown().len() == 1
+    let _ = c.poll(at_ms(500)).get()?
+    assert c.receive("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32603,\"message\":\"failure\"}}",types,at_ms(510))
+    assert c.snapshot.shown().is_empty() && c.state is .Failed(_)
+}

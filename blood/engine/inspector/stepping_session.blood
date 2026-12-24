@@ -1,0 +1,76 @@
+namespace bevy.inspector
+
+/// Stepping traffic has its own socket. A slow world.query must never
+/// prevent the user from resuming the app.
+pub linear struct RemoteStepping {
+    pub status: SteppingStatus = .Unknown
+    priv source: Option<RemoteSource> = .None
+    priv pending: Option<bevy.remote.BrpCall> = .None
+    priv requested: Option<SteppingCall> = .None
+    priv current: SteppingCall = .Status
+    priv started: bevy.time.Duration = bevy.time.Duration {}
+    priv next: bevy.time.Duration = bevy.time.Duration {}
+    pub timeouts: u64 = 0
+    pub transport_errors: u64 = 0
+}
+
+pub fn RemoteStepping.new() -> RemoteStepping { RemoteStepping {} }
+
+pub fn RemoteStepping.close(move remote: RemoteStepping) needs { std.sys.Net } {
+    let RemoteStepping { pending,.. } = move remote
+    close_call(move pending)
+}
+
+priv fn close_call(move pending: Option<bevy.remote.BrpCall>) needs { std.sys.Net } {
+    if move pending is .Some(call) { call.close() }
+}
+
+pub fn RemoteStepping.busy(remote: RemoteStepping) -> bool { remote.pending.is_some() }
+pub fn RemoteStepping.sent(remote: RemoteStepping) -> bool { remote.pending is .Some(call) && call.sent() }
+
+pub fn RemoteStepping.request(mut remote: RemoteStepping,call: SteppingCall) { remote.requested = .Some(call) }
+
+priv fn finish_stepping(mut remote: RemoteStepping,now: bevy.time.Duration) needs { std.sys.Net,std.sys.Poll } {
+    let .Some(call) = remote.pending.take() else { return }
+    let result: Option<Option<bevy.remote.BrpResponse>> = try call.poll_once()
+    if result is .Some(.None) && now.minus(remote.started).secs < 10 {
+        close_call(std.mem.replace(mut remote.pending,.Some(move call)))
+        return
+    }
+    call.close()
+    match result {
+        .Some(.Some(reply)) => {
+            if remote.status.finish(remote.current,reply.payload) { remote.next = now }
+        },
+        .Some(.None) => remote.timeouts += 1,
+        .None => remote.transport_errors += 1,
+    }
+}
+
+pub fn RemoteStepping.tick(mut remote: RemoteStepping,c: RemoteConnection,now: bevy.time.Duration)
+    needs { std.sys.Net,std.sys.Dns,std.sys.Poll } {
+    let connected = c.state is .Connected(_) && c.source is .Some(src) && src.subapp == .Main
+    if remote.source != c.source || !connected {
+        close_call(remote.pending.take())
+        remote.source = c.source.clone()
+        remote.status = .Unknown
+        remote.requested = .None
+        remote.next = bevy.time.Duration {}
+    }
+    if !connected { return }
+    finish_stepping(mut remote,now)
+    if remote.busy() { return }
+    if remote.status == .Unavailable { remote.requested = .None; return }
+    let .Some(source) = remote.source else { return }
+    if remote.requested.take() is .Some(call) { remote.current = call }
+    else {
+        if now < remote.next { return }
+        remote.next = now.plus(bevy.time.Duration { secs: 1 })
+        remote.current = .Status
+    }
+    remote.started = now
+    let client = bevy.remote.BrpClient.new(source.host,source.port)
+    let active: Option<bevy.remote.BrpCall> = try client.start_call(remote.current.method(),.None)
+    if active.is_none() { remote.transport_errors += 1 }
+    close_call(std.mem.replace(mut remote.pending,move active))
+}

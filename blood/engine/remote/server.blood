@@ -1,0 +1,74 @@
+namespace bevy.remote
+
+/// Read-only methods. The caller owns the listener, accepted stream and
+/// world, and decides when a snapshot can be read.
+pub struct BrpServer { pub app_name: str = "bevy",pub render: bool = false }
+
+priv fn dispatch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
+) -> BrpPayload from {} {
+    match request.method {
+        "app.info" => {
+            let out = std.json.Writer.new()
+            out.begin_object()
+            out.field_str("app_name",server.app_name)
+            out.field_str("bevy_version","0.20.0-dev")
+            out.field_str("sub_app",if server.render { "render" } else { "main" })
+            out.end_object()
+            json_result(out.finish())
+        },
+        "world.list_resources" => list_resources(reg),
+        "world.get_resources" => get_resource(w,reg,request),
+        "world.get_components" | "world.list_components" => component_request(w,reg,request),
+        "world.query" => {
+            let query = BrpQueryParams {}
+            if request.params is .Some(params) {
+                let .Ok(parsed) = try BrpQueryParams.decode(params) else {
+                    return .Error(BrpError { code: -32602,message: "Invalid world.query parameters" })
+                }
+                query = move parsed
+            }
+            query.run(w,reg)
+        },
+        _ => .Error(BrpError { code: -32601,message: "Method `${request.method}` not found" }),
+    }
+}
+
+priv fn invalid_request() -> str {
+    BrpResponse { payload: .Error(BrpError { code: -32600,message: "Invalid Request" }) }.encode()
+}
+
+pub fn BrpServer.handle<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,text: str
+) -> str from {} {
+    handle_batch(text,{ request => dispatch(server,w,reg,request) })
+}
+
+priv fn handle_batch(text: str,handle: (BrpRequest) -> BrpPayload from {}) -> str from {} {
+    let .Ok(value) = try std.json.Value.parse(text) else { return invalid_request() }
+    let batch: Vec<BrpRequest> = []
+    if value is .List { items } {
+        for i in 0..items.len() {
+            let .Ok(request) = try decode_request(items[i]) else { return invalid_request() }
+            batch.push(move request)
+        }
+    } else {
+        let .Ok(request) = try decode_request(value) else { return invalid_request() }
+        batch.push(move request)
+    }
+    let replies: Vec<str> = []
+    for request in move batch {
+        let payload = handle(request)
+        let reply = BrpResponse { id: request.id.take(),payload: move payload }
+        replies.push(reply.encode())
+    }
+    if value.is_array() { "[${std.text.join(replies,",")}]" } else { replies[0].clone() }
+}
+
+pub fn BrpServer.serve_one<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    server: BrpServer,peer: std.os.Fd,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) needs { std.sys.Net } fails { HttpError,std.sys.IoError } {
+    let post = read_post(peer)?
+    let result = server.handle(w,reg,post.body)
+    std.sys.Net.send(peer,std.bytes.of_str(http_ok(result)))?
+}

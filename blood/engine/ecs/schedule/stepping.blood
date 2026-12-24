@@ -1,0 +1,129 @@
+namespace bevy.ecs
+
+@derive(Copy,Eq)
+priv enum StepAction { RunAll,Waiting,Step,Continue }
+
+priv enum StepUpdate { Action(StepAction),Add(str),Remove(str),Rule(str,StepRule) }
+
+priv struct StepSchedule {
+    overrides: Map<NodeId,StepBehavior> = Map.new()
+    sets: Set<NodeId> = Set.new()
+    nodes: Vec<NodeId> = []
+    first: u64 = 0
+}
+
+pub struct StepCursor { pub label: str,pub node: NodeId }
+
+pub struct Stepping {
+    priv states: Map<str,StepSchedule> = Map.new()
+    priv order: Vec<str> = []
+    priv previous: Option<u64> = .None
+    priv schedule: u64 = 0
+    priv system: u64 = 0
+    priv action: StepAction = .RunAll
+    priv updates: Vec<StepUpdate> = []
+}
+
+pub fn Stepping.new() -> Stepping { Stepping {} }
+
+pub fn Stepping.add_schedule(mut step: Stepping,label: str) { step.updates.push(.Add(label.clone())) }
+pub fn Stepping.remove_schedule(mut step: Stepping,label: str) { step.updates.push(.Remove(label.clone())) }
+pub fn Stepping.enable(mut step: Stepping) { step.updates.push(.Action(.Waiting)) }
+pub fn Stepping.disable(mut step: Stepping) { step.updates.push(.Action(.RunAll)) }
+pub fn Stepping.step_frame(mut step: Stepping) { step.updates.push(.Action(.Step)) }
+pub fn Stepping.continue_frame(mut step: Stepping) { step.updates.push(.Action(.Continue)) }
+pub fn Stepping.is_enabled(step: Stepping) -> bool { step.action != .RunAll }
+
+pub fn Stepping.schedules(step: Stepping) -> Option<view Vec<str>> from { step } {
+    if step.order.len() == step.states.len() { .Some(step.order) } else { .None }
+}
+
+pub fn Stepping.cursor(step: Stepping) -> Option<StepCursor> from {} {
+    if !step.is_enabled() { return .None }
+    if step.schedule >= step.order.len() { return .None }
+    let label = step.order[step.schedule]
+    let .Some(state) = step.states.get_view(label) else { return .None }
+    if step.system >= state.nodes.len() { return .None }
+    .Some(StepCursor { label: label.clone(),node: state.nodes[step.system] })
+}
+
+priv fn seek_schedule(mut step: Stepping,index: u64) {
+    step.schedule = index
+    step.system = 0
+    if index < step.order.len() && step.states.get_view(step.order[index]) is .Some(state) {
+        step.system = state.first
+    }
+}
+
+/// Changes apply once per render frame. Multiple requests for a single
+/// step coalesce, and the first of Step or Continue wins.
+pub fn Stepping.begin_frame(mut step: Stepping) {
+    if step.is_enabled() {
+        step.action = .Waiting
+        step.previous = .None
+        if step.schedule >= step.order.len() { seek_schedule(mut step,0) }
+    }
+    let reset = false
+    let updates = std.mem.replace(mut step.updates,[])
+    for update in move updates {
+        match move update {
+            .Action(action) => {
+                if action == .RunAll { step.action = action; reset = true }
+                else if step.action == .Waiting || (step.action == .RunAll && action == .Waiting) { step.action = action }
+            },
+            .Add(label) => step.states.insert(move label,StepSchedule {}),
+            .Rule(label,rule) => {
+                if step.states.index_of_opt(label) is .Some(i) {
+                    let states = step.states.values_view_mut()
+                    apply_rule(mut states[i],rule)
+                }
+            },
+            .Remove(label) => {
+                let _ = step.states.remove(label)
+                step.order.retain { name => name != label }
+                reset = true
+            },
+        }
+    }
+    if reset { seek_schedule(mut step,0) }
+}
+
+priv fn visit_schedule(mut step: Stepping,label: str) -> u64 {
+    let index = for i in 0..step.order.len() {
+        if step.order[i] == label { break i }
+    } else {
+        let slot = if step.previous is .Some(last) { last+1 } else { 0 }
+        step.order.insert(slot,label.clone()) catch { NotFound { .. } => { assert false } }
+        slot
+    }
+    step.previous = .Some(index)
+    index
+}
+
+priv fn skip_plan<S>(mut state: StepSchedule,s: Schedule<S>,start: u64,action: StepAction) -> (Vec<bool>,u64) from {} {
+    let .Some(plan) = s.plan else { return ([],0) }
+    state.nodes.clear()
+    for i in plan.order {
+        if i < s.nodes.len() && s.nodes[i].task is .Set { continue }
+        state.nodes.push(NodeId { index: i })
+    }
+    apply_step(mut state,s,plan,start,action)
+}
+
+pub fn Stepping.skipped_systems<S>(
+    mut step: Stepping,label: str,mut s: Schedule<S>
+) -> Option<Vec<bool>> from {} fails { ScheduleError } {
+    if !step.is_enabled() { return .None }
+    let .Some(slot) = step.states.index_of_opt(label) else { return .None }
+    s.initialize()?
+    let index = visit_schedule(mut step,label)
+    let current = index == step.schedule
+    let states = step.states.values_view_mut()
+    let (skip,next) = skip_plan(mut states[slot],s,if current { step.system } else { 0 },if current { step.action } else { .Waiting })
+    if current {
+        if step.action == .Step { step.action = .Waiting }
+        if next >= states[slot].nodes.len() { seek_schedule(mut step,index+1) }
+        else { step.system = next }
+    }
+    .Some(move skip)
+}

@@ -1,0 +1,84 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub struct MirrorChanges {
+    pub tree: bool = false
+    pub selection: bool = false
+    pub reset: bool = false
+    pub restarted: bool = false
+    pub taken: u64 = 0
+    pub catching_up: u64 = 0
+    pub beyond_limit: u64 = 0
+}
+
+priv fn selected_remote(c: RemoteConnection,selection: Option<InspectableEntity>) -> Option<bevy.ecs.Entity> {
+    let item = selection?
+    let .Remote(source) = item.source else { return .None }
+    if c.source is .Some(active) && source == active { .Some(item.entity) } else { .None }
+}
+
+priv fn rebuild<B>(mut remote: RemoteWorld<B>,mut changes: MirrorChanges) fails { bevy.ecs.EntityError } {
+    remote.mirror = bevy.ecs.World.new<B>()?
+    remote.records.clear()
+    changes = MirrorChanges { reset: true,tree: true,selection: true }
+}
+
+priv fn place_rows<B>(
+    mut remote: RemoteWorld<B>,rows: [PolledRow],selected: Option<bevy.ecs.Entity>,mut changes: MirrorChanges
+) -> bool {
+    let shown = Set.new<bevy.ecs.Entity>()
+    for row in rows { let _ = shown.insert(row.entity) }
+    for id in remote.records.keys() {
+        if shown.contains(id) { continue }
+        let _ = remote.despawn(id)
+        changes.tree = true
+        if selected == .Some(id) { changes.selection = true }
+    }
+    for row in rows {
+        match (try remote.spawn(row.entity)) {
+            .Ok(added) => { if added { changes.tree = true } },
+            .Err(.Behind) => return false,
+            .Err(.Ahead) => changes.catching_up += 1,
+            .Err(.Taken) => changes.taken += 1,
+            .Err(.IndexLimit) => changes.beyond_limit += 1,
+        }
+    }
+    true
+}
+
+/// Resolve membership before relationships, then remove stale edges before
+/// inserting new ones. A reversed edge can otherwise form a temporary cycle.
+pub fn RemoteWorld.sync<B: bevy.ecs.ComponentSet>(
+    mut remote: RemoteWorld<B>,mut c: RemoteConnection,registry: bevy.ecs.ComponentRegistry<B>,
+    mut selection: Option<InspectableEntity>
+) -> MirrorChanges fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let changes = MirrorChanges {}
+    let selected = selected_remote(c,selection)
+    if c.snapshot.take_reset() {
+        rebuild(mut remote,mut changes)?
+        if selected.is_some() { selection = .None; selected = .None }
+    }
+    let .Some(rows) = c.snapshot.take_rows() else { return changes }
+    if !place_rows(mut remote,rows,selected,mut changes) {
+        rebuild(mut remote,mut changes)?
+        if selected.is_some() { selection = .None; selected = .None }
+        c.next_full = bevy.time.Duration {}
+        changes.restarted = true
+        let _ = place_rows(mut remote,rows,selected,mut changes)
+    }
+    for row in rows {
+        if remote.mirror.parent(row.entity) is .Some(p) && row.components.parent != .Some(p) {
+            let _ = remote.mirror.detach_child(p,row.entity)
+            changes.tree = true
+            if selected == .Some(row.entity) { changes.selection = true }
+        }
+    }
+    for row in move rows {
+        let PolledRow { entity,components,.. } = move row
+        if remote.write(registry,entity,move components)? {
+            changes.tree = true
+            if selected == .Some(entity) { changes.selection = true }
+        }
+    }
+    changes
+}

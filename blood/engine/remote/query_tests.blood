@@ -1,0 +1,60 @@
+namespace bevy.remote
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "game")
+priv struct Health { current: i32,max: i32 }
+
+@derive(Copy,bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum Sample { Health(Health),Flag(bool),Unused(i64) }
+
+test "BRP world query reads required and optional fields, filters by hierarchy and hides disabled entities" {
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let w = bevy.ecs.World.new<Sample>()?
+    let a = w.spawn_empty()?
+    w.insert_input(a,[.Name("Menu")])?
+    let b = w.spawn_typed([.Health(Health { current: 3,max: 5 }),.Flag(false)])?
+    let d = w.spawn_typed([.Health(Health { current: 8,max: 8 })])?
+    w.insert_input(b,[.Name("Play")])?
+    w.add_child(a,b)?
+    w.add_child(a,d)?
+    assert w.set_disabled(d,true)
+    let query = BrpQueryParams { components: ["game.Health"],option: ["game.Health",NAME_PATH,"invalid"],
+        has: ["bool","invalid"],without: [RESOURCE_PATH,"unknown"] }
+    let .Result(rows) = query.run(w,reg) else { assert false; return }
+    assert rows.len() == 1
+    let item = rows.at(0)?
+    assert item.get("entity")?.as_u64() == .Some(b.to_bits())
+    let fields = item.get("components")?
+    assert fields.len() == 2 && fields.get(NAME_PATH)?.as_str() == .Some("Play")
+    assert fields.get("game.Health")?.get("current")?.as_u64() == .Some(3)
+    assert item.get("has")?.get("bool")?.as_bool() == .Some(true)
+    assert item.get("has")?.get("invalid")?.as_bool() == .Some(false)
+    query.name_path = [.Name("Menu"),.Index(0)]
+    query.with = ["bool"]
+    query.all = true
+    let .Result(all) = query.run(w,reg) else { assert false; return }
+    assert all.len() == 1
+    let values = all.at(0)?.get("components")?
+    assert values.get(PARENT_PATH)?.as_u64() == .Some(a.to_bits())
+    assert values.get("bool")?.as_bool() == .Some(false)
+    query.without.push("bool")
+    assert query.run(w,reg) is .Result(empty) && empty.len() == 0
+}
+
+test "BRP world query skips missing optional paths and reports strict unknown or unused components" {
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let w = bevy.ecs.World.new<Sample>()?
+    let _ = w.spawn_empty()?
+    for path in ["missing","i64"] {
+        let query = BrpQueryParams { option: [path.clone()],without: [RESOURCE_PATH] }
+        assert query.run(w,reg) is .Result(rows) && rows.len() == 1
+        query.strict = true
+        assert query.run(w,reg) is .Error(problem) && problem.code == -23402 && std.text.contains(problem.message,path)
+        query.strict = false
+        query.with = [path.clone()]
+        assert query.run(w,reg) is .Result(rows) && rows.len() == 0
+        query.with = []
+        query.components = [path.clone()]
+        assert query.run(w,reg) is .Result(rows) && rows.len() == 0
+    }
+}

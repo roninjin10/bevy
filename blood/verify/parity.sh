@@ -40,6 +40,11 @@ diagnostic=../crates/bevy_inspector/src/diagnostic_list.rs
     sed -n '/^fn bucket_means(/,/^fn write_rows(/p' "$diagnostic" | sed '$d'
 } > .blood/reference/diagnostic_list.rs
 cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin diagnostic_list > .blood/reference/diagnostic_list.bin
+# Exercise Bevy's real debug stepping resource with all four-frame action sequences.
+cargo run --quiet --locked --manifest-path verify/stepping/Cargo.toml --bin stepping > .blood/reference/stepping.bin
+if [ "$clean_target" = 1 ]; then
+    cargo clean --quiet --manifest-path verify/stepping/Cargo.toml
+fi
 # Extract the pinned Tick and TickLog algorithms without the surrounding ECS systems.
 change=../crates/bevy_ecs/src/change_detection
 {

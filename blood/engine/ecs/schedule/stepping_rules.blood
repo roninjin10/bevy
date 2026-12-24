@@ -1,0 +1,86 @@
+namespace bevy.ecs
+
+@derive(Copy,Eq)
+pub enum StepBehavior { AlwaysRun,NeverRun,Break }
+
+@derive(Copy)
+priv enum StepRule {
+    Set(NodeId,StepBehavior),Clear(NodeId),ClearAll,Include(NodeId),Exclude(NodeId),ResetSets
+}
+
+pub fn Stepping.set_behavior(mut step: Stepping,label: str,node: NodeId,behavior: StepBehavior) {
+    step.updates.push(.Rule(label.clone(),.Set(node,behavior)))
+}
+
+pub fn Stepping.clear_node(mut step: Stepping,label: str,node: NodeId) {
+    step.updates.push(.Rule(label.clone(),.Clear(node)))
+}
+
+pub fn Stepping.clear_schedule(mut step: Stepping,label: str) {
+    step.updates.push(.Rule(label.clone(),.ClearAll))
+}
+
+pub fn Stepping.add_system_set(mut step: Stepping,label: str,set: NodeId) {
+    step.updates.push(.Rule(label.clone(),.Include(set)))
+}
+
+pub fn Stepping.remove_system_set(mut step: Stepping,label: str,set: NodeId) {
+    step.updates.push(.Rule(label.clone(),.Exclude(set)))
+}
+
+pub fn Stepping.reset_system_sets(mut step: Stepping,label: str) {
+    step.updates.push(.Rule(label.clone(),.ResetSets))
+}
+
+priv fn apply_rule(mut state: StepSchedule,rule: StepRule) {
+    match rule {
+        .Set(node,behavior) => state.overrides.insert(node,behavior),
+        .Clear(node) => { let _ = state.overrides.remove(node) },
+        .ClearAll => state.overrides.clear(),
+        .Include(set) => { let _ = state.sets.insert(set) },
+        .Exclude(set) => { let _ = state.sets.remove(set) },
+        .ResetSets => state.sets.clear(),
+    }
+    state.first = 0
+}
+
+priv fn stepped(state: StepSchedule,plan: Plan,node: NodeId) -> bool {
+    if state.sets.is_empty() { return true }
+    if node.index >= plan.parents.len() { return false }
+    for parent in plan.parents[node.index] {
+        if state.sets.contains(NodeId { index: parent }) { return true }
+    }
+    false
+}
+
+priv fn apply_step<S>(
+    mut state: StepSchedule,s: Schedule<S>,plan: Plan,start: u64,requested: StepAction
+) -> (Vec<bool>,u64) from {} {
+    state.sets.retain { set => set.index < s.nodes.len() && s.nodes[set.index].task is .Set }
+    let mask = Vec.with_capacity<bool>(state.nodes.len())
+    let action = requested
+    let pos = start
+    let first = true
+    for i in 0..state.nodes.len() {
+        let node = state.nodes[i]
+        let rule = state.overrides.lookup(node)
+        let skip = false
+        if rule == .Some(.AlwaysRun) || rule == .Some(.NeverRun) {
+            skip = rule == .Some(.NeverRun)
+            if i == pos { pos += 1 }
+        } else if stepped(state,plan,node) {
+            if first { state.first = i; first = false }
+            if action == .Waiting || i < pos { skip = true }
+            else if action == .Continue && rule == .Some(.Break) && i != start {
+                skip = true
+                action = .Waiting
+            } else {
+                pos = i+1
+                while pos < state.nodes.len() && !stepped(state,plan,state.nodes[pos]) { pos += 1 }
+                if action == .Step { action = .Waiting }
+            }
+        }
+        mask.push(skip)
+    }
+    (move mask,pos)
+}

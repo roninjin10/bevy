@@ -1,0 +1,64 @@
+namespace bevy.inspector
+
+priv fn at_ms(value: u64) -> bevy.time.Duration { bevy.time.Duration.from_nanos(value*1000000) }
+
+priv fn connect_demo(mut c: RemoteConnection,now: u64) fails { NotFound } {
+    let request = c.poll(at_ms(now)).get()?
+    assert request.kind == .Info && c.is_polling()
+    assert c.poll(at_ms(now)).is_none()
+    assert c.finish(request.id,.Info(AppInfo { app_name: "demo",bevy_version: "test" }),at_ms(now))
+    assert c.state is .Connected(_) && c.snapshot.take_reset()
+}
+
+test "Inspector remote poll backs off after slow queries, refreshes every ten seconds and accelerates for unseen entities" {
+    let c = RemoteConnection.new()
+    assert c.poll(at_ms(0)).is_none()
+    assert c.bind(.Some(RemoteSource { host: "localhost",port: 15702 }))
+    connect_demo(mut c,0)?
+    let a = bevy.ecs.Entity.new(9,0)?
+    let b = bevy.ecs.Entity.new(5,0)?
+    let first = c.poll(at_ms(0)).get()?
+    assert first.kind == .Full
+    assert c.finish(first.id,.Rows([PolledRow { entity: a,reflected: true }]),at_ms(1000))
+    assert c.poll(at_ms(2999)).is_none()
+    let partial = c.poll(at_ms(3000)).get()?
+    assert partial.kind == .Tree
+    assert c.finish(partial.id,.Rows([PolledRow { entity: a }]),at_ms(3000))
+    assert c.snapshot.shown() == [a] && c.poll(at_ms(3499)).is_none()
+    let full = c.poll(at_ms(11000)).get()?
+    assert full.kind == .Full
+    assert c.finish(full.id,.Rows([PolledRow { entity: a }]),at_ms(11000))
+    let sparse = c.poll(at_ms(11500)).get()?
+    assert sparse.kind == .Tree
+    assert c.finish(sparse.id,.Rows([PolledRow { entity: b }]),at_ms(11500))
+    assert c.snapshot.shown().is_empty()
+    let again = c.poll(at_ms(12999)).get()?
+    assert again.kind == .Tree && c.finish(again.id,.Rows([]),at_ms(12999))
+    assert c.poll(at_ms(13499)).get()?.kind == .Full
+}
+
+test "Inspector remote timeouts discard stale results and clear visible data until a full reconnect" {
+    let c = RemoteConnection.new()
+    let address = RemoteSource { host: "::1",port: 1234 }
+    assert c.bind(.Some(address.clone()))
+    connect_demo(mut c,0)?
+    let id = bevy.ecs.Entity.new(7,0)?
+    let data = c.poll(at_ms(0)).get()?
+    assert c.finish(data.id,.Rows([PolledRow { entity: id,reflected: true }]),at_ms(20))
+    let lost = c.poll(at_ms(520)).get()?
+    assert !c.bind(.Some(address.clone()))
+    assert c.poll(at_ms(10519)).is_none() && c.is_polling()
+    assert c.poll(at_ms(10520)).is_none() && !c.is_polling()
+    assert c.state == .Failed("the remote app did not answer in time")
+    assert c.snapshot.shown().is_empty() && c.snapshot.take_reset()
+    assert c.poll(at_ms(12519)).is_none()
+    let retry = c.poll(at_ms(12520)).get()?
+    assert retry.kind == .Info && !c.finish(lost.id,.Rows([]),at_ms(12521))
+    assert c.is_polling() && c.finish(retry.id,.Failed("offline"),at_ms(12521))
+    assert c.state == .Failed("offline")
+    connect_demo(mut c,14521)?
+    let old = c.poll(at_ms(14521)).get()?
+    assert old.kind == .Full && c.bind(.None)
+    assert c.state == .Disconnected && !c.is_polling()
+    assert !c.finish(old.id,.Rows([]),at_ms(15000)) && c.poll(at_ms(30000)).is_none()
+}

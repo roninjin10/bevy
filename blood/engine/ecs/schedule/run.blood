@@ -3,6 +3,8 @@ namespace bevy.ecs
 // Advance through set predicates first, then the system predicates. The
 // caller runs an event without holding any borrows into the compiled plan.
 priv struct RunCursor {
+    skipped: Vec<bool> = []
+    executable: u64 = 0
     position: u64 = 0
     parent: u64 = 0
     condition: u64 = 0
@@ -14,6 +16,15 @@ priv struct RunCursor {
 
 priv fn start_run() -> RunCursor { RunCursor { evaluated: Map.new() } }
 
+// Sets are graph nodes but not executable systems. Automatic and
+// explicit ApplyDeferred barriers both occupy a stepping position.
+priv fn advance_system(mut c: RunCursor) -> bool {
+    let i = c.executable
+    c.executable += 1
+    c.position += 1
+    i >= c.skipped.len() || !c.skipped[i]
+}
+
 priv fn next_event<S: std.Copy>(mut s: Schedule<S>, mut c: RunCursor, answer: bool) -> Option<ScheduleEvent<S>> {
     // A dispatch error ends iteration here, leaving pending writes for retry.
     if c.flushing {
@@ -24,8 +35,7 @@ priv fn next_event<S: std.Copy>(mut s: Schedule<S>, mut c: RunCursor, answer: bo
     while c.position < plan.order.len() {
         let i = plan.order[c.position]
         if i >= s.nodes.len() {
-            c.position += 1
-            if !s.pending { continue }
+            if !advance_system(mut c) || !s.pending { continue }
             c.flushing = true
             return .Some(.ApplyDeferred)
         }
@@ -57,8 +67,7 @@ priv fn next_event<S: std.Copy>(mut s: Schedule<S>, mut c: RunCursor, answer: bo
         let enabled = c.enabled
         c.enabled = true
         c.parent = 0
-        c.position += 1
-        if !enabled { continue }
+        if !advance_system(mut c) || !enabled { continue }
         match s.nodes[i].task {
             .Set => {},
             .ApplyDeferred => {
@@ -86,8 +95,22 @@ pub fn Schedule.apply_deferred<S>(mut s: Schedule<S>, dispatch: (ScheduleEvent<S
 }
 
 pub fn Schedule.run<S: std.Copy>(mut s: Schedule<S>, dispatch: (ScheduleEvent<S>) -> Result<bool, ScheduleError> from {}) fails { ScheduleError } {
+    run_masked(mut s,[],dispatch)?
+}
+
+pub fn Schedule.run_stepped<S: std.Copy>(
+    mut s: Schedule<S>,mut step: Stepping,label: str,dispatch: (ScheduleEvent<S>) -> Result<bool,ScheduleError> from {}
+) fails { ScheduleError } {
+    let skipped = step.skipped_systems(label,mut s)? ?? []
+    run_masked(mut s,move skipped,dispatch)?
+}
+
+priv fn run_masked<S: std.Copy>(
+    mut s: Schedule<S>,move skipped: Vec<bool>,dispatch: (ScheduleEvent<S>) -> Result<bool,ScheduleError> from {}
+) fails { ScheduleError } {
     s.initialize()?
     let cursor = start_run()
+    cursor.skipped = move skipped
     let answer = true
     while next_event(mut s, mut cursor, answer) is .Some(event) {
         answer = dispatch(event)?

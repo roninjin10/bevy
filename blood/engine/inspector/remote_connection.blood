@@ -1,0 +1,101 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub enum PollKind { Info,Full,Tree }
+
+@derive(Copy,Eq)
+pub struct PollRequest {
+    pub kind: PollKind
+    pub id: u64
+    pub started: bevy.time.Duration
+}
+
+pub enum PollReply { Info(AppInfo),Rows(Vec<PolledRow>),Failed(str) }
+
+/// One connection per subapp. Use real elapsed time so pausing the inspected
+/// simulation cannot suspend a timeout. Complete an available response before
+/// calling poll at the deadline.
+pub struct RemoteConnection {
+    pub state: RemoteConnectionState = .Disconnected
+    pub snapshot: RemoteSnapshot = RemoteSnapshot.new()
+    priv source: Option<RemoteSource> = .None
+    priv pending: Option<PollRequest> = .None
+    priv sequence: u64 = 0
+    priv next_poll: bevy.time.Duration = bevy.time.Duration {}
+    priv next_full: bevy.time.Duration = bevy.time.Duration {}
+    priv last_full: bevy.time.Duration = bevy.time.Duration {}
+}
+
+pub fn RemoteConnection.new() -> RemoteConnection { RemoteConnection {} }
+
+pub fn RemoteConnection.source(c: RemoteConnection) -> Option<view RemoteSource> from { c } {
+    if c.source is .Some(remote) { .Some(remote) } else { .None }
+}
+
+pub fn RemoteConnection.is_polling(c: RemoteConnection) -> bool { c.pending.is_some() }
+
+pub fn RemoteConnection.bind(mut c: RemoteConnection,move source: Option<RemoteSource>) -> bool {
+    if c.source == source { return false }
+    c = RemoteConnection { source: move source,sequence: c.sequence }
+    c.snapshot.clear()
+    true
+}
+
+priv fn connection_lost(mut c: RemoteConnection,move reason: str,now: bevy.time.Duration) {
+    if c.state is .Connected(_) { c.snapshot.clear() }
+    c.state = .Failed(move reason)
+    c.next_poll = now.plus(bevy.time.Duration { secs: 2 })
+}
+
+pub fn RemoteConnection.poll(mut c: RemoteConnection,now: bevy.time.Duration) -> Option<PollRequest> {
+    if c.source.is_none() { return .None }
+    if c.pending is .Some(request) {
+        if now.minus(request.started).secs < 10 { return .None }
+        c.pending = .None
+        connection_lost(mut c,"the remote app did not answer in time",now)
+    }
+    if now < c.next_poll { return .None }
+    let kind: PollKind = if c.state is .Connected(_) {
+        if now >= c.next_full { .Full } else { .Tree }
+    } else { .Info }
+    if c.state == .Disconnected { c.state = .Connecting }
+    c.sequence = c.sequence.wrapping_add(1)
+    c.pending = .Some(PollRequest { kind,id: c.sequence,started: now })
+    c.pending
+}
+
+/// Ignore a response whose request was cancelled, timed out or replaced.
+pub fn RemoteConnection.finish(mut c: RemoteConnection,id: u64,move reply: PollReply,now: bevy.time.Duration) -> bool {
+    let .Some(request) = c.pending else { return false }
+    if request.id != id { return false }
+    c.pending = .None
+    if (request.kind == .Info && reply is .Rows(_)) || (request.kind != .Info && reply is .Info(_)) {
+        connection_lost(mut c,"unexpected response type",now)
+        return true
+    }
+    match move reply {
+        .Failed(message) => connection_lost(mut c,move message,now),
+        .Info(info) => {
+            c.snapshot.clear()
+            c.state = .Connected(move info)
+            c.next_poll = now
+            c.next_full = now
+        },
+        .Rows(rows) => {
+            let full = request.kind == .Full
+            let unseen = c.snapshot.set(move rows,full)
+            if full {
+                c.last_full = now
+                c.next_full = now.plus(bevy.time.Duration { secs: 10 })
+            } else if unseen {
+                let early = c.last_full.plus(bevy.time.Duration { secs: 2 })
+                if early < c.next_full { c.next_full = early }
+            }
+            let elapsed = now.minus(request.started)
+            let delay = elapsed.plus(elapsed)
+            let minimum = bevy.time.Duration { nanos: 500000000 }
+            c.next_poll = now.plus(if delay < minimum { minimum } else { delay })
+        }
+    }
+    true
+}

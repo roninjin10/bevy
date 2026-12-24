@@ -1,0 +1,69 @@
+namespace bevy.remote
+
+test "BRP server validates an entire batch before dispatch and keeps response order and IDs" {
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let w = bevy.ecs.World.new<Sample>()?
+    let server = BrpServer { app_name: "Anvil",render: true }
+    let batch = "[{\"jsonrpc\":\"2.0\",\"method\":\"app.info\",\"id\":\"q\"},{\"jsonrpc\":\"2.0\",\"method\":\"missing\",\"id\":7},{\"jsonrpc\":\"2.0\",\"method\":\"world.query\",\"params\":{}}]"
+    let replies = std.json.Value.parse(server.handle(w,reg,batch))?
+    assert replies.len() == 3
+    let info = replies.at(0)?
+    assert info.get("id")?.as_str() == .Some("q")
+    assert info.get("result")?.get("app_name")?.as_str() == .Some("Anvil")
+    assert info.get("result")?.get("sub_app")?.as_str() == .Some("render")
+    assert replies.at(1)?.get("id")?.as_u64() == .Some(7)
+    assert replies.at(1)?.get("error")?.get("code")?.as_i64() == .Some(-32601)
+    assert replies.at(2)?.get("error")?.get("code")?.as_i64() == .Some(-32602)
+    for bad in ["not json","[{\"jsonrpc\":\"2.0\",\"method\":\"app.info\"},{}]"] {
+        let response = BrpResponse.decode(server.handle(w,reg,bad))?
+        assert response.payload is .Error(err) && err.code == -32600
+    }
+    assert server.handle(w,reg,"[]") == "[]"
+}
+
+test "BRP server serves the live ECS world through an inspector handshake, full query and incremental rename over TCP" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let client = BrpClient.localhost(port)
+        let server = BrpServer {}
+        let registry = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let w = bevy.ecs.World.new<Sample>()?
+        let a = w.spawn_empty()?
+        let b = w.spawn_typed([.Health(Health { current: 4,max: 5 })])?
+        w.insert_input(a,[.Name("Root")])?
+        w.add_child(a,b)?
+        let labels = bevy.dev_tools.LabelResolutionRegistry.new()
+        labels.register(bevy.reflect.TypeId.of<Health>(),1)
+        let c = bevy.inspector.RemoteConnection.new()
+        assert c.bind(.Some(bevy.inspector.RemoteSource { host: "127.0.0.1",port }))
+        let mirror = bevy.inspector.RemoteWorld.new<Sample>()?
+        let selection: Option<bevy.inspector.InspectableEntity> = .None
+        let types = bevy.inspector.PollTypes.resolve(registry,labels)
+        let tree = bevy.inspector.EntityTree.new()
+        for i in 0..3 {
+            let now = bevy.time.Duration { secs: i }
+            if i == 2 { w.insert_input(b,[.Name("Player")])? }
+            let poll = c.poll(now).get()?
+            let fd = client.send(poll.encode(types))?
+            defer { std.sys.Net.close_quiet(move fd) }
+            let peer = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close_quiet(move peer) }
+            server.serve_one(peer,w,registry)?
+            let reply = read_reply(fd)?
+            assert c.receive(reply.encode(),types,now)
+            let changes = mirror.sync(mut c,registry,mut selection)?
+            if i == 0 {
+                assert changes.reset && c.state is .Connected(info) && info.app_name == "bevy" && info.sub_app == "main"
+            } else {
+                assert changes.tree && mirror.entities().len() == 2 && mirror.world().parent(b) == .Some(a)
+                tree.set_expanded(a,true)
+                tree.sync_remote(mirror,registry.types,labels,"",.None)
+                assert tree.rows.len() == 2 && tree.rows[0].label == "Root"
+                if i == 1 { assert tree.rows[1].label == "Health" }
+                else { assert tree.rows[1].label == "Player" }
+            }
+        }
+    }
+}
