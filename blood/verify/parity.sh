@@ -264,6 +264,31 @@ feathers=../crates/bevy_feathers/src
     sed -n '/^pub fn create_dark_theme()/,$p' "$feathers/dark_theme.rs"
 } > .blood/reference/theme.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin theme > .blood/reference/theme.bin
+feathers=../crates/bevy_feathers/src
+controls=$feathers/controls
+{
+    printf '%s\n' '#[allow(dead_code)] mod tokens {'
+    sed '/^pub mod semantic {/,$d; /^\/\/!/d; s/use crate::theme::/use crate::/g' "$feathers/tokens.rs" |
+        sed '/^\/\/\//d; /^#\[/d'
+    printf '%s\n' '}' '#[derive(Clone, Copy)]'
+    sed -n '/^pub enum ButtonVariant {/,/^}/p' "$controls/button.rs" | sed '/#\[default\]/d'
+    printf '%s\n' 'fn button(variant:ButtonVariant,disabled:bool,pressed:bool,hovered:bool)->[ThemeToken;2]{'
+    sed -n '/^    let bg_token = match/,/^    let cursor_shape = match/{ /let cursor_shape/!p; }' "$controls/button.rs"
+    printf '%s\n' '[bg_token,font_color_token]}'
+    for kind in checkbox radio; do
+        printf 'fn %s(disabled:bool,checked:bool,pressed:bool,hovered:bool,activate_on_press:bool)->[ThemeToken;4]{\n' "$kind"
+        sed -n '/^    let outline_.*_token = if checked/,/^    let cursor_shape = match/{ /let cursor_shape/!p; }' "$controls/$kind.rs"
+        printf '%s\n' '[outline_bg_token,outline_border_token,mark_token,font_color_token]}'
+    done
+    printf '%s\n' 'fn switch(disabled:bool,checked:bool,pressed:bool,hovered:bool,activate_on_press:bool)->[ThemeToken;4]{'
+    sed -n '/^    let outline_border_token = if checked/,/^    let slide_pos = match/{ /let slide_pos/!p; }' "$controls/toggle_switch.rs"
+    printf '%s\n' '[outline_bg_token,outline_border_token,slide_bg_token,slide_border_token]}'
+    printf '%s\n' 'fn slider(disabled:bool,pressed:bool,hovered:bool)->[ThemeToken;3]{'
+    sed -n '/^    let bar_color = theme.context_color(/,/^    let cursor_shape = match/{ /let cursor_shape/!p; }' "$controls/slider.rs" |
+        sed 's/= theme.context_color(/=/; s/\&if /if /; /^        context,$/d; /^    );/d; s/^        },$/        };/'
+    printf '%s\n' '[bar_color,bg_color,text_token]}'
+} > .blood/reference/controls.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin controls > .blood/reference/controls.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

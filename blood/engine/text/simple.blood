@@ -12,7 +12,7 @@ pub struct SimpleText {
 }
 
 @derive(Copy)
-priv struct NominalGlyph { id: u32, advance: f32, code: u32, byte: u64, end: u64 }
+priv struct NominalGlyph { id: u32, advance: f32, code: u32, byte: u64, end: u64, fallback: bool = false }
 
 @derive(Copy)
 priv struct TextRow {
@@ -92,10 +92,74 @@ priv fn position_row(
     (move positioned, offset, offset + advance)
 }
 
+priv fn push_segment(
+    mut out: Vec<NominalGlyph>, face: FontFace, text: str, settings: SimpleText, start: u64, end: u64, fallback: bool
+) {
+    let scale = settings.font.settings().size / face.units_per_em.to_f32()
+    let segment = shape_latin(face,text[start..end],settings,scale)
+    for g in segment {
+        let glyph = g
+        glyph.byte += start
+        glyph.end += start
+        glyph.fallback = fallback
+        out.push(glyph)
+    }
+}
+
+priv fn shape_with_fallback(
+    face: FontFace, fallback: FontFace, text: str, settings: SimpleText
+) -> Vec<NominalGlyph> from {} {
+    let out: Vec<NominalGlyph> = []
+    let secondary = false
+    let start = 0u64
+    let byte = 0u64
+    for code in text.chars() {
+        let use_fallback = code != 10 && code != 13 && face.glyph_id(code) == 0 && fallback.glyph_id(code) != 0
+        if secondary != use_fallback {
+            if secondary { push_segment(mut out,fallback,text,settings,start,byte,true) }
+            else if start < byte { push_segment(mut out,face,text,settings,start,byte,false) }
+            start = byte
+            secondary = use_fallback
+        }
+        byte = next_scalar(text,byte)
+    }
+    if secondary { push_segment(mut out,fallback,text,settings,start,byte,true) }
+    else if start < byte { push_segment(mut out,face,text,settings,start,byte,false) }
+    move out
+}
+
+priv fn run_metrics(
+    face: FontFace, section: u32, scale: f32, left: f32, right: f32, top: f32, baseline: f32, bottom: f32
+) -> RunGeometry {
+    RunGeometry {
+        section_index: section,
+        bounds: bevy.math.Rect.new(left, top, right, bottom),
+        strikethrough_y: baseline - face.strikeout_position.to_f32() * scale,
+        strikethrough_thickness: face.strikeout_size.to_f32() * scale,
+        underline_y: baseline - face.underline_position.to_f32() * scale,
+        underline_thickness: face.underline_thickness.to_f32() * scale
+    }
+}
+
 /// A left-to-right face with standard Latin ligatures, kerning and basic line breaks.
 /// For text requiring shaping, supply the positioned runs to append_run.
 pub fn FontFace.layout_simple(
     face: FontFace, text: str, settings: SimpleText
+) -> ShapedText from {} fails { RasterError } {
+    layout_faces(face,text,settings,face,.None)?
+}
+
+/// Shape contiguous runs using a second face for uncovered code points.
+/// The faces share a baseline, size and line breaks. Each has its own
+/// cache identity, metrics and OpenType substitutions.
+pub fn FontFace.layout_with_fallback(
+    face: FontFace, text: str, settings: SimpleText, fallback: FontFace, fallback_id: u32
+) -> ShapedText from {} fails { RasterError } requires fallback_id != settings.font.id {
+    layout_faces(face,text,settings,fallback,.Some(fallback_id))?
+}
+
+priv fn layout_faces(
+    face: FontFace, text: str, settings: SimpleText, fallback: FontFace, fallback_id: Option<u32>
 ) -> ShapedText from {} fails { RasterError } {
     let px = settings.font.settings().size
     let height = settings.line_height.pixels(EmSize { px })
@@ -116,7 +180,8 @@ pub fn FontFace.layout_simple(
     }
     let limit = settings.bounds.width ?? std.f32.INFINITY
     if limit.is_nan() || limit < 0.0 { fail .InvalidSize }
-    let nominal = shape_latin(face, text, settings, scale)
+    let nominal = if fallback_id.is_some() { shape_with_fallback(face,fallback,text,settings) }
+        else { shape_latin(face,text,settings,scale) }
     let rows: Vec<TextRow> = []
     let start = 0u64
     let measured = 0.0f32
@@ -145,15 +210,29 @@ pub fn FontFace.layout_simple(
         let (glyphs, left, right) = position_row(row, nominal, settings.layout.justify, width, baseline, block.graphemes, mut line)
         block.lines.push(move line)
         if !glyphs.is_empty() {
-            let geometry = RunGeometry {
-                section_index: settings.section_index,
-                bounds: bevy.math.Rect.new(left, top, right, (baseline + below).round()),
-                strikethrough_y: baseline - face.strikeout_position.to_f32() * scale,
-                strikethrough_thickness: face.strikeout_size.to_f32() * scale,
-                underline_y: baseline - face.underline_position.to_f32() * scale,
-                underline_thickness: face.underline_thickness.to_f32() * scale
+            let bottom = (baseline + below).round()
+            if fallback_id is .Some(id) {
+                let first = 0u64
+                while first < glyphs.len() {
+                    let secondary = nominal[row.start+first].fallback
+                    let last = first + 1
+                    while last < glyphs.len() && nominal[row.start+last].fallback == secondary { last += 1 }
+                    let x = glyphs[first].position.x
+                    let limit_x = if last == glyphs.len() { right } else { glyphs[last].position.x }
+                    let font = settings.font
+                    if secondary { font.id = id }
+                    let geometry = if secondary {
+                        run_metrics(fallback,settings.section_index,px/fallback.units_per_em.to_f32(),x,limit_x,top,baseline,bottom)
+                    } else { run_metrics(face,settings.section_index,scale,x,limit_x,top,baseline,bottom) }
+                    let segment = Vec.with_capacity<RunGlyph>(last-first)
+                    for item in glyphs[first..last] { segment.push(item) }
+                    block.runs.push(GlyphRun { font, line_index: index.to_u32(), geometry, glyphs: move segment })
+                    first = last
+                }
+            } else {
+                let geometry = run_metrics(face,settings.section_index,scale,left,right,top,baseline,bottom)
+                block.runs.push(GlyphRun { font: settings.font, line_index: index.to_u32(), geometry, glyphs: move glyphs })
             }
-            block.runs.push(GlyphRun { font: settings.font, line_index: index.to_u32(), geometry, glyphs: move glyphs })
         }
         y += height.to_f64()
     }

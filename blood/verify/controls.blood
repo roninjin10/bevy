@@ -1,0 +1,86 @@
+namespace parity
+
+priv fn control_token(data: [u8], mut at: u64) -> bevy.feathers.ThemeToken from {} fails { VerificationError } {
+    if at >= data.len() { fail .UiControlsMismatch }
+    let start = at + 1
+    at = start + data[at].to_u64()
+    if at > data.len() { fail .UiControlsMismatch }
+    let .Ok(name) = try std.text.from_utf8_slice(data[start..at]) else { fail .UiControlsMismatch }
+    bevy.feathers.ThemeToken { name: move name }
+}
+
+priv fn frame_tokens(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, data: [u8], mut at: u64
+) fails { VerificationError, bevy.ecs.EntityError } {
+    let frame = w.get(id)?.theme
+    if frame.background != .Some(control_token(data,mut at)?) || frame.border != .Some(control_token(data,mut at)?) {
+        fail .UiControlsMismatch
+    }
+}
+
+priv fn control_cases(
+    theme: bevy.feathers.ThemeProps, data: [u8], mut at: u64, mut mask: u32
+) fails { VerificationError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let focus = bevy.input_focus.InputFocus.new()
+    let root = w.spawn(bevy.ui.UiNode {})?
+    let box = bevy.feathers.FeathersCheckbox.spawn(mut w,root,false,mut focus)?
+    let toggle = bevy.feathers.FeathersToggleSwitch.spawn(mut w,root,false,mut focus)?
+    while mask < 32 {
+        let disabled = mask & 1 != 0
+        let checked = mask & 2 != 0
+        let pressed = mask & 4 != 0
+        let hovered = mask & 8 != 0
+        let activate_on_press = mask & 16 != 0
+        let c = bevy.ui_widgets.Control { kind: .Checkbox, checked, disabled, pressed, activate_on_press }
+        if !checked && !activate_on_press {
+            for variant in [bevy.feathers.ButtonVariant.Normal,.Primary,.Plain] {
+                if variant.background(c,hovered) != control_token(data,mut at)? ||
+                    variant.foreground(disabled) != control_token(data,mut at)? { fail .UiControlsMismatch }
+            }
+            let bar = theme.slider_style(bevy.ui_widgets.Slider { pressed,disabled },hovered,.Base)
+            let .Linear(gradient) = bar.gradient else { fail .UiControlsMismatch }
+            if gradient.stops[0].color != theme.color(control_token(data,mut at)?) ||
+                gradient.stops[2].color != theme.color(control_token(data,mut at)?) ||
+                bar.text != theme.color(control_token(data,mut at)?) { fail .UiControlsMismatch }
+        }
+        bevy.ui_widgets.attach_control(mut w,box.id,c,mut focus)?
+        box.refresh(mut w,hovered)?
+        frame_tokens(w,box.outline,data,mut at)?
+        if w.get(box.mark)?.theme.border != .Some(control_token(data,mut at)?) ||
+            w.get(box.id)?.theme.inherited_text != .Some(control_token(data,mut at)?) { fail .UiControlsMismatch }
+        bevy.ui_widgets.attach_control(mut w,toggle.id,c,mut focus)?
+        toggle.refresh(mut w,hovered)?
+        frame_tokens(w,toggle.id,data,mut at)?
+        frame_tokens(w,toggle.slide,data,mut at)?
+        c.kind = .RadioButton
+        let style = theme.radio_style(c,hovered,.Base)
+        let bg = theme.color(control_token(data,mut at)?)
+        let outline = theme.color(control_token(data,mut at)?)
+        let mark = theme.color(control_token(data,mut at)?)
+        let caption = theme.color(control_token(data,mut at)?)
+        if style.background != bg || style.outline != outline || style.text != caption ||
+            style.mark != (if checked { mark } else { bevy.feathers.palette.TRANSPARENT }) { fail .UiControlsMismatch }
+        mask += 1
+    }
+    if at != data.len() { fail .UiControlsMismatch }
+}
+
+priv fn ui_controls(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    // Assign a distinct value to every widget token so a semantic alias
+    // cannot hide a wrong state choice in a slider or radio.
+    let dark = provide { bevy.color.PortableMath } { bevy.feathers.create_dark_theme() }
+    let colors: Map<bevy.feathers.ThemeToken,bevy.color.Color> = Map.new()
+    let keys = dark.token_assignments.keys_view()
+    for i in 0..keys.len() {
+        colors.insert(keys[i].clone(),.LinearRgba(bevy.color.LinearRgba.gray(i.to_f32()/256.0)))
+    }
+    let theme = bevy.feathers.ThemeProps.new_non_contextual(colors)
+    let mask = 0u32
+    let at = 0u64
+    let result: Option<()> = try control_cases(theme,data,mut at,mut mask)
+    if result.is_none() {
+        std.sys.Stdio.write_out("Control state mismatch for mask $mask at byte $at\n")?
+        fail .UiControlsMismatch
+    }
+}

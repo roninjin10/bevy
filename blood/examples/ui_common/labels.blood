@@ -1,0 +1,67 @@
+namespace ui_example
+
+/// One set per capture. The font IDs here are local to its atlas.
+priv linear struct LabelFonts {
+    assets: bevy.asset.Assets<bevy.text.Font>
+    sans: Option<bevy.feathers.FeathersFonts> = .None
+    default_bytes: Vec<u8> = []
+    mono_bytes: Vec<u8> = []
+}
+
+priv fn new_label_fonts() -> LabelFonts { LabelFonts { assets: bevy.asset.Assets.new<bevy.text.Font>() } }
+
+priv fn release_label_fonts(move fonts: LabelFonts) {
+    let LabelFonts { assets,sans,.. } = move fonts
+    match move sans { .Some(faces) => faces.deinit(), .None => {} }
+    assets.deinit()
+}
+
+priv fn layout_label(
+    mut fonts: LabelFonts, label: Label, font: Option<bevy.feathers.InheritableFont>, scale: f32,
+    mut images: bevy.asset.Assets<bevy.image.Image>, mut atlas: bevy.text.FontAtlasSet
+) -> bevy.text.TextLayoutInfo from {} needs { std.sys.Fs, bevy.math.Trigonometry } fails {
+    std.sys.IoError, bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError,
+    bevy.text.OutlineError, bevy.image.TextureAccessError, bevy.text.TextError
+} {
+    let info = bevy.text.TextLayoutInfo {}
+    let size = label.size
+    let mono = false
+    if font is .Some(inherited) {
+        if inherited.font_size is .Px(px) { size = px }
+        mono = inherited.font == .Family("Fira Mono") || inherited.font == .Generic(.Monospace)
+        if inherited.font == .Families("Firava, Key Symbols") {
+            if fonts.sans.is_none() {
+                let loaded: Option<bevy.feathers.FeathersFonts> = .Some(bevy.feathers.FeathersFonts.load(mut fonts.assets,"../crates/bevy_feathers/src/assets/fonts")?)
+                std.mem.swap(mut fonts.sans,mut loaded)
+                match move loaded { .Some(old) => old.deinit(), .None => {} }
+            }
+            let .Some(faces) = fonts.sans else { fail .MissingTable }
+            let .Some(regular) = fonts.assets.get(faces.regular.id()) else { fail .MissingTable }
+            let .Some(keys) = fonts.assets.get(faces.symbols.id()) else { fail .MissingTable }
+            let primary = regular.face()?
+            let symbols = keys.face()?
+            let block = primary.layout_with_fallback(label.text,bevy.text.SimpleText {
+                font: bevy.text.FontAtlasKey.new(2,bevy.text.RasterSettings { size: size * scale })
+            },symbols,3)?
+            info.size = block.size
+            for run in block.runs {
+                if run.font.id == 3 { info.append_run(mut atlas,mut images,symbols,run)? }
+                else { info.append_run(mut atlas,mut images,primary,run)? }
+            }
+            return move info
+        }
+    }
+    if mono && fonts.mono_bytes.is_empty() {
+        fonts.mono_bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_feathers/src/assets/fonts/FiraMono-Medium.ttf",262144)?.into_vec()
+    }
+    if !mono && fonts.default_bytes.is_empty() {
+        fonts.default_bytes = std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf",32768)?.into_vec()
+    }
+    let bytes = if mono { fonts.mono_bytes[..] } else { fonts.default_bytes[..] }
+    let face = bevy.text.FontFace.parse(bytes)?
+    let block = face.layout_simple(label.text,bevy.text.SimpleText {
+        font: bevy.text.FontAtlasKey.new(if mono { 4 } else { 1 },bevy.text.RasterSettings { size: size * scale })
+    })?
+    info.update(mut atlas,mut images,face,block)?
+    move info
+}

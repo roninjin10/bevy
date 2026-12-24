@@ -4,11 +4,15 @@ namespace bevy.feathers
 /// nodes. A direct token colors this node without replacing the inherited
 /// color its descendants receive.
 pub struct ThemeBinding {
+    pub focus_indicator: bool = false
+    pub focus_within_indicator: bool = false
     pub surface: Option<SurfaceLevel> = .None
     pub background: Option<ThemeToken> = .None
     pub border: Option<ThemeToken> = .None
     pub text: Option<ThemeToken> = .None
     pub inherited_text: Option<ThemeToken> = .None
+    pub font: Option<InheritableFont> = .None
+    pub stop_font: bool = false
     pub themed_text: bool = false
     pub stop_surface: bool = false
     pub stop_text: bool = false
@@ -17,6 +21,7 @@ pub struct ThemeBinding {
 @derive(Copy)
 priv struct ThemeVisit {
     id: bevy.ecs.Entity
+    font_owner: Option<bevy.ecs.Entity> = .None
     level: SurfaceLevel = .Base
     text: Option<bevy.color.LinearRgba> = .None
 }
@@ -27,7 +32,7 @@ priv fn ThemeProps.linear(theme: ThemeProps, key: Option<ThemeToken>, level: Sur
     .None
 }
 
-/// Resolve the two independent inheritance chains in parent-first order.
+/// Resolve the independent inheritance chains in parent-first order.
 /// Keep change detection quiet on a frame with unchanged output.
 pub fn ThemeProps.update(theme: ThemeProps, mut w: bevy.ecs.World<bevy.ui.UiNode>) -> u64 needs { bevy.color.ColorMath } {
     let pending: Vec<ThemeVisit> = []
@@ -47,19 +52,31 @@ pub fn ThemeProps.update(theme: ThemeProps, mut w: bevy.ecs.World<bevy.ui.UiNode
         if theme.linear(binding.border,level) is .Some(border) { edges = [border,border,border,border] }
         let inherited = theme.linear(binding.inherited_text,level)
         let text = theme.linear(binding.text,level)
-        if inherited.is_none() && text.is_none() && binding.themed_text { text = visit.text }
+        let participates = binding.themed_text || text.is_some() || inherited.is_some() || binding.font.is_some()
+        if inherited.is_none() && text.is_none() && participates { text = visit.text }
+        let next_font: Option<InheritableFont> = .None
+        let change_font = node.theme_font.is_some()
+        if participates && binding.font.is_none() && visit.font_owner is .Some(owner) {
+            let .Ok(source) = try w.get(owner) else { continue }
+            change_font = source.theme.font != node.theme_font
+            if change_font { next_font = source.theme.font.clone() }
+        }
         if w.children_view(id) is .Some(children) && !children.is_empty() {
             let next = inherited
-            if next.is_none() && (binding.themed_text || binding.text.is_some()) { next = visit.text }
+            if next.is_none() && participates { next = visit.text }
             if binding.stop_text { next = .None }
+            let font_owner = visit.font_owner
+            if binding.font.is_some() { font_owner = .Some(id) }
+            if binding.stop_font || !participates { font_owner = .None }
             for child in children[..] {
-                pending.push(ThemeVisit { id: child, level: if binding.stop_surface { .Base } else { level }, text: next })
+                pending.push(ThemeVisit { id: child, font_owner, level: if binding.stop_surface { .Base } else { level }, text: next })
             }
         }
-        if node.theme_context == level && node.theme_text == text &&
+        if node.theme_context == level && node.theme_text == text && !change_font &&
             node.paint.background_color == bg && node.paint.border_color == edges { continue }
         let _ = w.modify(id,{ mut n,_ =>
             n.theme_context = level
+            if change_font { n.theme_font = move next_font.take() }
             n.theme_text = text
             n.paint.background_color = bg
             n.paint.border_color = edges
