@@ -1,0 +1,62 @@
+namespace feathers_dock
+
+priv struct Probe {
+    state: Editor
+    layers: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    viewport: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    target: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    preview: Option<bevy.ui_widgets.DockDropZone> = .None
+    proxy_count: u64 = 0
+}
+
+impl ui_example.FrameSystem for Probe {
+    fn on_widgets(mut p: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        p.state.on_widgets(mut w,mut input,mut bindings,events)?
+        let .Some((_,layers)) = p.state.tree.find_panel("layers") else { fail .MissingComponent }
+        let .Some((center,_)) = p.state.tree.find_panel("viewport") else { fail .MissingComponent }
+        let .Some(tab) = p.state.ui.tab(layers) else { fail .MissingComponent }
+        let .Some(group) = p.state.ui.group(center) else { fail .MissingComponent }
+        p.layers = w.get(tab.header)?.global.affine.translation
+        p.viewport = w.get(group.area)?.global.affine.translation
+        p.target = p.viewport.add(bevy.math.Vec2.new(0.0,w.get(group.area)?.computed.size.y*0.4))
+        p.preview = .None
+        p.proxy_count = 0
+        w.inspect(.Default,{ move _,n =>
+            if n.dock_drop_target is .Some(zone) { p.preview = .Some(zone) }
+            if n.drag_proxy.is_some() { p.proxy_count += 1 }
+        })
+    }
+}
+
+test "Feathers dock example splits the viewport with a live preview and preserves all six content entities" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let steps: Vec<ui_example.InputStep> = [.Move(0.0,0.0),.Move(0.0,0.0)]
+        let first = Probe { state: editor() }
+        let _ = ui_example.capture_with(Demo {},mut first,.Headless,steps)?
+        assert first.state.tree.leaves().len() == 4 && first.layers.x < first.viewport.x
+        let .Some((left,tab)) = first.state.tree.find_panel("layers") else { assert false; return }
+        assert first.state.tree.leaf(left) is .Some(group) && group.active == .Some(tab)
+        steps.push(.Move(first.layers.x.to_f64(),first.layers.y.to_f64()))
+        steps.push(.Press)
+        steps.push(.Move(first.viewport.x.to_f64(),first.viewport.y.to_f64()))
+        steps.push(.Move(first.target.x.to_f64(),first.target.y.to_f64()))
+        steps.push(.Move(first.target.x.to_f64(),first.target.y.to_f64()))
+        let dragging = Probe { state: editor() }
+        let _ = ui_example.capture_with(Demo {},mut dragging,.Headless,steps)?
+        assert dragging.preview == .Some(.Edge(.Bottom)) && dragging.proxy_count == 1
+        steps.push(.Release)
+        steps.push(.Move(0.0,0.0))
+        let end = Probe { state: editor() }
+        let pixels = ui_example.capture_with(Demo {},mut end,.Headless,steps)?
+        assert end.preview.is_none() && end.proxy_count == 0 && end.state.tree.leaves().len() == 5
+        assert end.layers.y > end.viewport.y
+        for name in ["viewport","layers","assets","outliner","inspector","settings"] {
+            let .Some((_,id)) = first.state.tree.find_panel(name) else { assert false; return }
+            assert first.state.ui.tab(id).is_some() && first.state.ui.tab(id) == end.state.ui.tab(id)
+        }
+        let desktop = editor()
+        assert ui_example.capture_with(Demo {},mut desktop,.Hidden,steps)? == pixels
+    }
+}

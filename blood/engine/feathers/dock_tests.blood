@@ -1,0 +1,104 @@
+namespace bevy.feathers
+
+test "Feathers dock styles existing tabs and later splits while preserving selection, settings and panel identity" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let focus = bevy.input_focus.InputFocus.new()
+    let tree = bevy.ui_widgets.DockTree.new()
+    let first = tree.root()
+    let a = tree.add_tab(first,"Scene")?
+    let b = tree.add_tab(first,"Library")?
+    let dock = w.spawn(bevy.ui.UiNode {})?
+    let ui = bevy.ui_widgets.DockUi.new(dock)
+    let _ = ui.sync(mut w,tree,mut focus)?
+    let .Some(left) = ui.group(first) else { assert false; return }
+    let .Some(tab) = ui.tab(a) else { assert false; return }
+    let .Some(other) = ui.tab(b) else { assert false; return }
+    let state = w.get(left.strip)?.tab_list
+    let theme = FeathersDock.new(dock)
+    theme.sync(mut w)?
+    assert w.get(left.entity)?.theme.background is .Some(bg) && bg == bevy.feathers.tokens.PANE_BODY_BG
+    assert w.get(left.strip)?.tab_list == state && w.children(left.strip) == [tab.header,other.header]
+    assert w.get(left.strip)?.tab_fillets.is_some() && w.get(left.strip)?.layout_style is .Some(style) && style.shrink == 0.0
+    let .Some(header) = theme.tab(tab.header) else { assert false; return }
+    assert w.parent(tab.title) == .Some(header.caption) && w.get(tab.title)?.theme.themed_text
+    assert w.get(tab.title)?.text_spans == ["Scene"]
+    let order = w.children(tab.header)
+    theme.sync(mut w)?
+    assert w.children(tab.header) == order && order.len() == 3
+    let (second,c) = tree.split(first,.Right,"Inspector")?
+    tree.move_tab(a,second,.Some(0))?
+    let _ = ui.sync(mut w,tree,mut focus)?
+    theme.sync(mut w)?
+    let .Some(right) = ui.group(second) else { assert false; return }
+    let .Some(split) = ui.entity(tree.root()) else { assert false; return }
+    let .Some(new_tab) = ui.tab(c) else { assert false; return }
+    let seam = w.children(split)[1]
+    assert theme.handle(seam) is .Some(handle) && w.parent(handle.line) == .Some(seam)
+    assert w.get(seam)?.layout_style is .Some(s) && s.basis == .Px(5.0)
+    assert w.get(right.strip)?.tab_list is .Some(list) && list.selected == .Some(tab.header) && list.drag == .External
+    assert w.children(right.strip) == [tab.header,new_tab.header]
+    assert ui.tab(a) == .Some(tab) && theme.tab(tab.header) == .Some(header) && theme.tab(new_tab.header).is_some()
+    assert w.parent(tab.content) == .Some(right.area)
+    let _ = tree.remove_tab(b)?
+    let _ = ui.sync(mut w,tree,mut focus)?
+    theme.sync(mut w)?
+    assert theme.tab(other.header).is_none() && theme.handle(seam).is_none()
+}
+
+test "Feathers dock previews follow the target zone and ignore picking, unrelated docks and stale overlays" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let dock = w.spawn(bevy.ui.UiNode {})?
+    let other = w.spawn(bevy.ui.UiNode {})?
+    let tree = bevy.ui_widgets.DockTree.new()
+    let area = w.spawn(bevy.ui.UiNode {
+        dock_drop_area: .Some(bevy.ui_widgets.DockDropArea { dock,leaf: tree.root(),tab_list: other,pointer_id: .Mouse }),
+        dock_drop_target: .Some(.Center)
+    })?
+    let plain = FeathersDock.new(other)
+    plain.sync(mut w)?
+    assert w.children(area).is_empty()
+    let styled = FeathersDock.new(dock)
+    styled.sync(mut w)?
+    let preview = w.children(area)[0]
+    assert w.pickable(preview) == .Some(bevy.picking.IGNORE)
+    assert w.get(preview)?.theme.background is .Some(bg) && bg == bevy.feathers.tokens.DOCK_DROP_PREVIEW
+    let zones = [bevy.ui_widgets.DockDropZone.Center,.Edge(.Left),.Edge(.Right),.Edge(.Top),.Edge(.Bottom)]
+    let widths = [100.0f32,25.0,25.0,100.0,100.0]
+    let heights = [100.0f32,100.0,100.0,25.0,25.0]
+    for i in 0..zones.len() {
+        let _ = w.modify(area,{ mut n,_ => n.dock_drop_target = .Some(zones[i]) })
+        styled.sync(mut w)?
+        assert w.children(area) == [preview]
+        let .Some(style) = w.get(preview)?.layout_style else { assert false; return }
+        assert style.width.preferred == .Percent(widths[i]) && style.height.preferred == .Percent(heights[i])
+        assert style.inset.left == .Percent(if i == 2 { 75.0 } else { 0.0 })
+        assert style.inset.top == .Percent(if i == 4 { 75.0 } else { 0.0 })
+    }
+    let _ = w.modify(area,{ mut n,_ => n.dock_drop_target = .None })
+    styled.sync(mut w)?
+    assert !w.contains(preview) && w.children(area).is_empty()
+}
+
+test "Feathers dock refresh scopes insertion indicators to its own strips" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let input = bevy.ui_widgets.UiInput.new(mut w,bevy.window.WindowMessages.new())?
+        let root = w.spawn(bevy.ui.UiNode {})?
+        let ui = bevy.ui_widgets.DockUi.new(root)
+        let theme = create_dark_theme()
+        let tree = bevy.ui_widgets.DockTree.new()
+        let leaf = tree.root()
+        let key = tree.add_tab(leaf,"Viewport")?
+        let _ = ui.sync(mut w,tree,mut input.focus)?
+        let dock = FeathersDock.new(root)
+        let .Some(group) = ui.group(leaf) else { assert false; return }
+        let .Some(tab) = ui.tab(key) else { assert false; return }
+        let outside = w.spawn(bevy.ui.UiNode {})?
+        let other = FeathersTabList.spawn(mut w,outside,bevy.ui_widgets.TabList {},TabFillets {})?
+        let marker = bevy.ui_widgets.TabInsertionPoint { pointer_id: .Mouse,tab: tab.header,index: 0,slot: 0 }
+        for id in [group.strip,other.id] { let _ = w.modify(id,{ mut n,_ => n.tab_preview = [marker] }) }
+        dock.refresh(mut w,mut input,theme)?
+        assert dock.indicators.find(group.strip,.Mouse).is_some()
+        assert dock.indicators.find(other.id,.Mouse).is_none() && w.children(other.id).is_empty()
+    }
+}

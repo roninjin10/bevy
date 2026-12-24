@@ -1,0 +1,138 @@
+namespace bevy.feathers
+
+/// Attach to a DockUi root. Sync after edits to retain existing tab and
+/// panel entities and decorate only newly created controls.
+pub struct FeathersDock {
+    pub id: bevy.ecs.Entity
+    priv strips: Vec<FeathersTabList> = []
+    priv indicators: TabInsertionIndicators = TabInsertionIndicators {}
+    priv tabs: Map<bevy.ecs.Entity,FeathersTab> = Map.new()
+    priv handles: Map<bevy.ecs.Entity,FeathersSplitPaneHandle> = Map.new()
+    priv previews: Map<bevy.ecs.Entity,bevy.ecs.Entity> = Map.new()
+}
+
+pub fn FeathersDock.new(id: bevy.ecs.Entity) -> FeathersDock from {} { FeathersDock { id } }
+
+pub fn FeathersDock.tab(dock: FeathersDock,id: bevy.ecs.Entity) -> Option<FeathersTab> { dock.tabs.lookup(id) }
+pub fn FeathersDock.handle(dock: FeathersDock,id: bevy.ecs.Entity) -> Option<FeathersSplitPaneHandle> { dock.handles.lookup(id) }
+
+pub fn dock_preview_style(zone: bevy.ui_widgets.DockDropZone) -> bevy.ui.NodeStyle from {} {
+    let band = bevy.ui_widgets.DOCK_EDGE_BAND*100.0
+    let (x,y,width,height) = match zone {
+        .Center => (0.0f32,0.0f32,100.0f32,100.0f32),
+        .Edge(.Left) => (0.0f32,0.0f32,band,100.0f32),
+        .Edge(.Right) => (100.0f32-band,0.0f32,band,100.0f32),
+        .Edge(.Top) => (0.0f32,0.0f32,100.0f32,band),
+        .Edge(.Bottom) => (0.0f32,100.0f32-band,100.0f32,band)
+    }
+    bevy.ui.NodeStyle {
+        position_type: .Absolute,inset: bevy.ui.UiRect.new(.Percent(x),.Auto,.Percent(y),.Auto),
+        width: bevy.ui.AxisStyle { preferred: .Percent(width) },height: bevy.ui.AxisStyle { preferred: .Percent(height) }
+    }
+}
+
+priv fn sync_preview(
+    mut dock: FeathersDock,mut w: bevy.ecs.World<bevy.ui.UiNode>,area: bevy.ecs.Entity,zone: bevy.ui_widgets.DockDropZone
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let style = dock_preview_style(zone)
+    if dock.previews.lookup(area) is .Some(prev) && w.contains(prev) {
+        if w.get(prev)?.layout_style is .Some(old) && old == style { return }
+        let _ = w.modify(prev,{ mut n,_ => n.layout_style = .Some(style.clone()) })
+        return
+    }
+    let id = child(mut w,area,move style,.Px(0.0))?
+    errdefer { let _ = w.despawn(id) }
+    let _ = w.modify(id,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.DOCK_DROP_PREVIEW.clone()) })
+    w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])?
+    dock.previews.insert(area,id)
+}
+
+priv fn style_dock_node(
+    mut dock: FeathersDock,mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let group = w.get(id)?
+    let split = group.split_pane.is_some()
+    if !split && !(group.theme.background is .Some(bg) && bg == bevy.feathers.tokens.PANE_BODY_BG) {
+        let _ = w.modify(id,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.PANE_BODY_BG.clone()) })
+    }
+    for part in move w.children(id) {
+        let .Ok(node) = try w.get(part) else { continue }
+        let strip = node.tab_list
+        let styled = node.tab_fillets.is_some()
+        if split && node.split_handle.is_some() && !dock.handles.contains(part) {
+            let handle = apply_split_handle(mut w,part)?
+            dock.handles.insert(part,handle)
+        }
+        if !split && strip is .Some(list) {
+            if !styled { let _ = apply_strip(mut w,part,list,TabFillets {},0.0) }
+            dock.strips.push(FeathersTabList { id: part })
+        }
+    }
+}
+
+priv fn style_dock_tab(
+    mut dock: FeathersDock,mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    if dock.tabs.contains(id) { return }
+    let titles = w.children(id)
+    let tab = apply_tab(mut w,id)?
+    dock.tabs.insert(id,tab)
+    for title in titles {
+        if (try w.get(title)) is .Ok(node) && node.dock_tab_title {
+            w.add_child(tab.caption,title)?
+            let _ = w.modify(title,{ mut n,_ => n.theme.themed_text = true })
+        }
+    }
+}
+
+priv fn prune_dock_controls<T>(mut controls: Map<bevy.ecs.Entity,T>,w: bevy.ecs.World<bevy.ui.UiNode>) {
+    let removed: Vec<bevy.ecs.Entity> = []
+    for id in controls.keys_view() { if !w.contains(id) { removed.push(id) } }
+    for id in removed { let _ = controls.remove(id) }
+}
+
+pub fn FeathersDock.sync(
+    mut dock: FeathersDock,mut w: bevy.ecs.World<bevy.ui.UiNode>
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let nodes: Vec<bevy.ecs.Entity> = []
+    let tabs: Vec<bevy.ecs.Entity> = []
+    let targets = Map.new<bevy.ecs.Entity,bevy.ui_widgets.DockDropZone>()
+    w.inspect(.Default,{ move id,n =>
+        if n.dock_node is .Some(node) && node.dock == dock.id { nodes.push(id) }
+        if n.dock_tab is .Some(tab) && tab.dock == dock.id { tabs.push(id) }
+        if n.dock_drop_area is .Some(area) && area.dock == dock.id && n.dock_drop_target is .Some(zone) {
+            targets.insert(id,zone)
+        }
+    })
+    let expired: Vec<bevy.ecs.Entity> = []
+    for area in dock.previews.keys_view() { if !targets.contains(area) { expired.push(area) } }
+    for area in expired {
+        if dock.previews.remove(area) is .Some(id) { let _ = w.despawn(id) }
+    }
+    prune_dock_controls(mut dock.tabs,w)
+    prune_dock_controls(mut dock.handles,w)
+    dock.strips.clear()
+    for id in nodes { style_dock_node(mut dock,mut w,id)? }
+    for id in tabs { style_dock_tab(mut dock,mut w,id)? }
+    for area in targets.keys_view() {
+        if targets.lookup(area) is .Some(zone) { sync_preview(mut dock,mut w,area,zone)? }
+    }
+}
+
+pub fn FeathersDock.refresh(
+    mut dock: FeathersDock,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,theme: ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    dock.sync(mut w)?
+    bevy.ui_widgets.update_tablist_derived_state(mut w,mut input.focus)?
+    for list in dock.strips { list.refresh(mut w)? }
+    for handle in dock.handles.values_view() { handle.refresh(mut w,input.hovered(w,handle.id))? }
+    for header in dock.tabs.values_view() { header.refresh(mut w,input.hovered(w,header.id))? }
+    let strips = dock.strips[..]
+    update_indicators(mut dock.indicators,mut w,{ id =>
+        for strip in strips { if strip.id == id { return true } }
+        false
+    })?
+    let _ = theme.update(mut w)
+    for header in dock.tabs.values_view() { header.update_fillets(mut w,theme)? }
+    let _ = theme.update_focus(mut w,input.focus,input.visible)
+}

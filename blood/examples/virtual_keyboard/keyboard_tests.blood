@@ -1,0 +1,70 @@
+namespace virtual_keyboard
+
+priv struct Probe {
+    state: KeyboardDemo
+    positions: Vec<bevy.math.Vec2> = []
+    field_height: f32 = 0.0
+    focused: bool = false
+}
+
+impl ui_example.FrameSystem for Probe {
+    fn visit_fields(mut probe: Self,visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()) {
+        probe.state.visit_fields(visit)
+    }
+
+    fn on_widgets(mut probe: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        probe.state.on_widgets(mut w,mut input,mut bindings,events)?
+        if probe.state.entry is .Some(entry) {
+            probe.focused = input.focus.is_focused(entry.id)
+            probe.field_height = w.get(entry.id)?.computed.size.y
+        }
+        probe.positions.clear()
+        if probe.state.board is .Some(board) {
+            for key in board.keys { probe.positions.push(w.get(key.button.id)?.global.affine.translation) }
+        }
+    }
+}
+
+priv fn press_keys(mut steps: Vec<ui_example.InputStep>,probe: Probe,names: [str]) {
+    let .Some(board) = probe.state.board else { assert false; return }
+    for name in names {
+        let found = false
+        for i in 0..board.keys.len() {
+            if board.keys[i].value == name {
+                let pos = probe.positions[i]
+                steps.push(.Move(pos.x.to_f64(),pos.y.to_f64()))
+                steps.push(.Press)
+                steps.push(.Release)
+                found = true
+                break
+            }
+        }
+        assert found
+    }
+}
+
+test "Virtual keyboard example mixes physical typing with pointer keys and restores focus after every edit" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let steps: Vec<ui_example.InputStep> = [.Move(0.0,0.0),.Move(0.0,0.0)]
+        let first = Probe { state: demo() }
+        let _ = ui_example.capture_with(KeyboardScene {},mut first,.Headless,steps)?
+        assert first.positions.len() == 50 && first.focused
+        // Bevy's TextInputMeasure rounds the f32 product 5 * (1.2 * 25) * 1.5 up from 225.00003.
+        assert first.field_height == 226.0
+        assert first.positions[0].y > 300.0 && first.positions[49].y < 810.0
+        assert first.positions[0].x < first.positions[1].x && first.positions[12].y > first.positions[0].y
+        press_keys(mut steps,first,["B","E","V","Y","space","1","2","backspace","enter","3","4"])
+        steps.push(.Text("5"))
+        let typed = Probe { state: demo() }
+        let _ = ui_example.capture_with(KeyboardScene {},mut typed,.Headless,steps)?
+        assert typed.focused && typed.state.entry is .Some(e) && e.field.input.value() == "BEVY 1\n345"
+        press_keys(mut steps,first,["home","right","X","up","end",".","down","left","Z"])
+        let edited = Probe { state: demo() }
+        let pixels = ui_example.capture_with(KeyboardScene {},mut edited,.Headless,steps)?
+        assert edited.focused && edited.state.entry is .Some(f) && f.field.input.value() == "BEVY 1.\n3X4Z5"
+        let desktop = demo()
+        assert ui_example.capture_with(KeyboardScene {},mut desktop,.Hidden,steps)? == pixels
+    }
+}

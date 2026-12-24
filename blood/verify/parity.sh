@@ -35,6 +35,12 @@ measure=../crates/bevy_ui/src/measurement.rs
     sed -n '/^struct TextInputMeasure {/,/^}/p; /^impl crate::Measure for TextInputMeasure {/,/^}/p' ../crates/bevy_ui/src/widget/text_input_layout.rs
 } > .blood/reference/measure.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin measure > .blood/reference/measure.bin
+{
+    echo '{'
+    sed -n '/let logical_line_height = match/,/visible_lines \* logical_line_height \* target.scale_factor()/p' ../crates/bevy_ui/src/widget/text_input_layout.rs
+    echo '}'
+} > .blood/reference/visible_lines.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin visible_lines > .blood/reference/visible_lines.bin
 # Reuse the pinned implementations without Bevy's reflection derives.
 val=../crates/bevy_ui/src/val.rs
 geometry=../crates/bevy_ui/src/geometry.rs

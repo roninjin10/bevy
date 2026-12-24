@@ -12,7 +12,7 @@ pub struct SimpleText {
 }
 
 @derive(Copy)
-priv struct NominalGlyph { id: u32, advance: f32, code: u32, byte: u64, end: u64, fallback: bool = false }
+priv struct NominalGlyph { id: u32, advance: f32, code: u32, byte: u64, end: u64, fallback: u64 = 0 }
 
 @derive(Copy)
 priv struct TextRow {
@@ -93,7 +93,7 @@ priv fn position_row(
 }
 
 priv fn push_segment(
-    mut out: Vec<NominalGlyph>, face: FontFace, text: str, settings: SimpleText, start: u64, end: u64, fallback: bool
+    mut out: Vec<NominalGlyph>, face: FontFace, text: str, settings: SimpleText, start: u64, end: u64, fallback: u64
 ) {
     let scale = settings.font.settings().size / face.units_per_em.to_f32()
     let segment = shape_latin(face,text[start..end],settings,scale)
@@ -106,25 +106,36 @@ priv fn push_segment(
     }
 }
 
+/// Fallbacks are considered in order. Use distinct atlas IDs for each face.
+pub struct FallbackFace { pub id: u32,pub face: FontFace }
+
+priv fn fallback_index(face: FontFace,fonts: [FallbackFace],code: u32) -> u64 {
+    if code == 10 || code == 13 || face.glyph_id(code) != 0 { return 0 }
+    for i in 0..fonts.len() {
+        if fonts[i].face.glyph_id(code) != 0 { return i+1 }
+    }
+    0
+}
+
 priv fn shape_with_fallback(
-    face: FontFace, fallback: FontFace, text: str, settings: SimpleText
+    face: FontFace,fonts: [FallbackFace],text: str,settings: SimpleText
 ) -> Vec<NominalGlyph> from {} {
     let out: Vec<NominalGlyph> = []
-    let secondary = false
+    let current = 0u64
     let start = 0u64
     let byte = 0u64
     for code in text.chars() {
-        let use_fallback = code != 10 && code != 13 && face.glyph_id(code) == 0 && fallback.glyph_id(code) != 0
-        if secondary != use_fallback {
-            if secondary { push_segment(mut out,fallback,text,settings,start,byte,true) }
-            else if start < byte { push_segment(mut out,face,text,settings,start,byte,false) }
+        let next = fallback_index(face,fonts,code)
+        if current != next {
+            if current != 0 { push_segment(mut out,fonts[current-1].face,text,settings,start,byte,current) }
+            else if start < byte { push_segment(mut out,face,text,settings,start,byte,0) }
             start = byte
-            secondary = use_fallback
+            current = next
         }
         byte = next_scalar(text,byte)
     }
-    if secondary { push_segment(mut out,fallback,text,settings,start,byte,true) }
-    else if start < byte { push_segment(mut out,face,text,settings,start,byte,false) }
+    if current != 0 { push_segment(mut out,fonts[current-1].face,text,settings,start,byte,current) }
+    else if start < byte { push_segment(mut out,face,text,settings,start,byte,0) }
     move out
 }
 
@@ -146,7 +157,7 @@ priv fn run_metrics(
 pub fn FontFace.layout_simple(
     face: FontFace, text: str, settings: SimpleText
 ) -> ShapedText from {} fails { RasterError } {
-    layout_faces(face,text,settings,face,.None)?
+    face.layout_with_fallbacks(text,settings,[])?
 }
 
 /// Shape contiguous runs using a second face for uncovered code points.
@@ -155,11 +166,11 @@ pub fn FontFace.layout_simple(
 pub fn FontFace.layout_with_fallback(
     face: FontFace, text: str, settings: SimpleText, fallback: FontFace, fallback_id: u32
 ) -> ShapedText from {} fails { RasterError } requires fallback_id != settings.font.id {
-    layout_faces(face,text,settings,fallback,.Some(fallback_id))?
+    face.layout_with_fallbacks(text,settings,[FallbackFace { id: fallback_id,face: fallback }])?
 }
 
-priv fn layout_faces(
-    face: FontFace, text: str, settings: SimpleText, fallback: FontFace, fallback_id: Option<u32>
+pub fn FontFace.layout_with_fallbacks(
+    face: FontFace, text: str, settings: SimpleText, fonts: [FallbackFace]
 ) -> ShapedText from {} fails { RasterError } {
     let px = settings.font.settings().size
     let height = settings.line_height.pixels(EmSize { px })
@@ -180,7 +191,7 @@ priv fn layout_faces(
     }
     let limit = settings.bounds.width ?? std.f32.INFINITY
     if limit.is_nan() || limit < 0.0 { fail .InvalidSize }
-    let nominal = if fallback_id.is_some() { shape_with_fallback(face,fallback,text,settings) }
+    let nominal = if !fonts.is_empty() { shape_with_fallback(face,fonts,text,settings) }
         else { shape_latin(face,text,settings,scale) }
     let rows: Vec<TextRow> = []
     let start = 0u64
@@ -211,7 +222,7 @@ priv fn layout_faces(
         block.lines.push(move line)
         if !glyphs.is_empty() {
             let bottom = (baseline + below).round()
-            if fallback_id is .Some(id) {
+            if !fonts.is_empty() {
                 let first = 0u64
                 while first < glyphs.len() {
                     let secondary = nominal[row.start+first].fallback
@@ -220,8 +231,9 @@ priv fn layout_faces(
                     let x = glyphs[first].position.x
                     let limit_x = if last == glyphs.len() { right } else { glyphs[last].position.x }
                     let font = settings.font
-                    if secondary { font.id = id }
-                    let geometry = if secondary {
+                    let geometry = if secondary != 0 {
+                        font.id = fonts[secondary-1].id
+                        let fallback = fonts[secondary-1].face
                         run_metrics(fallback,settings.section_index,px/fallback.units_per_em.to_f32(),x,limit_x,top,baseline,bottom)
                     } else { run_metrics(face,settings.section_index,scale,x,limit_x,top,baseline,bottom) }
                     let segment = Vec.with_capacity<RunGlyph>(last-first)

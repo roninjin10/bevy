@@ -1,0 +1,108 @@
+namespace feathers_gallery
+
+priv struct Prompt {
+    dialog: bevy.feathers.FeathersDialog
+    question: bevy.ecs.Entity
+    cancel: bevy.feathers.FeathersButton
+    exit: bevy.feathers.FeathersButton
+}
+
+priv struct Dialogs {
+    root: bevy.ecs.Entity = bevy.ecs.PLACEHOLDER
+    toggle: Option<bevy.feathers.FeathersToggleSwitch> = .None
+    quit: Option<bevy.feathers.FeathersButton> = .None
+    floating: Option<bevy.feathers.FeathersDialog> = .None
+    modal: Option<Prompt> = .None
+}
+
+priv fn dialog_button(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,parent: bevy.ecs.Entity,
+    name: str,primary: bool,mut focus: bevy.input_focus.InputFocus
+) -> bevy.feathers.FeathersButton fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let button = bevy.feathers.FeathersButton.spawn(mut w,parent,bevy.feathers.FeathersButtonProps {
+        variant: if primary { .Primary } else { .Normal }
+    },mut focus)?
+    let _ = w.modify(button.id,{ mut n,_ => n.accessible_label = .Some(name.clone()) })
+    label(mut bindings,button.caption,name)
+    button
+}
+
+priv fn build_dialogs(
+    mut dialogs: Dialogs,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,root: bevy.ecs.Entity,
+    top: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    dialogs.root = root
+    let _ = caption(mut w,mut bindings,top,"Dialog",14.0)?
+    let toggle = bevy.feathers.FeathersToggleSwitch.spawn(mut w,top,false,mut focus)?
+    let _ = w.modify(toggle.id,{ mut n,_ => n.accessible_label = .Some("Dialog") })
+    dialogs.toggle = .Some(toggle)
+    dialogs.quit = .Some(dialog_button(mut w,mut bindings,top,"Quit… ⌘Q",false,mut focus)?)
+}
+
+priv fn open_prompt(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,parent: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) -> Prompt fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let name = "Quit Feathers Gallery"
+    let dialog = bevy.feathers.FeathersDialog.spawn(mut w,parent,bevy.feathers.FeathersDialogProps {
+        width: .Px(320.0),title: name.clone()
+    },mut focus)?
+    errdefer { let _ = w.despawn(dialog.id) }
+    label(mut bindings,dialog.title,name)
+    let question = node(mut w,dialog.body,bevy.ui.NodeStyle {})?
+    let _ = w.modify(question,{ mut n,_ => n.theme.themed_text = true })
+    bindings.labels.push(ui_example.Label {
+        id: question,size: 14.0,width: .Some(294.0),text: "Are you really sure you want to quit? I mean, really, really sure?"
+    })
+    let .Some(footer) = dialog.footer else { fail .MissingComponent }
+    let cancel = dialog_button(mut w,mut bindings,footer,"Cancel",false,mut focus)?
+    let exit = dialog_button(mut w,mut bindings,footer,"Exit Application",true,mut focus)?
+    Prompt { dialog: move dialog,question,cancel,exit }
+}
+
+priv fn update_dialogs(
+    mut dialogs: Dialogs,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,
+    mut input: bevy.ui_widgets.UiInput,events: [bevy.ui_widgets.WidgetResponse]
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let .Some(toggle) = dialogs.toggle else { return }
+    let .Some(quit) = dialogs.quit else { return }
+    for event in events {
+        if event is .Checkbox(change) && change.source == toggle.id {
+            if change.value && dialogs.floating.is_none() {
+                let panel = bevy.feathers.FeathersDialog.spawn_floating(mut w,dialogs.root,bevy.feathers.FeathersFloatingDialogProps {
+                    title: "Hello",width: .Px(280.0),resize: .Some(bevy.ui_widgets.DialogResize {})
+                },mut input.focus)?
+                label(mut bindings,panel.title,"Hello")
+                let body = node(mut w,panel.body,bevy.ui.NodeStyle {})?
+                let _ = w.modify(body,{ mut n,_ => n.theme.themed_text = true })
+                label(mut bindings,body,"Close this dialog to unset the toggle.")
+                dialogs.floating = .Some(move panel)
+            } else if !change.value && dialogs.floating is .Some(panel) {
+                let _ = w.despawn(panel.id)
+                dialogs.floating = .None
+            }
+        }
+        if dialogs.floating is .Some(panel) && panel.respond(mut w,event).is_some() {
+            dialogs.floating = .None
+            bevy.ui_widgets.WidgetResponse.Checkbox(bevy.ui_widgets.ValueChange {
+                source: toggle.id,value: false,is_final: true
+            }).self_update(mut w)
+        }
+        if event is .Activate(click) && click.entity == quit.id && dialogs.modal.is_none() {
+            dialogs.modal = .Some(open_prompt(mut w,mut bindings,quit.id,mut input.focus)?)
+        }
+        if dialogs.modal is .Some(prompt) {
+            if event is .Activate(click) && click.entity == prompt.exit.id { bindings.exit_requested = true }
+            if (event is .Activate(click) && click.entity == prompt.cancel.id) || prompt.dialog.respond(mut w,event).is_some() {
+                let _ = w.despawn(prompt.dialog.id)
+                dialogs.modal = .None
+                input.focus.set(quit.id,.Navigated)
+            }
+        }
+    }
+    toggle.refresh(mut w,input.hovered(w,toggle.id))?
+    quit.refresh(mut w,input.hovered(w,quit.id))?
+    if dialogs.floating is .Some(panel) { panel.close.refresh(mut w,input.hovered(w,panel.close.id))? }
+    if dialogs.modal is .Some(prompt) {
+        for button in [prompt.dialog.close,prompt.cancel,prompt.exit] { button.refresh(mut w,input.hovered(w,button.id))? }
+    }
+}

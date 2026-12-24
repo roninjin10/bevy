@@ -1,0 +1,120 @@
+namespace feathers_dock
+
+@derive(Copy)
+priv struct Demo {}
+
+priv const SCALE: f32 = 1.5
+
+priv struct Editor {
+    tree: bevy.ui_widgets.DockTree
+    theme: bevy.feathers.ThemeProps
+    ui: bevy.ui_widgets.DockUi = bevy.ui_widgets.DockUi.new(bevy.ecs.PLACEHOLDER)
+    dock: bevy.feathers.FeathersDock = bevy.feathers.FeathersDock.new(bevy.ecs.PLACEHOLDER)
+}
+
+priv fn initial_tree() -> bevy.ui_widgets.DockTree from {} fails { bevy.ui_widgets.DockError } {
+    let tree = bevy.ui_widgets.DockTree.new()
+    let center = tree.root()
+    let _ = tree.add_tab(center,"viewport")?
+    let (left,_) = tree.split(center,.Left,"outliner")?
+    let _ = tree.add_tab(left,"layers")?
+    let _ = tree.split(left,.Bottom,"assets")?
+    let (right,_) = tree.split(center,.Right,"inspector")?
+    let _ = tree.add_tab(right,"settings")?
+    let root = tree.root()
+    tree.set_sizes(root,[1.0,2.5,1.0])?
+    move tree
+}
+
+priv fn editor() -> Editor from {} {
+    provide { bevy.color.PortableMath } {
+        let tree = initial_tree() ?? bevy.ui_widgets.DockTree.new()
+        Editor { tree: move tree,theme: bevy.feathers.create_dark_theme() }
+    }
+}
+
+priv fn build_root(
+    mut state: Editor,mut w: bevy.ecs.World<bevy.ui.UiNode>
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let root = w.spawn(bevy.ui.UiNode {
+        drag_overlay_root: true,
+        theme: bevy.feathers.ThemeBinding { background: .Some(bevy.feathers.tokens.WINDOW_BG.clone()) },
+        layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },height: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+            padding: bevy.ui.UiRect.all(.Px(8.0))
+        })
+    })?
+    w.insert_spatial(root,[.Visibility(.Inherited)])?
+    let id = ui_example.child(mut w,root,bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+        grow: 1.0,width: bevy.ui.AxisStyle { min: .Px(0.0) },height: bevy.ui.AxisStyle { min: .Px(0.0) }
+    }) })?
+    state.ui = bevy.ui_widgets.DockUi.new(id)
+    state.dock = bevy.feathers.FeathersDock.new(id)
+}
+
+priv fn build_panel(
+    ui: bevy.ui_widgets.DockUi,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,id: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let .Some(panel) = w.get(id)?.dock_panel else { fail .MissingComponent }
+    let .Some(entry) = ui.tab(panel.tab) else { fail .MissingComponent }
+    let name = match panel.panel {
+        "viewport" => "Viewport","outliner" => "Outliner","layers" => "Layers",
+        "assets" => "Assets","inspector" => "Inspector","settings" => "Settings",
+        _ => return
+    }
+    let _ = w.modify(id,{ mut n,_ => n.dock_panel_title = .Some(name.clone()) })
+    let _ = w.modify(entry.header,{ mut n,_ => n.accessible_label = .Some(name.clone()) })
+    bindings.labels.push(ui_example.Label { id: entry.title,text: name.clone(),size: 14.0 })
+    let body = ui_example.child(mut w,id,bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle { padding: bevy.ui.UiRect.all(.Px(8.0)) })
+    })?
+    let label = ui_example.child(mut w,body,bevy.ui.UiNode {
+        theme: bevy.feathers.ThemeBinding {
+            text: .Some(bevy.feathers.tokens.TEXT_DIM.clone()),font: .Some(bevy.feathers.InheritableFont.sans(14.0))
+        },layout_style: .Some(bevy.ui.NodeStyle {})
+    })?
+    bindings.labels.push(ui_example.Label { id: label,text: "$name panel",size: 14.0 })
+}
+
+impl ui_example.Scene for Demo {
+    fn view(_: Self) -> ui_example.View {
+        ui_example.View {
+            title: "Feathers Dock",path: ".blood/feathers_dock.png",width: 1440,height: 840,scale: SCALE,interactive: true
+        }
+    }
+
+    fn setup(_: Self,mut _w: bevy.ecs.World<bevy.ui.UiNode>,mut _bindings: ui_example.Bindings)
+        fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {}
+}
+
+impl ui_example.FrameSystem for Editor {
+    fn on_widgets(mut state: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        provide { bevy.color.PortableMath } {
+            let changed = state.ui.dock == bevy.ecs.PLACEHOLDER
+            if changed { build_root(mut state,mut w)? }
+            for event in events {
+                if event is .TabDrag(drag) && drag.phase == .Started && state.dock.tab(drag.tab) is .Some(tab) {
+                    let _ = tab.spawn_drag_proxy(mut w,mut input,state.theme,SCALE)?
+                }
+                let .Some(change) = state.ui.respond(mut w,state.tree,event,input.picking.pointers)? else { continue }
+                if (try change.edit.apply(mut state.tree)) is .Ok(_) { changed = true }
+            }
+            if changed {
+                let fresh = state.ui.sync(mut w,state.tree,mut input.focus)?
+                for id in fresh { build_panel(state.ui,mut w,mut bindings,id)? }
+                state.ui.sync_titles(mut w)
+            }
+            state.ui.update_targets(mut w,input.picking.pointers)
+            state.dock.refresh(mut w,mut input,state.theme)?
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let state = editor()
+        ui_example.run_with(Demo {},mut state,std.os.args())
+    }
+}
