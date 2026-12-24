@@ -1,0 +1,149 @@
+namespace bevy.ui_widgets
+
+test "Tooltip input routes descendant hits, focus changes, Escape and pointer exit through one window" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let messages = bevy.window.WindowMessages.new()
+        let view = UiInput.new(mut w,messages)?
+        let stack = bevy.ui.UiStack.new()
+        let root = w.spawn(bevy.ui.UiNode {
+            tooltip: .Some(Tooltip.new("Parent")), target_camera: .Some(view.camera),
+            layout_style: .Some(bevy.ui.NodeStyle {
+                width: bevy.ui.AxisStyle { preferred: .Px(200.0) }, height: bevy.ui.AxisStyle { preferred: .Px(80.0) }
+            })
+        })?
+        let child = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(80.0) }, height: bevy.ui.AxisStyle { preferred: .Px(50.0) }
+        }) })?
+        w.add_child(root,child)?
+        for id in [root,child] { w.insert_spatial(id,[.Visibility(.Inherited)])? }
+        let other = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip {}) })?
+        let obs = w.observe(bevy.reflect.TypeId.of<ShowTooltip>(),[root])?
+        let size = bevy.window.WindowResolution.new(400,200)
+        view.focus.set(other,.Navigated)
+        view.visible.value = true
+        view.tooltips.delays = TooltipDelays { hover_warmup: tip_time(50), focus_warmup: tip_time(25) }
+        send_pointer(mut messages,root,25.0)
+        let _ = view.update(mut w,mut stack,messages,root,size,1.0,tip_time(0))?
+        assert view.hovered(w,child)
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(25))?.is_empty()
+        let show = view.update(mut w,mut stack,messages,root,size,1.0,tip_time(50))?
+        assert show == [.ShowTooltip(ShowTooltip { entity: root, anchor: .Entity(root), camera: .Some(view.camera) })]
+        let deliveries = 0u64
+        show[0].emit(w,{ mut on, event =>
+            assert on.observer() == obs && event is .ShowTooltip(s) && s.entity == root
+            deliveries += 1
+        })
+        assert deliveries == 1 && view.tooltips.state.shown() == .Some(root)
+        let _ = messages.raw.write(.CursorLeft(bevy.window.CursorLeft { window: root }))
+        let change = view.update(mut w,mut stack,messages,root,size,1.0,tip_time(55))?
+        assert change == [.HideTooltip(HideTooltip { entity: root }),.ShowTooltip(ShowTooltip { entity: other, anchor: .Entity(other), camera: .Some(view.camera) })]
+        let _ = messages.raw.write(.WindowFocused(bevy.window.WindowFocused { window: root, focused: false }))
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(60))? == [.HideTooltip(HideTooltip { entity: other })]
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(800))?.is_empty()
+        let _ = messages.raw.write(.WindowFocused(bevy.window.WindowFocused { window: root, focused: true }))
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(805))?.is_empty()
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(830))? == [.ShowTooltip(ShowTooltip { entity: other, anchor: .Entity(other), camera: .Some(view.camera) })]
+        let key = keystroke(.Escape,.Escape,.None)
+        key.window = root
+        let _ = messages.raw.write(.KeyboardInput(move key))
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(840))? == [.HideTooltip(HideTooltip { entity: other })]
+        assert view.update(mut w,mut stack,messages,root,size,1.0,tip_time(1800))?.is_empty()
+    }
+}
+
+test "Tooltip priority uses hit layer before depth and resolves keyboard focus to the nearest eligible UI owner" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let a = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip {}) })?
+    let b = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip { show_on_focus: false }) })?
+    let child = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(b,child)?
+    let focus = bevy.input_focus.InputFocus.from_entity(child)
+    let visible = bevy.input_focus.InputFocusVisible { value: true }
+    let p = bevy.picking.PickingState.new()
+    p.pointers.push(bevy.picking.Pointer { id: .Mouse })
+    let keys = bevy.input.KeyboardMessages.new()
+    let plugin = TooltipPlugin.new(p,keys.keys)
+    plugin.delays = TooltipDelays { hover_warmup: tip_time(0), focus_warmup: tip_time(0) }
+    for id in [a,child] { w.insert_picking(id,[.Pickable(bevy.picking.Pickable { should_block_lower: false })])? }
+    for i in 0..5 {
+        p.begin_frame()
+        if i < 3 {
+            let _ = p.hits.write(bevy.picking.PointerHits { pointer: .Mouse, order: 0.0, picks: [
+                (a,bevy.picking.HitData { camera: a, depth: 1.0 })
+            ] })
+            let _ = p.hits.write(bevy.picking.PointerHits { pointer: .Mouse, order: if i == 0 { 1.0 } else { 0.0 }, picks: [
+                (child,bevy.picking.HitData { camera: a, depth: if i == 2 { 1.0 } else { 9.0 } })
+            ] })
+        }
+        p.update_hover(mut w)?
+        if i == 4 { focus.set(a,.Navigated) }
+        let events = plugin.update(w,p,[],keys.keys,focus,visible,1.0,tip_time(i*50))
+        if i == 0 { assert events == [tooltip_event(b)] }
+        if i == 1 { assert events == [.HideTooltip(HideTooltip { entity: b }),tooltip_event(a)] }
+        if i == 2 {
+            assert child.to_bits() < a.to_bits()
+            assert events == [.HideTooltip(HideTooltip { entity: a }),tooltip_event(b)]
+        }
+        if i == 3 { assert events == [.HideTooltip(HideTooltip { entity: b })] }
+        if i == 4 { assert events == [tooltip_event(a)] }
+    }
+}
+
+priv fn tip_camera(id: bevy.ecs.Entity, window: bevy.ecs.Entity, order: i64) -> bevy.picking.PickingCamera from {} {
+    bevy.picking.PickingCamera {
+        entity: id, target: .Some(.Window(window)), transform: bevy.transform.GlobalTransform {},
+        projection: .Orthographic(bevy.camera.OrthographicProjection.default_2d()),
+        camera: bevy.camera.Camera {
+            order,
+            viewport: .Some(bevy.camera.Viewport {
+                physical_position: bevy.math.UVec2.new(100,200), physical_size: bevy.math.UVec2.new(800,400)
+            }),
+            computed: bevy.camera.ComputedCameraValues {
+                target_info: .Some(bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2.new(1600,900), scale_factor: 2.0 })
+            }
+        }
+    }
+}
+
+test "Tooltip scene owners follow the pointer viewport and skip inactive and unrelated cameras" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = w.spawn_empty()?
+    let other = w.spawn_empty()?
+    let window_data = bevy.window.Window { resolution: bevy.window.WindowResolution.new(1600,900) }
+    window_data.set_cursor_position(.Some(bevy.math.Vec2.new(180.0,220.0)))
+    w.insert_window(window,[.Window(move window_data),.PrimaryWindow])?
+    let source = w.spawn_empty()?
+    let marked = w.spawn_empty()?
+    let above = w.spawn_empty()?
+    let unrelated = w.spawn_empty()?
+    w.insert_picking(marked,[.IsDefaultUiCamera])?
+    let cameras = [tip_camera(above,window,10),tip_camera(unrelated,other,12),tip_camera(marked,window,0)]
+    let loc = bevy.picking.Location { target: .Window(window), position: bevy.math.Vec2.new(180.0,220.0) }
+    let point = bevy.math.Vec2.new(65.0,60.0)
+    assert tooltip_camera(w,loc,cameras,2.0) == .Some((marked,point))
+    cameras[2].camera.is_active = false
+    assert tooltip_camera(w,loc,cameras,2.0) == .Some((above,point))
+    let outside = bevy.picking.Location { target: .Window(window), position: bevy.math.Vec2.new(12.0,12.0) }
+    assert tooltip_camera(w,outside,cameras,2.0).is_none()
+    let state = bevy.picking.PickingState.new()
+    state.pointers.push(bevy.picking.Pointer { id: .Mouse, location: .Some(move loc) })
+    let keys = bevy.input.KeyboardMessages.new()
+    let plugin = TooltipPlugin.new(state,keys.keys)
+    plugin.state.scene_owners.insert(source,Tooltip.new("A mesh"))
+    plugin.delays.hover_warmup = tip_time(0)
+    plugin.delays.focus_warmup = tip_time(0)
+    let focus = bevy.input_focus.InputFocus.from_entity(source)
+    let visible = bevy.input_focus.InputFocusVisible { value: true }
+    assert plugin.update(w,state,cameras,keys.keys,focus,visible,2.0,tip_time(0)).is_empty()
+    let _ = state.hits.write(bevy.picking.PointerHits { pointer: .Mouse, order: 0.0, picks: [
+        (source,bevy.picking.HitData { camera: above, depth: 0.5 })
+    ] })
+    state.update_hover(mut w)?
+    assert plugin.update(w,state,[],keys.keys,focus,visible,2.0,tip_time(10)).is_empty()
+    let observed = plugin.update(w,state,cameras,keys.keys,focus,visible,2.0,tip_time(11))
+    assert observed == [.ShowTooltip(ShowTooltip { entity: source, anchor: .Point(point), camera: .Some(above) })]
+    assert w.despawn(source)
+    let end = plugin.update(w,state,cameras,keys.keys,focus,visible,2.0,tip_time(12))
+    assert end == [.HideTooltip(HideTooltip { entity: source })] && plugin.state.scene_owners.is_empty()
+}

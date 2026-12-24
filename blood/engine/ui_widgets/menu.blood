@@ -1,0 +1,217 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum MenuLayout { Column, Row, Grid }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum MenuAction {
+    Open(bevy.input_focus.NavAction)
+    Toggle
+    CloseAll
+    CloseSubmenu
+    FocusRoot
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct MenuEvent { pub source: bevy.ecs.Entity, pub action: MenuAction }
+
+impl bevy.ecs.EntityEvent for MenuEvent {
+    fn event_target(event: Self) -> bevy.ecs.Entity { event.source }
+    fn set_event_target(mut event: Self, target: bevy.ecs.Entity) { event.source = target }
+    fn propagates() -> bool { true }
+    fn auto_propagates() -> bool { true }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum MenuFocusState { Opening(bevy.input_focus.NavAction), Open, Closed }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct MenuPopup {
+    pub layout: MenuLayout = .Column
+    pub focus: MenuFocusState = .Closed
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct MenuItem {
+    pub disabled: bool = false
+    pub submenu: bool = false
+    pub checkbox: Option<bool> = .None
+    pub pressed: bool = false
+    pub expanded: bool = false
+}
+
+pub const SUBMENU_HOVER_DELAY: bevy.time.Duration = bevy.time.Duration { nanos: 250000000 }
+
+@derive(Copy)
+pub struct MenuPlugin {
+    priv hover_item: Option<bevy.ecs.Entity> = .None
+    priv hover_since: bevy.time.Duration = bevy.time.Duration {}
+    priv hover_done: bool = false
+    pub focus_warning: Option<bevy.input_focus.TabNavigationError> = .None
+}
+
+pub fn MenuPlugin.new() -> MenuPlugin from {} { MenuPlugin {} }
+
+priv fn menu_item(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<MenuItem> {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(node) = try w.get(id) else { return .None }
+    node.menu_item
+}
+
+priv fn menu_popup(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<MenuPopup> {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(node) = try w.get(id) else { return .None }
+    node.menu_popup
+}
+
+priv fn submenu_owner(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let parent = w.parent(id)?
+    let item = menu_item(w,parent)?
+    if item.submenu { .Some(parent) } else { .None }
+}
+
+priv fn submenu_popup(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let children = w.children_view(id)?
+    for child in children[..] {
+        if menu_popup(w,child).is_some() { return .Some(child) }
+    }
+    .None
+}
+
+priv fn containing_menu(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let cursor = w.parent(id)
+    while cursor is .Some(parent) {
+        if menu_popup(w,parent).is_some() { return cursor }
+        cursor = w.parent(parent)
+    }
+    .None
+}
+
+priv fn holder_layout(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> MenuLayout {
+    if containing_menu(w,id) is .Some(parent) {
+        if menu_popup(w,parent) is .Some(p) { return p.layout }
+    }
+    .Column
+}
+
+priv fn set_menu_focus(mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, next: MenuFocusState) {
+    let .Some(popup) = menu_popup(w,id) else { return }
+    if popup.focus == next { return }
+    popup.focus = next
+    let _ = w.modify(id,{ mut n, _ => n.menu_popup = .Some(popup) })
+}
+
+/// A submenu is owned by its immediate parent item. The root popup is
+/// opened and dismissed by its button or the application's observer.
+pub fn MenuEvent.apply_submenus(event: MenuEvent, mut w: bevy.ecs.World<bevy.ui.UiNode>) {
+    let cursor: Option<bevy.ecs.Entity> = .Some(event.source)
+    while cursor is .Some(id) {
+        cursor = w.parent(id)
+        let .Some(item) = menu_item(w,id) else { continue }
+        if !item.submenu { continue }
+        let .Some(popup) = submenu_popup(w,id) else { continue }
+        let .Some(current) = menu_popup(w,popup) else { continue }
+        match event.action {
+            .Open(direction) => {
+                if id == event.source { set_menu_focus(mut w,popup,.Opening(direction)) }
+                return
+            },
+            .Toggle => {
+                if id == event.source {
+                    let next: MenuFocusState = if current.focus == .Closed { .Opening(.First) } else { .Closed }
+                    set_menu_focus(mut w,popup,next)
+                }
+                return
+            },
+            .CloseSubmenu => {
+                if id != event.source { set_menu_focus(mut w,popup,.Closed); return }
+            },
+            .CloseAll => set_menu_focus(mut w,popup,.Closed),
+            .FocusRoot => return
+        }
+    }
+}
+
+priv fn menu_has_items(w: bevy.ecs.World<bevy.ui.UiNode>, popup: bevy.ecs.Entity) -> bool {
+    let pending = w.children(popup)
+    while pending.try_pop() is .Some(id) {
+        if menu_item(w,id).is_some() { return true }
+        if w.children_view(id) is .Some(children) {
+            for child in children[..] { pending.push(child) }
+        }
+    }
+    false
+}
+
+priv fn sync_submenus(mut w: bevy.ecs.World<bevy.ui.UiNode>, items: [bevy.ecs.Entity]) fails { bevy.ecs.ComponentError } {
+    for id in items {
+        let .Some(item) = menu_item(w,id) else { continue }
+        if !item.submenu { continue }
+        let open = false
+        if submenu_popup(w,id) is .Some(popup) {
+            let .Some(state) = menu_popup(w,popup) else { continue }
+            if state.focus is .Opening(_) && !menu_has_items(w,popup) {
+                set_menu_focus(mut w,popup,.Closed)
+            } else { open = state.focus != .Closed }
+            let next: bevy.camera.Visibility = if open { .Inherited } else { .Hidden }
+            if w.visibility(popup) is .Some(previous) && previous != next {
+                w.insert_spatial(popup,[.Visibility(next)])?
+            }
+        }
+        if open != item.expanded {
+            item.expanded = open
+            let _ = w.modify(id,{ mut n, _ => n.menu_item = .Some(item) })
+        }
+    }
+}
+
+pub fn MenuPlugin.sync(
+    mut plugin: MenuPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus
+) -> Vec<WidgetResponse> from {} fails { bevy.ecs.ComponentError } {
+    let menus: Vec<bevy.ecs.Entity> = []
+    let items: Vec<bevy.ecs.Entity> = []
+    let buttons: Vec<bevy.ecs.Entity> = []
+    let events: Vec<WidgetResponse> = []
+    plugin.focus_warning = .None
+    w.inspect(.Default,{ move id, n =>
+        if n.menu_popup.is_some() { menus.push(id) }
+        if n.menu_item.is_some() { items.push(id) }
+        if n.menu_button { buttons.push(id) }
+    })
+    for id in buttons {
+        if !w.has_component(id,bevy.ecs.FOCUSABLE) { w.insert_focus(id,[.Focusable],mut focus)? }
+        if (try w.get(id)) is .Ok(n) && n.control.is_none() {
+            let _ = w.modify(id,{ mut node, _ => node.control = .Some(Control { kind: .Button, activate_on_press: true }) })
+        }
+    }
+    for id in items {
+        if w.hovered(id).is_none() { w.insert_picking(id,[.Hovered(false)])? }
+        if !w.has_component(id,bevy.ecs.FOCUSABLE) { w.insert_focus(id,[.Focusable],mut focus)? }
+    }
+    if menus.is_empty() { return move events }
+    for id in menus {
+        if w.hovered(id).is_none() { w.insert_picking(id,[.Hovered(false)])? }
+        if w.tab_group(id).is_none() { w.insert_focus(id,[.TabGroup(bevy.input_focus.TabGroup.modal())],mut focus)? }
+    }
+    sync_submenus(mut w,items)?
+    w.propagate_visibility()
+    for id in menus {
+        let .Some(popup) = menu_popup(w,id) else { continue }
+        let .Opening(dir) = popup.focus else { continue }
+        match (try bevy.input_focus.TabNavigation.initialize(w,id,dir)) {
+            .Ok(next) => { set_menu_focus(mut w,id,.Open); focus.set(next,.Navigated) },
+            .Err(reason) => plugin.focus_warning = .Some(reason)
+        }
+    }
+    for id in menus {
+        let .Some(popup) = menu_popup(w,id) else { continue }
+        if popup.focus == .Closed || focus.is_focused(id) || focus.is_focus_within(w,id) { continue }
+        let owner = submenu_owner(w,id)
+        if owner.is_some() && owner == focus.get() { continue }
+        set_menu_focus(mut w,id,.Closed)
+        let action: MenuAction = if owner.is_some() { .CloseSubmenu } else { .CloseAll }
+        events.push(.Menu(MenuEvent { source: id, action }))
+    }
+    sync_submenus(mut w,items)?
+    move events
+}

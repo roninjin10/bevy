@@ -1,0 +1,137 @@
+namespace bevy.ui_widgets
+
+pub struct TooltipPlugin {
+    pub delays: TooltipDelays = TooltipDelays {}
+    pub state: TooltipState = TooltipState {}
+    priv pointer: bevy.ecs.MessageCursor<bevy.picking.PointerInput>
+    priv keys: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>
+    priv hits: bevy.ecs.MessageCursor<bevy.picking.PointerHits>
+    priv layers: Map<bevy.ecs.Entity,f32> = Map.new()
+}
+
+pub fn TooltipPlugin.new(
+    picking: bevy.picking.PickingState, keys: bevy.ecs.Messages<bevy.input.KeyboardInput>
+) -> TooltipPlugin from {} {
+    TooltipPlugin { pointer: picking.input.cursor(), hits: picking.hits.cursor(), keys: keys.cursor() }
+}
+
+priv fn read_tooltip_input(
+    mut plugin: TooltipPlugin, picking: bevy.picking.PickingState, keys: bevy.ecs.Messages<bevy.input.KeyboardInput>
+) -> TooltipFrame {
+    let frame = TooltipFrame {}
+    while plugin.pointer.next_id(picking.input) is .Some(id) {
+        let .Some(event) = picking.input.get_view(id) else { continue }
+        if event.pointer_id != .Mouse { continue }
+        match event.action {
+            .Move { .. } => frame.moved = true,
+            .Press(_) | .Scroll { .. } => frame.dismiss = true,
+            _ => {}
+        }
+    }
+    while plugin.keys.next_id(keys) is .Some(id) {
+        let .Some(key) = keys.get_view(id) else { continue }
+        if key.key_code == .Escape && key.state.is_pressed() { frame.dismiss = true }
+    }
+    plugin.layers.clear()
+    while plugin.hits.next_id(picking.hits) is .Some(id) {
+        let .Some(batch) = picking.hits.get_view(id) else { continue }
+        if batch.pointer != .Mouse { continue }
+        for (entity,_) in batch.picks { plugin.layers.insert(entity,batch.order) }
+    }
+    frame
+}
+
+priv fn nearest_tooltip(
+    s: TooltipState, w: bevy.ecs.World<bevy.ui.UiNode>, start: bevy.ecs.Entity, focus: bool
+) -> Option<bevy.ecs.Entity> {
+    let cursor: Option<bevy.ecs.Entity> = .Some(start)
+    while cursor is .Some(id) {
+        if tooltip_owner(s,w,id) is .Some(owner) {
+            if focus && !owner.focus { return .None }
+            return cursor
+        }
+        cursor = w.parent(id)
+    }
+    .None
+}
+
+priv fn tooltip_camera(
+    w: bevy.ecs.World<bevy.ui.UiNode>, location: bevy.picking.Location,
+    cameras: [bevy.picking.PickingCamera], scale: f32
+) -> Option<(bevy.ecs.Entity,bevy.math.Vec2)> {
+    let preferred = bevy.ui.default_ui_camera(w,cameras)
+    let best: Option<(bevy.ecs.Entity,bevy.math.Vec2)> = .None
+    let order = 0i64
+    for c in cameras {
+        if !c.camera.is_active || !w.matches_default_filters(c.entity) { continue }
+        let .Some(target) = c.target else { continue }
+        if target != location.target { continue }
+        let .Some(viewport) = c.camera.logical_viewport_rect() else { continue }
+        if !viewport.contains(location.position) { continue }
+        let point = location.position.sub(viewport.min).div(bevy.math.Vec2.splat(scale))
+        if preferred == .Some(c.entity) { return .Some((c.entity,point)) }
+        if best is .Some((previous,_)) {
+            if c.camera.order < order || (c.camera.order == order && c.entity < previous) { continue }
+        }
+        best = .Some((c.entity,point))
+        order = c.camera.order
+    }
+    best
+}
+
+priv fn tooltip_hover(
+    plugin: TooltipPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, pointer: bevy.picking.Pointer,
+    hover: bevy.picking.HoverState
+) -> Option<bevy.ecs.Entity> {
+    let chosen: Option<bevy.ecs.Entity> = .None
+    let front = bevy.ecs.PLACEHOLDER
+    let layer = bevy.math.FloatOrd.new(-std.f32.INFINITY)
+    let depth = bevy.math.FloatOrd.new(std.f32.INFINITY)
+    for (id,hit) in pointer.interaction {
+        if hover.hit(.Mouse,id).is_none() { continue }
+        let .Some(owner) = nearest_tooltip(plugin.state,w,id,false) else { continue }
+        let z = bevy.math.FloatOrd.new(plugin.layers.lookup(id) ?? -std.f32.INFINITY)
+        let d = bevy.math.FloatOrd.new(hit.depth)
+        if chosen.is_none() || z > layer || (z == layer && (d < depth || (d == depth && id < front))) {
+            chosen = .Some(owner)
+            front = id
+            layer = z
+            depth = d
+        }
+    }
+    chosen
+}
+
+priv fn tooltip_app_focused(w: bevy.ecs.World<bevy.ui.UiNode>) -> bool {
+    let windows = w.query(bevy.ecs.Query { filter: .With(bevy.ecs.WINDOW) })
+    for id in windows {
+        if w.window(id) is .Some(win) && win.focused { return true }
+    }
+    windows.is_empty()
+}
+
+pub fn TooltipPlugin.update(
+    mut plugin: TooltipPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, picking: bevy.picking.PickingState,
+    cameras: [bevy.picking.PickingCamera], keys: bevy.ecs.Messages<bevy.input.KeyboardInput>,
+    focus: bevy.input_focus.InputFocus, visible: bevy.input_focus.InputFocusVisible, scale: f32,
+    now: bevy.time.Duration
+) -> Vec<WidgetResponse> from {} {
+    let frame = read_tooltip_input(mut plugin,picking,keys)
+    for p in picking.pointers {
+        if p.id != .Mouse { continue }
+        frame.pressed = p.press.is_any_pressed()
+        if p.location is .Some(loc) && loc.target is .Window(id) {
+            let .Some(window) = w.window(id) else { break }
+            if !window.focused || window.physical_cursor_position().is_none() { break }
+        }
+        frame.hover = tooltip_hover(plugin,w,p,picking.hover)
+        if frame.hover is .Some(owner) && plugin.state.scene_owners.contains(owner) {
+            if p.location is .Some(location) { frame.point = tooltip_camera(w,location,cameras,scale) }
+        }
+        break
+    }
+    if frame.hover.is_none() && visible.value && focus.get() is .Some(id) {
+        if tooltip_app_focused(w) { frame.focus = nearest_tooltip(plugin.state,w,id,true) }
+    }
+    plugin.state.advance(w,now,plugin.delays,frame)
+}

@@ -1,0 +1,83 @@
+namespace bevy.ui_widgets
+
+test "Tooltip popup preferred edge, margins, content picking, overrides and idle change detection" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let popup = w.spawn(bevy.ui.UiNode { tooltip_popup: .Some(TooltipPopup {}) })?
+    let text = w.spawn(bevy.ui.UiNode {})?
+    let custom = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(popup,text)?
+    w.add_child(text,custom)?
+    let pick = bevy.picking.Pickable { should_block_lower: false }
+    w.insert_picking(custom,[.Pickable(pick)])?
+    sync_tooltip_popups(mut w)?
+    let node = w.get(popup)?
+    assert node.is_fixed() && node.override_clip && node.global_z_index == .Some(300)
+    assert bevy.a11y.describe(w,popup) is .Some(ax) && ax.role == .Tooltip
+    let .Some(pop) = node.popover else { assert false; return }
+    assert pop.window_margin == 4.0 && pop.positions.len() == 6
+    let alignments = [PopoverAlign.Center,.Start,.End]
+    for i in 0..6 {
+        let side: PopoverSide = if i < 3 { .Top } else { .Bottom }
+        assert pop.positions[i] == PopoverPlacement { side, align: alignments[i%3], gap: 4.0 }
+    }
+    assert w.pickable(popup) == .Some(bevy.picking.IGNORE) && w.pickable(text) == .Some(bevy.picking.IGNORE)
+    assert w.pickable(custom) == .Some(pick)
+    w.clear_trackers()
+    sync_tooltip_popups(mut w)?
+    assert !w.bundle_changed(popup) && !w.bundle_changed(text) && !w.bundle_changed(custom)
+    let new_child = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(custom,new_child)?
+    let _ = w.modify(popup,{ mut n, _ => n.tooltip_popup = .Some(TooltipPopup { side: .Left, gap: 8.0 }) })
+    sync_tooltip_popups(mut w)?
+    assert w.pickable(new_child) == .Some(bevy.picking.IGNORE)
+    let .Some(next) = w.get(popup)?.popover else { assert false; return }
+    assert next.positions[0].side == .Left && next.positions[5].side == .Right && next.positions[3].gap == 8.0
+}
+
+test "Tooltip popup descriptions follow parent and entity changes and preserve other links" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let owner = w.spawn(bevy.ui.UiNode {
+        accessibility: .Some(bevy.a11y.AccessibilityNode { role: .Button, described_by: [19] })
+    })?
+    let other = w.spawn(bevy.ui.UiNode {})?
+    let child = w.spawn(bevy.ui.UiNode { tooltip_popup: .Some(TooltipPopup {}) })?
+    let second = w.spawn(bevy.ui.UiNode {
+        tooltip_popup: .Some(TooltipPopup {}), popover_anchor: .Entity(owner)
+    })?
+    w.add_child(owner,child)?
+    sync_tooltip_popups(mut w)?
+    assert w.get(child)?.tooltip_popup_of == .Some(owner)
+    let .Some(links) = bevy.a11y.describe(w,owner) else { assert false; return }
+    assert links.described_by == [19,child.to_bits(),second.to_bits()]
+    w.clear_trackers()
+    sync_tooltip_popups(mut w)?
+    assert !w.bundle_changed(owner) && !w.bundle_changed(child) && !w.bundle_changed(second)
+    w.add_child(other,child)?
+    sync_tooltip_popups(mut w)?
+    assert w.get(other)?.tooltip_popups == [child]
+    assert bevy.a11y.describe(w,owner) is .Some(info) && info.described_by == [19,second.to_bits()]
+    assert bevy.a11y.describe(w,other).is_none()
+    let _ = w.modify(other,{ mut n, _ => n.control = .Some(Control { kind: .Button }) })
+    assert bevy.a11y.describe(w,other) is .Some(button) && button.described_by == [child.to_bits()]
+    assert w.despawn(second)
+    assert w.detach_child(other,child)
+    sync_tooltip_popups(mut w)?
+    assert w.get(child)?.tooltip_popup_of.is_none() && w.get(other)?.tooltip_popups.is_empty()
+    assert bevy.a11y.describe(w,owner) is .Some(alone) && alone.described_by == [19]
+    let _ = w.modify(child,{ mut n, _ => n.popover_anchor = .Entity(child) })
+    sync_tooltip_popups(mut w)?
+    assert w.get(child)?.tooltip_popup_of.is_none()
+    let _ = w.modify(child,{ mut n, _ => n.popover_anchor = .Entity(owner) })
+    sync_tooltip_popups(mut w)?
+    assert w.get(child)?.tooltip_popup_of == .Some(owner)
+    assert w.despawn(owner)
+    sync_tooltip_popups(mut w)?
+    assert w.contains(child) && w.get(child)?.tooltip_popup_of.is_none()
+    w.add_child(other,child)?
+    let _ = w.modify(child,{ mut n, _ => n.popover_anchor = .Parent })
+    sync_tooltip_popups(mut w)?
+    assert w.get(other)?.tooltip_popups == [child]
+    let _ = w.modify(child,{ mut n, _ => n.tooltip_popup = .None })
+    sync_tooltip_popups(mut w)?
+    assert w.get(child)?.tooltip_popup_of.is_none() && w.get(other)?.tooltip_popups.is_empty()
+}

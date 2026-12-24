@@ -1,0 +1,84 @@
+namespace bevy.ui_widgets
+
+priv fn tip_time(ms: u64) -> bevy.time.Duration { bevy.time.Duration.from_nanos(ms*1000000) }
+
+priv fn tooltip_event(id: bevy.ecs.Entity) -> WidgetResponse {
+    .ShowTooltip(ShowTooltip { entity: id, anchor: .Entity(id), camera: .None })
+}
+
+test "Tooltip movement restarts warmup and the inclusive cooldown moves between owners without a gap" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let a = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip.new("One")) })?
+    let b = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip {}) })?
+    let state = TooltipState {}
+    let frame = TooltipFrame { hover: .Some(a), focus: .Some(b) }
+    let delays = TooltipDelays {}
+    assert state.advance(w,tip_time(0),delays,frame).is_empty()
+    frame.moved = true
+    assert state.advance(w,tip_time(499),delays,frame).is_empty()
+    frame.moved = false
+    assert state.advance(w,tip_time(998),delays,frame).is_empty()
+    assert state.advance(w,tip_time(999),delays,frame) == [tooltip_event(a)]
+    assert state.shown() == .Some(a)
+    let _ = w.modify(a,{ mut n, _ => n.tooltip = .Some(Tooltip.new("changed")) })
+    frame.moved = true
+    assert state.advance(w,tip_time(1010),delays,frame).is_empty()
+    frame.hover = .None
+    assert state.advance(w,tip_time(1020),delays,frame) == [.HideTooltip(HideTooltip { entity: a }),tooltip_event(b)]
+    frame.focus = .None
+    assert state.advance(w,tip_time(1030),delays,frame) == [.HideTooltip(HideTooltip { entity: b })]
+    frame.hover = .Some(a)
+    assert state.advance(w,tip_time(1330),delays,frame) == [tooltip_event(a)]
+    frame.hover = .None
+    assert state.advance(w,tip_time(1340),delays,frame) == [.HideTooltip(HideTooltip { entity: a })]
+    frame.hover = .Some(b)
+    assert state.advance(w,tip_time(1641),delays,frame).is_empty()
+    assert state.shown().is_none()
+}
+
+test "Tooltip suppression lasts until the owner changes and a held mouse clears the cooldown" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let a = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip { warmup: .Some(tip_time(8)) }) })?
+    let b = w.spawn(bevy.ui.UiNode { tooltip: .Some(Tooltip {}) })?
+    let delays = TooltipDelays { focus_warmup: tip_time(16) }
+    let state = TooltipState {}
+    let frame = TooltipFrame { hover: .Some(a) }
+    assert state.advance(w,tip_time(0),delays,frame).is_empty()
+    assert state.advance(w,tip_time(8),delays,frame) == [tooltip_event(a)]
+    frame.dismiss = true
+    assert state.advance(w,tip_time(10),delays,frame) == [.HideTooltip(HideTooltip { entity: a })]
+    frame.dismiss = false
+    assert state.advance(w,tip_time(1000),delays,frame).is_empty()
+    frame.focus = .Some(b)
+    frame.hover = .None
+    assert state.advance(w,tip_time(1010),delays,frame).is_empty()
+    frame.moved = true
+    assert state.advance(w,tip_time(1026),delays,frame) == [tooltip_event(b)]
+    frame.pressed = true
+    assert state.advance(w,tip_time(1030),delays,frame) == [.HideTooltip(HideTooltip { entity: b })]
+    frame.hover = .Some(a)
+    assert state.advance(w,tip_time(2000),delays,frame).is_empty()
+    frame.pressed = false
+    frame.moved = false
+    assert state.advance(w,tip_time(2010),delays,frame).is_empty()
+    assert state.advance(w,tip_time(2017),delays,frame).is_empty()
+    assert state.advance(w,tip_time(2018),delays,frame) == [tooltip_event(a)]
+}
+
+test "Tooltip disabled controls can show explanations, but disabling a shown owner hides it" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let a = w.spawn(bevy.ui.UiNode { control: .Some(Control { kind: .Button }), tooltip: .Some(Tooltip {}) })?
+    let state = TooltipState {}
+    let frame = TooltipFrame { hover: .Some(a) }
+    let delays = TooltipDelays { hover_warmup: tip_time(0) }
+    assert state.advance(w,tip_time(0),delays,frame) == [tooltip_event(a)]
+    let _ = w.modify(a,{ mut n, _ => n.control = .Some(Control { kind: .Button, disabled: true }) })
+    assert state.advance(w,tip_time(4),delays,frame) == [.HideTooltip(HideTooltip { entity: a })]
+    assert state.advance(w,tip_time(900),delays,frame).is_empty()
+    assert state.advance(w,tip_time(930),delays,TooltipFrame {}).is_empty()
+    assert state.advance(w,tip_time(940),delays,frame) == [tooltip_event(a)]
+    assert state.advance(w,tip_time(960),delays,frame).is_empty()
+    assert w.despawn(a)
+    assert state.advance(w,tip_time(1000),delays,TooltipFrame {}) == [.HideTooltip(HideTooltip { entity: a })]
+    assert state.shown().is_none()
+}

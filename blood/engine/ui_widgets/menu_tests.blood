@@ -1,0 +1,211 @@
+namespace bevy.ui_widgets
+
+priv struct MenuFixture {
+    w: bevy.ecs.World<bevy.ui.UiNode>
+    plugin: MenuPlugin = MenuPlugin {}
+    widgets: UiWidgets
+    focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
+    visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    root: bevy.ecs.Entity
+    menu: bevy.ecs.Entity
+    item: bevy.ecs.Entity
+    sibling: bevy.ecs.Entity
+    submenu: bevy.ecs.Entity
+    toggle: bevy.ecs.Entity
+    leaf: bevy.ecs.Entity
+}
+
+priv fn menu_fixture(layout: MenuLayout) -> MenuFixture from {} fails {
+    bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError
+} {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut w)?
+    let root = w.spawn(bevy.ui.UiNode { menu_button: true })?
+    let menu = w.spawn(bevy.ui.UiNode { menu_popup: .Some(MenuPopup { layout, focus: .Opening(.First) }) })?
+    let item = w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem { submenu: true }) })?
+    let sibling = w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem {}) })?
+    let submenu = w.spawn(bevy.ui.UiNode { menu_popup: .Some(MenuPopup {}) })?
+    let toggle = w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem { checkbox: .Some(false) }) })?
+    let leaf = w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem {}) })?
+    w.add_child(root,menu)?
+    w.add_child(menu,item)?
+    w.add_child(menu,sibling)?
+    w.add_child(item,submenu)?
+    w.add_child(submenu,toggle)?
+    w.add_child(submenu,leaf)?
+    for id in [root,menu,item,sibling,submenu,toggle,leaf] { w.insert_spatial(id,[.Visibility(.Inherited)])? }
+    let f = MenuFixture { w: move w, widgets: move widgets, root,menu,item,sibling,submenu,toggle,leaf }
+    assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty()
+    assert f.focus.is_focused(item) && f.w.visibility(submenu) == .Some(.Hidden)
+    move f
+}
+
+priv fn menu_press(mut f: MenuFixture, key: bevy.input.KeyCode) -> Vec<WidgetResponse> from {} {
+    let keys = bevy.input.KeyboardMessages.new()
+    let reader = keys.keys.cursor()
+    let _ = keys.keys.write(keystroke(key,.Enter,.None))
+    f.widgets.keyboard(mut f.w,mut f.focus,mut f.visible,keys.keys,mut reader)
+}
+
+test "Menu popup holds modal focus and requests closure exactly once on focus loss" {
+    let f = menu_fixture(.Column)?
+    assert f.w.tab_group(f.menu) == .Some(bevy.input_focus.TabGroup.modal())
+    assert f.w.get(f.menu)?.menu_popup == .Some(MenuPopup { focus: .Open })
+    assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty()
+    f.focus.set(f.root,.Pressed)
+    assert f.plugin.sync(mut f.w,mut f.focus)? == [.Menu(MenuEvent { source: f.menu, action: .CloseAll })]
+    assert f.w.get(f.menu)?.menu_popup == .Some(MenuPopup {})
+    assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty()
+}
+
+test "Menu keyboard wraps rows and columns, enters a submenu and closes just one level" {
+    for layout in [MenuLayout.Row,.Column,.Grid] {
+        let f = menu_fixture(layout)?
+        if layout != .Grid {
+            assert menu_press(mut f,if layout == .Row { .ArrowRight } else { .ArrowDown }).is_empty()
+            assert f.focus.is_focused(f.sibling)
+            assert menu_press(mut f,if layout == .Row { .ArrowRight } else { .ArrowDown }).is_empty()
+            assert f.focus.is_focused(f.item)
+        } else {
+            // Grids leave arrows unmapped. The event reaches the enclosing menu button.
+            assert menu_press(mut f,.ArrowRight) == [.Menu(MenuEvent { source: f.root, action: .Open(.First) })]
+            assert f.focus.is_focused(f.item)
+        }
+        let key: bevy.input.KeyCode = match layout { .Column => .ArrowRight, .Row => .ArrowDown, .Grid => .Enter }
+        let open = menu_press(mut f,key)
+        assert open == [.Menu(MenuEvent { source: f.item, action: .Open(.First) })]
+        assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty()
+        assert f.focus.is_focused(f.toggle) && f.w.visibility(f.submenu) == .Some(.Inherited)
+        assert bevy.a11y.describe(f.w,f.item) is .Some(ax) && ax.has_popup && ax.expanded == .Some(true)
+        assert menu_press(mut f,.End).is_empty() && f.focus.is_focused(f.leaf)
+        if layout == .Row {
+            assert menu_press(mut f,.ArrowUp).is_empty() && f.focus.is_focused(f.toggle)
+        }
+        let close = menu_press(mut f,if layout == .Column { .ArrowLeft } else { .Escape })
+        assert close == [.Menu(MenuEvent { source: f.submenu, action: .CloseSubmenu })]
+        assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty()
+        assert f.focus.is_focused(f.item) && f.w.visibility(f.submenu) == .Some(.Hidden)
+        assert f.w.get(f.menu)?.menu_popup is .Some(root) && root.focus == .Open
+        assert bevy.a11y.describe(f.w,f.item) is .Some(closed) && closed.expanded == .Some(false)
+    }
+}
+
+priv fn menu_pointer(mut f: MenuFixture, event: bevy.picking.PointerEvent) -> WidgetResponse from {} {
+    let caps = bevy.picking.PointerCaptureMap.new()
+    f.widgets.pointer(mut f.w,event,mut caps,mut f.focus,mut f.visible,1.0)
+}
+
+test "Menu item click requires a press and emits checked, focus root and close all in order" {
+    let f = menu_fixture(.Column)?
+    assert menu_pointer(mut f,control_event(f.item,true)) == .Consume
+    assert menu_pointer(mut f,control_event(f.item,false)) == .Consume
+    assert menu_pointer(mut f,control_event(f.item,true)) == .Menu(MenuEvent { source: f.item, action: .Open(.First) })
+    assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty() && f.focus.is_focused(f.toggle)
+    assert menu_pointer(mut f,control_event(f.item,true)) == .Consume && f.focus.is_focused(f.item)
+    let caption = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.toggle,caption)?
+    assert menu_pointer(mut f,control_event(caption,false)) == .Consume
+    let choice = menu_pointer(mut f,control_event(caption,true))
+    assert choice == .MenuChoice(f.toggle,.Some(true))
+    assert choice.checked() == .Some(ValueChange { source: f.toggle, value: true, is_final: true })
+    assert bevy.a11y.describe(f.w,f.toggle) is .Some(before) && before.role == .MenuItemCheckBox && before.toggled == .Some(false)
+    let _ = f.w.observe(bevy.reflect.TypeId.of<ValueChange<bool>>(),[f.toggle])?
+    let _ = f.w.observe(bevy.reflect.TypeId.of<MenuEvent>(),[f.root])?
+    let delivered: Vec<WidgetEvent> = []
+    choice.emit(f.w,{ mut on, event =>
+        assert on.original_event_target() == f.toggle
+        delivered.push(event.clone())
+    })
+    assert delivered == [
+        .Checked(ValueChange { source: f.toggle, value: true, is_final: true }),
+        .Menu(MenuEvent { source: f.root, action: .FocusRoot }),
+        .Menu(MenuEvent { source: f.root, action: .CloseAll })
+    ]
+    choice.self_update(mut f.w)
+    assert bevy.a11y.describe(f.w,f.toggle) is .Some(after) && after.toggled == .Some(true)
+    assert f.w.get(f.submenu)?.menu_popup is .Some(popup) && popup.focus == .Closed
+    let end = slider_pointer(f.toggle,.DragEnd { button: .Primary, distance: bevy.math.Vec2.splat(12.0) })
+    assert menu_pointer(mut f,end) == .Consume
+    assert menu_pointer(mut f,control_event(caption,true)) == .Consume
+}
+
+test "Menu popup shields its button from clicks, disabled entries and nested menus" {
+    let f = menu_fixture(.Column)?
+    let empty = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.menu,empty)?
+    for id in [f.menu,empty] {
+        assert menu_pointer(mut f,control_event(id,false)) == .Consume
+        assert menu_pointer(mut f,control_event(id,true)) == .Consume
+        assert menu_pointer(mut f,start_drag(id)) == .Consume
+        assert menu_pointer(mut f,drag_tab(id,7.0)) == .Consume
+    }
+    let _ = f.w.modify(f.sibling,{ mut n, _ => n.menu_item = .Some(MenuItem { checkbox: .Some(true), disabled: true }) })
+    f.focus.set(f.sibling,.Navigated)
+    assert menu_pointer(mut f,control_event(f.sibling,false)) == .Consume
+    assert menu_pointer(mut f,control_event(f.sibling,true)) == .Consume
+    // Disabled items leave Enter unhandled. The enclosing button sees the key.
+    assert menu_press(mut f,.Enter) == [.MenuToggle(f.root)]
+    assert f.w.detach_child(f.root,f.menu)
+    assert menu_press(mut f,.Enter).is_empty()
+    f.w.add_child(f.root,f.menu)?
+    f.focus.set(f.item,.Navigated)
+    let _ = menu_press(mut f,.ArrowRight)
+    let _ = f.plugin.sync(mut f.w,mut f.focus)?
+    assert menu_press(mut f,.Space) == [.MenuChoice(f.toggle,.Some(true))]
+    assert f.w.get(f.submenu)?.menu_popup is .Some(popup) && popup.focus == .Closed
+    f.focus.set(f.root,.Navigated)
+    assert menu_press(mut f,.ArrowUp) == [.Menu(MenuEvent { source: f.root, action: .Open(.Last) })]
+    assert menu_press(mut f,.ArrowRight) == [.Menu(MenuEvent { source: f.root, action: .Open(.First) })]
+    assert menu_pointer(mut f,control_event(f.root,false)) == .MenuToggle(f.root)
+}
+
+test "Menu hover delay follows the item across captions and closes a sibling only after 250 ms" {
+    let f = menu_fixture(.Column)?
+    let title = f.w.spawn(bevy.ui.UiNode {})?
+    let icon = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.item,title)?
+    f.w.add_child(f.item,icon)?
+    let p = bevy.picking.PickingState.new()
+    p.pointers.push(bevy.picking.Pointer { id: .Mouse })
+    let hit = bevy.picking.HitData { camera: f.root, depth: 0.0 }
+    for (ms,target) in [(0u64,title),(170,icon),(249,icon),(250,icon),(260,f.submenu),
+        (320,f.sibling),(520,f.sibling),(530,f.toggle),(700,f.sibling),(950,f.sibling)] {
+        p.begin_frame()
+        let _ = p.hits.write(bevy.picking.PointerHits { pointer: .Mouse, order: 0.0, picks: [(target,hit)] })
+        p.update_hover(mut f.w)?
+        let actions = f.plugin.update(mut f.w,mut f.focus,tip_time(ms))?
+        if ms < 250 {
+            assert actions.is_empty() && f.focus.is_focused(f.item)
+        } else if ms == 250 {
+            assert actions == [.Menu(MenuEvent { source: f.item, action: .Open(.First) })]
+            assert f.focus.is_focused(f.toggle)
+        } else if ms < 950 {
+            assert actions.is_empty() && f.focus.is_focused(f.toggle)
+            assert f.w.visibility(f.submenu) == .Some(.Inherited)
+        } else {
+            assert f.focus.is_focused(f.sibling) && f.w.visibility(f.submenu) == .Some(.Hidden)
+            assert actions == [.Menu(MenuEvent { source: f.submenu, action: .CloseSubmenu })]
+        }
+    }
+}
+
+test "Menu empty submenus close and lazy observers can populate the popup before focus acquisition" {
+    let f = menu_fixture(.Column)?
+    assert f.w.despawn(f.toggle) && f.w.despawn(f.leaf)
+    let _ = menu_press(mut f,.ArrowRight)
+    assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty()
+    assert f.w.visibility(f.submenu) == .Some(.Hidden) && f.focus.is_focused(f.item)
+    assert f.w.despawn(f.submenu)
+    let open = menu_press(mut f,.ArrowRight)
+    assert open == [.Menu(MenuEvent { source: f.item, action: .Open(.First) })]
+    let popup = f.w.spawn(bevy.ui.UiNode { menu_popup: .Some(MenuPopup {}) })?
+    f.w.add_child(f.item,popup)?
+    let option = f.w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem {}) })?
+    f.w.add_child(popup,option)?
+    open[0].self_update(mut f.w)
+    assert f.plugin.sync(mut f.w,mut f.focus)?.is_empty() && f.focus.is_focused(option)
+    assert f.w.get(popup)?.menu_popup is .Some(p) && p.focus == .Open
+    assert menu_press(mut f,.Escape) == [.Menu(MenuEvent { source: popup, action: .CloseSubmenu })]
+    assert f.focus.is_focused(f.item)
+    assert menu_press(mut f,.Escape) == [.MenuDismiss(f.menu)]
+}

@@ -8,10 +8,13 @@ pub struct UiInput {
     pub focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
     pub visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
     pub picking: bevy.picking.PickingState
+    pub tooltips: TooltipPlugin
     pub widgets: UiWidgets
     priv devices: bevy.picking.PickingDevices
     priv events: bevy.window.WindowMessages
     pub proxies: DragProxyPlugin = DragProxyPlugin.new()
+    pub context_menus: ContextMenuPlugin = ContextMenuPlugin {}
+    pub menus: MenuPlugin = MenuPlugin {}
     pub dialogs: DialogStack = DialogStack {}
     pub tab_drags: TabDragGestures = TabDragGestures {}
     priv gestures: bevy.picking.PointerEvents
@@ -32,23 +35,33 @@ pub fn UiInput.new(mut world: bevy.ecs.World<bevy.ui.UiNode>, source: bevy.windo
     let widgets = UiWidgets.install(mut world)?
     let picking = bevy.picking.PickingState.new()
     let events = bevy.window.WindowMessages.new()
+    let tooltips = TooltipPlugin.new(picking,events.keyboard.keys)
     let devices = bevy.picking.PickingDevices.new(events)
     devices.startup(mut picking)
     let gestures = bevy.picking.PointerEvents.new()
     UiInput {
-        window, camera, widgets, source: source.raw.cursor(), pointer: gestures.messages.cursor(),
+        window, camera, widgets, tooltips: move tooltips, source: source.raw.cursor(), pointer: gestures.messages.cursor(),
         keyboard: events.keyboard.keys.cursor(), navigation: events.keyboard.keys.cursor(), codes: bevy.input.ButtonInput.new(),
         gestures: move gestures, devices: move devices, picking: move picking, events: move events
     }
 }
 
 priv fn relay(
-    mut view_input: UiInput, events: bevy.window.WindowMessages, source: bevy.ecs.Entity
-) {
+    mut view_input: UiInput, mut world: bevy.ecs.World<bevy.ui.UiNode>, events: bevy.window.WindowMessages, source: bevy.ecs.Entity
+) -> bool {
+    let lost_focus = false
     view_input.events.rotate_messages()
     while view_input.source.read_next(events.raw) is .Some(raw) {
         let mapped: bevy.window.WindowEvent = match move raw {
             .CursorMoved(e) => { if e.window != source { continue }; e.window = view_input.window; .CursorMoved(e) },
+            .CursorLeft(e) => { if e.window != source { continue }; e.window = view_input.window; .CursorLeft(e) },
+            .WindowFocused(e) => {
+                if e.window != source { continue }
+                e.window = view_input.window
+                if !e.focused { lost_focus = true }
+                let _ = world.modify_window(e.window,{ mut win => win.focused = e.focused })
+                .WindowFocused(e)
+            },
             .MouseButtonInput(e) => { if e.window != source { continue }; e.window = view_input.window; .MouseButtonInput(e) },
             .MouseWheel(e) => { if e.window != source { continue }; e.window = view_input.window; .MouseWheel(e) },
             .TouchInput(e) => { if e.window != source { continue }; e.window = view_input.window; .TouchInput(move e) },
@@ -57,6 +70,7 @@ priv fn relay(
         }
         let _ = view_input.events.raw.write(move mapped)
     }
+    lost_focus
 }
 
 pub fn UiInput.hovered(input: UiInput, world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> bool {
@@ -75,13 +89,13 @@ pub fn UiInput.hovered(input: UiInput, world: bevy.ecs.World<bevy.ui.UiNode>, id
 priv fn pick_view(
     mut input: UiInput, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut stack: bevy.ui.UiStack,
     resolution: bevy.window.WindowResolution, ui_scale: f32
-) fails { bevy.ecs.ComponentError } {
+) -> Vec<bevy.picking.PickingCamera> from {} fails { bevy.ecs.ComponentError } {
     let size = resolution.physical_size()
     let scale = resolution.scale_factor()
     let camera = bevy.camera.Camera {}
     let ortho = bevy.camera.OrthographicProjection.default_2d()
     camera.update_target(mut ortho, bevy.camera.RenderTargetInfo { physical_size: size, scale_factor: scale }, false)
-    let cameras = [bevy.picking.PickingCamera {
+    let cameras: Vec<bevy.picking.PickingCamera> = [bevy.picking.PickingCamera {
         entity: input.camera, camera: move camera, target: .Some(.Window(input.window)),
         projection: .Orthographic(ortho), transform: bevy.transform.GlobalTransform {}
     }]
@@ -94,6 +108,7 @@ priv fn pick_view(
         ui_scale, context: bevy.ui.ValContext { physical_size: size.as_vec2(), scale_factor: scale * ui_scale }
     }, mut input.picking, { _, mut _ => 0.0 })
     input.picking.update_hover(mut world)?
+    move cameras
 }
 
 pub fn UiInput.update(
@@ -101,17 +116,24 @@ pub fn UiInput.update(
     source: bevy.window.WindowMessages, window: bevy.ecs.Entity, resolution: bevy.window.WindowResolution,
     ui_scale: f32, now: bevy.time.Duration
 ) -> Vec<WidgetResponse> from {} fails { bevy.ecs.ComponentError } {
-    relay(mut input, source, window)
+    let lost_focus = relay(mut input,mut world,source,window)
+    input.context_menus.sync(mut world,mut input.focus)
     let _ = world.modify_window(input.window, { mut win => win.resolution = resolution })
     input.events.send_typed_window_events(mut world)
+    sync_tooltip_popups(mut world)?
     input.dialogs.sync(mut world,mut input.focus,mut input.visible,now)?
-    pick_view(mut input, mut world, mut stack, resolution, ui_scale)?
+    let changes = input.menus.sync(mut world,mut input.focus)?
+    let cameras = pick_view(mut input, mut world, mut stack, resolution, ui_scale)?
+    if lost_focus { input.context_menus.lost_focus(mut world,mut input.focus,input.window,cameras) }
     input.gestures.update(world, input.picking, now)
-    let changes: Vec<WidgetResponse> = []
     while input.pointer.read_next(input.gestures.messages) is .Some(event) {
-        if event.kind is .Press { button: .Primary, .. } {
+        if input.context_menus.pointer(world,input.focus,event,cameras,ui_scale) is .Some(request) {
+            changes.push(.ContextMenu(request))
+            continue
+        }
+        if event.kind is .Press { .. } {
             let acquire = bevy.input_focus.AcquireFocus { focused_entity: event.entity, window: input.window }
-            let _ = acquire.dispatch(world, mut input.focus)
+            if !popup_keeps_focus(world,event.entity) { let _ = acquire.dispatch(world, mut input.focus) }
             input.visible.value = false
         }
         input.proxies.pointer(mut world,event)
@@ -133,6 +155,11 @@ pub fn UiInput.update(
     input.codes.clear()
     while input.navigation.read_next(keys) is .Some(e) {
         if e.state.is_pressed() { input.codes.press(e.key_code) } else { input.codes.release(e.key_code) }
+        let shift = input.codes.any_pressed([.ShiftLeft,.ShiftRight])
+        if input.context_menus.key(world,input.focus,e,shift) is .Some(request) {
+            changes.push(.ContextMenu(request))
+            continue
+        }
         input.proxies.keyboard(mut world,e)
         if e.key_code == .Escape && e.state.is_pressed() && !e.repeat {
             for cancelled in move input.tab_drags.escape(mut world) { changes.push(move cancelled) }
@@ -142,8 +169,12 @@ pub fn UiInput.update(
     }
     for lost in move input.tab_drags.cleanup(mut world,input.gestures) { changes.push(move lost) }
     input.tab_drags.sync_previews(mut world)
-    // This single-window view uses the entire target, with no viewport offset.
-    input.proxies.update(mut world,input.picking.pointers,[],input.gestures,ui_scale)?
+    for action in move input.menus.update(mut world,mut input.focus,now)? { changes.push(move action) }
+    for change in changes[..] { input.context_menus.respond(world,mut input.focus,change) }
+    for change in move input.tooltips.update(world,input.picking,cameras,keys,input.focus,input.visible,ui_scale,now) {
+        changes.push(move change)
+    }
+    input.proxies.update(mut world,input.picking.pointers,cameras,input.gestures,ui_scale)?
     update_tablist_derived_state(mut world, mut input.focus)?
     update_tree_views(mut world,mut input.focus)?
     move changes

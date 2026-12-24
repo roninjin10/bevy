@@ -1,0 +1,50 @@
+namespace parity
+
+priv fn ui_tooltip(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    if data.len() != 24576 { fail .UiTooltipMismatch }
+    let compared: Option<()> = try compare_tooltip(data)
+    if compared.is_none() { fail .UiTooltipMismatch }
+}
+
+priv fn compare_tooltip(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError
+} {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let first = w.spawn(bevy.ui.UiNode {})?
+    let second = w.spawn(bevy.ui.UiNode { tooltip: .Some(bevy.ui_widgets.Tooltip {
+        warmup: .Some(bevy.time.Duration { nanos: 110000000 })
+    }) })?
+    let state = bevy.ui_widgets.TooltipState.new()
+    let delays = bevy.ui_widgets.TooltipDelays {
+        hover_warmup: bevy.time.Duration { nanos: 150000000 }, focus_warmup: bevy.time.Duration { nanos: 200000000 },
+        cooldown: bevy.time.Duration { nanos: 90000000 }
+    }
+    for i in 0..8192 {
+        let removed = i%31 == 0
+        let disabled = (i/11)%2 == 1
+        let _ = w.modify(first,{ mut node, _ =>
+            node.tooltip = if removed { .None } else { .Some(bevy.ui_widgets.Tooltip {}) }
+            node.control = .Some(bevy.ui_widgets.Control { kind: .Button, disabled })
+        })
+        let ids: [Option<bevy.ecs.Entity>;3] = [.None,if removed { .None } else { .Some(first) },.Some(second)]
+        let frame = bevy.ui_widgets.TooltipFrame {
+            hover: ids[i/9%3], focus: ids[i/13%3], moved: i%7 == 0, dismiss: i%19 == 0, pressed: i%53 < 4
+        }
+        let events = state.advance(w,bevy.time.Duration.from_nanos(i*35000000),delays,frame)
+        let expected: [Option<bevy.ecs.Entity>;3] = [.None,.Some(first),.Some(second)]
+        let index = 0u64
+        for j in 0..3 {
+            let v = data[i*3+j].to_u64()
+            if v > 2 { fail .UiTooltipMismatch }
+            let got: Option<bevy.ecs.Entity> = if j == 2 { state.shown() }
+            else if j == 0 && index < events.len() && events[index] is .HideTooltip(e) { index += 1; .Some(e.entity) }
+            else if j == 1 && index < events.len() && events[index] is .ShowTooltip(s) { index += 1; .Some(s.entity) }
+            else { .None }
+            if got != expected[v] {
+                std.sys.Stdio.write_out("Tooltip frame $i event field $j expected owner $v\n")?
+                fail .UiTooltipMismatch
+            }
+        }
+        if index != events.len() { fail .UiTooltipMismatch }
+    }
+}

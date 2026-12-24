@@ -1,0 +1,91 @@
+namespace bevy.ui_widgets
+
+pub const TOOLTIP_Z_INDEX: i32 = 300
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TooltipPopup {
+    pub side: PopoverSide = .Top
+    pub gap: f32 = 4.0
+}
+
+priv fn tooltip_placement(popup: TooltipPopup, i: u64) -> PopoverPlacement {
+    let aligns = [PopoverAlign.Center,.Start,.End]
+    let side = if i < 3 { popup.side } else { popup.side.mirror() }
+    PopoverPlacement { side, align: aligns[i%3], gap: popup.gap }
+}
+
+pub fn TooltipPopup.popover(popup: TooltipPopup) -> Popover from {} {
+    let pop = Popover { window_margin: 4.0 }
+    for i in 0..6 { pop.positions.push(tooltip_placement(popup,i)) }
+    move pop
+}
+
+priv fn matches_popup(popup: TooltipPopup, pop: Popover) -> bool {
+    if pop.positions.len() != 6 || pop.window_margin != 4.0 { return false }
+    for i in 0..6 {
+        if pop.positions[i] != tooltip_placement(popup,i) { return false }
+    }
+    true
+}
+
+priv fn popup_owner(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, anchor: PopoverAnchor
+) -> Option<bevy.ecs.Entity> {
+    let owner = match anchor {
+        .Parent => w.parent(id)?,
+        .Entity(target) => target,
+        .Point(_) => return .None
+    }
+    if owner == id || !w.contains(owner) { return .None }
+    .Some(owner)
+}
+
+priv fn ignore_popup_content(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity
+) fails { bevy.ecs.ComponentError } {
+    let pending: Vec<bevy.ecs.Entity> = [id]
+    while pending.try_pop() is .Some(child) {
+        if w.pickable(child).is_none() { w.insert_picking(child,[.Pickable(bevy.picking.IGNORE)])? }
+        if w.children_view(child) is .Some(children) {
+            for nested in children[..] { pending.push(nested) }
+        }
+    }
+}
+
+/// Update both directions together, including links lost to detach or
+/// despawn. Explicit Pickable settings on caller content take priority.
+pub fn sync_tooltip_popups(mut w: bevy.ecs.World<bevy.ui.UiNode>) fails { bevy.ecs.ComponentError } {
+    let panels: Vec<bevy.ecs.Entity> = []
+    let owners = Map.new<bevy.ecs.Entity,Vec<bevy.ecs.Entity>>()
+    w.inspect(.Default,{ move id, node =>
+        if !node.tooltip_popups.is_empty() { owners.insert(id,[]) }
+        if node.tooltip_popup.is_some() || node.tooltip_popup_of.is_some() { panels.push(id) }
+    })
+    for i in 0..panels.len() {
+        let id = panels[i]
+        let .Ok(n) = try w.get(id) else { continue }
+        let .Some(popup) = n.tooltip_popup else {
+            let _ = w.modify(id,{ mut node, _ => node.tooltip_popup_of = .None })
+            continue
+        }
+        let target = popup_owner(w,id,n.popover_anchor)
+        if target is .Some(owner) { owners.push_entry(owner,id) }
+        let current = n.popover is .Some(pop) && matches_popup(popup,pop)
+        if !current || n.tooltip_popup_of != target || !n.override_clip || n.global_z_index.is_none() {
+            let _ = w.modify(id,{ mut node, _ =>
+                node.popover = .Some(popup.popover())
+                node.tooltip_popup_of = target
+                node.override_clip = true
+                if node.global_z_index.is_none() { node.global_z_index = .Some(TOOLTIP_Z_INDEX) }
+            })
+        }
+        ignore_popup_content(mut w,id)?
+    }
+    for id in owners.keys_view() {
+        let .Ok(node) = try w.get(id) else { continue }
+        let .Some(popups) = owners.get_view(id) else { continue }
+        if node.tooltip_popups != popups {
+            let _ = w.modify(id,{ mut n, _ => n.tooltip_popups = popups.to_owned() })
+        }
+    }
+}

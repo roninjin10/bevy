@@ -1,0 +1,73 @@
+namespace bevy.ui_widgets
+
+priv fn hover_menu_item(w: bevy.ecs.World<bevy.ui.UiNode>) -> Option<bevy.ecs.Entity> {
+    let chosen: Option<bevy.ecs.Entity> = .None
+    w.inspect(.Default,{ move id, node =>
+        if chosen.is_some() || node.menu_item.is_none() || w.hovered(id) != .Some(true) { return }
+        if w.children_view(id) is .Some(children) {
+            for child in children[..] {
+                if menu_popup(w,child).is_some() && w.hovered(child) == .Some(true) { return }
+            }
+        }
+        chosen = .Some(id)
+    })
+    chosen
+}
+
+priv fn sibling_open(w: bevy.ecs.World<bevy.ui.UiNode>, item: bevy.ecs.Entity) -> bool {
+    let .Some(parent) = containing_menu(w,item) else { return false }
+    let found = false
+    w.inspect(.Default,{ move id, n =>
+        if found || item == id { return }
+        let .Some(entry) = n.menu_item else { return }
+        if !entry.submenu || containing_menu(w,id) != .Some(parent) { return }
+        let .Some(sub) = submenu_popup(w,id) else { return }
+        if menu_popup(w,sub) is .Some(popup) { found = popup.focus != .Closed }
+    })
+    found
+}
+
+priv fn hover_submenu(
+    mut plugin: MenuPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus,
+    now: bevy.time.Duration
+) -> Option<MenuEvent> {
+    let hovered = hover_menu_item(w)
+    if hovered != plugin.hover_item {
+        plugin.hover_item = hovered
+        plugin.hover_since = now
+        plugin.hover_done = false
+    }
+    let id = hovered?
+    if plugin.hover_done || now.minus(plugin.hover_since) < SUBMENU_HOVER_DELAY { return .None }
+    plugin.hover_done = true
+    let item = menu_item(w,id)?
+    if sibling_open(w,id) { focus.set(id,.Navigated) }
+    if !item.submenu || item.disabled { return .None }
+    if submenu_popup(w,id) is .Some(sub) {
+        if menu_popup(w,sub) is .Some(popup) && popup.focus != .Closed { return .None }
+    }
+    .Some(MenuEvent { source: id, action: .Open(.First) })
+}
+
+pub fn MenuPlugin.update(
+    mut plugin: MenuPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus,
+    now: bevy.time.Duration
+) -> Vec<WidgetResponse> from {} fails { bevy.ecs.ComponentError } {
+    let events: Vec<WidgetResponse> = []
+    if hover_submenu(mut plugin,w,mut focus,now) is .Some(action) {
+        action.apply_submenus(mut w)
+        events.push(.Menu(action))
+    }
+    for response in move plugin.sync(mut w,mut focus)? { events.push(move response) }
+    move events
+}
+
+priv fn popup_keeps_focus(w: bevy.ecs.World<bevy.ui.UiNode>, start: bevy.ecs.Entity) -> bool {
+    let cursor: Option<bevy.ecs.Entity> = .Some(start)
+    while cursor is .Some(id) {
+        if menu_popup(w,id).is_some() { return true }
+        if w.has_component(id,bevy.ecs.FOCUSABLE) { return false }
+        cursor = w.parent(id)
+    }
+    false
+}

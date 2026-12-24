@@ -1,0 +1,147 @@
+namespace bevy.ui_widgets
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct Tooltip {
+    pub text: Option<str> = .None
+    pub side: PopoverSide = .Top
+    pub warmup: Option<bevy.time.Duration> = .None
+    pub show_on_focus: bool = true
+}
+
+pub fn Tooltip.new(text: str) -> Tooltip from {} { Tooltip { text: .Some(text.clone()) } }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TooltipDelays {
+    pub hover_warmup: bevy.time.Duration = bevy.time.Duration { nanos: 500000000 }
+    pub focus_warmup: bevy.time.Duration = bevy.time.Duration { nanos: 500000000 }
+    pub cooldown: bevy.time.Duration = bevy.time.Duration { nanos: 300000000 }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct ShowTooltip {
+    pub entity: bevy.ecs.Entity
+    pub anchor: PopoverAnchor
+    pub camera: Option<bevy.ecs.Entity>
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct HideTooltip { pub entity: bevy.ecs.Entity }
+
+@derive(Copy)
+pub struct TooltipFrame {
+    pub hover: Option<bevy.ecs.Entity> = .None
+    pub focus: Option<bevy.ecs.Entity> = .None
+    pub point: Option<(bevy.ecs.Entity,bevy.math.Vec2)> = .None
+    pub moved: bool = false
+    pub dismiss: bool = false
+    pub pressed: bool = false
+}
+
+pub struct TooltipState {
+    priv active: Option<bevy.ecs.Entity> = .None
+    priv disabled: bool = false
+    priv candidate: Option<bevy.ecs.Entity> = .None
+    priv since: bevy.time.Duration = bevy.time.Duration {}
+    priv dismissed: bool = false
+    priv last_hidden: Option<bevy.time.Duration> = .None
+    priv pressed: bool = false
+    /// Owners without a UI node use pointer coordinates in a matching camera.
+    pub scene_owners: Map<bevy.ecs.Entity,Tooltip> = Map.new()
+}
+
+pub fn TooltipState.new() -> TooltipState from {} { TooltipState {} }
+
+pub fn TooltipState.shown(s: TooltipState) -> Option<bevy.ecs.Entity> { s.active }
+
+priv fn disabled_owner(n: bevy.ui.UiNode) -> bool {
+    (n.control is .Some(c) && c.disabled) || (n.slider is .Some(slider) && slider.disabled) ||
+    (n.tree_item is .Some(item) && item.disabled) || (n.tree_view is .Some(tree) && tree.disabled) ||
+    (n.tab_list is .Some(list) && list.disabled) || (n.tab is .Some(tab) && tab.disabled) ||
+    (n.list_item is .Some(row) && row.disabled) || (n.split_handle is .Some(handle) && handle.disabled)
+}
+
+@derive(Copy)
+priv struct TooltipOwner {
+    disabled: bool = false
+    warmup: Option<bevy.time.Duration>
+    focus: bool = false
+    scene: bool = false
+    camera: Option<bevy.ecs.Entity> = .None
+}
+
+priv fn tooltip_owner(
+    s: TooltipState, w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity
+) -> Option<TooltipOwner> {
+    if !w.matches_default_filters(id) { return .None }
+    if (try w.get(id)) is .Ok(n) {
+        if n.tooltip is .Some(t) {
+            return .Some(TooltipOwner { disabled: disabled_owner(n), warmup: t.warmup, focus: t.show_on_focus, camera: target_camera(n) })
+        }
+    }
+    let tip = s.scene_owners.get_view(id)?
+    .Some(TooltipOwner { scene: true, warmup: tip.warmup })
+}
+
+priv fn hide_tooltip(mut s: TooltipState, mut events: Vec<WidgetResponse>, now: Option<bevy.time.Duration>) {
+    let .Some(entity) = s.active.take() else { return }
+    events.push(.HideTooltip(HideTooltip { entity }))
+    if now.is_some() { s.last_hidden = now }
+}
+
+/// Advance once per input frame. A hide is delivered before a replacement
+/// show, including when the cooldown skips the next owner's warmup.
+pub fn TooltipState.advance(
+    mut s: TooltipState, w: bevy.ecs.World<bevy.ui.UiNode>, now: bevy.time.Duration, delays: TooltipDelays,
+    frame: TooltipFrame
+) -> Vec<WidgetResponse> from {} {
+    let events: Vec<WidgetResponse> = []
+    s.scene_owners.retain({ id, _ => w.contains(id) })
+    let candidate = if frame.hover.is_some() { frame.hover } else { frame.focus }
+    if s.active is .Some(id) {
+        match tooltip_owner(s,w,id) {
+            .None => hide_tooltip(mut s,mut events,.Some(now)),
+            .Some(owner) => {
+                if owner.disabled && !s.disabled {
+                    hide_tooltip(mut s,mut events,.None)
+                    s.dismissed = true
+                }
+            }
+        }
+    }
+    if candidate != s.candidate {
+        hide_tooltip(mut s,mut events,.Some(now))
+        s.candidate = candidate
+        s.since = now
+        s.dismissed = false
+    } else if frame.moved && frame.hover.is_some() && s.active.is_none() { s.since = now }
+    if frame.dismiss && candidate.is_some() {
+        hide_tooltip(mut s,mut events,.None)
+        s.dismissed = true
+    }
+    if frame.pressed {
+        hide_tooltip(mut s,mut events,.None)
+        s.pressed = true
+        s.last_hidden = .None
+        return move events
+    }
+    if s.pressed {
+        s.pressed = false
+        s.since = now
+    }
+    if s.active.is_some() || s.dismissed { return move events }
+    let .Some(entity) = candidate else { return move events }
+    let .Some(owner) = tooltip_owner(s,w,entity) else { return move events }
+    let delay = owner.warmup ?? (if frame.hover.is_some() { delays.hover_warmup } else { delays.focus_warmup })
+    let warm = s.last_hidden is .Some(hidden) && now.minus(hidden) <= delays.cooldown
+    if !warm && now.minus(s.since) < delay { return move events }
+    let event = ShowTooltip { entity, anchor: .Entity(entity), camera: owner.camera }
+    if owner.scene {
+        let .Some((camera,point)) = frame.point else { return move events }
+        event.anchor = .Point(point)
+        event.camera = .Some(camera)
+    }
+    s.active = .Some(entity)
+    s.disabled = owner.disabled
+    events.push(.ShowTooltip(event))
+    move events
+}

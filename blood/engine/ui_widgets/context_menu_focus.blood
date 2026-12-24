@@ -1,0 +1,117 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq)
+priv struct OpenContextMenu {
+    owner: bevy.ecs.Entity
+    popup: bevy.ecs.Entity
+    restore: Option<bevy.ecs.Entity>
+}
+
+pub fn ContextMenuPlugin.menu(state: ContextMenuPlugin, owner: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let current = state.active?
+    if current.owner == owner { .Some(current.popup) } else { .None }
+}
+
+priv fn restore_context_focus(
+    current: OpenContextMenu, w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus
+) {
+    if current.restore is .Some(id) && w.contains(id) { focus.set(id,.Navigated) }
+    else { focus.clear() }
+}
+
+pub fn ContextMenuPlugin.close(
+    mut state: ContextMenuPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus
+) {
+    let .Some(current) = state.active else { return }
+    if focus.is_focus_within(w,current.popup) || (focus.get() is .Some(id) && !w.contains(id)) {
+        restore_context_focus(current,w,mut focus)
+    }
+    let _ = w.modify(current.owner,{ mut n, _ =>
+        if n.open_context_menu == .Some(current.popup) { n.open_context_menu = .None }
+    })
+    let _ = w.despawn(current.popup)
+    state.active = .None
+    state.closing = false
+}
+
+/// Attach a menu built by the request observer. The application supplies
+/// its items and can override the first selection or placement policy.
+pub fn ContextMenuPlugin.open(
+    mut state: ContextMenuPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus,
+    request: ContextMenuRequest, popup: bevy.ecs.Entity
+) -> bool {
+    if !w.contains(request.entity) || popup == request.entity || (try w.get(popup)) is .Err(_) { return false }
+    let previous = focus.get()
+    if previous.is_none() { previous = state.before_press }
+    state.before_press = .None
+    if state.active is .Some(active) {
+        let candidate = bevy.input_focus.InputFocus.from_entity(popup)
+        let owner = bevy.input_focus.InputFocus.from_entity(request.entity)
+        if candidate.is_focus_within(w,active.popup) || owner.is_focus_within(w,active.popup) { return false }
+        if previous is .Some(id) && bevy.input_focus.InputFocus.from_entity(id).is_focus_within(w,active.popup) {
+            previous = active.restore
+        }
+        state.close(mut w,mut focus)
+    }
+    let _ = w.modify(popup,{ mut n, _ =>
+        n.context_menu = .Some(ContextMenu { owner: request.entity })
+        if n.menu_popup.is_none() { n.menu_popup = .Some(MenuPopup { focus: .Opening(.First) }) }
+        if n.popover.is_none() { n.popover = .Some(ContextMenu.popover()) }
+        n.popover_anchor = .Point(request.position)
+        if request.hit is .Some(hit) { n.target_camera = .Some(hit.camera) }
+    })
+    let _ = w.modify(request.entity,{ mut n, _ => n.open_context_menu = .Some(popup) })
+    state.active = .Some(OpenContextMenu { owner: request.entity, popup, restore: previous })
+    true
+}
+
+/// Keep the source alive for WidgetResponse.emit, then apply deferred
+/// despawns at the next sync.
+pub fn ContextMenuPlugin.respond(
+    mut state: ContextMenuPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus, response: WidgetResponse
+) {
+    let .Some(current) = state.active else { return }
+    let source = match response {
+        .MenuChoice(id,_) | .MenuDismiss(id) => id,
+        .Menu(e) => e.source,
+        _ => return
+    }
+    if !bevy.input_focus.InputFocus.from_entity(source).is_focus_within(w,current.popup) { return }
+    if response is .Menu(e) {
+        match e.action {
+            .FocusRoot => restore_context_focus(current,w,mut focus),
+            .CloseAll => state.closing = true,
+            .CloseSubmenu => { if source == current.popup { state.closing = true } },
+            .Toggle | .Open(_) => {}
+        }
+    } else {
+        restore_context_focus(current,w,mut focus)
+        state.closing = true
+    }
+}
+
+pub fn ContextMenuPlugin.sync(
+    mut state: ContextMenuPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus
+) {
+    let .Some(current) = state.active else { return }
+    if !state.closing && w.contains(current.owner) {
+        if (try w.get(current.popup)) is .Ok(n) && n.context_menu == .Some(ContextMenu { owner: current.owner }) { return }
+    }
+    state.close(mut w,mut focus)
+}
+
+pub fn ContextMenuPlugin.lost_focus(
+    mut state: ContextMenuPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus,
+    window: bevy.ecs.Entity, cameras: [bevy.picking.PickingCamera]
+) {
+    let .Some(current) = state.active else { return }
+    let .Ok(n) = try w.get(current.popup) else { return }
+    let camera = target_camera(n)
+    if camera.is_none() { camera = n.target_camera }
+    for c in cameras {
+        if camera == .Some(c.entity) && c.target == .Some(.Window(window)) {
+            state.close(mut w,mut focus)
+            return
+        }
+    }
+}

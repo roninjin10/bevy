@@ -209,6 +209,35 @@ popover_src=../crates/bevy_ui_widgets/src/popover.rs
     printf '%s\n' '(best_rect, best_side)' '}'
 } > .blood/reference/popover.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin popover > .blood/reference/popover.bin
+tooltip_src=../crates/bevy_ui_widgets/src/tooltip.rs
+{
+    printf '%s\n' '#[derive(Clone, Copy)]'
+    sed -n '/^struct ShownTooltip {/,/^}/p' "$tooltip_src"
+    printf '%s\n' '#[derive(Default)]'
+    sed -n '/^pub struct TooltipState {/,/^}/p; /^impl TooltipState {/,/^}/p' "$tooltip_src"
+    printf '%s\n' 'fn step(state: &mut TooltipState, now: Duration, owners: &Owners, input: Frame, mut commands: &mut Commands, delays: &Delays) {' 'let Frame { hover_owner, focus_owner, moved, dismiss, pressed } = input;'
+    sed -n '/^    let from_hover = hover_owner.is_some();/,/^    let (anchor, camera) =/p' "$tooltip_src" | sed '/^    let (anchor, camera) =/d; s/pointer_space.mouse_pressed()/pressed/'
+    sed -n '/^    state.shown = Some(ShownTooltip { owner, disabled });/p' "$tooltip_src"
+    printf '%s\n' 'commands.show = owner;' '}'
+} > .blood/reference/tooltip.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin tooltip > .blood/reference/tooltip.bin
+menu_src=../crates/bevy_ui_widgets/src/menu.rs
+{
+    printf '%s\n' '#[derive(Clone, Copy, Default, PartialEq)]'
+    sed -n '/^pub enum MenuLayout {/,/^}/p; /^fn open_key(/,/^}/p; /^fn close_key(/,/^}/p; /^fn navigates(/,/^}/p' "$menu_src"
+    printf '%s\n' 'fn popup_key(menu: MenuPopup, submenu: Option<MenuLayout>, key: KeyCode) -> u8 {'
+    sed -n '/^        let closes_submenu = submenu.is_some_and/,/^        });/p' "$menu_src" | sed 's/holder_layout(item, \&q_parent, \&q_popup)/item/'
+    awk '
+        /let closes_submenu = submenu.is_some_and/ { active=1 }
+        active && /^        match key {/ { print; next }
+        active && /^            (_ if closes_submenu|KeyCode::.*) => {/ { sub(/ {$/,""); print; next }
+        active && /action: MenuAction::CloseSubmenu/ { print "1," }
+        active && /action: MenuAction::CloseAll/ { print "2," }
+        active && /tab_navigation.navigate/ { sub(/^.*NavAction::/,""); sub(/\).*/,""); print "NavAction::" $0 " as u8," }
+        active && /^            _ =>/ { print "_ => 0, } }"; exit }
+    ' "$menu_src"
+} > .blood/reference/menu_keys.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin menu_keys > .blood/reference/menu_keys.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi
@@ -467,5 +496,9 @@ run_reference_batch "$@"
 # Only the captured bytes are needed by the Blood compiler and comparator.
 if [ "$clean_target" = 1 ]; then
     cargo clean --manifest-path verify/ecs/Cargo.toml --target-dir verify/ecs/target
+    blood run parity_core.main
+    blood run parity_graphics.main
+    blood run parity_interface_checks.main
+else
+    blood run parity.main
 fi
-blood run parity.main

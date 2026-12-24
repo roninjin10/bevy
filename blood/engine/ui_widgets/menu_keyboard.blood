@@ -1,0 +1,97 @@
+namespace bevy.ui_widgets
+
+pub fn MenuLayout.open_key(layout: MenuLayout) -> Option<bevy.input.KeyCode> {
+    match layout { .Column => .Some(.ArrowRight), .Row => .Some(.ArrowDown), .Grid => .None }
+}
+
+pub fn MenuLayout.close_key(layout: MenuLayout) -> Option<bevy.input.KeyCode> {
+    match layout { .Column => .Some(.ArrowLeft), .Row => .Some(.ArrowUp), .Grid => .None }
+}
+
+pub fn MenuLayout.navigation(layout: MenuLayout, key: bevy.input.KeyCode) -> Option<bevy.input_focus.NavAction> {
+    match key {
+        .Home => .Some(.First),
+        .End => .Some(.Last),
+        .ArrowDown => if layout == .Column { .Some(.Next) } else { .None },
+        .ArrowUp => if layout == .Column { .Some(.Previous) } else { .None },
+        .ArrowRight => if layout == .Row { .Some(.Next) } else { .None },
+        .ArrowLeft => if layout == .Row { .Some(.Previous) } else { .None },
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MenuKey { Propagate, CloseSubmenu, Dismiss, Navigate(bevy.input_focus.NavAction) }
+
+pub fn MenuLayout.popup_key(layout: MenuLayout, parent: Option<MenuLayout>, key: bevy.input.KeyCode) -> MenuKey {
+    let nav = layout.navigation(key)
+    if parent is .Some(outer) {
+        if key == .Escape || (outer.close_key() == .Some(key) && nav.is_none()) { return .CloseSubmenu }
+    }
+    if key == .Escape { return .Dismiss }
+    if nav is .Some(dir) { .Navigate(dir) } else { .Propagate }
+}
+
+priv fn menu_request(id: bevy.ecs.Entity, action: MenuAction) -> WidgetResponse {
+    .Menu(MenuEvent { source: id, action })
+}
+
+priv fn crosses_popup(w: bevy.ecs.World<bevy.ui.UiNode>, source: bevy.ecs.Entity, target: bevy.ecs.Entity) -> bool {
+    let cursor: Option<bevy.ecs.Entity> = .Some(source)
+    while cursor is .Some(id) {
+        if id == target { break }
+        if menu_popup(w,id).is_some() { return true }
+        cursor = w.parent(id)
+    }
+    false
+}
+
+priv fn menu_key(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, original: bevy.ecs.Entity,
+    input: bevy.input.KeyboardInput, mut focus: bevy.input_focus.InputFocus
+) -> WidgetResponse {
+    if !input.state.is_pressed() || input.repeat { return .Propagate }
+    let .Ok(n) = try w.get(id) else { return .Propagate }
+    let key = input.key_code
+    let activate = key == .Enter || key == .NumpadEnter || key == .Space
+    if n.menu_button {
+        if n.control is .Some(c) && c.disabled { return .Propagate }
+        if key == .ArrowUp || key == .ArrowLeft { return menu_request(id,.Open(.Last)) }
+        if key == .ArrowDown || key == .ArrowRight { return menu_request(id,.Open(.First)) }
+        return .Propagate
+    }
+    if crosses_popup(w,original,id) { return .Propagate }
+    if n.menu_item is .Some(item) {
+        if item.disabled { return .Propagate }
+        if !item.submenu {
+            if activate { return menu_choice(id,item) }
+            return .Propagate
+        }
+        let layout = holder_layout(w,id)
+        if activate || layout.open_key() == .Some(key) { return menu_request(id,.Open(.First)) }
+        if key == .Escape || layout.close_key() == .Some(key) {
+            if submenu_popup(w,id) is .Some(popup) && menu_popup(w,popup) is .Some(sub) && sub.focus != .Closed {
+                return menu_request(popup,.CloseSubmenu)
+            }
+        }
+        return .Propagate
+    }
+    let .Some(popup) = n.menu_popup else { return .Propagate }
+    let owner = submenu_owner(w,id)
+    let parent: Option<MenuLayout> = if owner is .Some(item) { .Some(holder_layout(w,item)) } else { .None }
+    match popup.layout.popup_key(parent,key) {
+        .CloseSubmenu => {
+            if owner is .Some(item) { focus.set(item,.Navigated) }
+            menu_request(id,.CloseSubmenu)
+        },
+        .Dismiss => .MenuDismiss(id),
+        .Propagate => .Propagate,
+        .Navigate(direction) => {
+            match (try bevy.input_focus.TabNavigation.navigate(w,focus,direction)) {
+                .Ok(target) => focus.set(target,.Navigated),
+                .Err(_) => focus.clear()
+            }
+            .Consume
+        }
+    }
+}

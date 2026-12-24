@@ -80,10 +80,21 @@ pub fn UiWidgets.pointer(
     let scroll: ScrollUpdate = .Propagate
     let handle_id: Option<bevy.ecs.Entity> = .None
     let start: Option<SplitPaneDragState> = .None
+    let menu_pressed: Option<(bevy.ecs.Entity, MenuItem)> = .None
     let pressed: Option<(bevy.ecs.Entity, Control)> = .None
     event.trigger(world, { mut on, mut e =>
         if on.observer() != plugin.pointer_observer || !world.matches_default_filters(e.entity) { return }
         let .Ok(node) = try world.get(e.entity) else { return }
+        if node.menu_popup.is_some() && popup_stops(e.kind) {
+            result = .Consume
+            on.propagate(false)
+            return
+        }
+        if node.menu_item is .Some(item) {
+            result = menu_pointer_action(world,mut item,e,mut focus)
+            if node.menu_item != .Some(item) { menu_pressed = .Some((e.entity,item)) }
+            if result != .Propagate { on.propagate(false); return }
+        }
         if (node.modal_barrier || (node.dialog is .Some(d) && d.modal)) &&
             (e.kind is .Press { .. } || e.kind is .Click { .. }) {
             on.propagate(false)
@@ -143,6 +154,10 @@ pub fn UiWidgets.pointer(
         if result != .Propagate { on.propagate(false) }
         if node.slider != .Some(s) { update = .Some((e.entity, s)) }
     })
+    if menu_pressed is .Some((id,item)) {
+        let _ = world.modify(id,{ mut n, _ => n.menu_item = .Some(item) })
+    }
+    handle_menu_response(mut world,result)
     if active_row is .Some((list, row)) { active_descendant(mut world, list, .Some(row)) }
     apply_scroll(scroll, mut world)
     if handle_id is .Some(id) {
@@ -182,11 +197,20 @@ pub fn UiWidgets.keyboard(
     let changes: Vec<WidgetResponse> = []
     let events = bevy.input_focus.dispatch_windowed_focused_input(world, mut focus, keys, mut reader)
     for event in move events {
+        let before = changes.len()
         let navigation: Option<ListNavigation> = .None
         event.trigger(world, { mut on, mut e =>
             let id = e.focused_entity
             if on.observer() != plugin.keyboard_observer || !world.matches_default_filters(id) { return }
             let .Ok(node) = try world.get(id) else { return }
+            if node.menu_item.is_some() || node.menu_popup.is_some() || node.menu_button {
+                let action = menu_key(world,id,on.original_event_target(),e.input,mut focus)
+                if action != .Propagate {
+                    on.propagate(false)
+                    if action != .Consume { changes.push(move action) }
+                    return
+                }
+            }
             if node.dialog is .Some(d) && d.modal && e.input.key_code == .Escape &&
                 e.input.state.is_pressed() && !e.input.repeat {
                 on.propagate(false)
@@ -231,6 +255,7 @@ pub fn UiWidgets.keyboard(
                 on.propagate(false)
             }
         })
+        if changes.len() > before { handle_menu_response(mut world,changes[before]) }
         if navigation is .Some(request) { navigate_list(mut world, request, mut visible) }
     }
     move changes

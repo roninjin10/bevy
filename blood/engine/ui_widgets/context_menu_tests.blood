@@ -1,0 +1,187 @@
+namespace bevy.ui_widgets
+
+priv fn right_click(id: bevy.ecs.Entity, hit: bevy.picking.HitData) -> bevy.picking.PointerEvent from {} {
+    let event = slider_pointer(id,.Click { button: .Secondary, count: 1, duration: bevy.time.Duration {}, hit })
+    event.location.position = bevy.math.Vec2.new(180.0,220.0)
+    move event
+}
+
+test "Context menu requests retain the original child, hit, UI scale, camera and keyboard position" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let camera = w.spawn_empty()?
+    let window = w.spawn_empty()?
+    let root = w.spawn(bevy.ui.UiNode { has_context_menu: true })?
+    let owner = w.spawn(bevy.ui.UiNode {
+        has_context_menu: true, computed_target: .Some(bevy.ui.ComputedUiTarget { camera: .Some(camera) })
+    })?
+    let child = w.spawn(bevy.ui.UiNode {
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(120.0,40.0), inverse_scale_factor: 0.5 },
+        global: bevy.ui.UiGlobalTransform.from_xy(200.0,120.0)
+    })?
+    w.add_child(root,owner)?
+    w.add_child(owner,child)?
+    let state = ContextMenuPlugin {}
+    let focus = bevy.input_focus.InputFocus.from_entity(child)
+    let cameras = [tip_camera(camera,window,1)]
+    let hit = bevy.picking.HitData { camera, depth: 7.0, position: .Some(bevy.math.Vec3.new(1.0,2.0,3.0)) }
+    assert state.pointer(w,focus,control_event(child,true),cameras,2.0).is_none()
+    let request = state.pointer(w,focus,right_click(child,hit),cameras,2.0)
+    assert request == .Some(ContextMenuRequest {
+        entity: owner, target: child, hit: .Some(hit), position: bevy.math.Vec2.new(65.0,60.0)
+    })
+    let key = keystroke(.ContextMenu,.ContextMenu,.None)
+    let expected = ContextMenuRequest {
+        entity: owner, target: child, hit: .Some(bevy.picking.HitData { camera, depth: 0.0 }),
+        position: bevy.math.Vec2.new(70.0,70.0)
+    }
+    assert state.key(w,focus,key,false) == .Some(expected.clone())
+    key.key_code = .F10
+    assert state.key(w,focus,key,false).is_none() && state.key(w,focus,key,true) == .Some(expected)
+    key.repeat = true
+    assert state.key(w,focus,key,true).is_none()
+    let mesh = w.spawn_empty()?
+    let _ = state.scene_owners.insert(mesh)
+    focus.set(mesh,.Navigated)
+    let scene = state.key(w,focus,keystroke(.ContextMenu,.ContextMenu,.None),false)
+    assert scene == .Some(ContextMenuRequest { entity: mesh, target: mesh, position: bevy.math.Vec2.splat(0.0) })
+    assert state.pointer(w,focus,right_click(mesh,hit),cameras,1.0) is .Some(e) && e.hit == .Some(hit)
+}
+
+test "Context menu placements open inside every corner" {
+    let menu = ContextMenu.popover()
+    let window = bevy.math.Vec2.new(400.0,300.0)
+    let size = bevy.math.Vec2.new(100.0,80.0)
+    for x in [6.0f32,394.0] {
+        for y in [6.0f32,294.0] {
+            let pos = bevy.math.Vec2.new(x,y)
+            let .Some(result) = menu.place(bevy.math.Rect { min: pos, max: pos },size,window) else { assert false; return }
+            assert result.rect.min.x == (if x == 6.0 { 6.0 } else { 294.0 })
+            assert result.rect.min.y == (if y == 6.0 { 6.0 } else { 214.0 })
+        }
+    }
+}
+
+test "Context menu replacement restores the first focus and respects an explicit initial selection" {
+    let f = menu_fixture(.Column)?
+    let state = ContextMenuPlugin {}
+    f.focus.set(f.root,.Pressed)
+    let request = ContextMenuRequest { entity: f.root, target: f.root, position: bevy.math.Vec2.new(50.0,80.0) }
+    let first = f.w.spawn(bevy.ui.UiNode {})?
+    let button = f.w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem {}) })?
+    f.w.add_child(first,button)?
+    assert state.open(mut f.w,mut f.focus,request,first)
+    let _ = f.plugin.sync(mut f.w,mut f.focus)?
+    assert f.focus.is_focused(button)
+    assert f.w.get(first)?.popover_anchor == .Point(request.position)
+    assert f.w.get(first)?.context_menu == .Some(ContextMenu { owner: f.root })
+    assert f.w.get(f.root)?.open_context_menu == .Some(first)
+    let _ = f.w.modify(f.menu,{ mut n, _ => n.menu_popup = .Some(MenuPopup { focus: .Opening(.Last) }) })
+    assert state.open(mut f.w,mut f.focus,request,f.menu)
+    assert !f.w.contains(first) && !f.w.contains(button)
+    assert f.w.get(f.root)?.open_context_menu == .Some(f.menu)
+    let _ = f.plugin.sync(mut f.w,mut f.focus)?
+    assert f.focus.is_focused(f.sibling)
+    state.respond(f.w,mut f.focus,.Menu(MenuEvent { source: f.submenu, action: .CloseSubmenu }))
+    state.sync(mut f.w,mut f.focus)
+    assert f.w.contains(f.menu)
+    state.respond(f.w,mut f.focus,.MenuChoice(f.sibling,.None))
+    assert f.focus.is_focused(f.root)
+    state.sync(mut f.w,mut f.focus)
+    assert !f.w.contains(f.menu) && f.w.get(f.root)?.open_context_menu.is_none()
+}
+
+test "Context menu restores pre-press focus for an unfocusable owner and clears dead targets" {
+    for removed in [false,true] {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let state = ContextMenuPlugin {}
+        let previous = w.spawn_empty()?
+        let focus = bevy.input_focus.InputFocus.from_entity(previous)
+        let camera = w.spawn_empty()?
+        let owner = w.spawn_empty()?
+        let _ = state.scene_owners.insert(owner)
+        let hit = bevy.picking.HitData { camera, depth: 0.0 }
+        let press = slider_pointer(owner,.Press { button: .Secondary, count: 1, hit })
+        assert state.pointer(w,focus,press,[],1.0).is_none()
+        focus.clear()
+        let .Some(req) = state.pointer(w,focus,right_click(owner,hit),[],1.0) else { assert false; return }
+        let popup = w.spawn(bevy.ui.UiNode {})?
+        assert state.open(mut w,mut focus,req,popup)
+        assert w.get(popup)?.target_camera == .Some(camera) && state.menu(owner) == .Some(popup)
+        focus.set(popup,.Navigated)
+        if removed { assert w.despawn(previous) }
+        assert w.despawn(owner)
+        state.sync(mut w,mut focus)
+        assert !w.contains(popup) && state.menu(owner).is_none()
+        if removed { assert focus.get().is_none() } else { assert focus.is_focused(previous) }
+    }
+}
+
+test "Context menu preserves an outside focus change and ignores another window losing focus" {
+    let f = menu_fixture(.Column)?
+    let state = ContextMenuPlugin {}
+    let camera = f.w.spawn_empty()?
+    let other = f.w.spawn_empty()?
+    let request = ContextMenuRequest { entity: f.root, target: f.root, position: bevy.math.Vec2.splat(0.0),
+        hit: .Some(bevy.picking.HitData { camera, depth: 2.0 }) }
+    f.focus.set(f.root,.Pressed)
+    assert state.open(mut f.w,mut f.focus,request,f.menu)
+    f.focus.set(f.item,.Navigated)
+    state.lost_focus(mut f.w,mut f.focus,other,[tip_camera(camera,f.root,0)])
+    assert f.w.contains(f.menu) && f.focus.is_focused(f.item)
+    f.focus.set(other,.Navigated)
+    for event in move f.plugin.sync(mut f.w,mut f.focus)? { state.respond(f.w,mut f.focus,event) }
+    state.sync(mut f.w,mut f.focus)
+    assert !f.w.contains(f.menu) && f.focus.is_focused(other)
+}
+
+test "Context menu input focuses on secondary press, emits typed requests, closes on blur and passes Shift F10" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let messages = bevy.window.WindowMessages.new()
+        let view = UiInput.new(mut w,messages)?
+        let stack = bevy.ui.UiStack.new()
+        let owner = w.spawn(bevy.ui.UiNode {
+            has_context_menu: true, target_camera: .Some(view.camera),
+            layout_style: .Some(bevy.ui.NodeStyle {
+                width: bevy.ui.AxisStyle { preferred: .Px(120.0) }, height: bevy.ui.AxisStyle { preferred: .Px(60.0) }
+            })
+        })?
+        w.insert_spatial(owner,[.Visibility(.Inherited)])?
+        w.insert_focus(owner,[.Focusable],mut view.focus)?
+        let obs = w.observe(bevy.reflect.TypeId.of<ContextMenuRequest>(),[owner])?
+        let size = bevy.window.WindowResolution.new(400,200)
+        send_pointer(mut messages,owner,36.0)
+        let _ = view.update(mut w,mut stack,messages,owner,size,2.0,tip_time(0))?
+        for state in [bevy.input.ButtonState.Pressed,.Released] {
+            let _ = messages.raw.write(.MouseButtonInput(bevy.input.MouseButtonInput { window: owner, button: .Right, state }))
+            let events = view.update(mut w,mut stack,messages,owner,size,2.0,tip_time(10))?
+            assert view.focus.is_focused(owner)
+            if state.is_pressed() { assert events.is_empty(); continue }
+            assert events.len() == 1
+            let .ContextMenu(req) = events[0] else { assert false; return }
+            assert req.target == owner && req.position == bevy.math.Vec2.new(18.0,12.0)
+            assert req.hit is .Some(hit) && hit.camera == view.camera
+            let delivered = false
+            events[0].emit(w,{ mut on, e => delivered = on.observer() == obs && e == .ContextMenu(req.clone()) })
+            assert delivered
+            let popup = w.spawn(bevy.ui.UiNode {})?
+            let item = w.spawn(bevy.ui.UiNode { menu_item: .Some(MenuItem {}) })?
+            w.add_child(popup,item)?
+            for id in [popup,item] { w.insert_spatial(id,[.Visibility(.Inherited)])? }
+            assert view.context_menus.open(mut w,mut view.focus,req,popup)
+            let _ = view.update(mut w,mut stack,messages,owner,size,2.0,tip_time(15))?
+            assert view.focus.is_focused(item)
+            let _ = messages.raw.write(.WindowFocused(bevy.window.WindowFocused { window: owner, focused: false }))
+            let _ = view.update(mut w,mut stack,messages,owner,size,2.0,tip_time(20))?
+            assert !w.contains(popup) && view.focus.is_focused(owner)
+        }
+        let _ = messages.raw.write(.WindowFocused(bevy.window.WindowFocused { window: owner, focused: true }))
+        for code in [bevy.input.KeyCode.ShiftLeft,.F10] {
+            let key = keystroke(code,.F10,.None)
+            key.window = owner
+            let _ = messages.raw.write(.KeyboardInput(move key))
+        }
+        let keyed = view.update(mut w,mut stack,messages,owner,size,2.0,tip_time(30))?
+        assert keyed.len() == 1 && keyed[0] is .ContextMenu(req) && req.position == bevy.math.Vec2.new(0.0,60.0)
+    }
+}

@@ -1,0 +1,82 @@
+namespace bevy.ui_widgets
+
+@derive(Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct ContextMenuRequest {
+    pub entity: bevy.ecs.Entity
+    pub target: bevy.ecs.Entity
+    pub position: bevy.math.Vec2
+    pub hit: Option<bevy.picking.HitData> = .None
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ContextMenu { pub owner: bevy.ecs.Entity }
+
+pub fn ContextMenu.popover() -> Popover from {} {
+    Popover { window_margin: 4.0, positions: [
+        PopoverPlacement {}, PopoverPlacement { align: .End },
+        PopoverPlacement { side: .Top }, PopoverPlacement { side: .Top, align: .End }
+    ] }
+}
+
+pub struct ContextMenuPlugin {
+    pub scene_owners: Set<bevy.ecs.Entity> = Set.new()
+    priv active: Option<OpenContextMenu> = .None
+    priv closing: bool = false
+    priv before_press: Option<bevy.ecs.Entity> = .None
+}
+
+pub fn ContextMenuPlugin.new() -> ContextMenuPlugin from {} { ContextMenuPlugin {} }
+
+priv fn context_owner(
+    state: ContextMenuPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, target: bevy.ecs.Entity
+) -> Option<bevy.ecs.Entity> {
+    let cursor: Option<bevy.ecs.Entity> = .Some(target)
+    while cursor is .Some(id) {
+        cursor = w.parent(id)
+        if !w.matches_default_filters(id) { continue }
+        if state.scene_owners.contains(id) { return .Some(id) }
+        if (try w.get(id)) is .Ok(node) && node.has_context_menu { return .Some(id) }
+    }
+    .None
+}
+
+pub fn ContextMenuPlugin.pointer(
+    mut state: ContextMenuPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, focus: bevy.input_focus.InputFocus,
+    event: bevy.picking.PointerEvent, cameras: [bevy.picking.PickingCamera], ui_scale: f32
+) -> Option<ContextMenuRequest> {
+    if event.kind is .Press { button: .Secondary, .. } { state.before_press = focus.get() }
+    let .Click { button: .Secondary, hit, .. } = event.kind else { return .None }
+    let owner = context_owner(state,w,event.entity)?
+    let point = event.location.position
+    for camera in cameras {
+        if camera.entity != hit.camera { continue }
+        if camera.camera.logical_viewport_rect() is .Some(rect) { point = point.sub(rect.min) }
+        break
+    }
+    .Some(ContextMenuRequest { entity: owner, target: event.entity, hit: .Some(hit),
+        position: point.div(bevy.math.Vec2.splat(ui_scale)) })
+}
+
+pub fn ContextMenuPlugin.key(
+    state: ContextMenuPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, focus: bevy.input_focus.InputFocus,
+    key: bevy.input.KeyboardInput, shift: bool
+) -> Option<ContextMenuRequest> {
+    if key.repeat || !key.state.is_pressed() { return .None }
+    if key.key_code != .ContextMenu && !(shift && key.key_code == .F10) { return .None }
+    let target = focus.get()?
+    let owner = context_owner(state,w,target)?
+    let request = ContextMenuRequest { entity: owner, target, position: bevy.math.Vec2.splat(0.0) }
+    if (try w.get(owner)) is .Ok(n) {
+        if target_camera(n) is .Some(camera) {
+            request.hit = .Some(bevy.picking.HitData { camera, depth: 0.0 })
+        }
+    }
+    for id in [target,owner] {
+        let .Ok(node) = try w.get(id) else { continue }
+        let size = node.computed.size
+        let point = node.global.affine.translation.add(bevy.math.Vec2.new(-0.5 * size.x,0.5 * size.y))
+        request.position = point.mul(bevy.math.Vec2.splat(node.computed.inverse_scale_factor))
+        break
+    }
+    .Some(request)
+}
