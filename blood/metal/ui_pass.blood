@@ -2,6 +2,8 @@ namespace bevy_metal
 
 @derive(Copy, Eq)
 pub struct UiReport {
+    pub blur_passes: u64 = 0
+    pub dropped_blur_regions: u64 = 0
     pub missing_images: u64 = 0
     pub nodes: u64 = 0
     pub triangles: u64 = 0
@@ -13,6 +15,8 @@ pub struct UiReport {
 pub linear struct UiPass {
     pub world: bevy.ecs.World<bevy.ui.UiNode>
     pub stack: bevy.ui.UiStack
+    pub blur: Option<bevy.ui_render.BlurRegionCamera> = .None
+    priv blur_pass: BlurPass = BlurPass {}
     pub shadow_samples: u32 = bevy.ui_render.DEFAULT_SHADOW_SAMPLES
     pub antialias: bool = true
     pub scale: f32 = 1.0
@@ -26,7 +30,8 @@ pub fn Device.ui_pass(d: Device) -> UiPass from {} needs { Metal } fails { Metal
 }
 
 pub fn UiPass.release(move ui: UiPass) needs { Metal } {
-    let UiPass { pipeline, .. } = move ui
+    let UiPass { pipeline, blur_pass, .. } = move ui
+    blur_pass.release()
     pipeline.release()
 }
 
@@ -41,21 +46,33 @@ priv fn composite(
     if !ctx.scale_factor.is_finite() || ctx.scale_factor <= 0.0 { fail .InvalidExtent }
     let _ = bevy.ui.compute_ui_layout(mut ui.world, ctx, calculate)
     let _ = bevy.ui.update_computed_nodes(mut ui.world, ctx, calculate)
+    ui.world.propagate_visibility()
     ui.stack.update(mut ui.world)
-    let missing = ui.meta.prepare_view(ui.world, ui.stack, .None, ctx, calculate, { image =>
+    let report = UiReport { nodes: ui.stack.entities().len() }
+    let pending = std.mem.replace(mut ui.blur, .None)
+    if move pending is .Some(mask) {
+        defer { ui.blur = .Some(move mask) }
+        report.dropped_blur_regions = mask.sync(ui.world, ui.stack, .None)
+        report.blur_passes = d.blur_regions(mut ui.blur_pass, mut target, mask)?
+    } else {
+        release_blur(std.mem.replace(mut ui.blur_pass.cache, .None))
+    }
+    report.missing_images = ui.meta.prepare_view(ui.world, ui.stack, .None, ctx, calculate, { image =>
         let .Some(gpu) = textures.get(image.id) else { return .None }
         let size = gpu.info.texture_descriptor.size
         .Some(bevy.math.Vec2.new(size.width.to_f32(), size.height.to_f32()))
     })
     // A fill-only batch still needs a bound texture. A zero upload
     // budget can defer even the built-in white pixel on the first frame.
-    let nodes = ui.stack.entities().len()
     if !ui.meta.batches.is_empty() && ui.meta.batches[0].image.is_none() &&
         textures.get(bevy.asset.AssetId.default_id<bevy.image.Image>()).is_none() {
-        return UiReport { missing_images: missing + 1, nodes }
+        report.missing_images += 1
+        return report
     }
     draw_ui_view(d, mut target, ui.pipeline, ui.meta, textures, ui.antialias, ui.shadow_samples, viewport)?
-    UiReport { missing_images: missing, nodes, triangles: ui.meta.indices.len() / 3, draws: ui.meta.batches.len() }
+    report.triangles = ui.meta.indices.len() / 3
+    report.draws = ui.meta.batches.len()
+    report
 }
 
 /// Run after frame, before presentation or readback.

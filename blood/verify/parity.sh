@@ -102,6 +102,12 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     sed -n '/^fn compute_texture_slices(/,/^}/p; /^fn compute_tiled_axis(/,/^}/p; /^fn compute_tiled_subaxis(/,/^}/p' ../crates/bevy_ui_render/src/ui_texture_slice_pipeline.rs
 } > .blood/reference/slices.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin slices > .blood/reference/slices.bin
+{
+    sed -n '/^const BOKEH_/p' ../crates/bevy_ui_render/src/blur.rs
+    echo '#[derive(Debug, Clone, Copy, PartialEq)]'
+    sed -n '/^pub enum BlurSetting {/,/^}/p; /^impl BlurSetting {/,/^}/p; /^fn bokeh_normalization(/,/^}/p; /^struct ComputedBlurRegion {/,/^}/p; /^impl ComputedBlurRegion {/,/^}/p; /^pub struct BlurRegionCamera</,/^}/p; /^impl<const N: usize> BlurRegionCamera<N> {/,/^}/p' ../crates/bevy_ui_render/src/blur.rs
+} > .blood/reference/blur.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin blur > .blood/reference/blur.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

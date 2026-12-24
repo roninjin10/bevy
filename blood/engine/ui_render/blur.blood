@@ -1,0 +1,162 @@
+namespace bevy.ui_render
+
+pub const DEFAULT_MAX_BLUR_REGIONS_COUNT: u32 = 32
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum BlurSetting {
+    /// Kernel radius, scale.
+    BoxBlur(u32, f32),
+    /// Circle of confusion, sigma multiplier.
+    Gaussian(f32, f32),
+    /// Mip count, offset.
+    DualKawase(u32, f32),
+    Bokeh(u32)
+}
+
+pub const BOX_BLUR: BlurSetting = .BoxBlur(8, 2.0)
+pub const GAUSSIAN: BlurSetting = .Gaussian(100.0, 0.25)
+pub const DUAL_KAWASE: BlurSetting = .DualKawase(3, 1.5)
+pub const BOKEH: BlurSetting = .Bokeh(24)
+
+priv fn clamp_count(n: u32, limit: u32) -> u32 {
+    if n == 0 { 1 } else if n > limit { limit } else { n }
+}
+
+/// Square the sum of the complex 1D weights to normalize both passes.
+priv fn bokeh_normalization(radius: u32) -> f32 {
+    let real = 0.0f32
+    let imag = 0.0f32
+    let r = radius.to_i32()
+    for x in -r..(r + 1) {
+        let t = x.to_f32() * 1.4 / r.to_f32()
+        let t2 = t * t
+        let decay = (-0.862325f32 * t2).to_f64().exp().to_f32()
+        let (sin, cos) = provide { bevy.math.PortableTrig } { bevy.math.Trigonometry.sin_cos(1.624835 * t2) }
+        real += decay * cos
+        imag += decay * sin
+    }
+    (0.767583 * (real * real - imag * imag) + 1.862321 * (2.0 * real * imag)).max(std.f32.EPSILON)
+}
+
+pub fn BlurSetting.shader_params(setting: BlurSetting) -> bevy.math.Vec4 {
+    match setting {
+        .BoxBlur(r, scale) => bevy.math.Vec4.new(r.to_f32(), scale.max(0.0), 0.0, 0.0),
+        .Gaussian(coc, sigma) => bevy.math.Vec4.new(coc.max(0.0), sigma.max(0.001), 0.0, 0.0),
+        .DualKawase(_, offset) => bevy.math.Vec4.new(offset.max(0.0), 0.0, 0.0, 0.0),
+        .Bokeh(r) => {
+            let radius = clamp_count(r, 64)
+            bevy.math.Vec4.new(radius.to_f32(), 1.0 / bokeh_normalization(radius), 0.0, 0.0)
+        }
+    }
+}
+
+pub fn BlurSetting.mip_sizes(setting: BlurSetting, size: bevy.math.UVec2) -> Vec<bevy.math.UVec2> from {} {
+    let sizes: Vec<bevy.math.UVec2> = []
+    if setting is .DualKawase(count, _) {
+        let s = size
+        for _ in 0..clamp_count(count, 6) {
+            s = bevy.math.UVec2.new(if s.x < 2 { 1 } else { s.x / 2 }, if s.y < 2 { 1 } else { s.y / 2 })
+            sizes.push(s)
+        }
+    }
+    move sizes
+}
+
+@derive(Copy, Eq, bevy.render.ShaderType)
+pub struct ComputedBlurRegion {
+    pub min_x: f32 = -1.0
+    pub max_x: f32 = -1.0
+    pub min_y: f32 = -1.0
+    pub max_y: f32 = -1.0
+    pub border_radii_x: bevy.math.Vec4 = bevy.math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+    pub border_radii_y: bevy.math.Vec4 = bevy.math.Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }
+}
+
+@derive(Copy, bevy.render.ShaderType)
+priv struct BlurHeader { params: bevy.math.Vec4, current_regions_count: u32 }
+
+pub struct BlurRegionCamera {
+    pub settings: BlurSetting
+    priv current_regions_count: u32 = 0
+    priv regions: Vec<ComputedBlurRegion>
+}
+
+pub fn BlurRegionCamera.default() -> BlurRegionCamera { BlurRegionCamera.new(GAUSSIAN) }
+
+pub fn BlurRegionCamera.new(settings: BlurSetting) -> BlurRegionCamera {
+    BlurRegionCamera.with_settings(settings, DEFAULT_MAX_BLUR_REGIONS_COUNT)
+}
+
+pub fn BlurRegionCamera.with_settings(settings: BlurSetting, capacity: u32) -> BlurRegionCamera {
+    let regions = Vec.with_capacity<ComputedBlurRegion>(capacity.to_u64())
+    for _ in 0..capacity { regions.push(ComputedBlurRegion {}) }
+    BlurRegionCamera { settings, regions: move regions }
+}
+
+pub fn BlurRegionCamera.count(c: BlurRegionCamera) -> u32 { c.current_regions_count }
+
+pub fn BlurRegionCamera.active(c: BlurRegionCamera) -> [ComputedBlurRegion] from { c } {
+    c.regions[..c.count().to_u64()]
+}
+
+pub fn BlurRegionCamera.clear(mut c: BlurRegionCamera) { c.current_regions_count = 0 }
+
+pub fn BlurRegionCamera.rounded_blur(mut c: BlurRegionCamera, rect: bevy.math.Rect, r: bevy.ui.ResolvedBorderRadius) -> bool {
+    let index = c.count().to_u64()
+    if index == c.regions.len() { return false }
+    c.regions[index] = ComputedBlurRegion {
+        min_x: rect.min.x, max_x: rect.max.x, min_y: rect.min.y, max_y: rect.max.y,
+        border_radii_x: bevy.math.Vec4.new(r.top_left.x, r.top_right.x, r.bottom_right.x, r.bottom_left.x),
+        border_radii_y: bevy.math.Vec4.new(r.top_left.y, r.top_right.y, r.bottom_right.y, r.bottom_left.y)
+    }
+    c.current_regions_count += 1
+    true
+}
+
+pub fn BlurRegionCamera.blur(mut c: BlurRegionCamera, rect: bevy.math.Rect) -> bool {
+    c.rounded_blur(rect, bevy.ui.ResolvedBorderRadius {})
+}
+
+pub fn BlurRegionCamera.blur_all(mut c: BlurRegionCamera, rects: [bevy.math.Rect]) -> u32 {
+    let before = c.count()
+    for rect in rects { if !c.blur(rect) { break } }
+    c.count() - before
+}
+
+pub fn BlurRegionCamera.rounded_blur_all(
+    mut c: BlurRegionCamera, rects: [(bevy.math.Rect, bevy.ui.ResolvedBorderRadius)]
+) -> u32 {
+    let before = c.count()
+    for pair in rects { if !c.rounded_blur(pair.0, pair.1) { break } }
+    c.count() - before
+}
+
+/// A view with a dedicated tree can omit the camera filter. Report
+/// dropped regions so the caller can adjust the capacity on overflow.
+pub fn BlurRegionCamera.sync(
+    mut c: BlurRegionCamera, world: bevy.ecs.World<bevy.ui.UiNode>, stack: bevy.ui.UiStack, camera: Option<bevy.ecs.Entity>
+) -> u64 {
+    c.clear()
+    let dropped = 0u64
+    for id in stack.entities() {
+        let .Ok(node) = try world.get(id) else { continue }
+        if !visible_in_view(world, id, node, camera) { continue }
+        if !node.blur_region || node.ghost || node.display_none() || node.computed.is_empty() { continue }
+        let rect = bevy.math.Rect.from_center_size(node.global.affine.translation, node.computed.size)
+        if !c.rounded_blur(rect, node.computed.border_radius) { dropped += 1 }
+    }
+    dropped
+}
+
+pub fn BlurRegionCamera.uniform_words(c: BlurRegionCamera) -> Vec<u32> from {} {
+    let header = BlurHeader { params: c.settings.shader_params(), current_regions_count: c.count() }
+    let head = bevy.render.ShaderType.shader_layout<BlurHeader>()
+    let item = bevy.render.ShaderType.shader_layout<ComputedBlurRegion>()
+    let n = (head.size + item.size * c.regions.len()) / 4
+    let words = Vec.with_capacity<u32>(n)
+    for _ in 0..n { words.push(0) }
+    let cursor: u64 = 0
+    bevy.render.write_member(header, mut words.items.slice_mut(0, n), mut cursor)
+    bevy.render.write_array(c.regions[..], mut words.items.slice_mut(0, n), mut cursor)
+    move words
+}

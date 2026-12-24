@@ -1,0 +1,249 @@
+namespace bevy_metal
+
+priv fn test_blur(
+    d: Device, mut pass: BlurPass, mut target: GpuImage, camera: bevy.ui_render.BlurRegionCamera
+) -> u64 needs { Metal, std.sys.Stdio } fails { MetalError, std.sys.IoError } {
+    let result = try d.blur_regions(mut pass, mut target, camera)
+    match result {
+        .Ok(n) => n,
+        .Err(e) => {
+            match e {
+                .ShaderLibrary(msg) => std.sys.Stdio.write_out("Blur shader $msg\n")?,
+                .Pipeline(msg) => std.sys.Stdio.write_out("Blur pipeline $msg\n")?,
+                .Submission(status) => std.sys.Stdio.write_out("Blur submission $status\n")?,
+                _ => std.sys.Stdio.write_out("Blur setup failed\n")?
+            }
+            fail e
+        }
+    }
+}
+
+priv fn blur_pattern(d: Device, checker: bool) -> GpuImage from {} needs { Metal } fails { MetalError } {
+    let .Ok(image) = try bevy.image.Image.new_target_texture(16, 16, .Rgba8Unorm, .None) else { fail .InvalidTarget }
+    let bytes = Vec.zeroed_u8(1024)
+    for n in 0..256 {
+        let lit = if checker { (n % 16 + n / 16) % 2 == 0 } else { n == 136 }
+        bytes[4*n] = if lit { 255 } else { 0 }
+        bytes[4*n+1] = 73
+        bytes[4*n+2] = if lit { 127 } else { 0 }
+        bytes[4*n+3] = 39
+    }
+    image.data = .Some(move bytes)
+    d.create_image(image, bevy.image.ImagePlugin.default_nearest())?
+}
+
+@target(os: "macos")
+test "UI blur two pass impulse weights inside a circular region and alpha outside" {
+    provide { std.sys.Host, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let pass = BlurPass {}
+        defer { pass.release() }
+        let camera = bevy.ui_render.BlurRegionCamera.with_settings(.BoxBlur(1, 1.0), 128)
+        let r = bevy.math.Vec2.splat(9.0)
+        let rounds = bevy.ui.ResolvedBorderRadius { top_left: r, top_right: r, bottom_left: r, bottom_right: r }
+        let rect = bevy.math.Rect.new(2.0, 2.0, 14.0, 14.0)
+        let variants: Vec<bevy.ui_render.BlurSetting> = [.BoxBlur(1, 1.0), .Gaussian(4.0, 0.25), .Gaussian(0.0, 1.0)]
+        for variant in variants {
+            let target = blur_pattern(d, false)?
+            defer { target.release() }
+            camera.settings = variant
+            camera.clear()
+            assert test_blur(d, mut pass, mut target, camera)? == 0
+            assert camera.rounded_blur(rect, rounds)
+            assert test_blur(d, mut pass, mut target, camera)? == 2
+            let pixels = target.read(0, 0)?
+            for y in 0..16 {
+                for x in 0..16 {
+                    let dx = x.to_f32() - 7.5
+                    let dy = y.to_f32() - 7.5
+                    let i = (y * 16 + x) * 4
+                    let alpha = if dx*dx + dy*dy < 36.0 { 255u8 } else { 39u8 }
+                    assert pixels[i+3] == alpha && pixels[i+1] == 73
+                    let expected = if variant == variants[0] {
+                        if x >= 7 && x <= 9 && y >= 7 && y <= 9 { 255.0f32 / 9.0 } else { 0.0f32 }
+                    } else if variant == variants[1] {
+                        let g = [0.402620f32, 0.244201, 0.054489, 0.0]
+                        let a = if x > 8 { x - 8 } else { 8 - x }
+                        let b = if y > 8 { y - 8 } else { 8 - y }
+                        if a <= 2 && b <= 2 { 255.0 * g[a] * g[b] } else { 0.0f32 }
+                    } else if x == 8 && y == 8 { 255.0f32 } else { 0.0f32 }
+                    assert (pixels[i].to_f32() - expected).abs() <= 1.0
+                    assert (pixels[i+2].to_f32() - 0.5 * expected).abs() <= 1.0
+                }
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "UI blur Dual Kawase samples the whole image then masks only the final composite" {
+    provide { std.sys.Host, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let pass = BlurPass {}
+        defer { pass.release() }
+        let camera = bevy.ui_render.BlurRegionCamera.default()
+        assert camera.blur(bevy.math.Rect.new(5.0, 3.0, 9.0, 8.0))
+        for levels in [0u32, 3, 10] {
+            let target = blur_pattern(d, true)?
+            defer { target.release() }
+            let before = target.read(0, 0)?
+            camera.settings = .DualKawase(levels, 1.0)
+            let count = if levels == 0 { 2u64 } else if levels == 3 { 6u64 } else { 12u64 }
+            assert test_blur(d, mut pass, mut target, camera)? == count
+            let pixels = target.read(0, 0)?
+            for y in 0..16 {
+                for x in 0..16 {
+                    let i = (y*16+x)*4
+                    if x >= 5 && x < 9 && y >= 3 && y < 8 {
+                        assert pixels[i] >= 127 && pixels[i] <= 128 && pixels[i+1] == 73
+                        assert pixels[i+2] >= 63 && pixels[i+2] <= 64 && pixels[i+3] == 255
+                    } else { assert pixels[i..i+4] == before[i..i+4] }
+                }
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "UI blur bokeh convolves complex weights on both attachments across the region boundary" {
+    provide { std.sys.Host, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let pass = BlurPass {}
+        defer { pass.release() }
+        let camera = bevy.ui_render.BlurRegionCamera.new(.Bokeh(2))
+        assert camera.blur(bevy.math.Rect.new(7.0, 7.0, 10.0, 8.0))
+        let target = blur_pattern(d, false)?
+        defer { target.release() }
+        let before = target.read(0, 0)?
+        assert test_blur(d, mut pass, mut target, camera)? == 2
+        let pixels = target.read(0, 0)?
+        // Independent normalized 2D kernel at (0,1) and (+/-1,1).
+        assert pixels[..476] == before[..476] && pixels[488..] == before[488..]
+        assert pixels[476..480] == [31u8, 73, 15, 255]
+        assert pixels[480..484] == [48u8, 73, 24, 255]
+        assert pixels[484..488] == [31u8, 73, 15, 255]
+    }
+}
+
+@target(os: "macos")
+test "UI blur follows layout over the 2D view and runs before opaque paint" {
+    provide { Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let app = bevy.app.App.new<u8>()
+        let scene = d.offscreen_2d(mut app, 9, 9, bevy.image.ImagePlugin.default_nearest())?
+        defer { scene.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let id = world.spawn_empty()?
+        let color = bevy.color.Color.from_components(.LinearRgba, [1.0, 1.0, 1.0, 1.0])
+        scene.sprites.insert(mut world, id, bevy.sprite.Sprite.from_color(color, bevy.math.Vec2.splat(1.0)))?
+        let ui = d.ui_pass()?
+        defer { ui.release() }
+        let panel = bevy.ui.UiNode {
+            blur_region: true, layout_style: .Some(bevy.ui.NodeStyle {
+                width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+                height: bevy.ui.AxisStyle { preferred: .Percent(100.0) }
+            })
+        }
+        let mask = ui.world.spawn(panel.clone())?
+        let extra = ui.world.spawn(move panel)?
+        let red = overlay_panel()
+        red.layout_style = .Some(bevy.ui.NodeStyle {
+            position_type: .Absolute, inset: bevy.ui.UiRect.new(.Px(5.0), .Auto, .Px(4.0), .Auto),
+            width: bevy.ui.AxisStyle { preferred: .Px(1.0) }, height: bevy.ui.AxisStyle { preferred: .Px(1.0) }
+        })
+        let _ = ui.world.spawn(move red)?
+        ui.blur = .Some(bevy.ui_render.BlurRegionCamera.with_settings(.BoxBlur(1, 1.0), 1))
+        for _ in 0..2 {
+            let _ = scene.frame(d, mut world)?
+            let report = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+            assert report.blur_passes == 2 && report.dropped_blur_regions == 1
+            let pixels = scene.read()?
+            assert pixels[160] > 98 && pixels[160] < 106 && pixels[160] == pixels[156]
+            assert pixels[164..168] == [255u8, 0, 0, 255]
+        }
+        assert ui.world.despawn(mask) && ui.world.despawn(extra)
+        let _ = scene.frame(d, mut world)?
+        assert scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?.blur_passes == 0
+        assert scene.read()?[160] == 255
+        assert ui.blur_pass.cache.is_none()
+    }
+}
+
+priv struct BlurSamples {
+    width: u64
+    height: u64
+    values: Vec<f32> = []
+}
+
+// Reference in texel coordinates, using independent bilinear interpolation.
+priv fn fetch(s: BlurSamples, x: f32, y: f32) -> f32 {
+    let px = x.max(0.0).min((s.width-1).to_f32())
+    let py = y.max(0.0).min((s.height-1).to_f32())
+    let left = px.to_u64()
+    let top = py.to_u64()
+    let right = if left+1 == s.width { left } else { left+1 }
+    let bottom = if top+1 == s.height { top } else { top+1 }
+    let fx = px - left.to_f32()
+    let fy = py - top.to_f32()
+    let a = (1.0-fx) * s.values[top*s.width+left] + fx * s.values[top*s.width+right]
+    let b = (1.0-fx) * s.values[bottom*s.width+left] + fx * s.values[bottom*s.width+right]
+    (1.0-fy) * a + fy * b
+}
+
+priv fn kawase_reference(s: BlurSamples, width: u64, height: u64, down: bool) -> BlurSamples from {} {
+    let result = BlurSamples { width, height }
+    for j in 0..height {
+        for i in 0..width {
+            let x = (i.to_f32()+0.5) * s.width.to_f32() / width.to_f32() - 0.5
+            let y = (j.to_f32()+0.5) * s.height.to_f32() / height.to_f32() - 0.5
+            let d = if down { 1.5f32 } else { 0.375f32 }
+            let sum = fetch(s,x-d,y-d) + fetch(s,x+d,y-d) + fetch(s,x-d,y+d) + fetch(s,x+d,y+d)
+            if down {
+                result.values.push((sum + fetch(s,x,y)*4.0) / 8.0)
+            } else {
+                let axial = fetch(s,x-2.0*d,y) + fetch(s,x+2.0*d,y) + fetch(s,x,y-2.0*d) + fetch(s,x,y+2.0*d)
+                result.values.push((sum*2.0 + axial) / 12.0)
+            }
+        }
+    }
+    move result
+}
+
+@target(os: "macos")
+test "UI blur Dual Kawase odd extents track the bilinear kernel after resize" {
+    provide { std.sys.Host, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let pass = BlurPass {}
+        defer { pass.release() }
+        let camera = bevy.ui_render.BlurRegionCamera.new(.DualKawase(2, 1.5))
+        assert camera.blur(bevy.math.Rect.new(0.0, 0.0, 64.0, 64.0))
+        for width in [17u64, 39] {
+            let image = bevy.image.Image.new_target_texture(width.to_u32(), 13, .Rgba8Unorm, .None)?
+            let data = Vec.zeroed_u8(width * 13 * 4)
+            let s = BlurSamples { width, height: 13 }
+            for i in 0..(width * 13) {
+                let v = (i * 47 + i / width * 79 + (i % width) * (i % width)) % 256
+                s.values.push(v.to_f32())
+                data[4*i] = v.to_u8()
+            }
+            image.data = .Some(move data)
+            let target = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+            defer { target.release() }
+            assert test_blur(d, mut pass, mut target, camera)? == 4
+            let pixels = target.read(0, 0)?
+            let a = kawase_reference(s, width/2, 6, true)
+            let b = kawase_reference(a, width/4, 3, true)
+            let c = kawase_reference(b, width/2, 6, false)
+            let expected = kawase_reference(c, width, 13, false)
+            for i in 0..(width*13) {
+                assert (pixels[4*i].to_f32() - expected.values[i]).abs() < 1.0
+                assert pixels[4*i+3] == 255
+            }
+        }
+    }
+}

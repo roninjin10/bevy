@@ -1,0 +1,94 @@
+namespace bevy.ui_render
+
+test "UI blur clamps shader parameters and downsample extents" {
+    assert BlurRegionCamera.default().settings == GAUSSIAN
+    assert BOX_BLUR.shader_params() == bevy.math.Vec4.new(8.0, 2.0, 0.0, 0.0)
+    assert GAUSSIAN.shader_params() == bevy.math.Vec4.new(100.0, 0.25, 0.0, 0.0)
+    assert DUAL_KAWASE.shader_params() == bevy.math.Vec4.new(1.5, 0.0, 0.0, 0.0)
+    assert BOKEH.shader_params().x == 24.0
+    let box: BlurSetting = .BoxBlur(0, -2.0)
+    let gauss: BlurSetting = .Gaussian(-1.0, 0.0)
+    let short: BlurSetting = .DualKawase(0, -1.0)
+    let long: BlurSetting = .DualKawase(99, 2.0)
+    let size = bevy.math.UVec2.new(33, 7)
+    assert box.shader_params().y == 0.0 && short.shader_params().x == 0.0
+    assert gauss.shader_params() == bevy.math.Vec4.new(0.0, 0.001, 0.0, 0.0)
+    assert BOKEH.mip_sizes(size).is_empty()
+    assert short.mip_sizes(size) == [bevy.math.UVec2.new(16, 3)]
+    let levels = long.mip_sizes(size)
+    assert levels.len() == 6 && levels[2] == bevy.math.UVec2.new(4, 1) && levels[5] == bevy.math.UVec2.new(1, 1)
+}
+
+test "UI blur writes WGSL offsets, saturates and resets a bounded region list" {
+    let camera = BlurRegionCamera.with_settings(BOX_BLUR, 2)
+    let initial = camera.uniform_words()
+    assert initial.len() == 32 && initial[0] == 0x41000000 && initial[4] == 0 && initial[8] == 0xbf800000
+    let rect = bevy.math.Rect.new(1.0, 2.0, 3.0, 4.0)
+    let r = bevy.ui.ResolvedBorderRadius {
+        top_left: bevy.math.Vec2.new(5.0, 6.0), top_right: bevy.math.Vec2.new(7.0, 8.0),
+        bottom_right: bevy.math.Vec2.new(9.0, 10.0), bottom_left: bevy.math.Vec2.new(11.0, 12.0)
+    }
+    assert camera.rounded_blur(rect, r)
+    assert camera.blur_all([rect, rect][..]) == 1
+    assert !camera.blur(rect)
+    let words = camera.uniform_words()
+    assert words[4] == 2 && words[5] == 0 && words[7] == 0
+    assert words[8] == 0x3f800000 && words[9] == 0x40400000 && words[10] == 0x40000000 && words[11] == 0x40800000
+    assert words[12] == 0x40a00000 && words[13] == 0x40e00000 && words[14] == 0x41100000 && words[15] == 0x41300000
+    assert words[16] == 0x40c00000 && words[19] == 0x41400000 && words[24] == 0
+    camera.clear()
+    assert camera.count() == 0 && camera.uniform_words()[8] == words[8]
+    assert camera.rounded_blur_all([(rect, r), (rect, r)][..]) == 2
+    let empty = BlurRegionCamera.with_settings(BOX_BLUR, 0)
+    assert !empty.blur(rect) && empty.uniform_words().len() == 8
+    assert BlurRegionCamera.default().uniform_words().len() == 392
+}
+
+test "UI blur gathers visible nonempty nodes in physical coordinates and clears stale regions" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let other = world.spawn(bevy.ui.UiNode { blur_region: true })?
+    let target = world.spawn(bevy.ui.UiNode {})?
+    let node = bevy.ui.UiNode {
+        blur_region: true, global: bevy.ui.UiGlobalTransform.from_xy(40.0, 25.0),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(30.0, 8.0) },
+        computed_target: .Some(bevy.ui.ComputedUiTarget { camera: .Some(target) })
+    }
+    let _ = world.spawn(node.clone())?
+    node.style.display_none = true
+    let _ = world.spawn(move node)?
+    let stack = bevy.ui.UiStack.new()
+    stack.update(mut world)
+    let camera = BlurRegionCamera.default()
+    assert camera.sync(world, stack, .Some(target)) == 0
+    assert camera.count() == 1
+    let bounds = camera.active()[0]
+    assert bounds.min_x == 25.0 && bounds.max_x == 55.0 && bounds.min_y == 21.0 && bounds.max_y == 29.0
+    assert camera.sync(world, stack, .Some(other)) == 0 && camera.count() == 0
+}
+
+test "UI blur and paint skip hidden descendants and respect explicit visibility overrides" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let parent = world.spawn(bevy.ui.UiNode {})?
+    let node = bevy.ui.UiNode {
+        blur_region: true, computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(10.0) },
+        paint: bevy.ui.UiPaint { background_color: bevy.color.LinearRgba {} }
+    }
+    let unmarked = world.spawn(node.clone())?
+    world.add_child(parent, unmarked)?
+    let child = world.spawn(move node)?
+    world.add_child(parent, child)?
+    world.insert_spatial(parent, [.Visibility(.Hidden)])?
+    world.insert_spatial(child, [.Visibility(.Inherited)])?
+    let camera = BlurRegionCamera.default()
+    let stack = bevy.ui.UiStack.new()
+    let meta = UiMeta {}
+    for show in [false, true, false] {
+        world.insert_spatial(child, [.Visibility(if show { .Visible } else { .Inherited })])?
+        world.propagate_visibility()
+        stack.update(mut world)
+        let _ = camera.sync(world, stack, .None)
+        let _ = meta.prepare_view(world, stack, .None, bevy.ui.ValContext {}, { _, mut _ => 0.0 }, { _ => .None })
+        assert camera.count() == (if show { 1u32 } else { 0u32 })
+        assert meta.vertices.len() == (if show { 4u64 } else { 0u64 })
+    }
+}

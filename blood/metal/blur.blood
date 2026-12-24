@@ -1,0 +1,196 @@
+namespace bevy_metal
+
+/// A view reuses its pipelines, full-size scratch image and half-float
+/// attachments until the target or the intermediate extents change.
+pub linear struct BlurPass {
+    priv cache: Option<BlurCache> = .None
+}
+
+priv linear struct BlurCache {
+    scratch: GpuImage
+    output: Object
+    intermediate: Object
+    bokeh: Object
+    sizes: Vec<bevy.math.UVec2>
+    images: Vec<Object>
+}
+
+priv fn release_blur(move cache: Option<BlurCache>) needs { Metal } {
+    if move cache is .Some(c) {
+        let BlurCache { scratch, output, intermediate, bokeh, images, .. } = move c
+        scratch.release()
+        Metal.release(output)
+        Metal.release(intermediate)
+        Metal.release(bokeh)
+        for image in images { Metal.release(image) }
+    }
+}
+
+pub fn BlurPass.release(move pass: BlurPass) needs { Metal } {
+    let BlurPass { cache } = move pass
+    release_blur(move cache)
+}
+
+priv fn blur_pipeline(d: Device, lib: Object, format: u64, dual: bool) -> Object needs { Metal } fails { MetalError } {
+    let .Some(vs) = Metal.function(lib, ns_string("vs")) else { fail .ShaderFunction }
+    defer { Metal.release(vs) }
+    let .Some(fs) = Metal.function(lib, ns_string(if dual { "bokeh" } else { "fs" })) else { fail .ShaderFunction }
+    defer { Metal.release(fs) }
+    let .Some(desc) = Metal.new_object(Metal.pipeline_class()) else { fail .Pipeline("No blur pipeline descriptor") }
+    defer { Metal.release(desc) }
+    Metal.vertex(desc, vs)
+    Metal.fragment(desc, fs)
+    let count = if dual { 2u64 } else { 1u64 }
+    for i in 0..count {
+        let .Some(color) = Metal.attachment(Metal.attachments(desc), i) else { fail .Pipeline("Missing blur attachment") }
+        Metal.pixel_format(color, format)
+    }
+    compile_state(d, desc)?
+}
+
+priv fn create_blur(d: Device, target: GpuImage) -> BlurCache from {} needs { Metal } fails { MetalError } {
+    let image = bevy.image.Image {
+        texture_descriptor: target.info.texture_descriptor.clone(), texture_view_descriptor: target.info.texture_view_descriptor.clone()
+    }
+    let scratch = d.create_image(image, bevy.image.ImagePlugin.default_linear())?
+    errdefer { scratch.release() }
+    let lib = compile_library(d, blur_shader())?
+    defer { Metal.release(lib) }
+    let output = blur_pipeline(d, lib, metal_format(target_format(target))?, false)?
+    errdefer { Metal.release(output) }
+    let intermediate = blur_pipeline(d, lib, RGBA16_FLOAT, false)?
+    errdefer { Metal.release(intermediate) }
+    let bokeh = blur_pipeline(d, lib, RGBA16_FLOAT, true)?
+    BlurCache { scratch: move scratch, output, intermediate, bokeh, sizes: [], images: [] }
+}
+
+priv fn prepare_blur(mut cache: BlurCache, d: Device, setting: bevy.ui_render.BlurSetting) needs { Metal } fails { MetalError } {
+    let extent = cache.scratch.info.texture_descriptor.size
+    let size = bevy.math.UVec2.new(extent.width, extent.height)
+    let sizes = setting.mip_sizes(size)
+    if setting is .Bokeh(_) {
+        sizes.push(size)
+        sizes.push(size)
+    }
+    if sizes == cache.sizes { return }
+    for image in cache.images { Metal.release(image) }
+    cache.images.clear()
+    cache.sizes.clear()
+    for s in sizes {
+        let desc = bevy.image.TextureDescriptor {
+            size: bevy.image.Extent3d.new(s.x, s.y, 1), dimension: .D2, format: .Rgba16Float,
+            usage: bevy.image.TextureUsages { texture_binding: true, render_attachment: true }
+        }
+        cache.images.push(allocate_texture(d, desc)?)
+    }
+    cache.sizes = move sizes
+}
+
+@derive(Copy)
+priv struct BlurCommands { commands: Object, uniform: Object }
+
+priv fn BlurCommands.draw(
+    cmd: BlurCommands, cache: BlurCache, stage: BlurStage, source: Object, target: Object
+) needs { Metal } fails { MetalError } {
+    let pass = Metal.pass(Metal.pass_class())
+    let count = if stage == .BokehHorizontal { 2u64 } else { 1u64 }
+    for i in 0..count {
+        let .Some(color) = Metal.attachment(Metal.attachments(pass), i) else { fail .RenderPass }
+        Metal.set_texture(color, if i == 0 { target } else { cache.images[1] })
+        Metal.set_load(color, 0)
+        Metal.set_store(color, 1)
+    }
+    let .Some(encoder) = Metal.render(cmd.commands, pass) else { fail .RenderEncoder }
+    let pipeline = match stage {
+        .BokehHorizontal => cache.bokeh,
+        .KawaseDownsample | .KawaseUpsample => cache.intermediate,
+        _ => cache.output
+    }
+    Metal.bind_pipeline(encoder, pipeline)
+    Metal.bind_fragment_buffer(encoder, cmd.uniform, 0, 0)
+    Metal.bind_texture(encoder, source, 0)
+    if stage != .BokehHorizontal {
+        let aux = stage == .BokehVertical || stage == .KawaseComposite
+        Metal.bind_texture(encoder, if aux { cache.images[0] } else { source }, 1)
+        Metal.bind_texture(encoder, if stage == .BokehVertical { cache.images[1] } else { source }, 2)
+        Metal.bind_fragment(encoder, [stage.shader_index()], 4, 1)
+    }
+    Metal.draw(encoder, 3, 0, 3)
+    Metal.end(encoder)
+}
+
+priv fn encode_blur(
+    cmd: BlurCommands, cache: BlurCache, target: GpuImage, setting: bevy.ui_render.BlurSetting
+) -> u64 needs { Metal } fails { MetalError } {
+    let scene = target.color_view ?? target.handle
+    let scratch = cache.scratch.color_view ?? cache.scratch.handle
+    let passes = 2u64
+    match setting {
+        .BoxBlur(_, _) | .Gaussian(_, _) => {
+            let gaussian = setting is .Gaussian(_, _)
+            cmd.draw(cache, if gaussian { .GaussianHorizontal } else { .BoxHorizontal }, scene, scratch)?
+            cmd.draw(cache, if gaussian { .GaussianVertical } else { .BoxVertical }, scratch, scene)?
+            return passes
+        },
+        .DualKawase(_, _) => {
+            let source = scene
+            for image in cache.images {
+                cmd.draw(cache, .KawaseDownsample, source, image)?
+                source = image
+            }
+            let i = cache.images.len() - 1
+            while i > 0 {
+                cmd.draw(cache, .KawaseUpsample, cache.images[i], cache.images[i-1])?
+                i -= 1
+            }
+            cmd.draw(cache, .KawaseComposite, scene, scratch)?
+            passes = 2 * cache.images.len()
+        },
+        .Bokeh(_) => {
+            cmd.draw(cache, .BokehHorizontal, scene, cache.images[0])?
+            cmd.draw(cache, .BokehVertical, scene, scratch)?
+        }
+    }
+    // Preserve the caller's attachment identity and texture view.
+    let size = target.info.texture_descriptor.size
+    let extent = Triple { x: size.width.to_u64(), y: size.height.to_u64(), z: 1 }
+    let .Some(blit) = Metal.encoder(cmd.commands) else { fail .BlitEncoder }
+    Metal.blit_texture(blit, cache.scratch.handle, 0, 0, Triple {}, extent, target.handle, 0, 0, Triple {})
+    Metal.end(blit)
+    passes
+}
+
+/// Apply the camera mask after tone mapping and before UI paint. All
+/// intermediate draws and the optional copy share one command buffer.
+pub fn Device.blur_regions(
+    d: Device, mut pass: BlurPass, mut target: GpuImage, camera: bevy.ui_render.BlurRegionCamera
+) -> u64 needs { Metal } fails { MetalError } {
+    if camera.count() == 0 {
+        release_blur(std.mem.replace(mut pass.cache, .None))
+        return 0
+    }
+    validate_source(d, target)?
+    let desc: view bevy.image.TextureDescriptor = target.info.texture_descriptor
+    if desc.mip_level_count != 1 || !desc.usage.render_attachment { fail .InvalidTarget }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    if pass.cache is .Some(old) {
+        if d.device.ptr != old.scratch.owner.ptr { fail .WrongDevice }
+        if old.scratch.info.texture_descriptor != desc || old.scratch.info.texture_view_descriptor != target.info.texture_view_descriptor {
+            release_blur(std.mem.replace(mut pass.cache, .None))
+        }
+    }
+    let pending = std.mem.replace(mut pass.cache, .None)
+    let cache = if move pending is .Some(c) { move c } else { create_blur(d, target)? }
+    errdefer { release_blur(.Some(move cache)) }
+    prepare_blur(mut cache, d, camera.settings)?
+    let words = camera.uniform_words()
+    let buffer = d.upload(words)?
+    defer { buffer.release() }
+    let .Some(commands) = Metal.commands(d.queue) else { fail .CommandBuffer }
+    let cmd = BlurCommands { commands, uniform: buffer.handle }
+    let count = encode_blur(cmd, cache, target, camera.settings)?
+    wait_for_commands(commands)?
+    release_blur(std.mem.replace(mut pass.cache, .Some(move cache)))
+    count
+}
