@@ -1,0 +1,59 @@
+namespace bevy.inspector
+
+@derive(Copy,bevy.ecs.ComponentSet)
+priv enum OutlineGroup { Inspector(InspectorOutline),Base(bevy.gizmos.DefaultGizmoConfigGroup) }
+
+@derive(Copy)
+priv enum OutlineSystem { Gizmos(bevy.gizmos.GizmoStep),Bounds,Transforms,Draw }
+
+test "Inspector outline installs once when gizmos exist, after bounds and propagation, and only biases its own mesh" {
+    provide { bevy.color.PortableMath } {
+        let app = bevy.app.App.new<OutlineSystem>()
+        let store = bevy.gizmos.GizmoConfigStore.new<OutlineGroup>()
+        store.insert(bevy.gizmos.GizmoConfig {},.Base(bevy.gizmos.DefaultGizmoConfigGroup {}))
+        assert !InspectorOutline.install(mut app,mut store,.Inspector(InspectorOutline {}),.Draw)?
+        assert store.len() == 1
+        bevy.gizmos.GizmoPlugin.build(mut app,{ step => .Gizmos(step) })?
+        assert InspectorOutline.install(mut app,mut store,.Inspector(InspectorOutline {}),.Draw)?
+        assert !InspectorOutline.install(mut app,mut store,.Inspector(InspectorOutline {}),.Draw)?
+        app.add_system_in_set(.PostUpdate,bevy.camera.CALCULATE_BOUNDS,.Bounds)?
+        app.add_system_in_set(.PostUpdate,bevy.transform.PROPAGATE,.Transforms)?
+        let world = bevy.ecs.World.new<u8>()?
+        let id = unit_box(mut world,bevy.math.ZERO)?
+        world.insert_spatial(id,[.RenderLayers(bevy.camera.RenderLayers.layer(2))])?
+        let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let input = bevy.ui_widgets.UiInput.new(mut ui,bevy.window.WindowMessages.new())?
+        let theme = bevy.feathers.create_dark_theme()
+        let local = LocalInspector.spawn(mut ui,mut input,theme,1.0,bevy.asset.AssetId.default_id<bevy.image.Svg>())?
+        let storage = bevy.gizmos.GizmoStorage.new(bevy.reflect.TypeId.of<InspectorOutline>())
+        defer { storage.deinit() }
+        let assets = bevy.asset.Assets.new<bevy.gizmos.GizmoAsset>()
+        defer { assets.deinit() }
+        for i in 0..3 {
+            if i == 1 { local.selection = .Some(id) }
+            if i == 2 { local.toolbar.mode = .Preview }
+            let ready = 0u64
+            let drawn = 0u64
+            app.update(.Duration(bevy.time.Duration {}),{ system,_ =>
+                match system {
+                    .Gizmos(step) => storage.run(step,mut assets),
+                    .Bounds | .Transforms => { ready += 1 },
+                    .Draw => {
+                        assert ready == 2
+                        drawn += 1
+                        local.draw_outline(ui,world,mut store,mut storage.current)
+                    },
+                }
+                .Ok(())
+            })?
+            assert drawn == 1
+            if i == 1 {
+                let asset = assets.get(storage.id().get()?).get()?
+                assert asset.buffer.strip_positions.len() == 11
+                let config = store.get_config<InspectorOutline,OutlineGroup>().get()?
+                assert config.config.depth_bias == -1.0 && config.config.render_layers == bevy.camera.RenderLayers.layer(2)
+                assert store.get_config<bevy.gizmos.DefaultGizmoConfigGroup,OutlineGroup>().get()?.config.depth_bias == 0.0
+            } else { assert storage.id().is_none() }
+        }
+    }
+}

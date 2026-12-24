@@ -86,7 +86,165 @@ impl FrameSystem for SelfUpdate {
     }
 }
 
-pub fn capture_with<T: Scene, U: FrameSystem>(example: T, mut system: U, mode: bevy_example.Mode, steps: [InputStep]) -> Vec<u8> from {}
+/// Retain UI state independently of the renderer. The same image store
+/// supplies scene textures, font atlas pages and SVG icons.
+pub linear struct UiFrames {
+    pub window: Option<bevy.ecs.Entity>
+    pub ui: bevy_metal.UiPass
+    priv view: View
+    priv mode: bevy_example.Mode
+    priv frame: u64 = 0
+    priv docs: bevy.asset.Assets<bevy.image.Svg>
+    priv icons: bevy.feathers.SvgIconRasters
+    priv bindings: Bindings
+    priv atlas: bevy.text.FontAtlasSet
+    priv fonts: LabelFonts
+    priv script: bevy.window.WindowMessages
+    priv input: Option<bevy.ui_widgets.UiInput>
+}
+
+pub fn UiFrames.release(move f: UiFrames) needs { bevy_metal.Metal,bevy_metal.AppKit } {
+    let UiFrames { ui,docs,icons,atlas,fonts,.. } = move f
+    release_label_fonts(move fonts)
+    atlas.deinit()
+    ui.release()
+    icons.deinit()
+    docs.deinit()
+}
+
+pub fn UiFrames.begin<T: Scene>(
+    example: T,move view: View,mode: bevy_example.Mode,d: bevy_metal.Device,
+    desktop: bevy_metal.Desktop,window: Option<bevy.ecs.Entity>,mut images: bevy.asset.Assets<bevy.image.Image>,
+    loaders: bevy.asset.AssetLoaders<bevy.image.ImageLoader>
+) -> UiFrames from {}
+    needs { std.sys.Fs, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.ecs.ComponentError, bevy.ecs.EntityError,
+        std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError, bevy.image.SvgError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError } {
+    for texture in view.textures {
+        let path = bevy.asset.AssetPath.parse(texture.path)?
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/${texture.path}", 16777216)?
+        let slot = loaders.by_path(path).get()?
+        let .Some(loader) = loaders.get(slot) else { fail NotFound {} }
+        let image = loader.load(path, bytes, texture.settings)?
+        images.insert(.Uuid(texture.uuid), move image)?
+    }
+    let docs = bevy.asset.Assets.new<bevy.image.Svg>()
+    errdefer { docs.deinit() }
+    let icons = bevy.feathers.SvgIconRasters.new()
+    errdefer { icons.deinit() }
+    for document in view.icons {
+        let data = std.sys.Fs.read_regular_bounded(document.path,1048576)?
+        docs.insert(document.id,bevy.image.Svg.parse(data)?)?
+    }
+    let ui = d.ui_pass()?
+    errdefer { ui.release() }
+    ui.scale = view.scale
+    let bindings = Bindings {}
+    example.setup(mut ui.world, mut bindings)?
+    let atlas = bevy.text.FontAtlasSet.new()
+    errdefer { atlas.deinit() }
+    let fonts = new_label_fonts()
+    errdefer { release_label_fonts(move fonts) }
+    setup_labels(bindings.labels, mut ui.world, mut images, mut atlas, ui.scale, mut fonts)?
+    bindings.labels.clear()
+    let script = bevy.window.WindowMessages.new()
+    let input: Option<bevy.ui_widgets.UiInput> = .None
+    if view.interactive {
+        input = if mode == .Window { .Some(bevy.ui_widgets.UiInput.new(mut ui.world, desktop.runtime.messages)?) }
+            else { .Some(bevy.ui_widgets.UiInput.new(mut ui.world, script)?) }
+    }
+    UiFrames {
+        view: move view,mode,window,ui: move ui,docs: move docs,
+        icons: move icons,bindings: move bindings,atlas: move atlas,fonts: move fonts,script: move script,input: move input
+    }
+}
+
+/// Pump one frame and resolve UI layout. Return false on a clean AppExit.
+pub fn UiFrames.advance<U: FrameSystem + std.Storable,V: ?Discard>(
+    mut f: UiFrames,mut desktop: bevy_metal.Desktop,mut game: bevy.app.RunningApp<bevy_metal.DesktopSystem<u8>,bevy.app.AppExit>,
+    d: bevy_metal.Device,mut system: U,mut images: bevy.asset.Assets<bevy.image.Image>,steps: [InputStep],
+    context: V,before_widgets: (mut U,bevy.ecs.World<bevy.ui.UiNode>,bevy.ui_widgets.UiInput,V) -> bool from {}
+) -> bool
+    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, std.sys.IoError,
+        bevy.image.TextureAccessError, bevy_metal.MetalError,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError } {
+    let cursor = bevy.picking.CursorIconPlugin {}
+    if f.mode != .Window && f.frame < steps.len() {
+        f.script.rotate_messages()
+        playback(mut f.script, steps[f.frame])
+    }
+    desktop.update_with_messages(d, mut game, f.mode.step(16666667), { status => status }, { _, _ => .Ok(true) },
+        { call, devices, events, mut world, mut _ =>
+            let escape_handled = false
+            if move f.input.take() is .Some(router) {
+                defer { f.input = .Some(move router) }
+                let changes = if f.mode == .Window {
+                    let .Some(id) = f.window else { return .Err(.DispatchFailed(call.node)) }
+                    let .Some(win) = world.window(id) else { return .Ok(()) }
+                    try router.update(mut f.ui.world, mut f.ui.stack, events, id, win.resolution, f.ui.scale, call.time.elapsed)
+                } else {
+                    let size = bevy.window.WindowResolution.new(f.view.width, f.view.height)
+                    try router.update(mut f.ui.world, mut f.ui.stack, f.script, bevy.ecs.PLACEHOLDER, size, f.ui.scale, call.time.elapsed)
+                }
+                let .Ok(responses) = move changes else { return .Err(.DispatchFailed(call.node)) }
+                if !before_widgets(mut system,f.ui.world,router,context) { return .Err(.DispatchFailed(call.node)) }
+                for response in responses {
+                    if response is .Close(_) { escape_handled = true }
+                    if response is .TabDrag(drag) && drag.phase == .Cancelled { escape_handled = true }
+                }
+                if !update_fields(mut system,mut f.ui.world,mut router,mut f.fonts,mut f.atlas,mut images,
+                    mut f.bindings.clipboard,f.ui.scale,bevy.time.Duration {},true) { return .Err(.DispatchFailed(call.node)) }
+                f.bindings.elapsed = call.time.elapsed
+                let ok: Option<()> = try system.on_widgets(mut f.ui.world,mut router,mut f.bindings,responses)
+                if ok.is_none() {
+                    return .Err(.DispatchFailed(call.node))
+                }
+                if !update_fields(mut system,mut f.ui.world,mut router,mut f.fonts,mut f.atlas,mut images,
+                    mut f.bindings.clipboard,f.ui.scale,call.time.delta,false) { return .Err(.DispatchFailed(call.node)) }
+                let _ = router.process_focus_changes(mut f.ui.world)
+                update_fills(f.bindings.fills, mut f.ui.world, router)
+                let icon = cursor.resolve(f.ui.world, .Some(router.picking.hover))
+                if (try icon.apply(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+            }
+            if f.bindings.exit_requested || (!escape_handled && devices.keyboard.codes.just_pressed(.Escape)) {
+                let _ = world.write_message(bevy.app.APP_EXIT, bevy.app.AppExit.success())
+            }
+            .Ok(())
+        })?
+    if game.should_exit({ status => status }) is .Some(status) {
+        if status.is_error() { fail bevy.app.AppError.SystemFailed }
+        return false
+    }
+    if !f.view.icons.is_empty() {
+        let _ = f.icons.update(mut f.ui.world,f.docs,mut images,f.ui.scale,[])
+    }
+    if !f.bindings.labels.is_empty() {
+        setup_labels(f.bindings.labels, mut f.ui.world, mut images, mut f.atlas, f.ui.scale, mut f.fonts)?
+        f.bindings.labels.clear()
+    }
+    // New controls and their labels have intrinsic sizes now. Resolve
+    // their content boxes before aligning the first frame's glyphs.
+    if move f.input.take() is .Some(router) {
+        defer { f.input = .Some(move router) }
+        if !resolve_fields(mut system,mut f.ui.world,mut router,mut f.fonts,mut f.atlas,mut images,
+            mut f.bindings.clipboard,f.ui.scale) { fail bevy.app.AppError.SystemFailed }
+    }
+    f.frame += 1
+    true
+}
+
+pub fn UiFrames.finish(f: UiFrames,mut desktop: bevy_metal.Desktop,steps: [InputStep]) -> bool
+    needs { bevy_metal.AppKit,bevy_metal.Metal } fails { bevy_metal.MetalError } {
+    if f.window is .Some(id) && f.input is .Some(router) {
+        let _ = desktop.windows.sync_accessibility(id,f.ui.world,router.focus,bevy.a11y.AccessibilityPlugin { requested: true })?
+    }
+    f.mode != .Window && f.frame >= steps.len()
+}
+
+pub fn capture_with<T: Scene, U: FrameSystem + std.Storable>(example: T, mut system: U, mode: bevy_example.Mode, steps: [InputStep]) -> Vec<u8> from {}
     needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
     fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
         std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError, bevy.image.SvgError,
@@ -106,115 +264,20 @@ pub fn capture_with<T: Scene, U: FrameSystem>(example: T, mut system: U, mode: b
     let scene = d.offscreen_2d(mut app, view.width, view.height, bevy.image.ImagePlugin.default_linear())?
     defer { scene.release() }
     if view.clear is .Some(color) { scene.view.global.color = color }
-    for texture in view.textures {
-        let path = bevy.asset.AssetPath.parse(texture.path)?
-        let bytes = std.sys.Fs.read_regular_bounded("../assets/${texture.path}", 16777216)?
-        let slot = scene.loaders.by_path(path).get()?
-        let .Some(loader) = scene.loaders.get(slot) else { fail NotFound {} }
-        let image = loader.load(path, bytes, texture.settings)?
-        scene.images.insert(.Uuid(texture.uuid), move image)?
-    }
-    let docs = bevy.asset.Assets.new<bevy.image.Svg>()
-    defer { docs.deinit() }
-    let icons = bevy.feathers.SvgIconRasters.new()
-    defer { icons.deinit() }
-    for document in view.icons {
-        let data = std.sys.Fs.read_regular_bounded(document.path,1048576)?
-        docs.insert(document.id,bevy.image.Svg.parse(data)?)?
-    }
-    let ui = d.ui_pass()?
-    defer { ui.release() }
-    ui.scale = view.scale
-    let bindings = Bindings {}
-    example.setup(mut ui.world, mut bindings)?
-    let atlas = bevy.text.FontAtlasSet.new()
-    defer { atlas.deinit() }
-    let fonts = new_label_fonts()
-    defer { release_label_fonts(move fonts) }
-    setup_labels(bindings.labels, mut ui.world, mut scene.images, mut atlas, ui.scale, mut fonts)?
-    bindings.labels.clear()
-    let script = bevy.window.WindowMessages.new()
-    let input: Option<bevy.ui_widgets.UiInput> = .None
-    if view.interactive {
-        input = if mode == .Window { .Some(bevy.ui_widgets.UiInput.new(mut ui.world, desktop.runtime.messages)?) }
-            else { .Some(bevy.ui_widgets.UiInput.new(mut ui.world, script)?) }
-    }
-    let cursor = bevy.picking.CursorIconPlugin {}
-    let frame = 0u64
+    let f = UiFrames.begin(example,move view,mode,d,desktop,window,mut scene.images,scene.loaders)?
+    defer { f.release() }
     let game = bevy.app.RunningApp.new(move app, move w)?
-    loop {
-        if mode != .Window && frame < steps.len() {
-            script.rotate_messages()
-            playback(mut script, steps[frame])
-        }
-        desktop.update_with_messages(d, mut game, mode.step(16666667), { status => status }, { _, _ => .Ok(true) },
-            { call, devices, events, mut world, mut _ =>
-                let escape_handled = false
-                if move input.take() is .Some(router) {
-                    defer { input = .Some(move router) }
-                    let changes = if mode == .Window {
-                        let .Some(id) = window else { return .Err(.DispatchFailed(call.node)) }
-                        let .Some(win) = world.window(id) else { return .Ok(()) }
-                        try router.update(mut ui.world, mut ui.stack, events, id, win.resolution, ui.scale, call.time.elapsed)
-                    } else {
-                        let size = bevy.window.WindowResolution.new(view.width, view.height)
-                        try router.update(mut ui.world, mut ui.stack, script, bevy.ecs.PLACEHOLDER, size, ui.scale, call.time.elapsed)
-                    }
-                    let .Ok(responses) = move changes else { return .Err(.DispatchFailed(call.node)) }
-                    for response in responses {
-                        if response is .Close(_) { escape_handled = true }
-                        if response is .TabDrag(drag) && drag.phase == .Cancelled { escape_handled = true }
-                    }
-                    if !update_fields(mut system,mut ui.world,mut router,mut fonts,mut atlas,mut scene.images,
-                        mut bindings.clipboard,ui.scale,bevy.time.Duration {},true) { return .Err(.DispatchFailed(call.node)) }
-                    bindings.elapsed = call.time.elapsed
-                    let ok: Option<()> = try system.on_widgets(mut ui.world,mut router,mut bindings,responses)
-                    if ok.is_none() {
-                        return .Err(.DispatchFailed(call.node))
-                    }
-                    if !update_fields(mut system,mut ui.world,mut router,mut fonts,mut atlas,mut scene.images,
-                        mut bindings.clipboard,ui.scale,call.time.delta,false) { return .Err(.DispatchFailed(call.node)) }
-                    let _ = router.process_focus_changes(mut ui.world)
-                    update_fills(bindings.fills, mut ui.world, router)
-                    let icon = cursor.resolve(ui.world, .Some(router.picking.hover))
-                    if (try icon.apply(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
-                }
-                if bindings.exit_requested || (!escape_handled && devices.keyboard.codes.just_pressed(.Escape)) {
-                    let _ = world.write_message(bevy.app.APP_EXIT, bevy.app.AppExit.success())
-                }
-                .Ok(())
-            })?
-        if game.should_exit({ status => status }) is .Some(status) {
-            if status.is_error() { fail bevy.app.AppError.SystemFailed }
-            return []
-        }
-        if !view.icons.is_empty() {
-            let _ = icons.update(mut ui.world,docs,mut scene.images,ui.scale,[])
-        }
-        if !bindings.labels.is_empty() {
-            setup_labels(bindings.labels, mut ui.world, mut scene.images, mut atlas, ui.scale, mut fonts)?
-            bindings.labels.clear()
-        }
-        // New controls and their labels have intrinsic sizes now. Resolve
-        // their content boxes before aligning the first frame's glyphs.
-        if move input.take() is .Some(router) {
-            defer { input = .Some(move router) }
-            if !resolve_fields(mut system,mut ui.world,mut router,mut fonts,mut atlas,mut scene.images,
-                mut bindings.clipboard,ui.scale) { fail bevy.app.AppError.SystemFailed }
-        }
-        if window is .Some(id) {
+    while f.advance(mut desktop,mut game,d,mut system,mut scene.images,steps,(),{ mut _,_,_,_ => true })? {
+        if f.window is .Some(id) {
             let _ = desktop.windows.sync_image_cursors(game.world, scene.images, scene.layouts)?
-            let _ = desktop.draw_2d_with_ui(d, mut scene, mut game.world, id, mut ui, { _, mut _ => 0.0 })?
-            if input is .Some(router) {
-                let _ = desktop.windows.sync_accessibility(id,ui.world,router.focus,bevy.a11y.AccessibilityPlugin { requested: true })?
-            }
+            let _ = desktop.draw_2d_with_ui(d, mut scene, mut game.world, id, mut f.ui, { _, mut _ => 0.0 })?
         } else {
             let _ = scene.frame(d, mut game.world)?
-            let _ = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
+            let _ = scene.composite_ui(d, mut f.ui, { _, mut _ => 0.0 })?
         }
-        frame += 1
-        if mode != .Window && frame >= steps.len() { return scene.read()? }
+        if f.finish(mut desktop,steps)? { return scene.read()? }
     }
+    []
 }
 
 pub fn run<T: Scene>(example: T, args: [str]) -> u8 needs {
@@ -224,12 +287,17 @@ pub fn run<T: Scene>(example: T, args: [str]) -> u8 needs {
     run_with(example,mut system,args)
 }
 
-pub fn run_with<T: Scene, U: FrameSystem>(example: T, mut system: U, args: [str]) -> u8 needs {
+pub fn run_with<T: Scene, U: FrameSystem + std.Storable>(example: T, mut system: U, args: [str]) -> u8 needs {
     std.sys.Clock, std.sys.Fs, std.sys.Stdio, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.ColorMath
 } {
     let .Some(mode) = bevy_example.Mode.parse(args) else { return 64 }
     let result: Option<Vec<u8>> = try capture_with(example,mut system,mode,[])
     let .Some(pixels) = move result else { return 1 }
+    save(example,mode,move pixels)
+}
+
+pub fn save<T: Scene>(example: T,mode: bevy_example.Mode,move pixels: Vec<u8>) -> u8
+    needs { std.sys.Fs,std.sys.Stdio } {
     if mode == .Window { return 0 }
     let view = example.view()
     let image = bevy.image.DynamicImage {

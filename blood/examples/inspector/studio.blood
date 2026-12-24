@@ -1,0 +1,203 @@
+namespace inspector
+
+priv trait StudioSource {
+    fn studio(state: Self) -> view Inspector from { state }
+    fn inspect(mut state: Self,visit: (mut Inspector) -> bool) -> bool
+}
+
+impl StudioSource for Inspector {
+    fn studio(state: Self) -> view Inspector { state }
+    fn inspect(mut state: Self,visit: (mut Inspector) -> bool) -> bool { visit(mut state) }
+}
+
+@derive(Copy)
+priv struct RenderObject { source: bevy.ecs.Entity,render: bevy.ecs.Entity,form: Form }
+
+priv struct Studio {
+    world: bevy.ecs.World<bevy.gltf.SceneComponent>
+    camera: bevy.ecs.Entity
+    lights: Vec<bevy.ecs.Entity>
+    models: Vec<RenderObject>
+}
+
+priv fn model(
+    mut world: bevy.ecs.World<bevy.gltf.SceneComponent>,mut scene: bevy_metal.Offscreen3d,
+    move mesh: bevy.mesh.Mesh,transform: bevy.transform.Transform
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let id = world.spawn_empty()?
+    let material = bevy.pbr.StandardMaterial.default()
+    let _ = scene.assignments.insert(mut world,id,scene.materials.add(move material))?
+    scene.meshes.insert(mut world,id,.Mesh3d,scene.geometry.add(move mesh))?
+    world.insert_spatial(id,[.Transform(transform)])?
+    id
+}
+
+priv fn Studio.new(mut scene: bevy_metal.Offscreen3d,objects: [Object]) -> Studio from {}
+    needs { bevy.math.Trigonometry }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.mesh.MeshAccessError } {
+    let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let camera = world.spawn_empty()?
+    let eye = bevy.transform.Transform { translation: bevy.math.Vec3.new(1.2,3.5,-7.4) }
+    eye.look_at(bevy.math.Y.scale(1.55),bevy.math.Y)
+    world.insert_lighting(camera,.Camera(bevy.camera.Camera {}))?
+    world.insert_lighting(camera,.Camera3d(bevy.camera.Camera3d {}))?
+    world.insert_lighting(camera,.Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+    world.insert_spatial(camera,[.Transform(eye)])?
+    scene.exposure.ev100 = -0.6
+    scene.ambient.brightness = 0.12
+    scene.clear.color = .Srgba(bevy.color.Srgba.rgba_u8(17,21,34,255))
+    let lights: Vec<bevy.ecs.Entity> = [world.spawn_empty()?,world.spawn_empty()?,world.spawn_empty()?]
+    let base = bevy.mesh.CylinderMeshBuilder { cylinder: bevy.shape.Cylinder.new(1.85,0.28),resolution: 96 }
+    let globe = bevy.mesh.SphereMeshBuilder { sphere: bevy.shape.Sphere.new(0.94) }
+    let moon = bevy.mesh.SphereMeshBuilder { sphere: bevy.shape.Sphere.new(0.31) }
+    let ring = bevy.mesh.TorusMeshBuilder {
+        torus: bevy.shape.Torus.new(1.45,1.56),major_resolution: 128
+    }
+    let center = bevy.transform.Transform { translation: bevy.math.Y.scale(1.76) }
+    let models: Vec<RenderObject> = []
+    for item in objects {
+        let render = match item.form {
+            .Floor => model(mut world,mut scene,bevy.mesh.Mesh.from_shape(bevy.shape.Cuboid.new(24.0,0.1,18.0))?,
+                bevy.transform.Transform { translation: bevy.math.Y.scale(-0.05) })?,
+            .Plinth => model(mut world,mut scene,base.build()?,bevy.transform.Transform { translation: bevy.math.Y.scale(0.14) })?,
+            .Globe => model(mut world,mut scene,globe.uv(96,64)?,center)?,
+            .Ring => model(mut world,mut scene,ring.build()?,ring_pose())?,
+            .Moon => model(mut world,mut scene,moon.uv(48,32)?,center)?
+        }
+        models.push(RenderObject { source: item.id,render,form: item.form })
+    }
+    Studio { world: move world,camera,lights: move lights,models: move models }
+}
+
+priv fn ring_pose() -> bevy.transform.Transform {
+    bevy.transform.Transform { translation: bevy.math.Y.scale(1.76),rotation: bevy.math.Quat.axis_angle(bevy.math.Z,0.53) }
+}
+
+priv fn coordinates(p: Coordinates) -> bevy.math.Vec3 { bevy.math.Vec3.new(p.x,p.y,p.z) }
+
+priv fn Studio.sync(mut s: Studio,state: Inspector,mut scene: bevy_metal.Offscreen3d) fails { bevy.ecs.ComponentError } {
+    for item in s.models {
+        let id = item.render
+        let source = item.source
+        if item.form is .Moon {
+            let pose = ring_pose()
+            let phase = bevy.math.Quat.axis_angle(bevy.math.Y,state.app.virtual_time.elapsed.seconds()*0.7+0.4)
+            let offset = pose.rotation.apply(phase.apply(bevy.math.X.scale(1.505)))
+            s.world.insert_spatial(id,[.Transform(bevy.transform.Transform { translation: pose.translation.add(offset) })])?
+        }
+        let .Some(.Surface(surface)) = state.world.get_typed(source,bevy.reflect.TypeId.of<Surface>()) else { fail .MissingComponent }
+        let visible = state.world.inherited_visibility(source) is .Some(v) && v.get()
+        let _ = s.world.update_visibility(id,if visible { .Visible } else { .Hidden })
+        let .Some(material) = scene.assignments.get(s.world,id) else { fail .MissingComponent }
+        let .Some(current) = scene.materials.get(material.id) else { fail .MissingComponent }
+        if current.properties.base_color == .Srgba(surface.tint) && current.properties.metallic == surface.metallic &&
+            current.properties.perceptual_roughness == surface.roughness { continue }
+        let _ = scene.materials.modify(material.id,{ mut m =>
+            m.properties.base_color = .Srgba(surface.tint)
+            m.properties.metallic = surface.metallic
+            m.properties.perceptual_roughness = surface.roughness
+        })
+    }
+    let sources = [state.id,state.fill,state.rim]
+    for i in 0..sources.len() {
+        let source = sources[i]
+        let light = s.lights[i]
+        let .Some(.Lamp(lamp)) = state.world.get_typed(source,bevy.reflect.TypeId.of<Lamp>()) else { fail .MissingComponent }
+        let visible = state.world.inherited_visibility(source) is .Some(v) && v.get()
+        let intensity = if visible && lamp.enabled { lamp.intensity } else { 0.0 }
+        let transform = bevy.transform.Transform { translation: if i == 1 { bevy.math.Vec3.new(-4.0,3.0,-2.5) }
+            else { bevy.math.Vec3.new(-0.5,3.5,3.5) } }
+        let target = bevy.math.Y.scale(1.5)
+        if state.world.get_typed(source,bevy.reflect.TypeId.of<Pose>()) is .Some(.Pose(p)) {
+            transform.translation = coordinates(p.position)
+            target = coordinates(p.aim)
+        }
+        transform.look_at(target,bevy.math.Y)
+        s.world.insert_spatial(light,[.Transform(transform)])?
+        if lamp.beam is .Point {
+            let _ = s.world.take_typed(light,bevy.reflect.TypeId.of<bevy.light.SpotLight>())
+            s.world.insert_lighting(light,.Point(bevy.light.PointLight { intensity,color: .Srgba(lamp.tint) }))?
+        } else {
+            let _ = s.world.take_typed(light,bevy.reflect.TypeId.of<bevy.light.PointLight>())
+            s.world.insert_lighting(light,.Spot(bevy.light.SpotLight {
+                intensity,color: .Srgba(lamp.tint),shadow_maps_enabled: i == 0,
+                inner_angle: 0.22,outer_angle: if lamp.beam is .Wide { 1.2 } else { 0.58 }
+            }))?
+        }
+    }
+}
+
+priv fn selection(
+    studio: Studio,state: Inspector,ui: bevy.ecs.World<bevy.ui.UiNode>,mut bounds: bevy.inspector.DescendantBounds
+) -> Option<bevy.inspector.Outline> from {} {
+    let .Some(local) = state.local else { return .None }
+    let .Some(id) = local.selection else { return .None }
+    for item in studio.models {
+        if item.source != id { continue }
+        let target = bevy.inspector.InspectableEntity { entity: item.render }
+        return bounds.outline(studio.world,bevy.inspector.shown(ui,local.overlay.id),local.toolbar.mode,.Some(target))
+    }
+    .None
+}
+
+priv fn capture_studio<U: ui_example.FrameSystem + StudioSource + std.Storable>(mut system: U,mode: bevy_example.Mode,steps: [ui_example.InputStep]) -> Vec<u8> from {}
+    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
+        std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError, bevy.image.SvgError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError,
+        bevy.mesh.MeshAccessError,bevy.light.CascadeError,bevy.light.ClusterError,bevy.pbr.LightBufferError,bevy.pbr.SunError } {
+    provide { bevy.math.PortableTrig } {
+        let example = Example {}
+        let view = example.view()
+        if mode == .Window { bevy_metal.launch_application()? }
+        let app = bevy.app.App.new<bevy_metal.DesktopSystem<u8>>()
+        app.add_time()?
+        let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+        let desktop = bevy_metal.Desktop.build(mut app, mut w, mode.plugin(view.title.clone(), view.width, view.height))?
+        defer { desktop.release() }
+        let window = w.primary_window()
+        app.add_system(.Update, .User(0))
+        let d = bevy_metal.Device.open()?
+        defer { d.release() }
+        let scene = d.offscreen_3d(mut app, view.width, view.height, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let studio = Studio.new(mut scene,system.studio().models)?
+        let pipeline = d.gizmo_pipeline_3d(.Rgba8UnormSrgb)?
+        defer { pipeline.release() }
+        let bounds = bevy.inspector.DescendantBounds.new()
+        let lines = bevy.gizmos.GizmoBuffer.new()
+        let config = bevy.gizmos.GizmoConfig { depth_bias: -1.0 }
+        let f = ui_example.UiFrames.begin(example,move view,mode,d,desktop,window,mut scene.images,scene.loaders)?
+        defer { f.release() }
+        let game = bevy.app.RunningApp.new(move app, move w)?
+        let fallback = bevy.inspector.MeshFallback.new(system.studio().app)
+        let rays = bevy.picking.RayMap.new()
+        while f.advance(mut desktop,mut game,d,mut system,mut scene.images,steps,scene.geometry,
+            { mut source,ui,input,geometry =>
+                source.inspect({ mut state =>
+                    let result: Option<()> = try pick(mut state,ui,input,studio,geometry,mut fallback,mut rays)
+                    result.is_some()
+                })
+            })? {
+            studio.sync(system.studio(),mut scene)?
+            if window is .Some(id) {
+                let .Some(win) = game.world.window(id) else { fail .InvalidTarget }
+                let _ = scene.resize(d,bevy.camera.RenderTargetInfo { physical_size: win.physical_size(),scale_factor: win.scale_factor() })?
+            }
+            let _ = scene.frame(d,mut studio.world,studio.camera)?
+            if selection(studio,system.studio(),f.ui.world,mut bounds) is .Some(box) {
+                lines.clear()
+                box.draw(mut lines,mut config)
+                let _ = scene.composite_gizmos(d,pipeline,studio.world,studio.camera,lines,config)?
+            }
+            let _ = scene.composite_ui(d,mut f.ui,studio.world,studio.camera,{ _,mut _ => 0.0 })?
+            if window is .Some(id) {
+                let .Some(native) = desktop.windows.get(id) else { fail .InvalidTarget }
+                scene.present(d,native.surface)?
+            }
+            if f.finish(mut desktop,steps)? { return scene.read()? }
+        }
+        []
+    }
+}

@@ -27,7 +27,38 @@ priv struct Coordinates { x: f32,y: f32,z: f32 }
 priv struct Pose { position: Coordinates,aim: Coordinates }
 
 @derive(bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
-priv enum Component { Lamp(Lamp),Pose(Pose) }
+priv enum Component { Lamp(Lamp),Pose(Pose),Surface(Surface) }
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv struct Surface {
+    tint: bevy.color.Srgba
+    @bevy.reflect.GetTypeRegistration(minimum: "0",maximum: "1",precision: 2,step: "0.01")
+    metallic: f32
+    @bevy.reflect.GetTypeRegistration(minimum: "0",maximum: "1",precision: 2,step: "0.01")
+    roughness: f32 = 0.34
+}
+
+@derive(Copy,bevy.feathers.SelectVariants)
+priv enum Form { Floor,Plinth,Globe,Ring,Moon }
+
+@derive(Copy)
+priv struct Object { form: Form,id: bevy.ecs.Entity }
+
+priv fn surface(
+    mut world: bevy.ecs.World<Component>,form: Form
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let (color,metallic) = match form {
+        .Floor => (bevy.color.Srgba.rgba_u8(85,94,115,255),0.05f32),
+        .Plinth => (bevy.color.Srgba.rgba_u8(138,152,173,255),0.2f32),
+        .Globe => (bevy.color.Srgba.rgba_u8(222,233,250,255),0.18f32),
+        .Moon => (bevy.color.Srgba.rgba_u8(255,200,113,255),0.32f32),
+        .Ring => (bevy.color.Srgba.rgba_u8(255,200,113,255),0.52f32)
+    }
+    let id = world.spawn_typed([.Surface(Surface { tint: color,metallic })])?
+    world.insert_input(id,[.Name(bevy.feathers.SelectVariants.option_label<Form>(form))])?
+    world.insert_spatial(id,[.Visibility(.Inherited)])?
+    id
+}
 
 @derive(Eq)
 priv struct Caption {
@@ -43,6 +74,8 @@ priv struct Inspector {
     world: bevy.ecs.World<Component>
     registry: bevy.ecs.ComponentRegistry<Component>
     id: bevy.ecs.Entity
+    models: Vec<Object>
+    rim: bevy.ecs.Entity
     fill: bevy.ecs.Entity
     rig: bevy.ecs.Entity
     theme: bevy.feathers.ThemeProps
@@ -76,6 +109,10 @@ priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.app.AppE
     world.insert_input(rim,[.Name("Rim light")])?
     world.add_child(rig,rim)?
     for light in [rig,id,fill,rim] { world.insert_spatial(light,[.Visibility(.Inherited)])? }
+    let models: Vec<Object> = []
+    for form in move bevy.feathers.SelectVariants.choices<Form>() {
+        models.push(Object { form,id: surface(mut world,form)? })
+    }
     let app = bevy.app.App.new<SampleSystem>()
     app.add_time()?
     let store = bevy.diagnostic.DiagnosticsStore.new()
@@ -83,7 +120,7 @@ priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.app.AppE
     bevy.diagnostic.EntityCountDiagnosticsPlugin.new(120).build(mut app,mut store,.Entities)?
     bevy.diagnostic.FrameCountPlugin.build(mut app,.Count)?
     Inspector {
-        world: move world,id,fill,rig,app: move app,store: move store,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
+        world: move world,models: move models,id,fill,rim,rig,app: move app,store: move store,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
         theme: bevy.feathers.create_dark_theme(),labels: Map.new()
     }
 }
@@ -181,6 +218,7 @@ priv fn update(
     let _ = state.theme.update(mut w)
     let _ = state.theme.update_focus(mut w,input.focus,input.visible)
     labels(mut state,w,mut bindings)
+    state.world.propagate_visibility()
     state.world.clear_trackers()
 }
 
@@ -202,6 +240,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
         let result: Option<Inspector> = try demo()
         let .Some(state) = move result else { return 1 }
-        ui_example.run_with(Example {},mut state,std.os.args())
+        let .Some(mode) = bevy_example.Mode.parse(std.os.args()) else { return 64 }
+        let result_frame: Option<Vec<u8>> = try capture_studio(mut state,mode,[])
+        let .Some(pixels) = move result_frame else { return 1 }
+        ui_example.save(Example {},mode,move pixels)
     }
 }

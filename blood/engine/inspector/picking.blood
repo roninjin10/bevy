@@ -1,0 +1,35 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+priv enum Pick { Entity(bevy.ecs.Entity),Blocked,Nothing }
+
+@derive(Copy)
+priv struct TopHit { order: u32,depth: u32,pick: Pick }
+
+/// Skipped hits cannot block a lower one. Keep the first at equal depth
+/// and order, giving the same result as a stable sort in one pass.
+priv fn top_hits<B>(
+    w: bevy.ecs.World<B>,roots: [bevy.ecs.Entity],hits: bevy.ecs.Messages<bevy.picking.PointerHits>,
+    mut cursor: bevy.ecs.MessageCursor<bevy.picking.PointerHits>
+) -> Map<bevy.picking.PointerId,TopHit> from {} {
+    let ancestors = Map.new<bevy.ecs.Entity,bool>()
+    for root in roots { ancestors.insert(root,true) }
+    let results = Map.new<bevy.picking.PointerId,TopHit>()
+    while cursor.next_id(hits) is .Some(index) {
+        let .Some(batch) = hits.get_view(index) else { continue }
+        let order = bevy.math.total_order_key(batch.order)
+        for (id,data) in batch.picks {
+            let depth = bevy.math.total_order_key(data.depth)
+            if results.lookup(batch.pointer) is .Some(top) && (top.order > order || (top.order == order && top.depth <= depth)) {
+                continue
+            }
+            let allowed = w.matches_default_filters(id)
+            if allowed && w.window(id).is_some() { continue }
+            let target = if allowed { w.pickable(id) ?? bevy.picking.Pickable {} } else { bevy.picking.Pickable {} }
+            if !target.is_hoverable && !target.should_block_lower { continue }
+            let pick: Pick = if !target.is_hoverable || in_panel(w,id,mut ancestors) { .Blocked } else { .Entity(id) }
+            results.insert(batch.pointer,TopHit { order,depth,pick })
+        }
+    }
+    move results
+}

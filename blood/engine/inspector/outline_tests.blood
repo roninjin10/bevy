@@ -1,0 +1,71 @@
+namespace bevy.inspector
+
+priv fn unit_box(mut world: bevy.ecs.World<u8>,position: bevy.math.Vec3) -> bevy.ecs.Entity
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let id = world.spawn_empty()?
+    world.insert_spatial(id,[
+        .Aabb(bevy.camera.Aabb { center: bevy.math.ZERO,half_extents: bevy.math.Vec3.new(0.5,0.5,0.5) }),
+        .GlobalTransform(bevy.transform.GlobalTransform { translation: position })
+    ])?
+    id
+}
+
+test "Inspector outline uses local bounds for hidden objects and cancels on preview, missing and remote selections" {
+    provide { bevy.color.PortableMath } {
+        let world = bevy.ecs.World.new<u8>()?
+        let id = unit_box(mut world,bevy.math.Vec3.new(1.0,2.0,3.0))?
+        world.insert_spatial(id,[.Visibility(.Hidden)])?
+        let cache = DescendantBounds {}
+        let local = Option.Some(InspectableEntity { entity: id })
+        let .Some(outline) = cache.outline(world,true,.Edit,local) else { assert false; return }
+        assert outline.bounds.min == bevy.math.Vec3.new(-0.5,-0.5,-0.5) && outline.bounds.max == bevy.math.Vec3.new(0.5,0.5,0.5)
+        assert outline.transform.translation == bevy.math.Vec3.new(1.0,2.0,3.0)
+        let lines = bevy.gizmos.GizmoBuffer.new()
+        let config = bevy.gizmos.GizmoConfig { render_layers: bevy.camera.RenderLayers.layer(7) }
+        outline.draw(mut lines,mut config)
+        assert config.render_layers == bevy.camera.RenderLayers.default_layers()
+        assert lines.strip_positions.len() == 11 && lines.list_positions.len() == 6
+        assert lines.strip_positions[0] == bevy.math.Vec3.new(0.5,2.5,3.5)
+        assert lines.list_colors[0] == bevy.feathers.palette.ACCENT.to_linear()
+        assert cache.outline(world,false,.Edit,local).is_none()
+        assert cache.outline(world,true,.Preview,local).is_none()
+        assert cache.outline(world,true,.Edit,.None).is_none()
+        assert cache.outline(world,true,.Edit,.Some(InspectableEntity {
+            entity: id,source: .Remote(RemoteSource { host: "localhost",port: 15702 })
+        })).is_none()
+        assert world.despawn(id)
+        assert cache.outline(world,true,.Edit,local).is_none()
+    }
+}
+
+test "Inspector outline unions descendant boxes and all render layers, including scaled rotated axes" {
+    let w = bevy.ecs.World.new<u8>()?
+    let parent = w.spawn_empty()?
+    let mid = w.spawn_empty()?
+    let cache = DescendantBounds {}
+    let selected = Option.Some(InspectableEntity { entity: parent })
+    w.add_child(parent,mid)?
+    assert cache.outline(w,true,.Edit,selected).is_none()
+    let left = unit_box(mut w,bevy.math.Vec3.new(-2.0,0.0,0.0))?
+    let right = unit_box(mut w,bevy.math.Vec3.new(2.0,1.0,0.0))?
+    let turned = unit_box(mut w,bevy.math.ZERO)?
+    w.insert_spatial(left,[.RenderLayers(bevy.camera.RenderLayers.layer(1))])?
+    w.insert_spatial(turned,[.GlobalTransform(bevy.transform.GlobalTransform {
+        translation: bevy.math.Z.scale(3.0),x: bevy.math.Z.scale(-2.0),z: bevy.math.X
+    }),.RenderLayers(bevy.camera.RenderLayers.from_layers([65,130]))])?
+    w.add_child(parent,left)?
+    w.add_child(mid,right)?
+    w.add_child(mid,turned)?
+    let .Some(box) = cache.outline(w,true,.Edit,selected) else { assert false; return }
+    assert box.bounds.min == bevy.math.Vec3.new(-2.5,-0.5,-0.5) && box.bounds.max == bevy.math.Vec3.new(2.5,1.5,4.0)
+    assert box.layers == bevy.camera.RenderLayers.from_layers([0,1,65,130])
+    assert box.transform == bevy.transform.GlobalTransform {}
+    w.clear_trackers()
+    assert cache.outline(w,true,.Edit,selected) == .Some(box)
+    assert w.detach_child(mid,turned)
+    let .Some(rebuilt) = cache.outline(w,true,.Edit,selected) else { assert false; return }
+    assert rebuilt.bounds.max.z == 0.5 && rebuilt.layers == bevy.camera.RenderLayers.from_layers([0,1])
+    assert w.remove_spatial(right,bevy.ecs.AABB)
+    let .Some(single) = cache.outline(w,true,.Edit,selected) else { assert false; return }
+    assert single.bounds.max.x == -1.5 && single.layers == bevy.camera.RenderLayers.layer(1)
+}

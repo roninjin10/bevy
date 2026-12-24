@@ -1,6 +1,7 @@
 namespace bevy_metal
 
 pub struct GizmoView {
+    pub viewport: Option<bevy.camera.Viewport> = .None
     pub clip_from_world: bevy.math.Mat4 = bevy.math.Mat4.identity()
     pub view_from_clip: bevy.math.Mat4 = bevy.math.Mat4.identity()
     pub world_from_local: bevy.math.Mat4 = bevy.math.Mat4.identity()
@@ -91,6 +92,9 @@ priv fn draw_lines(
     append_gizmo_stream(mut data,g.list_positions,g.list_colors)?
     append_gizmo_stream(mut data,g.strip_positions,g.strip_colors)?
     let size = target.info.texture_descriptor.size
+    let full = bevy.math.UVec2.new(size.width,size.height)
+    let viewport = view.viewport ?? bevy.camera.Viewport { physical_size: full }
+    let raster = as_viewport(viewport,full)?
     let line = config.line
     let (style,gap,mark) = match line.style {
         .Solid => (0u32,1.0f32,1.0f32),
@@ -100,7 +104,7 @@ priv fn draw_lines(
     let params = GizmoParams {
         clip_from_local: view.clip_from_world.mul(world_from_local),
         view_from_clip: view.view_from_clip,world_from_clip: view.clip_from_world.inverse(),
-        size: bevy.math.Vec2.new(size.width.to_f32(),size.height.to_f32()),
+        size: viewport.physical_size.as_vec2(),
         width: line.width,depth_bias: config.depth_bias,gap,line: mark,offset: line.animation_offset,
         perspective: if line.perspective { 1 } else { 0 },style,list_count: (list/2).to_u32()
     }
@@ -119,6 +123,7 @@ priv fn draw_lines(
     let buffer = d.upload(data)?
     defer { buffer.release() }
     let ColorPass { commands,encoder } = begin_color_pass(d,target,0,0,.None,depth)?
+    Metal.viewport(encoder,raster)
     if pipeline.gizmo_depth is .Some(state) { Metal.bind_depth(encoder,state) }
     Metal.bind_pipeline(encoder,pipeline.state)
     Metal.bind_vertex(encoder,buffer.handle,0,0)
@@ -130,4 +135,29 @@ priv fn draw_lines(
     }
     submit(encoder,commands)?
     true
+}
+
+/// Composite a gizmo group over the display image, preserving the camera's
+/// reverse-Z depth attachment. Use a 3D pipeline for the display format.
+pub fn Offscreen3d.composite_gizmos<B: bevy.ecs.ComponentSet + bevy.ecs.LightingComponent>(
+    mut scene: Offscreen3d,d: Device,pipeline: MeshPipeline,world: bevy.ecs.World<B>,camera: bevy.ecs.Entity,
+    lines: bevy.gizmos.GizmoBuffer,config: bevy.gizmos.GizmoConfig
+) -> bool needs { Metal } fails { MetalError } {
+    if !world.matches_default_filters(camera) { return false }
+    let .Some(transform) = world.global_transform(camera) else { fail .InvalidTarget }
+    let .Some(component) = world.get_typed(camera,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { fail .InvalidTarget }
+    let .Camera(view_camera) = bevy.ecs.LightingComponent.lighting_input<B>(component) else { fail .InvalidTarget }
+    if !view_camera.is_active { return false }
+    let projection = view_camera.clip_from_view()
+    let view = GizmoView {
+        viewport: view_camera.viewport,clip_from_world: projection.mul(transform.to_matrix().inverse()),
+        view_from_clip: projection.inverse()
+    }
+    if world.render_layers(camera) is .Some(layers) { view.layers = layers.to_owned() }
+    let pending = std.mem.replace(mut scene.post,.None)
+    if move pending is .Some(p) {
+        defer { install_display(mut scene,move p) }
+        return d.draw_gizmos_3d(mut p.output,scene.depth,.Load,pipeline,lines,config,view)?
+    }
+    d.draw_gizmos_3d(mut scene.target,scene.depth,.Load,pipeline,lines,config,view)?
 }

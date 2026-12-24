@@ -1,0 +1,80 @@
+namespace bevy.inspector
+
+/// Keep one cache per inspected world.
+pub struct DescendantBounds {
+    priv selected: Option<bevy.ecs.Entity> = .None
+    priv revision: u64 = 0
+    priv result: Option<Outline> = .None
+    priv walks: u64 = 0
+}
+
+pub fn DescendantBounds.new() -> DescendantBounds { DescendantBounds {} }
+
+@derive(Eq)
+pub struct Outline {
+    pub bounds: bevy.shape.Aabb3d
+    pub transform: bevy.transform.GlobalTransform
+    pub layers: bevy.camera.RenderLayers
+}
+
+priv fn own_box<B>(world: bevy.ecs.World<B>,id: bevy.ecs.Entity) -> Option<Outline> from {} {
+    if !world.matches_default_filters(id) { return .None }
+    let bounds = world.aabb(id)?
+    let transform = world.global_transform(id)?
+    let layers = if world.render_layers(id) is .Some(mask) { mask.to_owned() } else { bevy.camera.RenderLayers.default_layers() }
+    .Some(Outline { bounds: bevy.shape.Aabb3d.from_min_max(bounds.min(),bounds.max()),transform,layers: move layers })
+}
+
+priv fn world_box(bounds: bevy.camera.Aabb,t: bevy.transform.GlobalTransform) -> bevy.shape.Aabb3d {
+    let h = bounds.half_extents
+    let extent = t.x.abs().scale(h.x).add(t.y.abs().scale(h.y)).add(t.z.abs().scale(h.z))
+    let center = t.transform_point(bounds.center)
+    bevy.shape.Aabb3d.from_min_max(center.sub(extent),center.add(extent))
+}
+
+priv fn subtree_box<B>(world: bevy.ecs.World<B>,id: bevy.ecs.Entity) -> Option<Outline> from {} {
+    let pending = world.children(id)
+    let bounds: Option<bevy.shape.Aabb3d> = .None
+    let layers = bevy.camera.RenderLayers.none()
+    while pending.try_pop() is .Some(child) {
+        if !world.matches_default_filters(child) { continue }
+        if world.children_view(child) is .Some(children) {
+            for i in 0..children.len() { pending.push(children[i]) }
+        }
+        let .Some(local) = world.aabb(child) else { continue }
+        let .Some(transform) = world.global_transform(child) else { continue }
+        let box = world_box(local,transform)
+        if bounds is .Some(previous) {
+            box.include(previous.min)
+            box.include(previous.max)
+        }
+        bounds = .Some(box)
+        if world.render_layers(child) is .Some(mask) { layers = layers.union(mask) } else { layers.insert(0) }
+    }
+    .Some(Outline { bounds: bounds?,transform: bevy.transform.GlobalTransform {},layers: move layers })
+}
+
+pub fn DescendantBounds.outline<B>(
+    mut cache: DescendantBounds,world: bevy.ecs.World<B>,visible: bool,mode: InspectorMode,selection: Option<InspectableEntity>
+) -> Option<Outline> from {} {
+    let previous = cache.selected.take()
+    if !visible || mode != .Edit { return .None }
+    let target = selection?
+    if target.source != .Local || !world.matches_default_filters(target.entity) { return .None }
+    if own_box(world,target.entity) is .Some(box) { return .Some(move box) }
+    let revision = world.bounds_revision()
+    if previous != .Some(target.entity) || cache.revision != revision {
+        cache.result = subtree_box(world,target.entity)
+        cache.revision = revision
+        cache.walks = cache.walks.wrapping_add(1)
+    }
+    cache.selected = .Some(target.entity)
+    cache.result.clone()
+}
+
+pub fn Outline.draw(
+    outline: Outline,mut lines: bevy.gizmos.GizmoBuffer,mut config: bevy.gizmos.GizmoConfig
+) needs { bevy.color.ColorMath } {
+    if config.render_layers != outline.layers { config.render_layers = outline.layers.clone() }
+    if config.enabled { lines.aabb_3d(outline.bounds,outline.transform,bevy.feathers.palette.ACCENT) }
+}

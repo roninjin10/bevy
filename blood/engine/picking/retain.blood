@@ -1,0 +1,52 @@
+namespace bevy.picking
+
+priv fn retain_hits<T,B>(
+    mut hits: Map<bevy.ecs.Entity,T>,w: bevy.ecs.World<B>,keep: (bevy.ecs.World<B>,bevy.ecs.Entity) -> bool from {}
+) {
+    hits.retain { id,_ => keep(w,id) }
+}
+
+priv fn retain_current<B>(
+    mut hits: Map<bevy.ecs.Entity,HitData>,w: bevy.ecs.World<B>,mut removed: Set<bevy.ecs.Entity>,
+    keep: (bevy.ecs.World<B>,bevy.ecs.Entity) -> bool from {}
+) {
+    hits.retain { id,_ =>
+        if keep(w,id) { return true }
+        let _ = removed.insert(id)
+        false
+    }
+}
+
+priv fn retain_interaction<B>(
+    mut pointer: Pointer,w: bevy.ecs.World<B>,keep: (bevy.ecs.World<B>,bevy.ecs.Entity) -> bool from {}
+) {
+    pointer.interaction.retain { pair => let (id,_) = pair; keep(w,id) }
+}
+
+/// Restrict dispatch after hover resolution and before PointerEvents.update.
+/// Remove previous hits too, or a release can click a target that was hidden
+/// during the press. Other button gestures keep their own state.
+pub fn PickingState.retain_targets<B>(
+    mut state: PickingState,mut w: bevy.ecs.World<B>,mut events: PointerEvents,
+    keep: (bevy.ecs.World<B>,bevy.ecs.Entity) -> bool from {}
+) fails { bevy.ecs.ComponentError } {
+    let removed = Set.new<bevy.ecs.Entity>()
+    let current = state.hover.current.values_view_mut()
+    for entries in mut current { retain_current(mut entries,w,mut removed,keep) }
+    let previous = state.hover.previous.values_view_mut()
+    for entries in mut previous { retain_hits(mut entries,w,keep) }
+    for p in mut state.pointers { retain_interaction(mut p,w,keep) }
+    let primary: Vec<u64> = []
+    let keys = events.buttons.keys_view()
+    for i in 0..keys.len() { if keys[i].button == .Primary { primary.push(i) } }
+    let gestures = events.buttons.values_view_mut()
+    for i in primary {
+        retain_hits(mut gestures[i].pressing,w,keep)
+        retain_hits(mut gestures[i].dragging,w,keep)
+        retain_hits(mut gestures[i].over,w,keep)
+    }
+    for id in removed.items_view() {
+        if w.contains(id) && w.picking_interaction(id) != .Some(.None) { w.insert_picking(id,[.Interaction(.None)])? }
+    }
+    update_mouse(state.hover,mut w)?
+}

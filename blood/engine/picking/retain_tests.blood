@@ -1,0 +1,40 @@
+namespace bevy.picking
+
+test "Inspector hover pruning keeps controls interactive while clearing app hover, presses and drags before dispatch" {
+    let w = bevy.ecs.World.new<u8>()?
+    let app = w.spawn_empty()?
+    let inspector = w.spawn_empty()?
+    w.insert_picking(app,[.Pickable(Pickable { should_block_lower: false }),.Hovered(false),.DirectlyHovered(false)])?
+    let state = PickingState.new()
+    state.pointers.push(Pointer { id: .Mouse })
+    let events = PointerEvents.new()
+    for i in 0..4 {
+        let action: PointerAction = if i == 0 { .Press(.Primary) } else if i == 3 { .Release(.Primary) }
+            else { .Move { delta: bevy.math.Vec2.new(3.0,0.0) } }
+        let location = Location { target: .Window(bevy.ecs.PLACEHOLDER),position: bevy.math.Vec2.new(i.to_f32()*3.0,1.0) }
+        state.begin_frame()
+        let _ = state.input.write(PointerInput { pointer_id: .Mouse,location,action })
+        state.process_input(w,[])
+        let _ = state.hits.write(PointerHits { pointer: .Mouse,order: 1.0,picks: [(app,hit(1.0)),(inspector,hit(2.0))] })
+        state.update_hover(mut w)?
+        if i >= 2 {
+            assert state.hover.hit(.Mouse,app).is_some()
+            state.retain_targets(mut w,mut events,{ _,id => id == inspector })?
+            assert state.hover.hit(.Mouse,app).is_none() && state.hover.previous_hit(.Mouse,app).is_none()
+            assert state.hover.hit(.Mouse,inspector).is_some() && state.hover.previous_hit(.Mouse,inspector).is_some()
+            assert state.pointers[0].nearest_hit() == .Some((inspector,hit(2.0)))
+            assert w.picking_interaction(app) == .Some(.None) && w.hovered(app) == .Some(false) && w.directly_hovered(app) == .Some(false)
+        }
+        events.update(w,state,bevy.time.Duration.from_nanos(i*1000000))
+        if i == 1 { assert events.is_dragging_entity(.Mouse,.Primary,app) }
+        if i == 2 {
+            assert !events.is_dragging_entity(.Mouse,.Primary,app)
+            assert events.is_dragging_entity(.Mouse,.Primary,inspector)
+        }
+        let emitted = events.messages.drain()
+        if i >= 2 {
+            assert !emitted.is_empty()
+            for event in emitted { assert event.entity == inspector }
+        }
+    }
+}

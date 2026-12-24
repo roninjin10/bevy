@@ -1,0 +1,47 @@
+namespace bevy.inspector
+
+/// Run after updating scene hover, before dispatching gestures. UI and scene
+/// entity IDs are independent, so resolve panel hits in the UI world.
+pub fn LocalInspector.pick<B>(
+    mut local: LocalInspector,ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],
+    mut picker: InspectorPicking,mut world: bevy.ecs.World<B>,mut state: bevy.picking.PickingState,
+    mut gestures: bevy.picking.PointerEvents,mut raw: bevy.input.PointerInput,
+    fallback: (bevy.ecs.World<B>,bevy.picking.RayMap,bevy.picking.PointerId) -> Option<bevy.ecs.Entity> from {}
+) fails { bevy.ecs.ComponentError,bevy.ui_widgets.DockError } {
+    let root = local.overlay.id
+    let action = picker.pick(mut world,mut state,mut gestures,mut raw,shown(ui,root),local.toolbar.mode,
+        local.sources,[],{ location => panel_under(ui,root,cameras,location) },fallback)?
+    apply_pick(mut local,action)?
+}
+
+/// For a scene with no game pointer dispatch, read the UI's input stream
+/// directly. The resolver returns an entity in the inspected world.
+pub fn LocalInspector.pick_ui(
+    mut local: LocalInspector,ui: bevy.ecs.World<bevy.ui.UiNode>,cameras: [bevy.picking.PickingCamera],
+    input: bevy.ui_widgets.UiInput,nearest: (bevy.picking.PointerId) -> Option<bevy.ecs.Entity> from {}
+) fails { bevy.ui_widgets.DockError } {
+    let root = local.overlay.id
+    let active = shown(ui,root) && local.toolbar.mode == .Edit && input.picking.settings.is_enabled && local.sources.sources.contains(.Local)
+    let action = read_actions(mut local.ui_actions,mut local.ui_presses,input.picking.input,active,{ id,location =>
+        if panel_under(ui,root,cameras,location) { return .Blocked }
+        if nearest(id) is .Some(hit) { return .Entity(hit) }
+        .Nothing
+    })
+    // Only the game-facing path needs to mask held and released buttons.
+    local.ui_presses.held.clear()
+    local.ui_presses.ended.clear()
+    apply_pick(mut local,action)?
+}
+
+priv fn apply_pick(
+    mut local: LocalInspector,action: Option<Option<bevy.ecs.Entity>>
+) fails { bevy.ui_widgets.DockError } {
+    let .Some(selected) = action else { return }
+    local.selection = selected
+    local.reveal_pick = selected.is_some()
+    if selected.is_none() { return }
+    let .Some((leaf,tab)) = local.overlay.layout.tree.find_panel("inspector.entities") else { return }
+    if local.overlay.layout.tree.leaf(leaf) is .Some(page) && page.active == .Some(tab) { return }
+    local.overlay.layout.tree.set_active(leaf,tab)?
+    local.overlay.invalidate()
+}

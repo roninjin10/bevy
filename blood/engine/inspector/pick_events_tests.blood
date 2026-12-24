@@ -1,0 +1,81 @@
+namespace bevy.inspector
+
+priv fn send_action(
+    mut state: bevy.picking.PickingState,id: bevy.picking.PointerId,action: bevy.picking.PointerAction,x: f32
+) {
+    let _ = state.input.write(bevy.picking.PointerInput {
+        pointer_id: id,action,location: bevy.picking.Location { target: .Window(bevy.ecs.PLACEHOLDER),position: bevy.math.Vec2.new(x,3.0) }
+    })
+}
+
+test "Inspector picking consumes a matching primary click only in a visible local edit session" {
+    let w = bevy.ecs.World.new<u8>()?
+    let object = w.spawn_empty()?
+    let panel = w.spawn_empty()?
+    let state = bevy.picking.PickingState.new()
+    state.pointers.push(bevy.picking.Pointer { id: .Mouse })
+    let gestures = bevy.picking.PointerEvents.new()
+    let raw = bevy.input.PointerInput.new(bevy.input.PointerMessages.new())
+    let picker = InspectorPicking.new(state)
+    for scenario in 0..7 {
+        let active = scenario == 0 || scenario == 5 || scenario == 6
+        let sources = if scenario == 2 { InspectorSources.remote_main("localhost",15702) } else { InspectorSources.local() }
+        let mode: InspectorMode = if scenario == 3 { .Preview } else { .Edit }
+        let blocked = scenario == 5 || scenario == 6
+        state.settings.is_enabled = scenario != 4
+        for i in 0..2 {
+            raw.buttons.clear()
+            state.begin_frame()
+            if i == 0 { raw.buttons.press(.Left) } else { raw.buttons.release(.Left) }
+            send_action(mut state,.Mouse,if i == 0 { .Press(.Primary) } else { .Release(.Primary) },if scenario == 5 { 10.0 } else { 0.0 })
+            state.process_input(w,[])
+            report(mut state.hits,.Mouse,if scenario == 6 { panel } else { object },0.0,0.0)
+            state.update_hover(mut w)?
+            let selected = picker.pick(mut w,mut state,mut gestures,mut raw,scenario != 1,mode,sources,[panel],
+                { loc => loc.position.x > 5.0 },{ _,_,_ => assert false; .None })?
+            gestures.update(w,state,bevy.time.Duration.from_nanos((scenario*2+i)*10000))
+            let clicks = 0u64
+            for event in gestures.messages.drain() { if event.kind is .Click { .. } { clicks += 1 } }
+            if scenario == 0 && i == 1 { assert selected == .Some(.Some(object)) }
+            else { assert selected.is_none() }
+            if i == 0 { assert raw.buttons.pressed(.Left) == (!active || blocked) }
+            if i == 1 {
+                assert raw.buttons.just_released(.Left) == (!active || blocked)
+                assert clicks == (if scenario == 1 || scenario == 2 || scenario == 3 || scenario == 6 { 1u64 } else { 0u64 })
+            }
+        }
+    }
+}
+
+test "Inspector picking rejects drags and cancellation, clears on a miss and raycasts only on primary actions" {
+    let w = bevy.ecs.World.new<u8>()?
+    let object = w.spawn_empty()?
+    let state = bevy.picking.PickingState.new()
+    let gestures = bevy.picking.PointerEvents.new()
+    let raw = bevy.input.PointerInput.new(bevy.input.PointerMessages.new())
+    let sources = InspectorSources.local()
+    let picker = InspectorPicking.new(state)
+    let casts = 0u64
+    for i in 0..10 {
+        state.begin_frame()
+        let action: bevy.picking.PointerAction = match i {
+            0 | 2 | 4 | 6 => .Press(.Primary),
+            1 | 3 | 5 => .Release(.Primary),
+            7 => .Cancel,
+            8 => .Press(.Secondary),
+            _ => .Move { delta: bevy.math.Vec2.splat(1.0) },
+        }
+        send_action(mut state,.Touch(7),action,0.0)
+        if i == 2 { report(mut state.hits,.Touch(7),object,2.0,1.0) }
+        let selected = picker.pick(mut w,mut state,mut gestures,mut raw,true,.Edit,sources,[],{ _ => false },
+            { _,_,pointer =>
+                assert pointer == .Touch(7)
+                casts += 1
+                if i < 2 { .Some(object) } else { .None }
+            })?
+        if i == 1 { assert selected == .Some(.Some(object)) }
+        else if i == 5 { assert selected == .Some(.None) }
+        else { assert selected.is_none() }
+    }
+    assert casts == 6
+}

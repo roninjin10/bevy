@@ -86,6 +86,21 @@ pub struct MeshPickingSettings {
     pub ray_cast_visibility: RayCastVisibility = .VisibleInView
 }
 
+/// Shared filtering for the backend and tools that request one ray on demand.
+pub fn MeshPickingSettings.cast_camera<B>(
+    settings: MeshPickingSettings,w: bevy.ecs.World<B>,assets: bevy.asset.Assets<bevy.mesh.Mesh>,
+    camera: bevy.ecs.Entity,ray: bevy.math.Ray3d,base: bevy.camera.RenderLayers,mut caster: MeshRayCast
+) -> [MeshHit] from { caster } {
+    if !w.contains(camera) || w.is_disabled(camera) { return caster.output[0..0] }
+    if settings.require_markers && !w.has_component(camera, bevy.ecs.MESH_PICKING_CAMERA) { return caster.output[0..0] }
+    caster.cast_ray_with(w, assets, ray, settings.ray_cast_visibility, { id =>
+        if !shared_layers(w, camera, id, base) { return false }
+        if w.pickable(id) is .Some(p) { p.is_hoverable } else { !settings.require_markers }
+    }, { id =>
+        w.pickable(id) is .Some(p) && p.should_block_lower
+    })
+}
+
 pub fn MeshPickingSettings.run<B>(
     settings: MeshPickingSettings, w: bevy.ecs.World<B>, assets: bevy.asset.Assets<bevy.mesh.Mesh>,
     cameras: [PickingCamera], mut caster: MeshRayCast, mut picking: PickingState
@@ -96,14 +111,7 @@ pub fn MeshPickingSettings.run<B>(
     for i in 0..keys.len() {
         let key = keys[i]
         let .Some(c) = camera_for(cameras, key.camera) else { continue }
-        if !w.contains(c.entity) || w.is_disabled(c.entity) { continue }
-        if settings.require_markers && !w.has_component(c.entity, bevy.ecs.MESH_PICKING_CAMERA) { continue }
-        let hits = caster.cast_ray_with(w, assets, values[i], settings.ray_cast_visibility, { id =>
-            if !shared_layers(w, c.entity, id, base) { return false }
-            if w.pickable(id) is .Some(p) { p.is_hoverable } else { !settings.require_markers }
-        }, { id =>
-            w.pickable(id) is .Some(p) && p.should_block_lower
-        })
+        let hits = settings.cast_camera(w,assets,c.entity,values[i],base,mut caster)
         if hits.len() == 0 { continue }
         let batch = PointerHits { pointer: key.pointer, order: c.camera.order.to_f32() }
         for entry in hits {

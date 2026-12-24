@@ -1,0 +1,61 @@
+namespace bevy.inspector
+
+priv struct Presses {
+    picks: Map<bevy.picking.PointerId,Pick> = Map.new()
+    held: Set<bevy.picking.PointerId> = Set.new()
+    ended: Map<bevy.picking.PointerId,bool> = Map.new()
+}
+
+priv fn inspector_press(mut state: Presses,pointer: bevy.picking.PointerId,pick: Option<Pick>) {
+    if pick is .Some(value) { state.picks.insert(pointer,value) }
+    if state.ended.contains(pointer) { state.ended.insert(pointer,true) }
+    if pick.is_some() && pick != .Some(.Blocked) { let _ = state.held.insert(pointer) }
+    else { let _ = state.held.remove(pointer) }
+}
+
+priv fn inspector_release(mut state: Presses,pointer: bevy.picking.PointerId) -> Option<Pick> {
+    if state.held.remove(pointer) { state.ended.insert(pointer,false) }
+    else { let _ = state.ended.remove(pointer) }
+    state.picks.remove(pointer)
+}
+
+priv fn pointer_exists(pointers: [bevy.picking.Pointer],id: bevy.picking.PointerId) -> bool {
+    if !id.is_custom() { return true }
+    for p in pointers { if p.id == id { return true } }
+    false
+}
+
+priv fn hide_touch(mut touches: bevy.input.Touches,id: u64,again: bool) {
+    if !again { let _ = touches.clear_just_pressed(id) }
+    let _ = touches.clear_just_released(id)
+    let _ = touches.clear_just_canceled(id)
+}
+
+/// A press hidden in Edit stays hidden after a switch to Preview. A second
+/// press over a control can reuse the pointer in the same frame as release.
+priv fn inspector_hide(
+    mut state: Presses,pointers: [bevy.picking.Pointer],
+    mut mouse: bevy.input.ButtonInput<bevy.input.MouseButton>,mut touches: bevy.input.Touches
+) {
+    state.picks.retain { id,_ => pointer_exists(pointers,id) }
+    state.held.retain { id => pointer_exists(pointers,id) }
+    for pointer in state.held.items_view() {
+        match pointer {
+            .Mouse => mouse.reset(.Left),
+            .Touch(id) => { touches.release(id); hide_touch(mut touches,id,false) },
+            .Custom(_) => {},
+        }
+    }
+    for pointer in state.ended.keys_view() {
+        let again = state.ended.lookup(pointer) ?? false
+        match pointer {
+            .Mouse => if !again {
+                let _ = mouse.clear_just_pressed(.Left)
+                let _ = mouse.clear_just_released(.Left)
+            },
+            .Touch(id) => hide_touch(mut touches,id,again),
+            .Custom(_) => {},
+        }
+    }
+    state.ended.clear()
+}

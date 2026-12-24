@@ -1,0 +1,75 @@
+namespace bevy.inspector
+
+pub struct InspectorPicking {
+    priv inputs: bevy.ecs.MessageCursor<bevy.picking.PointerInput>
+    priv hits: bevy.ecs.MessageCursor<bevy.picking.PointerHits>
+    priv presses: Presses = Presses {}
+}
+
+pub fn InspectorPicking.new(state: bevy.picking.PickingState) -> InspectorPicking from {} {
+    InspectorPicking { inputs: state.input.cursor(),hits: state.hits.cursor() }
+}
+
+/// Run between PickingState.update_hover and PointerEvents.update. A missing
+/// outer option leaves selection alone. A missing inner option clears it.
+/// For a separate UI world give no roots and test the overlay at the location.
+pub fn InspectorPicking.pick<B>(
+    mut picker: InspectorPicking,mut world: bevy.ecs.World<B>,mut state: bevy.picking.PickingState,
+    mut gestures: bevy.picking.PointerEvents,mut raw: bevy.input.PointerInput,
+    visible: bool,mode: InspectorMode,sources: InspectorSources,roots: [bevy.ecs.Entity],
+    blocked: (bevy.picking.Location) -> bool from {},
+    fallback: (bevy.ecs.World<B>,bevy.picking.RayMap,bevy.picking.PointerId) -> Option<bevy.ecs.Entity> from {}
+) -> Option<Option<bevy.ecs.Entity>> from {} fails { bevy.ecs.ComponentError } {
+    let active = visible && mode == .Edit && state.settings.is_enabled && sources.sources.contains(.Local)
+    if !active {
+        picker.hits.clear(state.hits)
+    }
+    let results = top_hits(world,roots,state.hits,mut picker.hits)
+    let selected = read_actions(mut picker.inputs,mut picker.presses,state.input,active,{ id,location =>
+        if blocked(location) { return .Blocked }
+        if results.lookup(id) is .Some(hit) { return hit.pick }
+        if fallback(world,state.rays,id) is .Some(entity) { return .Entity(entity) }
+        .Nothing
+    })
+    inspector_hide(mut picker.presses,state.pointers,mut raw.buttons,mut raw.touches)
+    if active {
+        let ancestors = Map.new<bevy.ecs.Entity,bool>()
+        for root in roots { ancestors.insert(root,true) }
+        state.retain_targets(mut world,mut gestures,{ w,id => in_panel(w,id,mut ancestors) })?
+    }
+    selected
+}
+
+priv fn read_actions(
+    mut cursor: bevy.ecs.MessageCursor<bevy.picking.PointerInput>,mut presses: Presses,
+    messages: bevy.ecs.Messages<bevy.picking.PointerInput>,active: bool,
+    resolve: (bevy.picking.PointerId,bevy.picking.Location) -> Pick from {}
+) -> Option<Option<bevy.ecs.Entity>> from {} {
+    if !active { presses.picks.clear() }
+    let selected: Option<Option<bevy.ecs.Entity>> = .None
+    while cursor.next_id(messages) is .Some(index) {
+        let .Some(event) = messages.get_view(index) else { continue }
+        let id = event.pointer_id
+        if event.action == .Cancel { let _ = inspector_release(mut presses,id); continue }
+        let down = event.action == .Press(.Primary)
+        if !down && event.action != .Release(.Primary) { continue }
+        let previous: Option<Pick> = .None
+        if !down {
+            previous = inspector_release(mut presses,id)
+            if previous.is_none() { continue }
+        }
+        if !active {
+            if down { inspector_press(mut presses,id,.None) }
+            continue
+        }
+        let target = resolve(id,event.location)
+        if down { inspector_press(mut presses,id,.Some(target)); continue }
+        if previous != .Some(target) { continue }
+        match target {
+            .Entity(entity) => { selected = .Some(.Some(entity)) },
+            .Nothing => { selected = .Some(.None) },
+            .Blocked => {},
+        }
+    }
+    selected
+}

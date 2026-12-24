@@ -1,0 +1,65 @@
+namespace bevy.inspector
+
+test "Inspector local picking activates Entities, reopens ancestors on repeat and clears on a miss" {
+    provide { bevy.color.PortableMath } {
+        let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let input = bevy.ui_widgets.UiInput.new(mut ui,bevy.window.WindowMessages.new())?
+        let theme = bevy.feathers.create_dark_theme()
+        let local = LocalInspector.spawn(mut ui,mut input,theme,1.0,bevy.asset.AssetId.default_id<bevy.image.Svg>())?
+        let app = bevy.app.App.new<u8>()
+        let clipboard = bevy.clipboard.Clipboard.new()
+        let w = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let store = bevy.diagnostic.DiagnosticsStore.new()
+        let parent = w.spawn_empty()?
+        let child = w.spawn_typed([.Player(Hero { level: 1,name: "Lee",cache: 0 })])?
+        w.add_child(parent,child)?
+        let state = bevy.picking.PickingState.new()
+        let gestures = bevy.picking.PointerEvents.new()
+        let raw = bevy.input.PointerInput.new(bevy.input.PointerMessages.new())
+        let picker = InspectorPicking.new(state)
+        activate_panel(mut local,"inspector.query")?
+        for i in 0..3 {
+            if i == 1 { local.tree.set_expanded(parent,false) }
+            if i == 2 { activate_panel(mut local,"inspector.resources")? }
+            state.begin_frame()
+            send_action(mut state,.Mouse,.Press(.Primary),0.0)
+            send_action(mut state,.Mouse,.Release(.Primary),0.0)
+            if i != 2 { report(mut state.hits,.Mouse,child,1.0,1.0) }
+            state.update_hover(mut w)?
+            local.pick(ui,[],mut picker,mut w,mut state,mut gestures,mut raw,{ _,_,_ => .None })?
+            local.update(mut ui,mut input,theme,1.0,[],mut w,reg,mut app,store,mut clipboard)?
+            if i == 2 {
+                assert local.selection.is_none() && local.details.index.selection.is_none()
+                assert shown(ui,local.resources.id)
+            } else {
+                assert local.selection == .Some(child)
+                assert shown(ui,local.entities.id) && local.tree.visible_count == 2
+                assert local.details.index.selection is .Some(selected) && selected.entity == child
+            }
+        }
+    }
+}
+
+test "Inspector UI-only picking ignores prior clicks and never replays presses across preview mode" {
+    provide { bevy.color.PortableMath } {
+        let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let input = bevy.ui_widgets.UiInput.new(mut ui,bevy.window.WindowMessages.new())?
+        let theme = bevy.feathers.create_dark_theme()
+        let w = bevy.ecs.World.new<u8>()?
+        let target = w.spawn_empty()?
+        send_action(mut input.picking,.Mouse,.Press(.Primary),1.0)
+        send_action(mut input.picking,.Mouse,.Release(.Primary),1.0)
+        let local = LocalInspector.spawn(mut ui,mut input,theme,1.0,bevy.asset.AssetId.default_id<bevy.image.Svg>())?
+        let calls = 0u64
+        for i in 0..6 {
+            input.picking.begin_frame()
+            local.toolbar.mode = if i == 2 { .Preview } else { .Edit }
+            if i == 1 || i == 4 { send_action(mut input.picking,.Mouse,.Press(.Primary),1.0) }
+            if i == 3 || i == 5 { send_action(mut input.picking,.Mouse,.Release(.Primary),1.0) }
+            local.pick_ui(ui,[],input,{ pointer => assert pointer == .Mouse; calls += 1; .Some(target) })?
+            if i < 5 { assert local.selection.is_none() } else { assert local.selection == .Some(target) }
+        }
+        assert calls == 3
+    }
+}
