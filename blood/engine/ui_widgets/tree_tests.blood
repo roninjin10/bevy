@@ -1,0 +1,165 @@
+namespace bevy.ui_widgets
+
+priv struct TreeFixture {
+    w: bevy.ecs.World<bevy.ui.UiNode>
+    tree: bevy.ecs.Entity
+    parent: bevy.ecs.Entity
+    children: bevy.ecs.Entity
+    toggle: bevy.ecs.Entity
+    first: bevy.ecs.Entity
+    second: bevy.ecs.Entity
+    last: bevy.ecs.Entity
+    widgets: UiWidgets
+    focus: bevy.input_focus.InputFocus
+    visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    capture: bevy.picking.PointerCaptureMap = bevy.picking.PointerCaptureMap.new()
+}
+
+priv fn tree_fixture(expanded: bool) -> TreeFixture fails {
+    bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError
+} {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut w)?
+    let tree = w.spawn(bevy.ui.UiNode { tree_view: .Some(TreeView {}) })?
+    let parent = w.spawn(bevy.ui.UiNode {})?
+    let toggle = w.spawn(bevy.ui.UiNode { tree_toggle: true })?
+    let children = w.spawn(bevy.ui.UiNode { tree_children: true })?
+    let nested = w.spawn(bevy.ui.UiNode { tree_children: true })?
+    let first = w.spawn(bevy.ui.UiNode {})?
+    let second = w.spawn(bevy.ui.UiNode {})?
+    let last = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(tree,parent)?
+    w.add_child(tree,last)?
+    w.add_child(parent,toggle)?
+    w.add_child(parent,children)?
+    w.add_child(children,nested)?
+    w.add_child(nested,first)?
+    w.add_child(nested,second)?
+    let focus = bevy.input_focus.InputFocus.new()
+    attach_tree_item(mut w,parent,TreeItem { expandable: true, expanded },mut focus)?
+    for id in [first,second,last] { attach_tree_item(mut w,id,TreeItem {},mut focus)? }
+    update_tree_views(mut w, mut focus)?
+    TreeFixture { w: move w, tree, parent, children, toggle, first, second, last, widgets, focus: move focus }
+}
+
+test "Tree view derives levels through nested containers, hides descendants and restores focus" {
+    let f = tree_fixture(true)?
+    assert f.w.get(f.tree)?.tree_view is .Some(a) && a.visible_rows == [f.parent,f.first,f.second,f.last]
+    assert f.w.get(f.parent)?.tree_item is .Some(p) && p.level == 0
+    assert f.w.get(f.first)?.tree_item is .Some(c) && c.level == 1
+    assert f.w.tab_index(f.parent) == .Some(0)
+    assert bevy.a11y.describe(f.w,f.tree) is .Some(tree) && tree.role == .Tree
+    assert bevy.a11y.describe(f.w,f.parent) is .Some(row) && row.role == .TreeItem && row.expanded == .Some(true)
+    f.focus.set(f.first,.Pressed)
+    tree_view_self_update(mut f.w,ValueChange { source: f.tree, value: .Some(f.first), is_final: true })
+    update_tree_views(mut f.w,mut f.focus)?
+    assert f.w.tab_index(f.first) == .Some(0) && f.w.tab_index(f.parent) == .Some(-1)
+    tree_view_expand_self_update(mut f.w,TreeItemExpandChange { tree: f.tree, item: f.parent, expanded: false })
+    update_tree_views(mut f.w,mut f.focus)?
+    assert f.w.get(f.tree)?.tree_view is .Some(b) && b.visible_rows == [f.parent,f.last]
+    assert f.w.tab_index(f.parent) == .Some(0) && f.w.tab_index(f.first) == .Some(-1)
+    assert f.focus.get() == .Some(f.parent)
+    assert f.w.get(f.first)?.tree_item is .Some(hidden) && hidden.selected && hidden.level == 1
+    f.w.clear_trackers()
+    update_tree_views(mut f.w,mut f.focus)?
+    for id in [f.tree,f.parent,f.first,f.second,f.last] {
+        assert !f.w.bundle_changed(id) && !f.w.is_changed(id,bevy.ecs.TAB_INDEX)
+    }
+}
+
+test "Tree view disabled parents hide branches, disabled trees preserve focus and reparenting updates levels" {
+    let f = tree_fixture(true)?
+    f.focus.set(f.first,.Navigated)
+    let _ = f.w.modify(f.parent,{ mut n, _ => n.tree_item = .Some(TreeItem { expandable: true, expanded: true, disabled: true }) })
+    let _ = f.w.modify(f.tree,{ mut n, _ => n.tree_view = .Some(TreeView { disabled: true }) })
+    update_tree_views(mut f.w,mut f.focus)?
+    assert f.focus.get() == .Some(f.first) && f.w.tab_index(f.last) == .Some(0)
+    assert f.w.get(f.tree)?.tree_view is .Some(v) && v.visible_rows == [f.last]
+    f.w.add_child(f.tree,f.first)?
+    f.w.add_child(f.children,f.last)?
+    update_tree_views(mut f.w,mut f.focus)?
+    assert f.w.tab_index(f.first) == .Some(0) && f.w.tab_index(f.last) == .Some(-1)
+    assert f.w.get(f.first)?.tree_item is .Some(a) && a.level == 0
+    assert f.w.get(f.last)?.tree_item is .Some(b) && b.level == 1
+}
+
+priv fn tree_keypress(mut f: TreeFixture, code: bevy.input.KeyCode) -> Vec<WidgetResponse> from {} {
+    let messages = bevy.input.KeyboardMessages.new()
+    let reader = messages.keys.cursor()
+    let _ = messages.keys.write(keystroke(code,.Enter,.None))
+    f.widgets.keyboard(mut f.w,mut f.focus,mut f.visible,messages.keys,mut reader)
+}
+
+priv fn tree_press(mut f: TreeFixture, target: bevy.ecs.Entity, count: u8) -> WidgetResponse {
+    let event = slider_pointer(target,.Click {
+        button: .Primary, count, hit: bevy.picking.HitData { camera: f.tree, depth: 0.0 }, duration: bevy.time.Duration {}
+    })
+    f.widgets.pointer(mut f.w,event,mut f.capture,mut f.focus,mut f.visible,1.0)
+}
+
+test "Tree view keyboard expands, enters nested rows, moves without wrapping and returns to parent" {
+    let f = tree_fixture(false)?
+    f.focus.set(f.parent,.Pressed)
+    assert tree_keypress(mut f,.ArrowUp).is_empty()
+    let expand = tree_keypress(mut f,.ArrowRight)
+    assert expand.len() == 1 && expand[0] == .TreeExpand(TreeItemExpandChange { tree: f.tree, item: f.parent, expanded: true })
+    assert f.w.get(f.parent)?.tree_item is .Some(p) && !p.expanded && !f.visible.value
+    expand[0].self_update(mut f.w)
+    update_tree_views(mut f.w,mut f.focus)?
+    let codes: [bevy.input.KeyCode; 7] = [.ArrowRight,.ArrowDown,.End,.Home,.ArrowDown,.ArrowDown,.ArrowLeft]
+    let targets = [f.first,f.second,f.last,f.parent,f.first,f.second,f.parent]
+    for i in 0..codes.len() {
+        let responses = tree_keypress(mut f,codes[i])
+        assert responses.len() == 1 && f.focus.is_focused(targets[i]) && f.visible.value
+        assert responses[0] is .Tree(e) && e.selection == .Some(targets[i]) && e.activation.is_none()
+        responses[0].self_update(mut f.w)
+        assert f.w.get(f.tree)?.tree_view is .Some(t) && t.selected == .Some(targets[i])
+    }
+    let collapse = tree_keypress(mut f,.ArrowLeft)
+    assert collapse[0] is .TreeExpand(e) && !e.expanded && e.item == f.parent
+    collapse[0].self_update(mut f.w)
+    update_tree_views(mut f.w,mut f.focus)?
+    let _ = tree_keypress(mut f,.ArrowDown)
+    assert f.focus.get() == .Some(f.last)
+    assert tree_keypress(mut f,.ArrowDown).is_empty()
+}
+
+test "Tree view clicks emit selection before activation, double clicks and disclosure clicks only toggle branches" {
+    let f = tree_fixture(false)?
+    let caption = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.toggle,caption)?
+    let toggle = tree_press(mut f,caption,1)
+    assert toggle is .TreeExpand(e) && e.expanded && e.item == f.parent
+    let observer = f.w.observe(bevy.reflect.TypeId.of<TreeItemExpandChange>(),[f.tree])?
+    let delivered = false
+    toggle.emit(f.w,{ mut on, event =>
+        assert event is .TreeExpand(exp) && exp.item == f.parent && on.observer() == observer
+        delivered = true
+    })
+    assert delivered
+    toggle.self_update(mut f.w)
+    assert tree_press(mut f,f.parent,2) is .TreeExpand(c) && !c.expanded
+    assert tree_press(mut f,f.parent,4) is .TreeExpand(c) && !c.expanded
+    let activate = tree_press(mut f,f.last,2)
+    let select = f.w.observe(bevy.reflect.TypeId.of<ValueChange<Option<bevy.ecs.Entity>>>(),[f.tree])?
+    let notify = f.w.observe(bevy.reflect.TypeId.of<TreeItemActivate>(),[f.tree])?
+    let ids: Vec<bevy.ecs.Entity> = []
+    activate.emit(f.w,{ mut on, event =>
+        ids.push(on.observer())
+        if event is .TreeSelection(change) { assert change.value == .Some(f.last) && change.is_final }
+        if event is .TreeActivate(a) { assert a.item == f.last && a.tree == f.tree }
+    })
+    assert ids == [select,notify]
+    activate.self_update(mut f.w)
+    assert tree_press(mut f,f.last,1) is .Tree(again) && again.selection.is_none() && again.activation == .Some(f.last)
+    let _ = f.w.modify(f.first,{ mut n, _ => n.tree_item = .Some(TreeItem { disabled: true }) })
+    assert tree_press(mut f,f.first,1) == .Propagate
+    let _ = f.w.modify(f.tree,{ mut n, _ => n.tree_view = .Some(TreeView { selection: .None }) })
+    f.focus.set(f.parent,.Pressed)
+    update_tree_views(mut f.w,mut f.focus)?
+    assert tree_keypress(mut f,.ArrowRight).is_empty() && f.focus.is_focused(f.second)
+    for code in [bevy.input.KeyCode.Enter,.NumpadEnter,.Space] {
+        let activated = tree_keypress(mut f,code)
+        assert activated.len() == 1 && activated[0] is .Tree(r) && r.selection.is_none() && r.activation == .Some(f.second)
+    }
+}

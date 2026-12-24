@@ -1,0 +1,279 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TreeSelectionMode { None, Single }
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct TreeView {
+    pub selection: TreeSelectionMode = .Single
+    pub selected: Option<bevy.ecs.Entity> = .None
+    pub visible_rows: Vec<bevy.ecs.Entity> = []
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TreeItem {
+    pub expandable: bool = false
+    pub expanded: bool = false
+    pub level: u32 = 0
+    pub disabled: bool = false
+    pub selected: bool = false
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TreeItemActivate { pub tree: bevy.ecs.Entity, pub item: bevy.ecs.Entity }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TreeItemExpandChange { pub tree: bevy.ecs.Entity, pub item: bevy.ecs.Entity, pub expanded: bool }
+
+impl bevy.ecs.EntityEvent for TreeItemActivate {
+    fn event_target(event: Self) -> bevy.ecs.Entity { event.tree }
+    fn set_event_target(mut event: Self, target: bevy.ecs.Entity) { event.tree = target }
+    fn propagates() -> bool { false }
+    fn auto_propagates() -> bool { false }
+}
+
+impl bevy.ecs.EntityEvent for TreeItemExpandChange {
+    fn event_target(event: Self) -> bevy.ecs.Entity { event.tree }
+    fn set_event_target(mut event: Self, target: bevy.ecs.Entity) { event.tree = target }
+    fn propagates() -> bool { false }
+    fn auto_propagates() -> bool { false }
+}
+
+pub fn attach_tree_item(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, item: TreeItem, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let _ = w.get(id)?
+    if w.tab_index(id).is_none() { w.insert_focus(id,[.TabIndex(-1)],mut focus)? }
+    let _ = w.modify(id,{ mut n, _ => n.tree_item = .Some(item) })
+}
+
+pub fn tree_view_self_update(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, change: ValueChange<Option<bevy.ecs.Entity>>
+) {
+    if !w.matches_default_filters(change.source) { return }
+    let .Ok(node) = try w.get(change.source) else { return }
+    let .Some(view) = node.tree_view else { return }
+    if view.selected == change.value { return }
+    let _ = w.modify(change.source,{ mut n, _ =>
+        if move n.tree_view.take() is .Some(tree) {
+            tree.selected = change.value
+            n.tree_view = .Some(move tree)
+        }
+    })
+}
+
+priv fn row_data(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<TreeItem> {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(n) = try w.get(id) else { return .None }
+    n.tree_item
+}
+
+pub fn tree_view_expand_self_update(mut w: bevy.ecs.World<bevy.ui.UiNode>, change: TreeItemExpandChange) {
+    let .Some(item) = row_data(w,change.item) else { return }
+    if item.expanded == change.expanded { return }
+    item.expanded = change.expanded
+    let _ = w.modify(change.item,{ mut n, _ => n.tree_item = .Some(item) })
+}
+
+@derive(Copy)
+priv struct RowVisit {
+    id: bevy.ecs.Entity
+    level: u32
+    visible: bool
+    only_containers: bool
+}
+
+/// Preorder traversal. Wrappers marked as child containers are transparent
+/// to the level count. Collapsing a branch hides it without losing depth.
+priv fn push_rows(
+    w: bevy.ecs.World<bevy.ui.UiNode>, mut pending: Vec<RowVisit>, parent: bevy.ecs.Entity,
+    level: u32, visible: bool, only_containers: bool
+) {
+    let .Some(children) = w.children_view(parent) else { return }
+    let i = children.len()
+    while i > 0 {
+        i -= 1
+        pending.push(RowVisit { id: children[i], level, visible, only_containers })
+    }
+}
+
+priv fn derive_tree(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, tree: bevy.ecs.Entity, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.ComponentError } {
+    let .Ok(root) = try w.get(tree) else { return }
+    let .Some(view) = root.tree_view else { return }
+    let disabled = view.disabled
+    let selection = view.selected
+    let rows: Vec<bevy.ecs.Entity> = []
+    let visible: Vec<bevy.ecs.Entity> = []
+    let pending: Vec<RowVisit> = []
+    let contains_focus = false
+    let focused: Option<bevy.ecs.Entity> = .None
+    let selected: Option<bevy.ecs.Entity> = .None
+    push_rows(w,mut pending,tree,0,true,false)
+    while pending.try_pop() is .Some(visit) {
+        let id = visit.id
+        if !w.matches_default_filters(id) { continue }
+        let .Ok(n) = try w.get(id) else { continue }
+        if visit.only_containers && !n.tree_children { continue }
+        let .Some(item) = n.tree_item else {
+            if n.tree_children { push_rows(w,mut pending,id,visit.level,visit.visible,false) }
+            continue
+        }
+        let shown = visit.visible && !item.disabled
+        let active = focus.get() == .Some(id)
+        let current = selection == .Some(id) && !item.disabled
+        if active { contains_focus = true }
+        rows.push(id)
+        if shown {
+            visible.push(id)
+            if active { focused = .Some(id) }
+            if current { selected = .Some(id) }
+        }
+        let before = item
+        item.level = visit.level
+        item.selected = current
+        if !item.expandable { item.expanded = false }
+        if before != item { let _ = w.modify(id,{ mut node, _ => node.tree_item = .Some(item) }) }
+        push_rows(w,mut pending,id,visit.level+1,shown && item.expanded,true)
+    }
+    let roving = if focused.is_some() { focused } else if selected.is_some() { selected } else { visible.get_cloned(0) }
+    if !disabled && contains_focus && roving is .Some(target) && focus.get() != roving {
+        focus.set(target,.Navigated)
+    }
+    for row in rows {
+        let index = if roving == .Some(row) { 0i32 } else { -1i32 }
+        if w.tab_index(row) != .Some(index) { w.insert_focus(row,[.TabIndex(index)],mut focus)? }
+    }
+    let .Ok(node) = try w.get(tree) else { return }
+    if node.tree_view is .Some(old) && old.visible_rows == visible { return }
+    let _ = w.modify(tree,{ mut n, _ =>
+        if move n.tree_view.take() is .Some(value) {
+            value.visible_rows = visible.clone()
+            n.tree_view = .Some(move value)
+        }
+    })
+}
+
+pub fn update_tree_views(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.ComponentError } {
+    let trees: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default,{ move id, n => if n.tree_view.is_some() { trees.push(id) } })
+    for tree in trees { derive_tree(mut w,tree,mut focus)? }
+}
+
+@derive(Copy, Eq)
+pub struct TreeResponse {
+    pub tree: bevy.ecs.Entity
+    pub selection: Option<bevy.ecs.Entity>
+    pub activation: Option<bevy.ecs.Entity>
+}
+
+priv fn tree_response(view: TreeView, tree: bevy.ecs.Entity, row: bevy.ecs.Entity, activate: bool) -> WidgetResponse {
+    let select = view.selection == .Single && view.selected != .Some(row)
+    if !select && !activate { return .Consume }
+    .Tree(TreeResponse {
+        tree, selection: if select { .Some(row) } else { .None },
+        activation: if activate { .Some(row) } else { .None }
+    })
+}
+
+priv fn tree_click(
+    w: bevy.ecs.World<bevy.ui.UiNode>, tree: bevy.ecs.Entity, view: TreeView, target: bevy.ecs.Entity, count: u8
+) -> WidgetResponse {
+    if view.disabled { return .Propagate }
+    let cursor = target
+    let toggle = false
+    while cursor != tree {
+        let .Ok(node) = try w.get(cursor) else { return .Propagate }
+        if node.tree_view.is_some() { return .Propagate }
+        if node.tree_toggle { toggle = true }
+        if row_data(w,cursor) is .Some(item) {
+            if item.disabled { return .Propagate }
+            if toggle || (count % 2 == 0 && item.expandable) {
+                if !item.expandable { return .Consume }
+                return .TreeExpand(TreeItemExpandChange { tree, item: cursor, expanded: !item.expanded })
+            }
+            return tree_response(view,tree,cursor,true)
+        }
+        let .Some(parent) = w.parent(cursor) else { break }
+        cursor = parent
+    }
+    .Propagate
+}
+
+priv fn owning_tree(w: bevy.ecs.World<bevy.ui.UiNode>, row: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let cursor = row
+    while w.parent(cursor) is .Some(parent) {
+        if w.matches_default_filters(parent) && (try w.get(parent)) is .Ok(node) {
+            if node.tree_view.is_some() { return .Some(parent) }
+        }
+        cursor = parent
+    }
+    .None
+}
+
+priv fn parent_row(w: bevy.ecs.World<bevy.ui.UiNode>, row: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let cursor = row
+    while w.parent(cursor) is .Some(parent) {
+        let .Ok(n) = try w.get(parent) else { return .None }
+        if !n.tree_children {
+            if cursor != row && row_data(w,parent) is .Some(item) && !item.disabled { return .Some(parent) }
+            return .None
+        }
+        cursor = parent
+    }
+    .None
+}
+
+priv fn first_child_row(w: bevy.ecs.World<bevy.ui.UiNode>, row: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let pending: Vec<RowVisit> = []
+    push_rows(w,mut pending,row,0,true,true)
+    while pending.try_pop() is .Some(visit) {
+        let .Ok(n) = try w.get(visit.id) else { continue }
+        if visit.only_containers && !n.tree_children { continue }
+        if row_data(w,visit.id) is .Some(item) {
+            if !item.disabled { return .Some(visit.id) }
+        } else if n.tree_children { push_rows(w,mut pending,visit.id,0,true,false) }
+    }
+    .None
+}
+
+priv fn tree_key(
+    w: bevy.ecs.World<bevy.ui.UiNode>, row: bevy.ecs.Entity, item: TreeItem, key: bevy.input.KeyboardInput,
+    mut focus: bevy.input_focus.InputFocus, mut visible: bevy.input_focus.InputFocusVisible
+) -> WidgetResponse {
+    if item.disabled || !key.state.is_pressed() || key.repeat { return .Propagate }
+    let .Some(tree) = owning_tree(w,row) else { return .Propagate }
+    let .Ok(n) = try w.get(tree) else { return .Propagate }
+    let .Some(view) = n.tree_view else { return .Propagate }
+    if view.disabled { return .Propagate }
+    let next: Option<bevy.ecs.Entity> = .None
+    match key.key_code {
+        .Enter | .Space | .NumpadEnter => return tree_response(view,tree,row,true),
+        .ArrowLeft | .ArrowRight => {
+            let enter = key.key_code == .ArrowRight
+            if item.expandable && item.expanded != enter {
+                return .TreeExpand(TreeItemExpandChange { tree, item: row, expanded: enter })
+            }
+            next = if enter { first_child_row(w,row) } else { parent_row(w,row) }
+        },
+        .Home => next = view.visible_rows.get_cloned(0),
+        .End => if !view.visible_rows.is_empty() { next = view.visible_rows.get_cloned(view.visible_rows.len()-1) },
+        .ArrowUp | .ArrowDown => {
+            for i in 0..view.visible_rows.len() {
+                if view.visible_rows[i] != row { continue }
+                if key.key_code == .ArrowDown { next = view.visible_rows.get_cloned(i+1) }
+                else if i > 0 { next = view.visible_rows.get_cloned(i-1) }
+                break
+            }
+        },
+        _ => return .Propagate
+    }
+    let .Some(target) = next else { return .Consume }
+    if focus.get() != next { focus.set(target,.Navigated) }
+    visible.value = true
+    tree_response(view,tree,target,false)
+}

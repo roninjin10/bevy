@@ -1,0 +1,164 @@
+namespace bevy.ui_widgets
+
+pub fn attach_popover_arrow(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, arrow: PopoverArrow
+) fails { bevy.ecs.ComponentError } {
+    let .Ok(node) = try w.get(id) else { fail .MissingComponent }
+    let installed = node.popover_arrow == .Some(arrow)
+    w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])?
+    if installed { return }
+    let _ = w.modify(id,{ mut n, _ =>
+        n.popover_arrow = .Some(arrow)
+        if n.popover_arrow_position.is_none() { n.popover_arrow_position = .Some(PopoverArrowPosition {}) }
+    })
+}
+
+priv fn target_camera(n: bevy.ui.UiNode) -> Option<bevy.ecs.Entity> {
+    if n.computed_target is .Some(t) { t.camera } else { .None }
+}
+
+priv fn popover_anchor_rect(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, node: bevy.ui.UiNode
+) -> Option<bevy.math.Rect> {
+    let entity = match node.popover_anchor {
+        .Parent => w.parent(id)?,
+        .Entity(e) => e,
+        .Point(p) => return .Some(bevy.math.Rect { min: p, max: p })
+    }
+    if !w.matches_default_filters(entity) { return .None }
+    let .Ok(anchor) = try w.get(entity) else { return .None }
+    if target_camera(anchor) != target_camera(node) { return .None }
+    let bounds = anchor.computed
+    let half = bounds.size.sub(bounds.border.min_inset).sub(bounds.border.max_inset).scale(0.5)
+    let center = anchor.global.affine.translation
+    .Some(bevy.math.Rect {
+        min: center.sub(half).scale(bounds.inverse_scale_factor),
+        max: center.add(half).scale(bounds.inverse_scale_factor)
+    })
+}
+
+priv fn local_offset(
+    node: bevy.ui.UiNode, context: bevy.ui.ValContext, inverse: bevy.math.Affine2, delta: bevy.math.Vec2,
+    calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> bevy.ui.Val2 {
+    let ctx = context
+    ctx.em_size = node.computed.em_size.px
+    ctx.rem_size = node.computed.rem_size.px
+    let start = node.style.transform.translation.resolve(ctx,node.computed.size,calculate)
+    let pos = start.add(inverse.transform_vector(delta)).div(bevy.math.Vec2.splat(ctx.scale_factor))
+    bevy.ui.Val2.px(pos.x,pos.y)
+}
+
+priv fn place_overlay_node(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, transform: bevy.ui.UiTransform,
+    affine: bevy.math.Affine2, arrow: Option<PopoverArrowPosition>
+) -> u64 {
+    let .Ok(node) = try w.get(id) else { return 0 }
+    let absolute = node.layout_style is .Some(s) && s.position_type == .Absolute
+    if absolute && node.style.transform == transform && node.global.affine == affine &&
+        (arrow.is_none() || node.popover_arrow_position == arrow) { return 0 }
+    let _ = w.modify(id,{ mut n, _ =>
+        n.style.transform = transform
+        n.global.affine = affine
+        if arrow.is_some() { n.popover_arrow_position = arrow }
+        if !absolute {
+            let style = n.layout_style.take() ?? bevy.ui.NodeStyle {}
+            style.position_type = .Absolute
+            n.layout_style = .Some(move style)
+        }
+    })
+    1
+}
+
+/// Recompute each nested clipping plane after moving its origin. Passing
+/// the same world-space delta down the tree preserves each child's scale.
+priv fn transform_overlay_children(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, root: bevy.ecs.Entity, delta: bevy.math.Affine2
+) -> u64 {
+    let changes = 0u64
+    let pending = w.children(root)
+    while pending.try_pop() is .Some(id) {
+        if !w.matches_default_filters(id) { continue }
+        let .Ok(n) = try w.get(id) else { continue }
+        let .Some(parent) = w.parent(id) else { continue }
+        let .Ok(p) = try w.get(parent) else { continue }
+        let inherited = p.clip.children_clip(p.computed,p.global,p.style,p.ghost)
+        let clip = inherited.inherit(n)
+        let affine = delta.mul(n.global.affine)
+        if affine != n.global.affine || clip != n.clip {
+            let _ = w.modify(id,{ mut child, _ =>
+                child.global.affine = affine
+                child.clip = clip.clone()
+            })
+            changes += 1
+        }
+        if w.children_view(id) is .Some(children) {
+            for i in 0..children.len() { pending.push(children[i]) }
+        }
+    }
+    changes
+}
+
+priv fn position_arrow(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, placed: PlacedPopover,
+    anchor: bevy.math.Rect, panel: bevy.math.Affine2, ctx: bevy.ui.ValContext,
+    calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> u64 {
+    let .Ok(n) = try w.get(id) else { return 0 }
+    let .Some(arrow) = n.popover_arrow else { return 0 }
+    let .Some(inverse) = panel.try_inverse() else { return 0 }
+    let transform = n.style.transform
+    let scale = transform.scale
+    let size = n.computed.size.scale(n.computed.inverse_scale_factor).mul(bevy.math.Vec2.new(scale.x.abs(),scale.y.abs()))
+    let pos = PopoverArrowPosition.compute(placed.rect,anchor,placed.side,arrow.corner_margin,size.x)
+    let local = pos.center(placed.rect,size.y).sub(placed.rect.center()).scale(ctx.scale_factor)
+    let target = panel.transform_point(local)
+    let current = n.global.affine
+    let distance = target.sub(current.translation)
+    transform.translation = local_offset(n,ctx,inverse,distance,calculate)
+    transform.rotation = pos.rotation()
+    let zero = bevy.math.Vec2.splat(0.0)
+    let affine = bevy.math.Affine2 { x: zero, y: zero, translation: target }
+    if pos.points_at_anchor {
+        let rotation = bevy.ui.UiGlobalTransform.from_rotation(transform.rotation).affine
+        affine.x = panel.transform_vector(rotation.x).scale(scale.x)
+        affine.y = panel.transform_vector(rotation.y).scale(scale.y)
+    }
+    let count = place_overlay_node(mut w,id,transform,affine,.Some(pos))
+    if affine == current { return count }
+    let delta = if current.try_inverse() is .Some(inv) { affine.mul(inv) } else { bevy.math.Affine2 { translation: distance } }
+    count + transform_overlay_children(mut w,id,delta)
+}
+
+pub fn position_popover(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, base: bevy.ui.ValContext,
+    calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> u64 {
+    let .Ok(n) = try w.get(id) else { return 0 }
+    let .Some(pop) = n.popover else { return 0 }
+    let .Some(anchor) = popover_anchor_rect(w,id,n) else { return 0 }
+    let ctx = n.context(base)
+    if !(ctx.scale_factor > 0.0) { return 0 }
+    let window = ctx.physical_size.div(bevy.math.Vec2.splat(ctx.scale_factor))
+    let size = n.computed.size.scale(n.computed.inverse_scale_factor)
+    let .Some(placed) = pop.place(anchor,size,window) else { return 0 }
+    let affine = n.global.affine
+    let transform = n.style.transform
+    let basis = bevy.ui.UiGlobalTransform.from_rotation(transform.rotation).affine
+    basis.x = basis.x.scale(transform.scale.x)
+    basis.y = basis.y.scale(transform.scale.y)
+    let .Some(own_inverse) = basis.try_inverse() else { return 0 }
+    let .Some(inverse) = affine.mul(own_inverse).try_inverse() else { return 0 }
+    let center = affine.translation.scale(n.computed.inverse_scale_factor)
+    let delta = placed.rect.center().sub(center).scale(ctx.scale_factor)
+    transform.translation = local_offset(n,ctx,inverse,delta,calculate)
+    affine.translation = affine.translation.add(delta)
+    let count = place_overlay_node(mut w,id,transform,affine,.None)
+    if delta != bevy.math.Vec2.splat(0.0) {
+        count += transform_overlay_children(mut w,id,bevy.math.Affine2 { translation: delta })
+    }
+    for child in w.children(id) {
+        count += position_arrow(mut w,child,placed,anchor,affine,ctx,calculate)
+    }
+    count
+}

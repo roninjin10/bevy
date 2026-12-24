@@ -1,0 +1,158 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DragProxy {
+    pub pointer_id: bevy.picking.PointerId
+    pub offset: bevy.math.Vec2
+}
+
+/// A visual can outlive its original parent after it moves into an overlay.
+/// Keep its source identity until the initiating drag ends.
+pub struct DragProxyPlugin {
+    priv sources: Map<bevy.ecs.Entity,Option<bevy.ecs.Entity>>
+}
+
+pub fn DragProxyPlugin.new() -> DragProxyPlugin {
+    DragProxyPlugin { sources: Map.new() }
+}
+
+priv fn drag_visuals(w: bevy.ecs.World<bevy.ui.UiNode>) -> Vec<(bevy.ecs.Entity,DragProxy)> from {} {
+    let visuals: Vec<(bevy.ecs.Entity,DragProxy)> = []
+    w.inspect(.Default,{ move id, n =>
+        if n.drag_proxy is .Some(proxy) { visuals.push((id,proxy)) }
+    })
+    move visuals
+}
+
+priv fn drag_overlay(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let cursor = w.parent(id)
+    while cursor is .Some(parent) {
+        if (try w.get(parent)) is .Ok(node) {
+            if node.drag_overlay_root && w.matches_default_filters(parent) { return cursor }
+        }
+        cursor = w.parent(parent)
+    }
+    .None
+}
+
+/// Convert logical window coordinates to the overlay's logical UI space.
+pub fn DragProxy.position(
+    proxy: DragProxy, pointer: bevy.math.Vec2, viewport: bevy.math.Vec2, scale: f32,
+    center: bevy.math.Vec2, size: bevy.math.Vec2, inverse_scale_factor: f32
+) -> bevy.math.Vec2 {
+    let origin = center.sub(size.scale(0.5)).scale(inverse_scale_factor)
+    let logical = pointer.sub(viewport).div(bevy.math.Vec2.splat(scale.max(0.00000011920928955078125)))
+    logical.add(proxy.offset).sub(origin)
+}
+
+priv fn proxy_position(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, overlay: Option<bevy.ecs.Entity>, proxy: DragProxy,
+    pointers: [bevy.picking.Pointer], cameras: [bevy.picking.PickingCamera], scale: f32
+) -> Option<bevy.ui.Val2> {
+    let zero = bevy.math.Vec2.splat(0.0)
+    for p in pointers {
+        if p.id != proxy.pointer_id { continue }
+        let .Some(loc) = p.location else { continue }
+        let .Ok(node) = try w.get(overlay ?? id) else { return .None }
+        let viewport = zero
+        if node.computed_target is .Some(target) {
+            for camera in cameras {
+                if target.camera != .Some(camera.entity) { continue }
+                if camera.camera.logical_viewport_rect() is .Some(bounds) { viewport = bounds.min }
+                break
+            }
+        }
+        let pos = if overlay.is_some() {
+            proxy.position(loc.position,viewport,scale,node.global.affine.translation,node.computed.size,node.computed.inverse_scale_factor)
+        } else { proxy.position(loc.position,viewport,scale,zero,zero,1.0) }
+        return .Some(bevy.ui.Val2.px(pos.x,pos.y))
+    }
+    .None
+}
+
+priv fn place_proxy(mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, position: bevy.ui.Val2) {
+    let .Ok(n) = try w.get(id) else { return }
+    let anchored = n.layout_style is .Some(s) && s.position_type == .Absolute &&
+        s.inset.left == bevy.ui.ZERO && s.inset.top == bevy.ui.ZERO
+    if anchored && n.style.transform.translation == position { return }
+    let _ = w.modify(id,{ mut node, _ =>
+        if !anchored {
+            let style = node.layout_style.take() ?? bevy.ui.NodeStyle {}
+            style.position_type = .Absolute
+            style.inset.left = bevy.ui.ZERO
+            style.inset.top = bevy.ui.ZERO
+            node.layout_style = .Some(move style)
+        }
+        node.style.transform.translation = position
+    })
+}
+
+priv fn follow_proxies(
+    mut plugin: DragProxyPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointers: [bevy.picking.Pointer],
+    cameras: [bevy.picking.PickingCamera], scale: f32, track: bool, dragging: (bevy.picking.PointerId,bevy.ecs.Entity) -> bool
+) fails { bevy.ecs.ComponentError } {
+    plugin.sources.retain({ id, _ => (try w.get(id)) is .Ok(n) && n.drag_proxy.is_some() })
+    for (id,proxy) in drag_visuals(w) {
+        if !w.contains(id) { continue }
+        let overlay = drag_overlay(w,id)
+        if !plugin.sources.contains(id) {
+            let source = w.parent(id)
+            while source is .Some(ancestor) {
+                if dragging(proxy.pointer_id,ancestor) { break }
+                source = w.parent(ancestor)
+            }
+            w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])?
+            if overlay is .Some(root) && w.parent(id) != overlay {
+                // An existing ancestor cannot create a cycle.
+                let .Ok(_) = try w.add_child(root,id) else { fail .NotSpawned }
+            }
+            plugin.sources.insert(id,source)
+        }
+        if track {
+            let source = plugin.sources.lookup(id) ?? .None
+            if !(source is .Some(parent) && w.matches_default_filters(parent) && dragging(proxy.pointer_id,parent)) {
+                let _ = w.despawn(id)
+                let _ = plugin.sources.remove(id)
+                continue
+            }
+        }
+        if proxy_position(w,id,overlay,proxy,pointers,cameras,scale) is .Some(pos) { place_proxy(mut w,id,pos) }
+    }
+}
+
+pub fn DragProxyPlugin.update(
+    mut plugin: DragProxyPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointers: [bevy.picking.Pointer],
+    cameras: [bevy.picking.PickingCamera], events: bevy.picking.PointerEvents, scale: f32
+) fails { bevy.ecs.ComponentError } {
+    follow_proxies(mut plugin,mut w,pointers,cameras,scale,true,{ pointer, id => events.is_dragging_entity(pointer,.Primary,id) })?
+}
+
+/// For a UI without a picking event resource, only explicit events remove visuals.
+pub fn DragProxyPlugin.update_untracked(
+    mut plugin: DragProxyPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointers: [bevy.picking.Pointer],
+    cameras: [bevy.picking.PickingCamera], scale: f32
+) fails { bevy.ecs.ComponentError } {
+    follow_proxies(mut plugin,mut w,pointers,cameras,scale,false,{ _, _ => false })?
+}
+
+priv fn remove_proxies(
+    mut plugin: DragProxyPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointer: Option<bevy.picking.PointerId>
+) {
+    for (id,proxy) in drag_visuals(w) {
+        if pointer.is_some() && pointer != .Some(proxy.pointer_id) { continue }
+        let _ = w.despawn(id)
+        let _ = plugin.sources.remove(id)
+    }
+}
+
+pub fn DragProxyPlugin.pointer(
+    mut plugin: DragProxyPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, event: bevy.picking.PointerEvent
+) {
+    if event.kind is .DragEnd { .. } || event.kind is .Cancel(_) { remove_proxies(mut plugin,mut w,.Some(event.pointer_id)) }
+}
+
+pub fn DragProxyPlugin.keyboard(
+    mut plugin: DragProxyPlugin, mut w: bevy.ecs.World<bevy.ui.UiNode>, key: bevy.input.KeyboardInput
+) {
+    if key.key_code == .Escape && key.state.is_pressed() && !key.repeat { remove_proxies(mut plugin,mut w,.None) }
+}

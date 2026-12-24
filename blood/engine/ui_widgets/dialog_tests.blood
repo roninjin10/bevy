@@ -1,0 +1,126 @@
+namespace bevy.ui_widgets
+
+test "Dialog stack raises the ancestor on press, skips modals, caps floating layers and clears stale rows" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let stack = DialogStack {}
+    let focus = bevy.input_focus.InputFocus.new()
+    let visible = bevy.input_focus.InputFocusVisible {}
+    let dialogs: Vec<bevy.ecs.Entity> = []
+    for _ in 0..42 { dialogs.push(w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog {}) })?) }
+    let modal = w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog { modal: true }) })?
+    let child = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(dialogs[1],child)?
+    stack.sync(mut w,mut focus,mut visible,bevy.time.Duration {})?
+    assert w.tab_group(modal) is .Some(group) && group.modal
+    assert w.tab_group(dialogs[0]) is .Some(regular) && !regular.modal
+    assert w.get(modal)?.global_z_index.is_none()
+    assert bevy.a11y.describe(w,modal) is .Some(node) && node.role == .Dialog
+    for i in 0..42 { assert w.get(dialogs[i])?.global_z_index == .Some(if i >= 39 { 89i32 } else { 50+i.to_i32() }) }
+    let _ = stack.pointer(mut w,control_event(child,false),1.0)
+    assert w.get(dialogs[1])?.global_z_index == .Some(89) && w.get(dialogs[2])?.global_z_index == .Some(51)
+    assert w.despawn(dialogs[0])
+    let _ = w.modify(dialogs[2],{ mut n, _ => n.dialog = .None })
+    stack.sync(mut w,mut focus,mut visible,bevy.time.Duration {})?
+    assert w.get(dialogs[3])?.global_z_index == .Some(50)
+    w.clear_trackers()
+    stack.sync(mut w,mut focus,mut visible,bevy.time.Duration {})?
+    assert !w.bundle_changed(dialogs[3])
+}
+
+test "Dialog drag tracks its original translation at UI scale and clamps the pointer inside the window margin" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window,[.Window(bevy.window.Window { resolution: bevy.window.WindowResolution.new(400,300) }),.PrimaryWindow])?
+    let dialog = w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog {}) })?
+    let handle = w.spawn(bevy.ui.UiNode { dialog_drag_handle: true })?
+    let caption = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(dialog,handle)?
+    w.add_child(handle,caption)?
+    let stack = DialogStack {}
+    let _ = w.modify(dialog,{ mut n, _ => n.style.transform.translation = bevy.ui.Val2.px(50.0,30.0) })
+    let start = start_drag(caption)
+    start.location.position = bevy.math.Vec2.new(100.0,100.0)
+    let _ = stack.pointer(mut w,start,2.0)
+    let _ = stack.pointer(mut w,slider_pointer(caption,.Drag {
+        button: .Primary, delta: bevy.math.Vec2.splat(1.0), distance: bevy.math.Vec2.new(650.0,-300.0)
+    }),2.0)
+    assert w.get(dialog)?.style.transform.translation == bevy.ui.Val2.px(184.0,-4.0)
+    let _ = stack.pointer(mut w,drag_tab(caption,10.0),2.0)
+    assert w.get(dialog)?.style.transform.translation == bevy.ui.Val2.px(55.0,30.0)
+    assert clamped_pointer_offset(bevy.math.Vec2.new(2.0,98.0),bevy.math.Vec2.new(-8.0,8.0),bevy.math.Vec2.splat(100.0)) == bevy.math.Vec2.splat(0.0)
+    let _ = w.modify(dialog,{ mut n, _ => n.style.transform.translation = bevy.ui.Val2.percent(40.0,30.0) })
+    let _ = stack.pointer(mut w,start,1.0)
+    let _ = stack.pointer(mut w,drag_tab(caption,10.0),1.0)
+    assert w.get(dialog)?.style.transform.translation == bevy.ui.Val2.percent(40.0,30.0)
+}
+
+test "Dialog modal waits 100 milliseconds, initializes the last tab stop and preserves existing descendant focus" {
+    for keep in [false,true] {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let focus = bevy.input_focus.InputFocus.new()
+        let visible = bevy.input_focus.InputFocusVisible {}
+        let dialog = w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog { modal: true }) })?
+        let first = w.spawn(bevy.ui.UiNode {})?
+        let last = w.spawn(bevy.ui.UiNode {})?
+        for id in [first,last] {
+            w.add_child(dialog,id)?
+            w.insert_focus(id,[.TabIndex(0)],mut focus)?
+        }
+        let stack = DialogStack {}
+        stack.sync(mut w,mut focus,mut visible,bevy.time.Duration { secs: 9 })?
+        if keep { focus.set(first,.Pressed) }
+        stack.sync(mut w,mut focus,mut visible,bevy.time.Duration { secs: 9, nanos: 99999999 })?
+        assert !visible.value
+        stack.sync(mut w,mut focus,mut visible,bevy.time.Duration { secs: 9, nanos: 100000000 })?
+        assert visible.value
+        if keep { assert focus.is_focused(first) } else { assert focus.is_focused(last) }
+        focus.clear()
+        stack.sync(mut w,mut focus,mut visible,bevy.time.Duration { secs: 12 })?
+        assert focus.get().is_none()
+    }
+}
+
+test "Dialog modal barrier and Escape request closure and bubble to the owner without despawning" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut w)?
+    let owner = w.spawn(bevy.ui.UiNode {})?
+    let barrier = w.spawn(bevy.ui.UiNode { modal_barrier: true })?
+    let dialog = w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog { modal: true }) })?
+    let child = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(owner,barrier)?
+    w.add_child(barrier,dialog)?
+    w.add_child(dialog,child)?
+    let focus = bevy.input_focus.InputFocus.from_entity(child)
+    let visible = bevy.input_focus.InputFocusVisible {}
+    let caps = bevy.picking.PointerCaptureMap.new()
+    let observer = w.observe(bevy.reflect.TypeId.of<RequestClose>(),[owner])?
+    let request = widgets.pointer(mut w,control_event(barrier,false),mut caps,mut focus,mut visible,1.0)
+    assert request is .Close(e) && e.source == barrier
+    for click in [false,true] {
+        assert widgets.pointer(mut w,control_event(child,click),mut caps,mut focus,mut visible,1.0) == .Consume
+    }
+    assert widgets.pointer(mut w,control_event(barrier,true),mut caps,mut focus,mut visible,1.0) == .Consume
+    let delivered = 0u64
+    request.emit(w,{ mut on, event =>
+        assert on.original_event_target() == barrier && on.observer() == observer
+        assert event is .Close(close) && close.source == owner
+        delivered += 1
+    })
+    let messages = bevy.input.KeyboardMessages.new()
+    let reader = messages.keys.cursor()
+    for i in 0..3 {
+        let key = keystroke(.Escape,.Escape,.None)
+        key.repeat = i == 1
+        if i == 2 { key.state = .Released }
+        let _ = messages.keys.write(move key)
+    }
+    let responses = widgets.keyboard(mut w,mut focus,mut visible,messages.keys,mut reader)
+    assert responses.len() == 1 && responses[0] == .Close(RequestClose { source: dialog })
+    responses[0].emit(w,{ mut on, event =>
+        assert on.original_event_target() == dialog && on.observer() == observer
+        assert event is .Close(close) && close.source == owner
+        delivered += 1
+    })
+    responses[0].self_update(mut w)
+    assert delivered == 2 && w.contains(dialog) && w.contains(barrier)
+}

@@ -1,0 +1,119 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum PopoverSide { Top, Bottom, Left, Right }
+
+pub fn PopoverSide.mirror(side: PopoverSide) -> PopoverSide {
+    match side { .Top => .Bottom, .Bottom => .Top, .Left => .Right, .Right => .Left }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum PopoverAlign { Start, Center, End }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct PopoverPlacement {
+    pub side: PopoverSide = .Bottom
+    pub align: PopoverAlign = .Start
+    pub gap: f32 = 0.0
+}
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct Popover {
+    pub positions: Vec<PopoverPlacement> = []
+    pub window_margin: f32 = 0.0
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum PopoverAnchor { Parent, Entity(bevy.ecs.Entity), Point(bevy.math.Vec2) }
+
+@derive(Copy, Eq)
+pub struct PlacedPopover {
+    pub rect: bevy.math.Rect
+    pub side: PopoverSide
+}
+
+priv fn aligned_interval(align: PopoverAlign, low: f32, high: f32, length: f32) -> (f32,f32) {
+    match align {
+        .Start => (low,low+length),
+        .End => (high-length,high),
+        .Center => {
+            let pos = low+(high-low-length)*0.5
+            (pos,pos+length)
+        }
+    }
+}
+
+pub fn PopoverPlacement.bounds(p: PopoverPlacement, anchor: bevy.math.Rect, size: bevy.math.Vec2) -> bevy.math.Rect {
+    let (left,right) = match p.side {
+        .Left => { let end = anchor.min.x-p.gap; (end-size.x,end) },
+        .Right => { let start = anchor.max.x+p.gap; (start,start+size.x) },
+        .Top | .Bottom => aligned_interval(p.align,anchor.min.x,anchor.max.x,size.x)
+    }
+    let (top,bottom) = match p.side {
+        .Top => { let end = anchor.min.y-p.gap; (end-size.y,end) },
+        .Bottom => { let start = anchor.max.y+p.gap; (start,start+size.y) },
+        .Left | .Right => aligned_interval(p.align,anchor.min.y,anchor.max.y,size.y)
+    }
+    bevy.math.Rect { min: bevy.math.Vec2.new(left,top), max: bevy.math.Vec2.new(right,bottom) }
+}
+
+/// Candidate order breaks ties. The visible part only determines the score,
+/// leaving the selected rectangle at its requested size and location.
+pub fn Popover.place(
+    pop: Popover, anchor: bevy.math.Rect, size: bevy.math.Vec2, window: bevy.math.Vec2
+) -> Option<PlacedPopover> {
+    let viewport = bevy.math.Rect { min: bevy.math.Vec2.splat(0.0), max: window }.inflate(-pop.window_margin)
+    let best = std.f32.MAX
+    let result: Option<PlacedPopover> = .None
+    for p in pop.positions {
+        let rect = p.bounds(anchor,size)
+        let clipped = rect.area()-rect.intersect(viewport).area()
+        if clipped < best {
+            best = clipped
+            result = .Some(PlacedPopover { rect, side: p.side })
+        }
+    }
+    result
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct PopoverArrow { pub corner_margin: f32 = 0.0 }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct PopoverArrowPosition {
+    pub edge: PopoverSide = .Bottom
+    pub offset: f32 = 0.0
+    pub points_at_anchor: bool = false
+}
+
+pub fn PopoverArrowPosition.compute(
+    pop: bevy.math.Rect, anchor: bevy.math.Rect, side: PopoverSide, margin: f32, arrow_width: f32
+) -> PopoverArrowPosition {
+    let edge = side.mirror()
+    let (start,length,low,high) = match edge {
+        .Top | .Bottom => (pop.min.x,pop.width(),anchor.min.x,anchor.max.x),
+        .Left | .Right => (pop.min.y,pop.height(),anchor.min.y,anchor.max.y)
+    }
+    let target = (low+high)*0.5-start
+    let clearance = margin+arrow_width*0.5
+    let offset = if length <= 2.0*clearance { length*0.5 } else { target.clamp(clearance,length-clearance) }
+    let tip = start+offset
+    PopoverArrowPosition { edge, offset, points_at_anchor: tip >= low-0.5 && tip <= high+0.5 }
+}
+
+pub fn PopoverArrowPosition.center(p: PopoverArrowPosition, pop: bevy.math.Rect, height: f32) -> bevy.math.Vec2 {
+    let half = height*0.5
+    match p.edge {
+        .Top => bevy.math.Vec2.new(pop.min.x+p.offset,pop.min.y-half),
+        .Bottom => bevy.math.Vec2.new(pop.min.x+p.offset,pop.max.y+half),
+        .Left => bevy.math.Vec2.new(pop.min.x-half,pop.min.y+p.offset),
+        .Right => bevy.math.Vec2.new(pop.max.x+half,pop.min.y+p.offset)
+    }
+}
+
+pub fn PopoverArrowPosition.rotation(p: PopoverArrowPosition) -> bevy.math.Rot2 {
+    match p.edge {
+        .Top => bevy.math.IDENTITY, .Right => bevy.math.QUARTER_TURN,
+        .Bottom => bevy.math.HALF_TURN, .Left => bevy.math.QUARTER_TURN.inverse()
+    }
+}

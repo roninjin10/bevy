@@ -1,0 +1,155 @@
+namespace bevy.ui_widgets
+
+priv fn resize_handle(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, edge: bevy.ui.NodeEdge) -> bevy.ecs.Entity {
+    for child in w.children(id) {
+        let .Ok(n) = try w.get(child) else { continue }
+        if n.resize_handle == .Some(edge) { return child }
+    }
+    assert false
+    id
+}
+
+test "Dialog resize places twelve external handles on eight edges and removes only its own handles" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let outside = w.spawn(bevy.ui.UiNode {})?
+    set_dialog_resize(mut w,outside,.Some(DialogResize {}))?
+    assert w.children(outside).is_empty()
+    let parent = w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog {}) })?
+    let nested = w.spawn(bevy.ui.UiNode { dialog: .Some(Dialog {}) })?
+    w.add_child(parent,nested)?
+    for d in [parent,nested] {
+        set_dialog_resize(mut w,d,.Some(DialogResize {}))?
+        set_dialog_resize(mut w,d,.Some(DialogResize {}))?
+    }
+    assert w.children(parent).len() == 13 && w.children(nested).len() == 12
+    for edge in bevy.ui.NodeEdge.all() {
+        let n = w.get(resize_handle(w,parent,edge))?
+        assert n.z_index == .Some(10)
+        let .Some(style) = n.layout_style else { assert false; return }
+        assert style.position_type == .Absolute
+        let dir = edge.direction()
+        if dir.x < 0 { assert style.inset.left == .Px(-6.0) }
+        if dir.x > 0 { assert style.inset.right == .Px(-6.0) }
+        if dir.y < 0 { assert style.inset.top == .Px(-6.0) }
+        if dir.y > 0 { assert style.inset.bottom == .Px(-6.0) }
+        if edge.is_corner() {
+            assert style.width.preferred == .Px(14.0) && style.height.preferred == .Px(6.0)
+        } else if dir.x == 0 {
+            assert style.inset.left == .Px(8.0) && style.inset.right == .Px(8.0)
+        } else { assert style.inset.top == .Px(8.0) && style.inset.bottom == .Px(8.0) }
+    }
+    set_dialog_resize(mut w,parent,.None)?
+    assert w.children(parent) == [nested] && w.children(nested).len() == 12
+}
+
+priv fn dialog_size_node() -> bevy.ui.UiNode from {} {
+    bevy.ui.UiNode {
+        dialog: .Some(Dialog {}),
+        layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(140.0), min: .Px(80.0), max: .Px(170.0) },
+            height: bevy.ui.AxisStyle { preferred: .Px(90.0), max: .Px(115.0) }
+        }),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(240.0,160.0), inverse_scale_factor: 0.5 },
+        style: bevy.ui.NodeGeometry { transform: bevy.ui.UiTransform { translation: bevy.ui.Val2.px(100.0,100.0) } }
+    }
+}
+
+test "Dialog resize uses laid out size, moves only grabbed sides and respects own limits and scale" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let win = w.spawn_empty()?
+    w.insert_window(win,[.Window(bevy.window.Window { resolution: bevy.window.WindowResolution.new(800,600) }),.PrimaryWindow])?
+    let stack = DialogStack {}
+    for edge in bevy.ui.NodeEdge.all() {
+        let id = w.spawn(dialog_size_node())?
+        set_dialog_resize(mut w,id,.Some(DialogResize { min_size: bevy.math.Vec2.new(60.0,40.0) }))?
+        let handle = resize_handle(w,id,edge)
+        let start = start_drag(handle)
+        start.location.position = bevy.math.Vec2.splat(200.0)
+        assert stack.pointer(mut w,start,2.0) == .Consume
+        let dir = edge.direction()
+        for distance in [12.0f32,300.0] {
+            let drag = slider_pointer(handle,.Drag { button: .Primary, distance: bevy.math.Vec2.splat(distance), delta: bevy.math.Vec2.splat(1.0) })
+            assert stack.pointer(mut w,drag,2.0) == .Consume
+            let node = w.get(id)?
+            let .Some(style) = node.layout_style else { assert false; return }
+            let shift = if distance == 12.0 { 6.0f32 } else { 40.0f32 }
+            let x = if dir.x < 0 { 100.0 + shift } else { 100.0 }
+            let y = if dir.y < 0 { 100.0 + shift } else { 100.0 }
+            assert node.style.transform.translation == bevy.ui.Val2.px(x,y)
+            let width = if dir.x == 0 { 140.0 } else if dir.x < 0 { 120.0 - shift } else { (120.0f32+distance/2.0).min(170.0) }
+            let height = if dir.y == 0 { 90.0 } else if dir.y < 0 { 80.0 - shift } else { (80.0f32+distance/2.0).min(115.0) }
+            assert style.width.preferred == .Px(width) && style.height.preferred == .Px(height)
+        }
+        let end = slider_pointer(handle,.DragEnd { button: .Primary, distance: bevy.math.Vec2.splat(300.0) })
+        assert stack.pointer(mut w,end,2.0) == .Consume
+        w.clear_trackers()
+        assert stack.pointer(mut w,drag_tab(handle,10.0),2.0) == .Consume
+        assert !w.bundle_changed(id)
+    }
+}
+
+test "Dialog resize commits a new size only if it can keep the opposite edge fixed" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let win = w.spawn_empty()?
+    w.insert_window(win,[.Window(bevy.window.Window { resolution: bevy.window.WindowResolution.new(800,600) }),.PrimaryWindow])?
+    let stack = DialogStack {}
+    let source = dialog_size_node()
+    source.style.transform.translation = bevy.ui.Val2.all(.Vw(2.0))
+    let id = w.spawn(move source)?
+    set_dialog_resize(mut w,id,.Some(DialogResize {}))?
+    for edge in bevy.ui.NodeEdge.all() {
+        let handle = resize_handle(w,id,edge)
+        let start = start_drag(handle)
+        start.location.position = bevy.math.Vec2.splat(200.0)
+        assert stack.pointer(mut w,start,1.0) == .Consume
+        w.clear_trackers()
+        let drag = slider_pointer(handle,.Drag { button: .Primary, distance: bevy.math.Vec2.splat(8.0), delta: bevy.math.Vec2.splat(8.0) })
+        assert stack.pointer(mut w,drag,1.0) == .Consume
+        let dir = edge.direction()
+        let allowed = dir.x >= 0 && dir.y >= 0
+        assert w.bundle_changed(id) == allowed
+        assert w.get(id)?.style.transform.translation == bevy.ui.Val2.all(.Vw(2.0))
+        let _ = w.modify(id,{ mut n, _ => n.layout_style = dialog_size_node().layout_style })
+    }
+}
+
+test "Dialog resize picks the outer strip from the window, tracks beyond the handle and ends on release" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let messages = bevy.window.WindowMessages.new()
+        let view = UiInput.new(mut w,messages)?
+        let stack = bevy.ui.UiStack.new()
+        let root = w.spawn(bevy.ui.UiNode { target_camera: .Some(view.camera), layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(400.0) }, height: bevy.ui.AxisStyle { preferred: .Px(300.0) }
+        }) })?
+        let node = dialog_size_node()
+        let style = bevy.ui.NodeStyle {
+            position_type: .Absolute, border: bevy.ui.UiRect.all(.Px(1.0)),
+            width: bevy.ui.AxisStyle { preferred: .Px(120.0) }, height: bevy.ui.AxisStyle { preferred: .Px(80.0) }
+        }
+        node.layout_style = .Some(move style)
+        let id = w.spawn(move node)?
+        w.add_child(root,id)?
+        for entry in [root,id] { w.insert_spatial(entry,[.Visibility(.Inherited)])? }
+        set_dialog_resize(mut w,id,.Some(DialogResize {}))?
+        let right = resize_handle(w,id,.Right)
+        let size = bevy.window.WindowResolution.new(400,300)
+        let now = bevy.time.Duration {}
+        for x in [217.0f64,223.0,253.0,275.0] {
+            let _ = messages.raw.write(.CursorMoved(bevy.window.RawCursorMoved {
+                window: root, physical_position: bevy.math.DVec2.new(x,141.0)
+            }))
+            if x == 223.0 { send_button(mut messages,root,.Pressed) }
+            if x == 253.0 { send_button(mut messages,root,.Released) }
+            let _ = view.update(mut w,mut stack,messages,root,size,1.0,now)?
+            if x == 217.0 { assert view.hovered(w,id) && !view.hovered(w,right) }
+            if x == 223.0 { assert view.hovered(w,right) }
+            let current = w.get(id)?
+            let .Some(layout) = current.layout_style else { assert false; return }
+            assert layout.width.preferred == .Px(if x < 253.0 { 120.0 } else { 150.0 })
+            assert current.style.transform.translation == bevy.ui.Val2.px(100.0,100.0)
+        }
+        assert w.get(right)?.resize_state.is_none()
+        assert w.get(id)?.computed.size == bevy.math.Vec2.new(150.0,80.0)
+    }
+}

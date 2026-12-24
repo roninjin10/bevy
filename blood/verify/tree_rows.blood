@@ -1,0 +1,46 @@
+namespace parity
+
+priv fn ui_tree_rows(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    if data.len() != 98304 { fail .UiTreeRowsMismatch }
+    let compared: Option<()> = try compare_tree_rows(data)
+    if compared.is_none() { fail .UiTreeRowsMismatch }
+}
+
+priv fn compare_tree_rows(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError
+} {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let root = world.spawn(bevy.ui.UiNode { tree_view: .Some(bevy.ui_widgets.TreeView {}) })?
+    let ids: Vec<bevy.ecs.Entity> = [root]
+    let focus = bevy.input_focus.InputFocus.new()
+    for i in 1..12 {
+        let id = world.spawn(bevy.ui.UiNode { tree_children: i >= 7 })?
+        if i < 7 { bevy.ui_widgets.attach_tree_item(mut world,id,bevy.ui_widgets.TreeItem {},mut focus)? }
+        ids.push(id)
+    }
+    let parents = [0u64,7,8,8,10,11,7,0,1,2,9,3]
+    for i in 1..12 { world.add_child(ids[parents[i]],ids[i])? }
+    for i in 0..8192 {
+        if i == 4096 { world.add_child(ids[4],ids[11])? }
+        for j in 0..6 {
+            let mask = 1u64 << j
+            let item = bevy.ui_widgets.TreeItem { expandable: true, expanded: (i & mask) != 0, disabled: (i & (mask << 6)) != 0 }
+            let _ = world.modify(ids[j+1],{ mut node, _ => node.tree_item = .Some(item) })
+        }
+        bevy.ui_widgets.update_tree_views(mut world,mut focus)?
+        let .Some(tree) = world.get(root)?.tree_view else { fail .UiTreeRowsMismatch }
+        if tree.visible_rows.len() > 6 { fail .UiTreeRowsMismatch }
+        for j in 0..6 {
+            let expected = data[i*12+j].to_u64()
+            let .Some(item) = world.get(ids[j+1])?.tree_item else { fail .UiTreeRowsMismatch }
+            let level = data[i*12+j+6].to_u32()
+            let actual = tree.visible_rows.get_cloned(j)
+            let target: Option<bevy.ecs.Entity> = if expected == 0 { .None } else { .Some(ids[expected]) }
+            if actual != target || item.level != level {
+                let got = item.level
+                std.sys.Stdio.write_out("Tree $i slot $j expected row $expected and level $level, got level $got\n")?
+                fail .UiTreeRowsMismatch
+            }
+        }
+    }
+}

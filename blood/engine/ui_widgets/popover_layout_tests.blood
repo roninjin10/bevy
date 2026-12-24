@@ -1,0 +1,163 @@
+namespace bevy.ui_widgets
+
+priv fn pop_node(x: f32, y: f32, width: f32, height: f32) -> bevy.ui.UiNode from {} {
+    let size = bevy.math.Vec2.new(width,height)
+    bevy.ui.UiNode { layout: .Some(bevy.ui.LayoutBox { size, unrounded_size: size, location: bevy.math.Vec2.new(x,y) }) }
+}
+
+priv fn bottom_popover() -> Popover from {} {
+    Popover { positions: [PopoverPlacement { side: .Bottom, align: .Center, gap: 6.0 }] }
+}
+
+test "Popover point anchors at double scale move children and clip regions on the same frame" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(800.0,600.0), scale_factor: 2.0 }
+    let panel = pop_node(40.0,50.0,160.0,100.0)
+    panel.popover = .Some(bottom_popover())
+    panel.popover_anchor = .Point(bevy.math.Vec2.new(200.0,100.0))
+    panel.style.overflow = bevy.ui.Overflow { x: .Clip, y: .Clip }
+    let id = w.spawn(move panel)?
+    let child = w.spawn(pop_node(140.0,10.0,40.0,40.0))?
+    w.add_child(id,child)?
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    let placed = w.get(id)?
+    assert placed.global.affine.translation == bevy.math.Vec2.new(400.0,262.0)
+    assert placed.style.transform.translation == bevy.ui.Val2.px(140.0,81.0)
+    assert placed.layout_style is .Some(s) && s.position_type == .Absolute
+    let item = w.get(child)?
+    assert item.global.affine.translation == bevy.math.Vec2.new(480.0,242.0)
+    assert item.contains_point(bevy.math.Vec2.new(472.0,242.0))
+    assert !item.contains_point(bevy.math.Vec2.new(487.0,242.0))
+    w.clear_trackers()
+    assert bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 }) == 0
+    assert !w.bundle_changed(id) && !w.bundle_changed(child)
+}
+
+test "Popover parent ignores border and scale and rejects anchors on other cameras or missing entities" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let camera = w.spawn_empty()?
+    let other = w.spawn_empty()?
+    let target = bevy.ui.ComputedUiTarget { camera: .Some(camera), physical_size: bevy.math.UVec2 { x: 800, y: 600 } }
+    let ctx = bevy.ui.ValContext {}
+    let node = pop_node(160.0,80.0,80.0,40.0)
+    node.computed_target = .Some(target)
+    node.style.transform.scale = bevy.math.Vec2.splat(3.0)
+    let box = node.layout.take() ?? bevy.ui.LayoutBox {}
+    box.border = bevy.ui.BorderRect { min_inset: bevy.math.Vec2.splat(3.0), max_inset: bevy.math.Vec2.splat(5.0) }
+    node.layout = .Some(move box)
+    let anchor = w.spawn(move node)?
+    let panel = pop_node(0.0,0.0,100.0,60.0)
+    panel.computed_target = .Some(target)
+    panel.popover = .Some(bottom_popover())
+    let id = w.spawn(move panel)?
+    w.add_child(anchor,id)?
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    let expected = bevy.math.Vec2.new(200.0,152.0)
+    assert w.get(id)?.global.affine.translation == expected
+    assert w.get(id)?.global.affine.x == bevy.math.Vec2.new(1.0,0.0)
+    let _ = w.modify(id,{ mut n, _ => n.popover_anchor = .Entity(anchor) })
+    let mismatch = target
+    mismatch.camera = .Some(other)
+    let _ = w.modify(anchor,{ mut n, _ =>
+        n.style.transform.translation = bevy.ui.Val2.px(25.0,50.0)
+        n.computed_target = .Some(mismatch)
+    })
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    assert w.get(id)?.global.affine.translation == expected
+    let _ = w.modify(anchor,{ mut n, _ => n.computed_target = .Some(target) })
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    let next = expected.add(bevy.math.Vec2.new(25.0,50.0))
+    assert w.get(id)?.global.affine.translation == next
+    assert w.detach_child(anchor,id) && w.despawn(anchor)
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    assert w.get(id)?.global.affine.translation == next
+}
+
+test "Popover arrow tips follow a flip, hide when occluded by a corner, and recover at double scale" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(800.0,600.0), scale_factor: 2.0 }
+    let panel = pop_node(0.0,0.0,160.0,100.0)
+    panel.popover = .Some(Popover { positions: [
+        PopoverPlacement { side: .Bottom, align: .Center, gap: 6.0 },
+        PopoverPlacement { side: .Top, align: .Center, gap: 6.0 }
+    ] })
+    panel.popover_anchor = .Point(bevy.math.Vec2.new(200.0,275.0))
+    let id = w.spawn(move panel)?
+    let arrow = w.spawn(pop_node(0.0,0.0,24.0,12.0))?
+    let child = w.spawn(pop_node(2.0,2.0,20.0,8.0))?
+    w.add_child(id,arrow)?
+    w.add_child(arrow,child)?
+    attach_popover_arrow(mut w,arrow,PopoverArrow { corner_margin: 10.0 })?
+    assert w.pickable(arrow) == .Some(bevy.picking.IGNORE)
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    let placed = w.get(arrow)?
+    assert placed.popover_arrow_position == .Some(PopoverArrowPosition { edge: .Bottom, offset: 40.0, points_at_anchor: true })
+    assert placed.global.affine.translation == bevy.math.Vec2.new(400.0,544.0)
+    assert placed.style.transform.rotation == bevy.math.HALF_TURN
+    assert placed.layout_style is .Some(s) && s.position_type == .Absolute
+    assert w.get(child)?.global == placed.global
+    let _ = w.modify(id,{ mut n, _ =>
+        n.popover = .Some(Popover { positions: [PopoverPlacement { side: .Bottom, gap: 6.0 }] })
+        n.popover_anchor = .Point(bevy.math.Vec2.new(200.0,80.0))
+    })
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    let hidden = w.get(arrow)?
+    assert hidden.popover_arrow_position == .Some(PopoverArrowPosition { edge: .Top, offset: 16.0 })
+    assert hidden.global.affine.determinant() == 0.0 && w.get(child)?.global.affine.determinant() == 0.0
+    let _ = w.modify(id,{ mut n, _ => n.popover = .Some(bottom_popover()) })
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    let shown = w.get(arrow)?
+    assert shown.style.transform.rotation == bevy.math.IDENTITY
+    assert shown.global.affine.translation == bevy.math.Vec2.new(400.0,166.0)
+    assert shown.global.affine.determinant() == 1.0 && w.get(child)?.global == shown.global
+    let _ = w.modify(arrow,{ mut n, _ => n.style.transform.scale = bevy.math.Vec2.splat(0.0) })
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+    assert w.get(arrow)?.global.affine.translation == bevy.math.Vec2.new(400.0,172.0)
+    assert w.get(child)?.global.affine.translation == bevy.math.Vec2.new(400.0,172.0)
+}
+
+test "Popover converts window displacement to parent coordinates and leaves a singular frame alone" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(800.0,600.0) }
+    for scale in [0.0f32,1.0,2.0] {
+        let node = bevy.ui.UiNode {
+            popover: .Some(bottom_popover()), popover_anchor: .Point(bevy.math.Vec2.new(300.0,200.0)),
+            global: bevy.ui.UiGlobalTransform.from_scale(bevy.math.Vec2.splat(scale)),
+            computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(80.0,50.0) }
+        }
+        node.global.affine.translation = bevy.math.Vec2.new(120.0,420.0)
+        let id = w.spawn(move node)?
+        let _ = position_popover(mut w,id,ctx,{ _, mut _ => 0.0 })
+        let panel = w.get(id)?
+        if scale == 0.0 {
+            assert panel.global.affine.translation == bevy.math.Vec2.new(120.0,420.0)
+            assert panel.style.transform.translation == bevy.ui.Val2.px(0.0,0.0)
+        } else {
+            assert panel.global.affine.translation == bevy.math.Vec2.new(300.0,231.0)
+            assert panel.style.transform.translation == bevy.ui.Val2.px(180.0/scale,-189.0/scale)
+        }
+    }
+}
+
+test "Popover arrow rotates and scales around its panel center with no second frame drift" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(800.0,600.0) }
+    let panel = pop_node(0.0,0.0,100.0,60.0)
+    panel.popover = .Some(bottom_popover())
+    panel.popover_anchor = .Point(bevy.math.Vec2.new(400.0,300.0))
+    panel.style.transform.rotation = bevy.math.QUARTER_TURN
+    panel.style.transform.scale = bevy.math.Vec2.splat(0.5)
+    let id = w.spawn(move panel)?
+    let arrow = w.spawn(pop_node(0.0,0.0,20.0,9.0))?
+    w.add_child(id,arrow)?
+    attach_popover_arrow(mut w,arrow,PopoverArrow {})?
+    for i in 0..3 {
+        let count = bevy.ui.update_computed_nodes(mut w,ctx,{ _, mut _ => 0.0 })
+        let center = w.get(id)?.global.affine.translation
+        let matrix = w.get(arrow)?.global.affine
+        assert center == bevy.math.Vec2.new(400.0,336.0)
+        assert matrix.translation == bevy.math.Vec2.new(417.25,336.0)
+        assert matrix.x == bevy.math.Vec2.new(0.0,0.5) && matrix.y == bevy.math.Vec2.new(-0.5,0.0)
+        if i > 0 { assert count == 0 }
+    }
+}

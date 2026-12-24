@@ -1,0 +1,157 @@
+namespace bevy.ui_widgets
+
+priv fn proxy_visual(pointer_id: bevy.picking.PointerId) -> bevy.ui.UiNode from {} {
+    bevy.ui.UiNode {
+        drag_proxy: .Some(DragProxy { pointer_id, offset: bevy.math.Vec2.new(10.0,5.0) }),
+        layout_style: .Some(bevy.ui.NodeStyle {
+            inset: bevy.ui.UiRect.all(.Percent(50.0)), width: bevy.ui.AxisStyle { preferred: .Px(25.0) }
+        }),
+        style: bevy.ui.NodeGeometry { transform: bevy.ui.UiTransform {
+            rotation: bevy.math.Rot2.degrees(45.0), scale: bevy.math.Vec2.new(0.5,2.0)
+        } }
+    }
+}
+
+test "Drag proxy captures its own source before reparenting, preserving the visual and nearest overlay" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let root = w.spawn(bevy.ui.UiNode { drag_overlay_root: true })?
+    let overlay = w.spawn(bevy.ui.UiNode {
+        drag_overlay_root: true, global: bevy.ui.UiGlobalTransform.from_xy(40.0,60.0),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(40.0,20.0), inverse_scale_factor: 0.5 }
+    })?
+    w.add_child(root,overlay)?
+    let source = w.spawn(bevy.ui.UiNode {})?
+    let other = w.spawn(bevy.ui.UiNode {})?
+    w.add_child(overlay,source)?
+    w.add_child(overlay,other)?
+    let id = w.spawn(proxy_visual(.Mouse))?
+    w.add_child(source,id)?
+    let state = bevy.picking.PickingState.new()
+    state.pointers.push(bevy.picking.Pointer { id: .Mouse })
+    let gestures = bevy.picking.PointerEvents.new()
+    let hit = bevy.picking.HitData { camera: root, depth: 0.0 }
+    for i in 0..2 {
+        state.begin_frame()
+        let position = bevy.math.Vec2.new(if i == 0 { 90.0 } else { 100.0 },200.0)
+        let _ = state.input.write(bevy.picking.PointerInput {
+            pointer_id: .Mouse, location: bevy.picking.Location { target: .Window(root), position },
+            action: if i == 0 { .Press(.Primary) } else { .Move { delta: bevy.math.Vec2.new(10.0,0.0) } }
+        })
+        state.process_input(w,[])
+        let _ = state.hits.write(bevy.picking.PointerHits { pointer: .Mouse, order: 0.0, picks: [(source,hit)] })
+        state.update_hover(mut w)?
+        gestures.update(w,state,bevy.time.Duration {})
+    }
+    assert gestures.is_dragging_entity(.Mouse,.Primary,source)
+    assert !gestures.is_dragging_entity(.Mouse,.Primary,other)
+    let plugin = DragProxyPlugin.new()
+    plugin.update(mut w,state.pointers,[],gestures,2.0)?
+    assert w.parent(id) == .Some(overlay)
+    assert w.pickable(id) == .Some(bevy.picking.IGNORE)
+    let node = w.get(id)?
+    let .Some(style) = node.layout_style else { assert false; return }
+    assert style.position_type == .Absolute && style.inset.top == .Px(0.0) && style.inset.left == .Px(0.0)
+    assert style.inset.right == .Percent(50.0) && style.width.preferred == .Px(25.0)
+    assert node.style.transform.translation == bevy.ui.Val2.px(50.0,80.0)
+    state.pointers[0].location = .Some(bevy.picking.Location { target: .Window(root), position: bevy.math.Vec2.new(140.0,110.0) })
+    plugin.update(mut w,state.pointers,[],gestures,2.0)?
+    let moved = w.get(id)?.style.transform
+    assert moved.translation == bevy.ui.Val2.px(70.0,35.0)
+    assert moved.scale == bevy.math.Vec2.new(0.5,2.0) && moved.rotation == bevy.math.Rot2.degrees(45.0)
+    w.clear_trackers()
+    plugin.update(mut w,state.pointers,[],gestures,2.0)?
+    assert !w.bundle_changed(id)
+    assert w.despawn(source) && w.contains(id)
+    plugin.update(mut w,state.pointers,[],gestures,2.0)?
+    assert !w.contains(id)
+}
+
+test "Drag proxy uses viewport origin, keeps a parent without an overlay and tolerates missing pointers" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let root = w.spawn(bevy.ui.UiNode {})?
+    let id = w.spawn(proxy_visual(.Touch(4)))?
+    w.add_child(root,id)?
+    let _ = w.modify(id,{ mut n, _ => n.computed_target = .Some(bevy.ui.ComputedUiTarget { camera: .Some(root) }) })
+    let plugin = DragProxyPlugin.new()
+    plugin.update_untracked(mut w,[],[],1.0)?
+    assert w.parent(id) == .Some(root) && w.pickable(id) == .Some(bevy.picking.IGNORE)
+    assert w.get(id)?.style.transform.translation == bevy.ui.Val2.px(0.0,0.0)
+    let camera = bevy.camera.Camera {
+        viewport: .Some(bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2 { x: 100, y: 200 }, physical_size: bevy.math.UVec2 { x: 800, y: 400 }
+        }),
+        computed: bevy.camera.ComputedCameraValues {
+            target_info: .Some(bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2 { x: 1600, y: 900 }, scale_factor: 2.0 })
+        }
+    }
+    let cameras = [bevy.picking.PickingCamera {
+        entity: root, camera: move camera, target: .Some(.Window(root)),
+        transform: bevy.transform.GlobalTransform {}, projection: .Orthographic(bevy.camera.OrthographicProjection.default_2d())
+    }]
+    let ps = [bevy.picking.Pointer { id: .Touch(4), location: .Some(bevy.picking.Location {
+        target: .Window(root), position: bevy.math.Vec2.new(100.0,200.0)
+    }) }]
+    plugin.update_untracked(mut w,ps,cameras,2.0)?
+    assert w.parent(id) == .Some(root) && w.get(id)?.style.transform.translation == bevy.ui.Val2.px(35.0,55.0)
+    plugin.update(mut w,ps,cameras,bevy.picking.PointerEvents.new(),1.0)?
+    assert !w.contains(id)
+}
+
+test "Drag proxy end and cancel remove a single pointer while Escape removes all remaining proxies" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let plugin = DragProxyPlugin.new()
+    let source = w.spawn(bevy.ui.UiNode {})?
+    let mouse = w.spawn(proxy_visual(.Mouse))?
+    let touch = w.spawn(proxy_visual(.Touch(1)))?
+    let other = w.spawn(proxy_visual(.Touch(2)))?
+    let end = slider_pointer(source,.DragEnd { button: .Primary, distance: bevy.math.Vec2.splat(10.0) })
+    plugin.pointer(mut w,end)
+    assert !w.contains(mouse) && w.contains(touch) && w.contains(other)
+    let cancel = slider_pointer(source,.Cancel(bevy.picking.HitData { camera: source, depth: 0.0 }))
+    cancel.pointer_id = .Touch(2)
+    plugin.pointer(mut w,cancel)
+    assert w.contains(touch) && !w.contains(other)
+    let fresh = w.spawn(proxy_visual(.Mouse))?
+    let key = keystroke(.Escape,.Escape,.None)
+    key.repeat = true
+    plugin.keyboard(mut w,key)
+    assert w.contains(fresh) && w.contains(touch)
+    key.repeat = false
+    plugin.keyboard(mut w,key)
+    assert !w.contains(fresh) && !w.contains(touch) && w.contains(source)
+}
+
+test "Drag proxy follows a window drag until release through UiInput" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let messages = bevy.window.WindowMessages.new()
+        let input = UiInput.new(mut w,messages)?
+        let stack = bevy.ui.UiStack.new()
+        let root = w.spawn(bevy.ui.UiNode {
+            target_camera: .Some(input.camera), drag_overlay_root: true, layout_style: .Some(bevy.ui.NodeStyle {
+                width: bevy.ui.AxisStyle { preferred: .Px(400.0) }, height: bevy.ui.AxisStyle { preferred: .Px(300.0) }
+            })
+        })?
+        let source = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(140.0) }, height: bevy.ui.AxisStyle { preferred: .Px(40.0) }
+        }) })?
+        w.add_child(root,source)?
+        for id in [root,source] { w.insert_spatial(id,[.Visibility(.Inherited)])? }
+        let size = bevy.window.WindowResolution.new(400,300)
+        let time = bevy.time.Duration {}
+        send_pointer(mut messages,root,30.0)
+        send_button(mut messages,root,.Pressed)
+        let _ = input.update(mut w,mut stack,messages,root,size,1.0,time)?
+        assert input.hovered(w,source)
+        let visual = w.spawn(proxy_visual(.Mouse))?
+        w.add_child(source,visual)?
+        send_pointer(mut messages,root,170.0)
+        let _ = input.update(mut w,mut stack,messages,root,size,1.0,time)?
+        assert w.parent(visual) == .Some(root)
+        assert w.get(visual)?.style.transform.translation == bevy.ui.Val2.px(180.0,29.0)
+        assert w.pickable(visual) == .Some(bevy.picking.IGNORE)
+        send_button(mut messages,root,.Released)
+        let _ = input.update(mut w,mut stack,messages,root,size,1.0,time)?
+        assert !w.contains(visual) && w.contains(source)
+    }
+}

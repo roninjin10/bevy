@@ -1,0 +1,132 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DialogResize {
+    pub min_size: bevy.math.Vec2 = bevy.math.Vec2 { x: 120.0, y: 60.0 }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DialogResizeState {
+    pub drag: DialogDragState
+    pub size: bevy.math.Vec2
+}
+
+priv fn resize_style(edge: bevy.ui.NodeEdge, horizontal: bool) -> bevy.ui.NodeStyle from {} {
+    let dir = edge.direction()
+    let style = bevy.ui.NodeStyle { position_type: .Absolute }
+    if dir.x < 0 { style.inset.left = .Px(-6.0) }
+    if dir.x > 0 { style.inset.right = .Px(-6.0) }
+    if dir.y < 0 { style.inset.top = .Px(-6.0) }
+    if dir.y > 0 { style.inset.bottom = .Px(-6.0) }
+    if edge.is_corner() {
+        style.width.preferred = .Px(if horizontal { 14.0 } else { 6.0 })
+        style.height.preferred = .Px(if horizontal { 6.0 } else { 14.0 })
+    } else if dir.x != 0 {
+        style.width.preferred = .Px(6.0)
+        style.inset.top = .Px(8.0)
+        style.inset.bottom = .Px(8.0)
+    } else {
+        style.height.preferred = .Px(6.0)
+        style.inset.left = .Px(8.0)
+        style.inset.right = .Px(8.0)
+    }
+    move style
+}
+
+/// Create both arms of each corner outside the content box. Removing
+/// resize handles leaves nested dialogs and their controls intact.
+pub fn set_dialog_resize(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, dialog: bevy.ecs.Entity, resize: Option<DialogResize>
+) fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let node = w.get(dialog)?
+    if node.dialog.is_none() || node.dialog_resize == resize { return }
+    if resize.is_none() {
+        let children = w.children(dialog)
+        for id in children {
+            let .Ok(child) = try w.get(id) else { continue }
+            if child.resize_handle.is_some() { let _ = w.despawn(id) }
+        }
+    } else if node.dialog_resize.is_none() {
+        let created: Vec<bevy.ecs.Entity> = []
+        errdefer { while created.try_pop() is .Some(id) { let _ = w.despawn(id) } }
+        for edge in bevy.ui.NodeEdge.all() {
+            for horizontal in [true,false] {
+                let id = w.spawn(bevy.ui.UiNode {
+                    resize_handle: .Some(edge), z_index: .Some(10),
+                    layout_style: .Some(resize_style(edge,horizontal))
+                })?
+                created.push(id)
+                w.add_child(dialog,id)?
+                w.insert_spatial(id,[.Visibility(.Inherited)])?
+                if !edge.is_corner() { break }
+            }
+        }
+    }
+    let _ = w.modify(dialog,{ mut n, _ => n.dialog_resize = resize })
+}
+
+pub fn resized_length(side: i32, start: f32, delta: f32, minimum: f32, style: bevy.ui.AxisStyle) -> (f32,f32) {
+    let low = if style.min is .Px(v) { minimum.max(v) } else { minimum }
+    let high = if style.max is .Px(v) { low.max(v) } else { std.f32.INFINITY }
+    if side == 1 { return ((start+delta).clamp(low,high),0.0) }
+    if side == -1 {
+        let length = (start-delta).clamp(low,high)
+        return (length,start-length)
+    }
+    (start,0.0)
+}
+
+priv fn resize_start(
+    n: bevy.ui.UiNode, event: bevy.picking.PointerEvent, scale: f32
+) -> Option<DialogResizeState> {
+    if n.dialog.is_none() || n.dialog_resize.is_none() { return .None }
+    let size = n.computed.size.scale(n.computed.inverse_scale_factor)
+    if n.layout_style is .Some(style) {
+        if !(size.x > 0.0) { size.x = if style.width.preferred is .Px(width) { width } else { 0.0 } }
+        if !(size.y > 0.0) { size.y = if style.height.preferred is .Px(height) { height } else { 0.0 } }
+    }
+    .Some(DialogResizeState { size, drag: DialogDragState {
+        start_translation: n.style.transform.translation,
+        start_pointer: event.location.position.div(bevy.math.Vec2.splat(scale))
+    } })
+}
+
+priv fn resize_pointer(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, handle: bevy.ecs.Entity, edge: bevy.ui.NodeEdge,
+    event: bevy.picking.PointerEvent, scale: f32
+) {
+    let .Some(parent) = w.parent(handle) else { return }
+    let .Ok(node) = try w.get(parent) else { return }
+    let .Ok(part) = try w.get(handle) else { return }
+    if !(event.kind is .Drag { .. }) {
+        let state: Option<DialogResizeState> = if event.kind is .DragStart { button: .Primary, .. } {
+            resize_start(node,event,scale)
+        } else { .None }
+        if part.resize_state != state { let _ = w.modify(handle,{ mut n, _ => n.resize_state = state }) }
+        return
+    }
+    let .Drag { button: .Primary, distance, .. } = event.kind else { return }
+    let .Some(start) = part.resize_state else { return }
+    let .Some(resize) = node.dialog_resize else { return }
+    if node.dialog.is_none() { return }
+    let .Some(delta) = drag_delta(w,start.drag,distance,scale) else { return }
+    let dir = edge.direction()
+    let width = if node.layout_style is .Some(s) { s.width } else { bevy.ui.AxisStyle {} }
+    let height = if node.layout_style is .Some(s) { s.height } else { bevy.ui.AxisStyle {} }
+    let (x,dx) = resized_length(dir.x,start.size.x,delta.x,resize.min_size.x,width)
+    let (y,dy) = resized_length(dir.y,start.size.y,delta.y,resize.min_size.y,height)
+    let translation = node.style.transform.translation
+    if dir.x < 0 || dir.y < 0 {
+        let .Ok(next) = try start.drag.start_translation.try_add(bevy.ui.Val2.px(dx,dy)) else { return }
+        translation = next
+    }
+    if node.style.transform.translation == translation && (dir.x == 0 || width.preferred == .Px(x)) &&
+        (dir.y == 0 || height.preferred == .Px(y)) { return }
+    let _ = w.modify(parent,{ mut n, _ =>
+        n.style.transform.translation = translation
+        let style = n.layout_style.take() ?? bevy.ui.NodeStyle {}
+        if dir.x != 0 { style.width.preferred = .Px(x) }
+        if dir.y != 0 { style.height.preferred = .Px(y) }
+        n.layout_style = .Some(move style)
+    })
+}

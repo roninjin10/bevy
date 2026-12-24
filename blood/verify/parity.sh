@@ -184,6 +184,31 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     echo '}}'
 } > .blood/reference/accessibility.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin accessibility > .blood/reference/accessibility.bin
+sed -n '/^fn visible_rows(/,/^}/p; /^fn child_containers</,/^}/p; /^fn collect_levels(/,/^}/p' ../crates/bevy_ui_widgets/src/tree.rs | sed 's/Query<\&Children>/ChildrenQuery/g;s/Query<\&mut TreeItem>/RowQuery/g;s/Query<(), With<TreeItemChildren>>/ContainerQuery/g' > .blood/reference/tree_rows.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin tree_rows > .blood/reference/tree_rows.bin
+sed -n '/^const SCREEN_EDGE_MARGIN:/p; /^fn clamped_pointer_offset(/,/^}/p; /^fn length_bounds(/,/^}/p; /^fn resized(/,/^}/p' ../crates/bevy_ui_widgets/src/dialog.rs > .blood/reference/dialog.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin dialog > .blood/reference/dialog.bin
+{
+    printf '%s\n' '{'
+    sed -n '/^        let scale = ui_scale\.0\.max(f32::EPSILON);/p; s/^                (transform.translation.*$/        let overlay_origin = &;/p; /^        let position =$/,+1p' ../crates/bevy_ui_widgets/src/drag_proxy.rs
+    printf '%s\n' 'position' '}'
+} > .blood/reference/drag_proxy.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin drag_proxy > .blood/reference/drag_proxy.bin
+popover_src=../crates/bevy_ui_widgets/src/popover.rs
+{
+    printf '%s\n' '#[derive(Clone, Copy, Default)]'
+    sed -n '/^pub struct Rect {/,/^}/p' ../crates/bevy_math/src/rects/rect.rs
+    printf '%s\n' 'impl Rect {'
+    sed -n '/^    pub const fn width(/,/^    }/p; /^    pub const fn height(/,/^    }/p; /^    pub const fn area(/,/^    }/p; /^    pub fn intersect(/,/^    }/p; /^    pub const fn inflate(/,/^    }/p' ../crates/bevy_math/src/rects/rect.rs
+    printf '%s\n' '}' '#[derive(Clone, Copy, Default)]'
+    sed -n '/^pub enum PopoverSide {/,/^}/p; /^impl PopoverSide {/,/^}/p' "$popover_src"
+    printf '%s\n' '#[derive(Clone, Copy, Default)]'
+    sed -n '/^pub enum PopoverAlign {/,/^}/p; /^pub struct PopoverPlacement {/,/^}/p; /^pub struct PopoverArrowPosition {/,/^}/p; /^const ARROW_TOLERANCE:/p; /^impl PopoverArrowPosition {/,/^    fn rotation(/p' "$popover_src" | sed '/^    fn rotation(/d'
+    printf '%s\n' '}' 'fn place(popover: Popover, anchor_rect: Rect, computed_node: ComputedNode, computed_target: Target) -> (Rect, PopoverSide) {'
+    sed -n '/^        let window_rect = Rect {/,/^        .inflate(-popover.window_margin);/p; /^        let mut best_occluded =/,/^        \/\/ Update node properties/p' "$popover_src"
+    printf '%s\n' '(best_rect, best_side)' '}'
+} > .blood/reference/popover.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin popover > .blood/reference/popover.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

@@ -1,0 +1,158 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Dialog { pub modal: bool = false }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct RequestClose { pub source: bevy.ecs.Entity }
+
+impl bevy.ecs.EntityEvent for RequestClose {
+    fn event_target(event: Self) -> bevy.ecs.Entity { event.source }
+    fn set_event_target(mut event: Self, target: bevy.ecs.Entity) { event.source = target }
+    fn propagates() -> bool { true }
+    fn auto_propagates() -> bool { true }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DialogDragState {
+    pub start_translation: bevy.ui.Val2
+    pub start_pointer: bevy.math.Vec2
+}
+
+@derive(Copy)
+priv struct ModalFocus { id: bevy.ecs.Entity, activate: Option<bevy.time.Duration> }
+
+pub struct DialogStack {
+    priv floating: Vec<bevy.ecs.Entity> = []
+    priv modals: Vec<ModalFocus> = []
+    pub focus_warning: Option<bevy.input_focus.TabNavigationError> = .None
+}
+
+priv fn dialog_data(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<Dialog> {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(n) = try w.get(id) else { return .None }
+    n.dialog
+}
+
+priv fn layer_dialogs(stack: DialogStack, mut w: bevy.ecs.World<bevy.ui.UiNode>) {
+    for i in 0..stack.floating.len() {
+        let id = stack.floating[i]
+        let .Ok(node) = try w.get(id) else { continue }
+        let z = if i < 40 { 50i32 + i.to_i32() } else { 89i32 }
+        if node.global_z_index != .Some(z) {
+            let _ = w.modify(id,{ mut n, _ => n.global_z_index = .Some(z) })
+        }
+    }
+}
+
+pub fn DialogStack.sync(
+    mut stack: DialogStack, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus,
+    mut visible: bevy.input_focus.InputFocusVisible, now: bevy.time.Duration
+) fails { bevy.ecs.ComponentError } {
+    let known = Map.new<bevy.ecs.Entity,bool>()
+    stack.floating.retain({ id => dialog_data(w,id) is .Some(d) && !d.modal })
+    stack.modals.retain({ entry => dialog_data(w,entry.id) is .Some(d) && d.modal })
+    for id in stack.floating { known.insert(id,true) }
+    for entry in stack.modals { known.insert(entry.id,true) }
+    let added: Vec<(bevy.ecs.Entity,bool)> = []
+    w.inspect(.Default,{ move id, node =>
+        if node.dialog is .Some(d) && !known.contains(id) { added.push((id,d.modal)) }
+    })
+    for (id,modal) in added {
+        let group = w.tab_group(id) ?? bevy.input_focus.TabGroup.new(0)
+        if modal { group.modal = true }
+        if w.tab_group(id) != .Some(group) { w.insert_focus(id,[.TabGroup(group)],mut focus)? }
+        if modal {
+            stack.modals.push(ModalFocus { id, activate: .Some(now.plus(bevy.time.Duration.from_nanos(100000000))) })
+        } else { stack.floating.push(id) }
+    }
+    layer_dialogs(stack,mut w)
+    stack.focus_warning = .None
+    for i in 0..stack.modals.len() {
+        let entry = stack.modals[i]
+        let .Some(at) = entry.activate else { continue }
+        if now < at { continue }
+        stack.modals[i].activate = .None
+        if !focus.is_focused(entry.id) && focus.is_focus_within(w,entry.id) {
+            visible.value = true
+            continue
+        }
+        match (try bevy.input_focus.TabNavigation.initialize(w,entry.id,.Last)) {
+            .Ok(next) => { focus.set(next,.Navigated); visible.value = true },
+            .Err(reason) => stack.focus_warning = .Some(reason)
+        }
+    }
+}
+
+pub fn clamped_pointer_offset(start: bevy.math.Vec2, distance: bevy.math.Vec2, bounds: bevy.math.Vec2) -> bevy.math.Vec2 {
+    let margin = bevy.math.Vec2.splat(16.0)
+    let low = margin.min(start)
+    let high = bounds.sub(margin).max(start)
+    start.add(distance).max(low).min(high).sub(start)
+}
+
+priv fn nearest_dialog(w: bevy.ecs.World<bevy.ui.UiNode>, start: bevy.ecs.Entity, floating: bool) -> Option<bevy.ecs.Entity> {
+    let cursor: Option<bevy.ecs.Entity> = .Some(start)
+    while cursor is .Some(id) {
+        if dialog_data(w,id) is .Some(d) {
+            if !floating || !d.modal { return cursor }
+        }
+        cursor = w.parent(id)
+    }
+    .None
+}
+
+priv fn drag_delta(
+    w: bevy.ecs.World<bevy.ui.UiNode>, state: DialogDragState, distance: bevy.math.Vec2, scale: f32
+) -> Option<bevy.math.Vec2> {
+    let primary = w.primary_window()?
+    let window = w.window(primary)?
+    let divisor = bevy.math.Vec2.splat(scale)
+    .Some(clamped_pointer_offset(state.start_pointer,distance.div(divisor),window.size().div(divisor)))
+}
+
+pub fn DialogStack.pointer(
+    mut stack: DialogStack, mut w: bevy.ecs.World<bevy.ui.UiNode>, event: bevy.picking.PointerEvent, scale: f32
+) -> WidgetResponse {
+    match event.kind {
+        .Press { .. } => {
+            let .Some(id) = nearest_dialog(w,event.entity,true) else { return .Propagate }
+            let count = stack.floating.len()
+            if count > 0 && stack.floating[count-1] == id { return .Propagate }
+            stack.floating.retain({ other => other != id })
+            stack.floating.push(id)
+            layer_dialogs(stack,mut w)
+            return .Propagate
+        },
+        .DragStart { .. } | .Drag { .. } | .DragEnd { .. } => {},
+        _ => return .Propagate
+    }
+    let cursor: Option<bevy.ecs.Entity> = .Some(event.entity)
+    while cursor is .Some(handle) {
+        cursor = w.parent(handle)
+        let .Ok(n) = try w.get(handle) else { continue }
+        if n.resize_handle is .Some(edge) {
+            resize_pointer(mut w,handle,edge,event,scale)
+            return .Consume
+        }
+        if !n.dialog_drag_handle { continue }
+        let .Some(parent) = cursor else { break }
+        let .Some(id) = nearest_dialog(w,parent,false) else { break }
+        let .Ok(dialog) = try w.get(id) else { break }
+        if event.kind is .DragStart { button: .Primary, .. } {
+            let state = DialogDragState {
+                start_translation: dialog.style.transform.translation,
+                start_pointer: event.location.position.div(bevy.math.Vec2.splat(scale))
+            }
+            let _ = w.modify(handle,{ mut node, _ => node.dialog_drag = .Some(state) })
+        } else if event.kind is .Drag { button: .Primary, distance, .. } {
+            let .Some(state) = n.dialog_drag else { continue }
+            let .Some(offset) = drag_delta(w,state,distance,scale) else { continue }
+            let .Ok(translation) = try state.start_translation.try_add(bevy.ui.Val2.px(offset.x,offset.y)) else { continue }
+            if dialog.style.transform.translation != translation {
+                let _ = w.modify(id,{ mut node, _ => node.style.transform.translation = translation })
+            }
+        }
+    }
+    .Propagate
+}
