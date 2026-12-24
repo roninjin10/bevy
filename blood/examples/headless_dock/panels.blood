@@ -1,0 +1,149 @@
+namespace headless_dock
+
+priv fn label(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings, parent: bevy.ecs.Entity,
+    move caption: str, size: f32
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let id = ui_example.child(mut w,parent,bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {}) })?
+    bindings.labels.push(ui_example.Label { id,text: move caption,size })
+    id
+}
+
+priv fn panel_style(key: str, mut notes: u64) -> (str,bevy.color.LinearRgba,bool) from {} {
+    match key {
+        "outliner" => ("Outliner",ui_example.rgb(0.18,0.22,0.30),true),
+        "layers" => ("Layers",ui_example.rgb(0.24,0.18,0.28),true),
+        "assets" => ("Assets",ui_example.rgb(0.16,0.24,0.20),false),
+        "viewport" => ("Viewport",ui_example.rgb(0.08,0.09,0.11),true),
+        "inspector" => ("Inspector",ui_example.rgb(0.28,0.22,0.16),false),
+        "preview" => ("Preview",ui_example.rgb(0.14,0.20,0.26),true),
+        _ => { notes += 1; ("Note $notes",ui_example.rgb(0.26,0.26,0.18),true) }
+    }
+}
+
+priv fn build_panel(
+    mut state: Editor, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings,
+    mut focus: bevy.input_focus.InputFocus, content: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let .Some(panel) = world.get(content)?.dock_panel else { fail .MissingComponent }
+    let (title,color,counter) = panel_style(panel.panel,mut state.notes)
+    let _ = world.modify(content,{ mut n, _ =>
+        n.dock_panel_title = .Some(title.clone())
+        n.paint.background_color = color
+    })
+    let col = ui_example.child(mut world,content,bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+        direction: .Column, gap: bevy.ui.Val2 { y: .Px(12.0) }, padding: bevy.ui.UiRect.all(.Px(16.0))
+    }) })?
+    let _ = label(mut world,mut bindings,col,title.clone(),24.0)?
+    if !counter { return }
+    let button = ui_example.child(mut world,col,bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle { padding: bevy.ui.UiRect.axes(.Px(12.0),.Px(6.0)) }),
+        paint: bevy.ui.UiPaint { background_color: bevy.color.LinearRgba { red: 0.0,green: 0.0,blue: 0.0,alpha: 0.3 } }
+    })?
+    bevy.ui_widgets.attach_control(mut world,button,bevy.ui_widgets.Control { kind: .Button },mut focus)?
+    let caption = label(mut world,mut bindings,button,"Clicked 0 times",16.0)?
+    state.counters.insert(button,Counter { content,caption,title: move title })
+}
+
+priv fn click(
+    mut state: Editor, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings, button: bevy.ecs.Entity
+) {
+    let .Some(index) = state.counters.index_of_opt(button) else { return }
+    let items = state.counters.values_view_mut()
+    items[index].clicks += 1
+    let n = items[index].clicks
+    let title = "${items[index].title} ($n)"
+    let _ = world.modify(items[index].content,{ mut node, _ => node.dock_panel_title = .Some(title.clone()) })
+    bindings.labels.push(ui_example.Label { id: items[index].caption, text: "Clicked $n times", size: 16.0 })
+}
+
+priv fn tab_strip(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity
+) {
+    let children = w.children(id)
+    let marker = ui_example.rgb(0.95,0.80,0.30)
+    for i in 0..children.len() {
+        let header = children[i]
+        let .Ok(node) = try w.get(header) else { continue }
+        let .Some(tab) = node.tab else { continue }
+        let color = if node.tab_dragging.is_some() { ui_example.rgb(0.45,0.50,0.62) }
+            else if tab.selected { ui_example.rgb(0.30,0.33,0.40) } else { ui_example.rgb(0.16,0.17,0.20) }
+        let clear = bevy.color.LinearRgba { red: 0.0,green: 0.0,blue: 0.0,alpha: 0.0 }
+        let border = [clear,clear,clear,clear]
+        if (try w.get(id)) is .Ok(strip) {
+            for point in strip.tab_preview {
+                if point.slot == i { border[0] = marker }
+                if point.slot >= children.len() && i+1 == children.len() { border[2] = marker }
+            }
+        }
+        if node.paint.background_color != color || node.paint.border_color != border {
+            let _ = w.modify(header,{ mut h, _ =>
+                h.paint.background_color = color
+                h.paint.border_color = border
+                if move h.layout_style.take() is .Some(style) {
+                    style.border = bevy.ui.UiRect.axes(.Px(2.0),.Px(0.0))
+                    h.layout_style = .Some(move style)
+                }
+            })
+        }
+    }
+}
+
+priv fn highlight(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let children = w.children(id)
+    let .Some(zone) = w.get(id)?.dock_drop_target else {
+        for child in children { let _ = w.despawn(child) }
+        return
+    }
+    let band = bevy.ui_widgets.DOCK_EDGE_BAND * 100.0
+    let style = bevy.ui.NodeStyle { position_type: .Absolute }
+    style.inset.left = .Percent(if zone == .Edge(.Right) { 100.0-band } else { 0.0 })
+    style.inset.top = .Percent(if zone == .Edge(.Bottom) { 100.0-band } else { 0.0 })
+    style.width.preferred = .Percent(if zone == .Edge(.Right) || zone == .Edge(.Left) { band } else { 100.0 })
+    style.height.preferred = .Percent(if zone == .Edge(.Top) || zone == .Edge(.Bottom) { band } else { 100.0 })
+    if !children.is_empty() {
+        let _ = w.modify(children[0],{ mut n, _ => n.layout_style = .Some(style.clone()) })
+        return
+    }
+    let color = ui_example.rgb(0.95,0.80,0.30)
+    color.alpha = 0.25
+    let preview = ui_example.child(mut w,id,bevy.ui.UiNode {
+        layout_style: .Some(move style), paint: bevy.ui.UiPaint { background_color: color }
+    })?
+    w.insert_picking(preview,[.Pickable(bevy.picking.IGNORE)])?
+}
+
+priv fn style_dock(mut w: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings)
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let strips: Vec<bevy.ecs.Entity> = []
+    let handles: Vec<bevy.ecs.Entity> = []
+    let areas: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default,{ move id, n =>
+        if n.tab_list.is_some() { strips.push(id) }
+        if n.split_handle.is_some() { handles.push(id) }
+        if n.dock_drop_area.is_some() { areas.push(id) }
+        if n.dock_tab_title && !n.text_spans.is_empty() {
+            if n.text.is_none() || n.accessible_label != .Some(n.text_spans[0].clone()) {
+                bindings.labels.push(ui_example.Label { id, text: n.text_spans[0].clone(), size: 16.0 })
+            }
+        }
+    })
+    for item in bindings.labels {
+        let _ = w.modify(item.id,{ mut n, _ => if n.dock_tab_title { n.accessible_label = .Some(item.text.clone()) } })
+    }
+    for id in strips {
+        if w.get(id)?.paint.background_color != bar() { let _ = w.modify(id,{ mut n, _ => n.paint.background_color = bar() }) }
+        tab_strip(mut w,id)
+    }
+    for id in handles {
+        if w.entity_cursor(id).is_some() { continue }
+        let .Some(parent) = w.parent(id) else { continue }
+        let .Some(split) = w.get(parent)?.split_pane else { continue }
+        let icon: bevy.window.SystemCursorIcon = if split.orientation == .Horizontal { .ColResize } else { .RowResize }
+        w.insert_window(id,[.EntityCursor(.System(icon))])?
+        let _ = w.modify(id,{ mut n, _ => n.paint.background_color = ui_example.rgb(0.05,0.05,0.06) })
+    }
+    for id in areas { highlight(mut w,id)? }
+}

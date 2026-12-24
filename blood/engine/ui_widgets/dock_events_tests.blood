@@ -1,0 +1,98 @@
+namespace bevy.ui_widgets
+
+test "Dock UI forwards changes to the dock without applying or crossing between copied docks" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let dock = w.spawn(bevy.ui.UiNode {})?
+    let ui = DockUi.new(dock)
+    let copy = DockUi.new(w.spawn(bevy.ui.UiNode {})?)
+    let tree = DockTree.new()
+    let focus = bevy.input_focus.InputFocus.new()
+    let first = tree.root()
+    let a = tree.add_tab(first,"A")?
+    let b = tree.add_tab(first,"B")?
+    let (second,_) = tree.split(first,.Right,"C")?
+    let _ = ui.sync(mut w,tree,mut focus)?
+    let _ = copy.sync(mut w,tree,mut focus)?
+    let .Some(split) = ui.entity(tree.root()) else { assert false; return }
+    let .Some(left) = ui.group(first) else { assert false; return }
+    let .Some(right) = ui.group(second) else { assert false; return }
+    let .Some(foreign) = copy.group(second) else { assert false; return }
+    let .Some(alpha) = ui.tab(a) else { assert false; return }
+    let select = WidgetResponse.Tab(ValueChange { source: left.strip, value: .Some(alpha.header), is_final: true })
+    let .Some(change) = ui.respond(mut w,tree,select,[])? else { assert false; return }
+    assert change.dock == dock && change.edit == .Activate { leaf: first, tab: a } && change.is_final
+    assert tree.leaf(first) is .Some(old) && old.active == .Some(b)
+    let activation = change.clone()
+    let observer = w.observe(bevy.reflect.TypeId.of<DockChange>(),[dock])?
+    let seen = false
+    w.trigger_entity(mut activation,{ mut on, mut e =>
+        seen = on.observer() == observer
+        e.edit.apply(mut tree)?
+    })?
+    assert seen && tree.leaf(first) is .Some(new) && new.active == .Some(a)
+    let resize = WidgetResponse.Split(ValueChange { source: split, value: [3.0f32,1.0], is_final: false })
+    let .Some(proposal) = ui.respond(mut w,tree,resize,[])? else { assert false; return }
+    assert !proposal.is_final && proposal.edit == .Resize { split: tree.root(), sizes: [3.0,1.0] }
+    proposal.edit.apply(mut tree)?
+    let _ = ui.sync(mut w,tree,mut focus)?
+    assert w.get(left.entity)?.pane == .Some(Pane { size: 3.0 })
+    for dest in [right.strip,foreign.strip] {
+        let drag = WidgetResponse.TabDrag(TabDragLifecycle {
+            source: left.strip, tab: alpha.header, pointer_id: .Mouse,
+            phase: .Completed(.Some(TabDrop { destination: dest,index: 1 }))
+        })
+        let moved = ui.respond(mut w,tree,drag,[])?
+        if dest == foreign.strip { assert moved.is_none() }
+        else { assert moved is .Some(evt) && evt.edit == .MoveTab { tab: a,to_leaf: second,index: .Some(1) } }
+    }
+}
+
+test "Dock UI drop overlays follow each pointer, respect strips, survive sync and clean up on release" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let dock = w.spawn(bevy.ui.UiNode {})?
+    let ui = DockUi.new(dock)
+    let tree = DockTree.new()
+    let focus = bevy.input_focus.InputFocus.new()
+    let first = tree.root()
+    let a = tree.add_tab(first,"A")?
+    let (second,_) = tree.split(first,.Right,"B")?
+    let _ = ui.sync(mut w,tree,mut focus)?
+    let .Some(left) = ui.group(first) else { assert false; return }
+    let .Some(right) = ui.group(second) else { assert false; return }
+    let .Some(alpha) = ui.tab(a) else { assert false; return }
+    for pointer in [bevy.picking.PointerId.Mouse,.Touch(3),.Mouse] {
+        let start = WidgetResponse.TabDrag(TabDragLifecycle {
+            source: left.strip,tab: alpha.header,pointer_id: pointer,phase: .Started
+        })
+        assert ui.respond(mut w,tree,start,[])?.is_none()
+    }
+    let areas = w.children(right.area)
+    assert areas.len() == 3 && w.children(left.area).len() == 3
+    let mouse = areas[1]
+    let touch = areas[2]
+    assert w.pickable(mouse) == .Some(bevy.picking.Pickable { should_block_lower: false })
+    let hit = bevy.picking.HitData { camera: dock, depth: 0.0,position: .Some(bevy.math.Vec3.new(0.0,-0.45,0.0)) }
+    let p = bevy.picking.Pointer { id: .Mouse, interaction: [(mouse,hit),(touch,hit)] }
+    ui.update_targets(mut w,[p.clone()])
+    assert w.get(mouse)?.dock_drop_target == .Some(.Edge(.Top)) && w.get(touch)?.dock_drop_target.is_none()
+    let _ = ui.sync(mut w,tree,mut focus)?
+    assert w.children(right.area) == areas
+    p.interaction.push((alpha.title,hit))
+    ui.update_targets(mut w,[p.clone()])
+    assert w.get(mouse)?.dock_drop_target.is_none()
+    let _ = p.interaction.try_pop()
+    let cancel = WidgetResponse.TabDrag(TabDragLifecycle {
+        source: left.strip,tab: alpha.header,pointer_id: .Touch(3),phase: .Cancelled
+    })
+    assert ui.respond(mut w,tree,cancel,[p.clone()])?.is_none()
+    assert !w.contains(touch) && w.contains(mouse)
+    let end = WidgetResponse.TabDrag(TabDragLifecycle {
+        source: left.strip,tab: alpha.header,pointer_id: .Mouse,phase: .Completed(.None)
+    })
+    let .Some(drop) = ui.respond(mut w,tree,end,[move p])? else { assert false; return }
+    assert !w.contains(mouse) && w.children(left.area).len() == 1
+    assert drop.edit == .MoveToEdge { tab: a,to_node: second,edge: .Top }
+    drop.edit.apply(mut tree)?
+    let _ = ui.sync(mut w,tree,mut focus)?
+    assert w.contains(alpha.content) && ui.group(first).is_none()
+}

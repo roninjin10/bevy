@@ -1,0 +1,171 @@
+namespace bevy.ui_widgets
+
+priv fn dock_children(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, parent: bevy.ecs.Entity, children: [bevy.ecs.Entity]
+) fails { bevy.ecs.HierarchyError } {
+    if w.children_view(parent) is .Some(current) {
+        if current[..] == children { return }
+    } else if children.is_empty() { return }
+    w.detach_all_children(parent)
+    for id in children { w.add_child(parent,id)? }
+}
+
+priv fn dock_pane(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, entity: bevy.ecs.Entity, orientation: Option<ControlOrientation>, size: f32
+) {
+    let width: bevy.ui.Val = if orientation == .Some(.Horizontal) { .Px(0.0) } else { .Auto }
+    let height: bevy.ui.Val = if orientation == .Some(.Vertical) { .Px(0.0) } else { .Auto }
+    let pane: Option<Pane> = if orientation.is_some() { .Some(Pane { size }) } else { .None }
+    let .Ok(node) = try w.get(entity) else { return }
+    if node.pane == pane && node.layout_style is .Some(s) && s.width.preferred == width && s.height.preferred == height { return }
+    let _ = w.modify(entity,{ mut n, _ =>
+        n.pane = pane
+        if move n.layout_style.take() is .Some(style) {
+            style.width.preferred = width
+            style.height.preferred = height
+            if orientation.is_none() {
+                style.grow = 1.0
+                style.basis = .Auto
+                style.width.min = .Px(0.0)
+                style.height.min = .Px(0.0)
+            }
+            n.layout_style = .Some(move style)
+        }
+    })
+}
+
+priv fn dock_split(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut ui: DockUi, id: DockNodeId, split: DockSplit
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let .Some(entry) = ui.splits.remove(id) else { fail .MissingComponent }
+    defer { ui.splits.insert(id,move entry) }
+    let count = split.children.len()-1
+    while entry.handles.len() > count {
+        if entry.handles.try_pop() is .Some(h) { let _ = w.despawn(h) }
+    }
+    let order: Vec<bevy.ecs.Entity> = []
+    for i in 0..split.children.len() {
+        if i > 0 {
+            if entry.handles.len() < i {
+                let style = bevy.ui.NodeStyle { shrink: 0.0 }
+                if split.orientation == .Horizontal { style.width.preferred = .Px(4.0) }
+                else { style.height.preferred = .Px(4.0) }
+                let handle = spawn_dock_node(mut w,bevy.ui.UiNode {
+                    split_handle: .Some(SplitPaneHandle {}), layout_style: .Some(move style)
+                })?
+                entry.handles.push(handle)
+            }
+            order.push(entry.handles[i-1])
+        }
+        let child = split.children[i]
+        let .Some(entity) = ui.entity(child.node) else { fail .MissingComponent }
+        dock_pane(mut w,entity,.Some(split.orientation),child.size)
+        order.push(entity)
+    }
+    dock_children(mut w,entry.entity,order)?
+    sync_split(mut w,entry.entity,[])
+}
+
+priv fn dock_panel_matches(w: bevy.ecs.World<bevy.ui.UiNode>, value: DockTabUi, tab: DockTab) -> bool {
+    let .Ok(content) = try w.get(value.content) else { return false }
+    w.contains(value.header) && w.contains(value.title) &&
+        content.dock_panel is .Some(panel) && panel.panel == tab.panel
+}
+
+priv fn dock_leaf(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut previous: DockUi, mut ui: DockUi,
+    group: DockGroup, leaf: DockLeaf, mut focus: bevy.input_focus.InputFocus, mut created: Vec<bevy.ecs.Entity>
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let headers: Vec<bevy.ecs.Entity> = []
+    let inactive: Vec<bevy.ecs.Entity> = []
+    let active: Vec<bevy.ecs.Entity> = []
+    let selected: Option<bevy.ecs.Entity> = .None
+    for tab in leaf.tabs[..] {
+        let entry = if previous.tab(tab.id) is .Some(old) && dock_panel_matches(w,old,tab) {
+            let _ = previous.tabs.remove(tab.id)
+            old
+        } else {
+            let fresh = spawn_dock_tab(mut w,ui.dock,tab,mut focus)?
+            created.push(fresh.content)
+            fresh
+        }
+        ui.tabs.insert(tab.id,entry)
+        headers.push(entry.header)
+        if leaf.active == .Some(tab.id) {
+            selected = .Some(entry.header)
+            active.push(entry.content)
+        } else { inactive.push(entry.content) }
+    }
+    tablist_self_update(mut w,ValueChange { source: group.strip, value: selected, is_final: true })
+    dock_children(mut w,group.strip,headers)?
+    for child in move w.children(group.area) {
+        if (try w.get(child)) is .Ok(n) && n.dock_drop_area.is_some() { active.push(child) }
+    }
+    dock_children(mut w,group.area,active)?
+    dock_children(mut w,group.hidden,inactive)?
+}
+
+priv fn ensure_dock_node(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut previous: DockUi, mut ui: DockUi, id: DockNodeId, node: DockNode
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let binding = DockNodeBinding { dock: ui.dock, node: id }
+    if node is .Leaf(_) {
+        if previous.groups.remove(id) is .Some(group) && w.contains(group.entity) {
+            ui.groups.insert(id,group)
+        } else {
+            let group = dock_group(mut w,binding)?
+            ui.groups.insert(id,group)
+        }
+        return
+    }
+    let .Split(split) = node else { return }
+    if previous.splits.get_view(id) is .Some(old) && old.orientation == split.orientation && w.contains(old.entity) {
+        let .Some(entry) = previous.splits.remove(id) else { fail .MissingComponent }
+        ui.splits.insert(id,move entry)
+        return
+    }
+    let entity = spawn_dock_node(mut w,bevy.ui.UiNode {
+        dock_node: .Some(binding), split_pane: .Some(SplitPane { orientation: split.orientation }),
+        layout_style: .Some(base_dock_style())
+    })?
+    ui.splits.insert(id,DockSplitUi { entity, orientation: split.orientation })
+}
+
+/// Reparent surviving content before deleting obsolete branches. Each
+/// returned content entity needs to be filled by the application once.
+pub fn DockUi.sync(
+    mut ui: DockUi, mut w: bevy.ecs.World<bevy.ui.UiNode>, tree: DockTree, mut focus: bevy.input_focus.InputFocus
+) -> Vec<bevy.ecs.Entity> from {} fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let _ = w.get(ui.dock)?
+    let next = DockUi.new(ui.dock)
+    let created: Vec<bevy.ecs.Entity> = []
+    let order = tree.iter_dfs()
+    for (id,_) in order {
+        let .Some(node) = tree.node(id) else { fail .MissingComponent }
+        ensure_dock_node(mut w,mut ui,mut next,id,node)?
+    }
+    let .Some(root) = next.entity(tree.root()) else { fail .MissingComponent }
+    if w.parent(root) != .Some(ui.dock) { w.add_child(ui.dock,root)? }
+    dock_pane(mut w,root,.None,1.0)
+    for (id,_) in order {
+        let .Some(node) = tree.node(id) else { fail .MissingComponent }
+        match node {
+            .Split(s) => dock_split(mut w,mut next,id,s)?,
+            .Leaf(leaf) => {
+                let .Some(group) = next.group(id) else { fail .MissingComponent }
+                dock_leaf(mut w,mut ui,mut next,group,leaf,mut focus,mut created)?
+            }
+        }
+    }
+    ui.tabs.for_each { _, old =>
+        let _ = w.despawn(old.header)
+        let _ = w.despawn(old.content)
+    }
+    ui.groups.for_each { _, old => let _ = w.despawn(old.entity) }
+    ui.splits.for_each { _, old => let _ = w.despawn(old.entity) }
+    ui = move next
+    ui.sync_titles(mut w)
+    update_tablist_derived_state(mut w,mut focus)?
+    w.propagate_visibility()
+    move created
+}

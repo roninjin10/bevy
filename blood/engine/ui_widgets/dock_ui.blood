@@ -1,0 +1,126 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DockNodeBinding { pub dock: bevy.ecs.Entity, pub node: DockNodeId }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DockTabBinding { pub dock: bevy.ecs.Entity, pub tab: DockTabId }
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct DockPanelContent { pub dock: bevy.ecs.Entity, pub tab: DockTabId, pub panel: str }
+
+@derive(Copy, Eq)
+pub struct DockTabUi {
+    pub header: bevy.ecs.Entity
+    pub title: bevy.ecs.Entity
+    pub content: bevy.ecs.Entity
+}
+
+@derive(Copy, Eq)
+pub struct DockGroup {
+    pub entity: bevy.ecs.Entity
+    pub strip: bevy.ecs.Entity
+    pub area: bevy.ecs.Entity
+    pub hidden: bevy.ecs.Entity
+}
+
+priv struct DockSplitUi {
+    entity: bevy.ecs.Entity
+    orientation: ControlOrientation
+    handles: Vec<bevy.ecs.Entity> = []
+}
+
+pub struct DockUi {
+    pub dock: bevy.ecs.Entity
+    priv groups: Map<DockNodeId,DockGroup> = Map.new()
+    priv splits: Map<DockNodeId,DockSplitUi> = Map.new()
+    priv tabs: Map<DockTabId,DockTabUi> = Map.new()
+}
+
+pub fn DockUi.new(dock: bevy.ecs.Entity) -> DockUi from {} { DockUi { dock } }
+
+pub fn DockUi.entity(ui: DockUi, id: DockNodeId) -> Option<bevy.ecs.Entity> {
+    if ui.group(id) is .Some(group) { return .Some(group.entity) }
+    let split = ui.splits.get_view(id)?
+    .Some(split.entity)
+}
+
+pub fn DockUi.group(ui: DockUi, id: DockNodeId) -> Option<DockGroup> { ui.groups.lookup(id) }
+pub fn DockUi.tab(ui: DockUi, id: DockTabId) -> Option<DockTabUi> { ui.tabs.lookup(id) }
+
+priv fn base_dock_style() -> bevy.ui.NodeStyle from {} {
+    let minimum = bevy.ui.AxisStyle { min: .Px(0.0) }
+    bevy.ui.NodeStyle { grow: 1.0, width: minimum.clone(), height: move minimum }
+}
+
+priv fn spawn_dock_node(mut w: bevy.ecs.World<bevy.ui.UiNode>, move node: bevy.ui.UiNode) -> bevy.ecs.Entity
+    fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let visible: bevy.camera.Visibility = if node.display_none() { .Hidden } else { .Inherited }
+    let id = w.spawn(move node)?
+    errdefer { let _ = w.despawn(id) }
+    w.insert_spatial(id,[.Visibility(visible)])?
+    id
+}
+
+priv fn dock_group(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, binding: DockNodeBinding
+) -> DockGroup fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let clip = bevy.ui.NodeGeometry { overflow: bevy.ui.Overflow { x: .Clip, y: .Clip } }
+    let column = base_dock_style()
+    column.direction = .Column
+    let entity = spawn_dock_node(mut w,bevy.ui.UiNode {
+        dock_node: .Some(binding), layout_style: .Some(move column), style: clip.clone()
+    })?
+    errdefer { let _ = w.despawn(entity) }
+    let strip = spawn_dock_node(mut w,bevy.ui.UiNode {
+        tab_list: .Some(TabList { drag: .External }), style: clip.clone(),
+        layout_style: .Some(bevy.ui.NodeStyle { shrink: 0.0 })
+    })?
+    w.add_child(entity,strip)?
+    let grid = base_dock_style()
+    grid.display = .Grid
+    grid.grid_template_columns.push(bevy.ui.RepeatedGridTrack.single(bevy.ui.GridTrack.flex(1.0)))
+    grid.grid_template_rows = grid.grid_template_columns.clone()
+    let area = spawn_dock_node(mut w,bevy.ui.UiNode { style: clip.clone(), layout_style: .Some(move grid) })?
+    w.add_child(entity,area)?
+    let hidden = spawn_dock_node(mut w,bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle { display: .None })
+    })?
+    w.add_child(entity,hidden)?
+    DockGroup { entity,strip,area,hidden }
+}
+
+priv fn spawn_dock_tab(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, dock: bevy.ecs.Entity, tab: DockTab, mut focus: bevy.input_focus.InputFocus
+) -> DockTabUi fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let header = spawn_dock_node(mut w,bevy.ui.UiNode {
+        dock_tab: .Some(DockTabBinding { dock, tab: tab.id }),
+        layout_style: .Some(bevy.ui.NodeStyle { padding: bevy.ui.UiRect.axes(.Px(8.0),.Px(4.0)), shrink: 0.0 })
+    })?
+    errdefer { let _ = w.despawn(header) }
+    attach_tab(mut w,header,Tab {},mut focus)?
+    let title = spawn_dock_node(mut w,bevy.ui.UiNode {
+        dock_tab_title: true, text_spans: [tab.panel.clone()], layout_style: .Some(bevy.ui.NodeStyle {})
+    })?
+    w.add_child(header,title)?
+    let style = base_dock_style()
+    style.grow = 0.0
+    let content = spawn_dock_node(mut w,bevy.ui.UiNode {
+        dock_panel: .Some(DockPanelContent { dock, tab: tab.id, panel: tab.panel.clone() }), layout_style: .Some(move style)
+    })?
+    DockTabUi { header,title,content }
+}
+
+pub fn DockUi.sync_titles(ui: DockUi, mut w: bevy.ecs.World<bevy.ui.UiNode>) {
+    for id in ui.tabs.keys_view() {
+        let .Some(entry) = ui.tab(id) else { continue }
+        let .Ok(content) = try w.get(entry.content) else { continue }
+        let .Some(panel) = content.dock_panel else { continue }
+        if panel.dock != ui.dock || panel.tab != id { continue }
+        let .Ok(title) = try w.get(entry.title) else { continue }
+        let text: view str = if content.dock_panel_title is .Some(custom) { custom } else { panel.panel }
+        if title.text_spans.len() == 1 && title.text_spans[0] == text { continue }
+        let updated = text.to_owned()
+        let _ = w.modify(entry.title,{ mut n, _ => n.text_spans = [std.mem.take(mut updated)] })
+    }
+}

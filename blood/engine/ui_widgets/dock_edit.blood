@@ -1,0 +1,112 @@
+namespace bevy.ui_widgets
+
+priv fn insert_node(mut tree: DockTree, move node: DockNode) -> DockNodeId {
+    let id = DockNodeId { value: tree.next_node }
+    tree.next_node += 1
+    tree.nodes.insert(id,move node)
+    id
+}
+
+priv fn new_tab(mut tree: DockTree, key: str) -> DockTab from {} {
+    let id = DockTabId { value: tree.next_tab }
+    tree.next_tab += 1
+    DockTab { id, panel: key.clone() }
+}
+
+priv fn check_leaf(tree: DockTree, id: DockNodeId) fails { DockError } {
+    let .Some(node) = tree.node(id) else { fail .NodeNotFound(id) }
+    if node is .Split(_) { fail .NotALeaf(id) }
+}
+
+priv fn detach_leaf(mut tree: DockTree, id: DockNodeId) -> DockLeaf from {} fails { DockError } {
+    check_leaf(tree,id)?
+    let .Some(.Leaf(leaf)) = tree.nodes.remove(id) else { fail .NodeNotFound(id) }
+    move leaf
+}
+
+pub fn DockTree.add_tab(mut tree: DockTree, leaf: DockNodeId, panel: str) -> DockTabId fails { DockError } {
+    let dst = detach_leaf(mut tree,leaf)?
+    let tab = new_tab(mut tree,panel)
+    let id = tab.id
+    dst.active = .Some(id)
+    dst.tabs.push(move tab)
+    tree.nodes.insert(leaf,.Leaf(move dst))
+    id
+}
+
+pub fn DockTree.set_active(mut tree: DockTree, leaf: DockNodeId, tab: DockTabId) fails { DockError } {
+    let dst = detach_leaf(mut tree,leaf)?
+    defer { tree.nodes.insert(leaf,.Leaf(move dst)) }
+    if dst.tab_index(tab).is_none() { fail .TabNotInLeaf(leaf,tab) }
+    dst.active = .Some(tab)
+}
+
+pub fn DockTree.set_persistent(mut tree: DockTree, leaf: DockNodeId, value: bool) fails { DockError } {
+    let dst = detach_leaf(mut tree,leaf)?
+    dst.persistent = value
+    tree.nodes.insert(leaf,.Leaf(move dst))
+}
+
+pub fn DockTree.split(
+    mut tree: DockTree, target: DockNodeId, edge: DockEdge, panel: str
+) -> (DockNodeId,DockTabId) fails { DockError } {
+    if !tree.nodes.contains(target) { fail .NodeNotFound(target) }
+    let tab = new_tab(mut tree,panel)
+    let id = tab.id
+    let leaf = split_with(mut tree,target,edge,move tab)
+    (leaf,id)
+}
+
+priv fn split_with(mut tree: DockTree, target: DockNodeId, edge: DockEdge, move tab: DockTab) -> DockNodeId {
+    let parent = tree.parent_of(target)
+    let active = tab.id
+    let leaf = insert_node(mut tree,.Leaf(DockLeaf { tabs: [move tab], active: .Some(active) }))
+    let children: Vec<DockSplitChild> = [DockSplitChild { node: target },DockSplitChild { node: leaf }]
+    if edge.is_start() { children.reverse() }
+    let split = insert_node(mut tree,.Split(DockSplit { orientation: edge.orientation(), children: move children }))
+    if parent is .Some(id) {
+        let .Some(.Split(node)) = tree.nodes.remove(id) else { assert false; return leaf }
+        for i in 0..node.children.len() {
+            if node.children[i].node == target { node.children[i].node = split; break }
+        }
+        tree.nodes.insert(id,.Split(move node))
+    } else { tree.root_id = split }
+    tree.simplify()
+    leaf
+}
+
+/// Process descendants first. Collapsing an intermediate split can
+/// expose another split of the same axis, so distribute its share here.
+priv fn simplify_node(mut tree: DockTree, id: DockNodeId) -> Option<DockNodeId> {
+    let node = tree.nodes.remove(id)?
+    let split = match move node {
+        .Leaf(leaf) => {
+            if leaf.tabs.is_empty() && !leaf.persistent && id != tree.root_id { return .None }
+            tree.nodes.insert(id,.Leaf(move leaf))
+            return .Some(id)
+        },
+        .Split(s) => move s
+    }
+    let children: Vec<DockSplitChild> = []
+    for child in move split.children {
+        let .Some(key) = simplify_node(mut tree,child.node) else { continue }
+        if tree.node(key) is .Some(.Split(inner)) && inner.orientation == split.orientation {
+            let total = 0.0f32
+            for c in inner.children[..] { total += c.size }
+            for c in inner.children[..] {
+                children.push(DockSplitChild { node: c.node, size: child.size * c.size / total })
+            }
+            let _ = tree.nodes.remove(key)
+        } else { children.push(DockSplitChild { node: key, size: child.size }) }
+    }
+    if children.is_empty() { return .None }
+    if children.len() == 1 { return .Some(children[0].node) }
+    tree.nodes.insert(id,.Split(DockSplit { orientation: split.orientation, children: move children }))
+    .Some(id)
+}
+
+pub fn DockTree.simplify(mut tree: DockTree) {
+    let root = tree.root_id
+    if simplify_node(mut tree,root) is .Some(id) { tree.root_id = id }
+    else { tree.root_id = insert_node(mut tree,.Leaf(DockLeaf {})) }
+}

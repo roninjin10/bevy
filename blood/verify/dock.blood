@@ -1,0 +1,83 @@
+namespace parity
+
+priv fn dock_step(
+    mut tree: bevy.ui_widgets.DockTree, op: u8, target: bevy.ui_widgets.DockNodeId,
+    tab: bevy.ui_widgets.DockTabId, arg: u64, edge: bevy.ui_widgets.DockEdge
+) fails { bevy.ui_widgets.DockError } {
+    let key = if arg < 4 { "A" } else { "B" }
+    match op {
+        0 | 9 => { let _ = tree.add_tab(target,key)? },
+        1 | 2 => { let _ = tree.split(target,edge,key)? },
+        3 => tree.move_tab(tab,target,.Some(arg))?,
+        4 => { let _ = tree.move_tab_to_edge(tab,target,edge)? },
+        5 => { let _ = tree.remove_tab(tab)? },
+        6 => tree.set_active(target,tab)?,
+        7 => { tree.set_persistent(target,arg%2 == 0)?; tree.simplify() },
+        _ => {
+            let .Some(.Split(s)) = tree.node(target) else { return }
+            let sizes: Vec<f32> = []
+            for i in 0..s.children.len() { sizes.push((1+(i+arg)%7).to_f32()) }
+            tree.set_sizes(target,sizes)?
+        }
+    }
+}
+
+priv fn dock_snapshot(tree: bevy.ui_widgets.DockTree, data: [u8], mut at: u64) -> bool {
+    let nodes = tree.iter_dfs()
+    if at >= data.len() || data[at].to_u64() != nodes.len() { return false }
+    at += 1
+    for (id,depth) in move nodes {
+        if at+4 > data.len() || id.value != data[at].to_u64() || depth != data[at+1].to_u64() { return false }
+        let .Some(node) = tree.node(id) else { return false }
+        match node {
+            .Leaf(leaf) => {
+                let active = if leaf.active is .Some(tab) { tab.value } else { 255u64 }
+                if at+6 > data.len() || data[at+2] != 0 || (data[at+3] == 1) != leaf.persistent ||
+                    data[at+4].to_u64() != active || data[at+5].to_u64() != leaf.tabs.len() { return false }
+                at += 6
+                for tab in leaf.tabs[..] {
+                    if at+2 > data.len() || data[at].to_u64() != tab.id.value ||
+                        tab.panel != (if data[at+1] == 65 { "A" } else { "B" }) { return false }
+                    at += 2
+                }
+            },
+            .Split(s) => {
+                if data[at+2] != (if s.orientation == .Horizontal { 1u8 } else { 2u8 }) ||
+                    data[at+3].to_u64() != s.children.len() { return false }
+                at += 4
+                for child in s.children[..] {
+                    if at+5 > data.len() || data[at].to_u64() != child.node.value ||
+                        std.bytes.load_u32_le(data,at+1) != child.size.to_bits() { return false }
+                    at += 5
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn ui_dock(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 845744 { fail .UiDockMismatch }
+    let at = 0u64
+    let edges = [bevy.ui_widgets.DockEdge.Left,.Right,.Top,.Bottom]
+    for batch in 0..256 {
+        let tree = bevy.ui_widgets.DockTree.new()
+        for i in 0..32 {
+            if at+7 > data.len() { fail .UiDockMismatch }
+            let op = data[at]
+            let target = bevy.ui_widgets.DockNodeId { value: data[at+1].to_u64() }
+            let tab = bevy.ui_widgets.DockTabId { value: data[at+2].to_u64() }
+            let arg = data[at+3].to_u64()
+            let drop = data[at+6].to_u64()
+            let pos = bevy.math.Vec2.new(data[at+4].to_u64().to_f32()/16.0,data[at+5].to_u64().to_f32()/16.0)
+            let zone: bevy.ui_widgets.DockDropZone = if drop >= 4 { .Center } else { .Edge(edges[drop]) }
+            at += 7
+            if (try dock_step(mut tree,op,target,tab,arg,edges[arg%4])) is .Err(_) ||
+                bevy.ui_widgets.DockDropZone.at(pos) != zone || !dock_snapshot(tree,data,mut at) {
+                std.sys.Stdio.write_out("Dock batch $batch edit $i operation $op mismatch at byte $at\n")?
+                fail .UiDockMismatch
+            }
+        }
+    }
+    if at != data.len() { fail .UiDockMismatch }
+}

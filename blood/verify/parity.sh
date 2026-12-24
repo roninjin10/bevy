@@ -238,6 +238,32 @@ menu_src=../crates/bevy_ui_widgets/src/menu.rs
     ' "$menu_src"
 } > .blood/reference/menu_keys.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin menu_keys > .blood/reference/menu_keys.bin
+dock_src=../crates/bevy_ui_widgets/src/dock
+{
+    # Retain the tree operations and drop geometry without ECS or serde derives.
+    sed -n '/^#\[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Reflect)/,/^#\[cfg(test)\]/p' "$dock_src/tree.rs" |
+        sed '/^#\[cfg_attr(/,/^)]/d; /^#\[reflect/d; /^#\[cfg(test)/d; /^[[:space:]]*#\[error/d; s/, Reflect)/)/; s/derive(Component, /derive(/; s/derive(Error, /derive(/'
+    printf '%s\n' '#[derive(Clone, Copy)]'
+    sed -n '/^pub enum DockDropZone {/,/^}/p; /^impl DockDropZone {/,/^}/p' "$dock_src/drop.rs"
+} > .blood/reference/dock.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin dock > .blood/reference/dock.bin
+feathers=../crates/bevy_feathers/src
+{
+    printf '%s\n' '#[allow(dead_code)] mod palette { use crate::Color;'
+    sed -n '/^pub const /p' "$feathers/palette.rs"
+    printf '%s\n' '}' 'mod tokens {'
+    sed '/^\/\/!/d;s/use crate::theme::/use crate::/g' "$feathers/tokens.rs"
+    printf '%s\n' '}' 'use tokens::semantic;' '#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Hash)]'
+    sed -n '/^pub enum SurfaceLevel {/,/^}/p; /^pub struct ThemeProps {/,/^}/p' "$feathers/theme.rs"
+    printf '%s\n' 'impl ThemeProps {'
+    sed -n '/^    pub fn context_color(/,/^    }/p; /^impl ThemeProps/,$ { /^impl UiTheme/q; }' "$feathers/theme.rs" |
+        sed '/warn_once!/d;s/return palettes::/palettes::/;s/palettes::basic::FUCHSIA.into()/panic!("unassigned token")/g'
+    printf '%s\n' '}' 'impl Color {'
+    sed -n '/^    fn lighter(/,/^    }/p' ../crates/bevy_color/src/oklcha.rs
+    printf '%s\n' '}'
+    sed -n '/^pub fn create_dark_theme()/,$p' "$feathers/dark_theme.rs"
+} > .blood/reference/theme.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin theme > .blood/reference/theme.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

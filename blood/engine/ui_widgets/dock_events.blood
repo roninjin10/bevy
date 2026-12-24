@@ -1,0 +1,155 @@
+namespace bevy.ui_widgets
+
+@derive(Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+@bevy.ecs.EntityEvent(target: "dock")
+pub struct DockChange { pub dock: bevy.ecs.Entity, pub edit: DockEdit, pub is_final: bool = true }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DockDropArea {
+    pub dock: bevy.ecs.Entity
+    pub leaf: DockNodeId
+    pub tab_list: bevy.ecs.Entity
+    pub pointer_id: bevy.picking.PointerId
+}
+
+priv fn dock_overlay(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<DockDropArea> {
+    let .Ok(n) = try w.get(id) else { return .None }
+    n.dock_drop_area
+}
+
+priv fn begin_dock_drag(
+    ui: DockUi, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointer: bevy.picking.PointerId
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    for id in ui.groups.keys_view() {
+        let .Some(group) = ui.group(id) else { continue }
+        let exists = for child in move w.children(group.area) {
+            if dock_overlay(w,child) is .Some(area) && area.pointer_id == pointer { break true }
+        } else { false }
+        if exists { continue }
+        let style = bevy.ui.NodeStyle { position_type: .Absolute }
+        style.inset.left = .Percent(0.0)
+        style.inset.top = .Percent(0.0)
+        style.width.preferred = .Percent(100.0)
+        style.height.preferred = .Percent(100.0)
+        let layer = spawn_dock_node(mut w,bevy.ui.UiNode {
+            layout_style: .Some(move style),
+            dock_drop_area: .Some(DockDropArea { dock: ui.dock,leaf: id,tab_list: group.strip,pointer_id: pointer })
+        })?
+        errdefer { let _ = w.despawn(layer) }
+        w.insert_picking(layer,[.Pickable(bevy.picking.Pickable { should_block_lower: false })])?
+        w.add_child(group.area,layer)?
+    }
+}
+
+priv fn dock_target(
+    w: bevy.ecs.World<bevy.ui.UiNode>, pointers: [bevy.picking.Pointer], pointer: bevy.picking.PointerId
+) -> Option<(bevy.ecs.Entity,DockDropZone)> {
+    if external_strip(w,pointers,pointer).is_some() { return .None }
+    for p in pointers {
+        if p.id != pointer { continue }
+        let depth = std.f32.INFINITY
+        let best: Option<(bevy.ecs.Entity,bevy.picking.HitData)> = .None
+        for (id,hit) in p.interaction {
+            let .Some(area) = dock_overlay(w,id) else { continue }
+            if area.pointer_id != pointer { continue }
+            let .Some(strip) = list_data(w,area.tab_list) else { continue }
+            if strip.disabled || strip.drag != .External { continue }
+            if best.is_none() || hit.depth < depth {
+                best = .Some((id,hit))
+                depth = hit.depth
+            }
+        }
+        let (target,hit) = best?
+        let pos = hit.position?
+        let zone = DockDropZone.at(bevy.math.Vec2.new(pos.x+0.5,pos.y+0.5))
+        return .Some((target,zone))
+    }
+    .None
+}
+
+priv fn dock_areas(ui: DockUi, w: bevy.ecs.World<bevy.ui.UiNode>) -> Vec<(bevy.ecs.Entity,DockDropArea)> from {} {
+    let areas: Vec<(bevy.ecs.Entity,DockDropArea)> = []
+    for id in ui.groups.keys_view() {
+        let .Some(group) = ui.group(id) else { continue }
+        for child in move w.children(group.area) {
+            if dock_overlay(w,child) is .Some(area) { areas.push((child,area)) }
+        }
+    }
+    move areas
+}
+
+pub fn DockUi.update_targets(ui: DockUi, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointers: [bevy.picking.Pointer]) {
+    let targets: Map<bevy.picking.PointerId,Option<(bevy.ecs.Entity,DockDropZone)>> = Map.new()
+    for (id,area) in move dock_areas(ui,w) {
+        let pointer = area.pointer_id
+        if !targets.contains(pointer) { targets.insert(pointer,dock_target(w,pointers,pointer)) }
+        let next: Option<DockDropZone> = .None
+        if targets.lookup(pointer) is .Some(.Some((hovered,zone))) && hovered == id { next = .Some(zone) }
+        if (try w.get(id)) is .Ok(n) && n.dock_drop_target != next {
+            let _ = w.modify(id,{ mut item, _ => item.dock_drop_target = next })
+        }
+    }
+}
+
+priv fn dock_drag_edit(
+    ui: DockUi, w: bevy.ecs.World<bevy.ui.UiNode>, tree: DockTree, drag: TabDragLifecycle,
+    tab: DockTabId, pointers: [bevy.picking.Pointer]
+) -> Option<DockEdit> from {} {
+    let .Completed(drop) = drag.phase else { return .None }
+    if drop is .Some(dest) {
+        let parent = w.parent(dest.destination)?
+        let .Ok(node) = try w.get(parent) else { return .None }
+        let binding = node.dock_node?
+        if binding.dock != ui.dock { return .None }
+        return .Some(.MoveTab { tab, to_leaf: binding.node, index: .Some(dest.index) })
+    }
+    let (id,zone) = dock_target(w,pointers,drag.pointer_id)?
+    let area = dock_overlay(w,id)?
+    if area.dock != ui.dock { return .None }
+    zone.proposal(tree,tab,area.leaf)
+}
+
+priv fn bound_dock_tab(
+    ui: DockUi, w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity
+) -> Option<DockTabId> {
+    let .Ok(n) = try w.get(id) else { return .None }
+    let binding = n.dock_tab?
+    if binding.dock == ui.dock { .Some(binding.tab) } else { .None }
+}
+
+/// Convert controlled widget proposals into edits. An observer can
+/// accept a change by applying its edit to the associated tree.
+pub fn DockUi.respond(
+    ui: DockUi, mut w: bevy.ecs.World<bevy.ui.UiNode>, tree: DockTree, response: WidgetResponse,
+    pointers: [bevy.picking.Pointer]
+) -> Option<DockChange> from {} fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    match response {
+        .Split(change) => {
+            let .Ok(n) = try w.get(change.source) else { return .None }
+            let .Some(binding) = n.dock_node else { return .None }
+            if binding.dock != ui.dock || n.split_pane.is_none() { return .None }
+            let edit = DockEdit.Resize { split: binding.node, sizes: change.value.clone() }
+            .Some(DockChange { dock: ui.dock, edit: move edit, is_final: change.is_final })
+        },
+        .Tab(change) => {
+            let .Some(header) = change.value else { return .None }
+            let .Some(tab) = bound_dock_tab(ui,w,header) else { return .None }
+            let .Some(leaf) = tree.find_leaf_for_tab(tab) else { return .None }
+            .Some(DockChange { dock: ui.dock, edit: .Activate { leaf,tab }, is_final: change.is_final })
+        },
+        .TabDrag(drag) => {
+            let tab = bound_dock_tab(ui,w,drag.tab)
+            if drag.phase == .Started {
+                if tab.is_some() { begin_dock_drag(ui,mut w,drag.pointer_id)? }
+                return .None
+            }
+            let edit: Option<DockEdit> = if tab is .Some(id) { dock_drag_edit(ui,w,tree,drag,id,pointers) } else { .None }
+            for (id,area) in move dock_areas(ui,w) {
+                if area.pointer_id == drag.pointer_id { let _ = w.despawn(id) }
+            }
+            if move edit is .Some(action) { .Some(DockChange { dock: ui.dock,edit: move action }) }
+            else { .None }
+        },
+        _ => .None
+    }
+}

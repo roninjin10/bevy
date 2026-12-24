@@ -1,0 +1,70 @@
+namespace bevy.feathers
+
+/// A surface propagates to all descendants. Text only crosses participating
+/// nodes. A direct token colors this node without replacing the inherited
+/// color its descendants receive.
+pub struct ThemeBinding {
+    pub surface: Option<SurfaceLevel> = .None
+    pub background: Option<ThemeToken> = .None
+    pub border: Option<ThemeToken> = .None
+    pub text: Option<ThemeToken> = .None
+    pub inherited_text: Option<ThemeToken> = .None
+    pub themed_text: bool = false
+    pub stop_surface: bool = false
+    pub stop_text: bool = false
+}
+
+@derive(Copy)
+priv struct ThemeVisit {
+    id: bevy.ecs.Entity
+    level: SurfaceLevel = .Base
+    text: Option<bevy.color.LinearRgba> = .None
+}
+
+priv fn ThemeProps.linear(theme: ThemeProps, key: Option<ThemeToken>, level: SurfaceLevel) -> Option<bevy.color.LinearRgba>
+    needs { bevy.color.ColorMath } {
+    if key is .Some(token) { return .Some(theme.context_color(token,level).to_linear()) }
+    .None
+}
+
+/// Resolve the two independent inheritance chains in parent-first order.
+/// Keep change detection quiet on a frame with unchanged output.
+pub fn ThemeProps.update(theme: ThemeProps, mut w: bevy.ecs.World<bevy.ui.UiNode>) -> u64 needs { bevy.color.ColorMath } {
+    let pending: Vec<ThemeVisit> = []
+    w.inspect(.Default,{ move id,_ =>
+        if w.parent(id) is .Some(parent) && w.matches_default_filters(parent) && (try w.get(parent)).is_ok() { return }
+        pending.push(ThemeVisit { id })
+    })
+    let changed = 0u64
+    while pending.try_pop() is .Some(visit) {
+        let id = visit.id
+        if !w.matches_default_filters(id) { continue }
+        let .Ok(node) = try w.get(id) else { continue }
+        let binding = node.theme
+        let level = binding.surface ?? visit.level
+        let bg = theme.linear(binding.background,level) ?? node.paint.background_color
+        let edges = node.paint.border_color
+        if theme.linear(binding.border,level) is .Some(border) { edges = [border,border,border,border] }
+        let inherited = theme.linear(binding.inherited_text,level)
+        let text = theme.linear(binding.text,level)
+        if inherited.is_none() && text.is_none() && binding.themed_text { text = visit.text }
+        if w.children_view(id) is .Some(children) && !children.is_empty() {
+            let next = inherited
+            if next.is_none() && (binding.themed_text || binding.text.is_some()) { next = visit.text }
+            if binding.stop_text { next = .None }
+            for child in children[..] {
+                pending.push(ThemeVisit { id: child, level: if binding.stop_surface { .Base } else { level }, text: next })
+            }
+        }
+        if node.theme_context == level && node.theme_text == text &&
+            node.paint.background_color == bg && node.paint.border_color == edges { continue }
+        let _ = w.modify(id,{ mut n,_ =>
+            n.theme_context = level
+            n.theme_text = text
+            n.paint.background_color = bg
+            n.paint.border_color = edges
+        })
+        changed += 1
+    }
+    changed
+}

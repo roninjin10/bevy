@@ -1,0 +1,136 @@
+namespace headless_dock
+
+@derive(Copy)
+priv struct Demo {}
+
+priv struct Counter {
+    content: bevy.ecs.Entity
+    caption: bevy.ecs.Entity
+    title: str
+    clicks: u64 = 0
+}
+
+priv struct Editor {
+    tree: bevy.ui_widgets.DockTree
+    ui: Option<bevy.ui_widgets.DockUi> = .None
+    last: Option<bevy.ui_widgets.DockNodeId> = .None
+    notes: u64 = 0
+    counters: Map<bevy.ecs.Entity,Counter> = Map.new()
+}
+
+priv fn initial_tree() -> bevy.ui_widgets.DockTree from {} fails { bevy.ui_widgets.DockError } {
+    let tree = bevy.ui_widgets.DockTree.new()
+    let center = tree.root()
+    let _ = tree.add_tab(center,"viewport")?
+    let (left,outliner) = tree.split(center,.Left,"outliner")?
+    let _ = tree.add_tab(left,"layers")?
+    tree.set_active(left,outliner)?
+    let _ = tree.split(left,.Bottom,"assets")?
+    let _ = tree.split(center,.Right,"inspector")?
+    let root = tree.root()
+    tree.set_sizes(root,[1.0,2.5,1.0])?
+    move tree
+}
+
+priv fn editor() -> Editor from {} {
+    let .Ok(tree) = try initial_tree() else { assert false; return Editor { tree: bevy.ui_widgets.DockTree.new() } }
+    Editor { tree: move tree }
+}
+
+priv fn edit_tree(mut state: Editor, input: bevy.ui_widgets.UiInput) -> bool fails { bevy.ui_widgets.DockError } {
+    let leaves = state.tree.leaves()
+    if leaves.is_empty() { return false }
+    let first = leaves[0]
+    let changed = false
+    if input.just_pressed(.KeyN) {
+        let target = if state.last is .Some(id) && state.tree.leaf(id).is_some() { id } else { first }
+        let _ = state.tree.add_tab(target,"note")?
+        changed = true
+    }
+    if input.just_pressed(.KeyS) {
+        let target = if state.tree.find_panel("viewport") is .Some((id,_)) { id } else { state.tree.root() }
+        let _ = state.tree.split(target,.Right,"preview")?
+        changed = true
+    }
+    if input.just_pressed(.KeyW) {
+        if state.tree.leaf(first) is .Some(leaf) && leaf.active is .Some(tab) {
+            let _ = state.tree.remove_tab(tab)?
+            changed = true
+        }
+    }
+    if input.just_pressed(.KeyR) {
+        state.tree = initial_tree()?
+        state.last = .None
+        changed = true
+    }
+    changed
+}
+
+priv fn bar() -> bevy.color.LinearRgba { ui_example.rgb(0.10,0.10,0.12) }
+
+priv fn start(mut w: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings) -> bevy.ui_widgets.DockUi from {}
+    fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let root = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+        direction: .Column, width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+        height: bevy.ui.AxisStyle { preferred: .Percent(100.0) }
+    }) })?
+    w.insert_spatial(root,[.Visibility(.Inherited)])?
+    let help = ui_example.child(mut w,root,bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle { padding: bevy.ui.UiRect.all(.Px(8.0)), shrink: 0.0 }),
+        paint: bevy.ui.UiPaint { background_color: bar() }
+    })?
+    let caption = ui_example.child(mut w,help,bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {}) })?
+    bindings.labels.push(ui_example.Label {
+        id: caption, size: 14.0,
+        text: "N  Add a note to the last clicked group    S  Split the viewport to the right    W  Close the active tab of the first group    R  Reset"
+    })
+    let dock = ui_example.child(mut w,root,bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+        grow: 1.0, width: bevy.ui.AxisStyle { min: .Px(0.0) },height: bevy.ui.AxisStyle { min: .Px(0.0) }
+    }) })?
+    bevy.ui_widgets.DockUi.new(dock)
+}
+
+impl ui_example.Scene for Demo {
+    fn view(_scene: Self) -> ui_example.View {
+        ui_example.View { title: "Dock", path: ".blood/headless_dock.png", width: 1240, height: 704, interactive: true }
+    }
+
+    fn setup(_scene: Self, mut _world: bevy.ecs.World<bevy.ui.UiNode>, mut _bindings: ui_example.Bindings)
+        fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {}
+}
+
+impl ui_example.FrameSystem for Editor {
+    fn on_widgets(mut state: Self, mut w: bevy.ecs.World<bevy.ui.UiNode>, mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings, events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError, bevy.ecs.ComponentError, bevy.ecs.EntityError } {
+        let changed = state.ui.is_none()
+        let ui = if move state.ui.take() is .Some(ready) { move ready } else { start(mut w,mut bindings)? }
+        defer { state.ui = .Some(move ui) }
+        for event in events {
+            if event is .Activate(a) { click(mut state,mut w,mut bindings,a.entity) }
+            let .Some(change) = ui.respond(mut w,state.tree,event,input.picking.pointers)? else { continue }
+            if change.edit is .Activate { leaf, .. } { state.last = .Some(leaf) }
+            if (try change.edit.apply(mut state.tree)) is .Ok(_) { changed = true }
+        }
+        let .Ok(edited) = try edit_tree(mut state,input) else { fail .MissingComponent }
+        if changed || edited {
+            let fresh = ui.sync(mut w,state.tree,mut input.focus)?
+            for id in fresh { build_panel(mut state,mut w,mut bindings,mut input.focus,id)? }
+            let stale: Vec<bevy.ecs.Entity> = []
+            for button in state.counters.keys_view() {
+                if !w.contains(button) { stale.push(button) }
+            }
+            for button in stale { let _ = state.counters.remove(button) }
+        }
+        ui.update_targets(mut w,input.picking.pointers)
+        ui.sync_titles(mut w)
+        style_dock(mut w,mut bindings)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let state = editor()
+        ui_example.run_with(Demo {},mut state,std.os.args())
+    }
+}

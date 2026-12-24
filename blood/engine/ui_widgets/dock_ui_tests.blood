@@ -1,0 +1,83 @@
+namespace bevy.ui_widgets
+
+test "Dock UI builds split handles and external strips, preserving content and titles across moves" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let dock = w.spawn(bevy.ui.UiNode {})?
+    let ui = DockUi.new(dock)
+    let tree = DockTree.new()
+    let first = tree.root()
+    let a = tree.add_tab(first,"A")?
+    let b = tree.add_tab(first,"B")?
+    let (second,c) = tree.split(first,.Right,"C")?
+    let focus = bevy.input_focus.InputFocus.new()
+    let created = ui.sync(mut w,tree,mut focus)?
+    assert created.len() == 3
+    let .Some(split) = ui.entity(tree.root()) else { assert false; return }
+    let .Some(left) = ui.group(first) else { assert false; return }
+    let .Some(right) = ui.group(second) else { assert false; return }
+    let .Some(alpha) = ui.tab(a) else { assert false; return }
+    let .Some(beta) = ui.tab(b) else { assert false; return }
+    let .Some(gamma) = ui.tab(c) else { assert false; return }
+    assert created == [alpha.content,beta.content,gamma.content]
+    assert w.children(dock) == [split] && w.get(split)?.split_pane == .Some(SplitPane {})
+    let order = w.children(split)
+    assert order.len() == 3 && order[0] == left.entity && order[2] == right.entity
+    let handle = order[1]
+    assert w.get(handle)?.split_handle.is_some() && w.get(handle)?.layout_style is .Some(h) && h.width.preferred == .Px(4.0)
+    assert w.children(left.entity) == [left.strip,left.area,left.hidden]
+    assert w.children(left.strip) == [alpha.header,beta.header]
+    assert w.get(left.strip)?.tab_list == .Some(TabList { drag: .External, selected: .Some(beta.header) })
+    assert w.children(left.area) == [beta.content] && w.children(left.hidden) == [alpha.content]
+    assert w.get(left.hidden)?.display_none() && w.visibility(left.hidden) == .Some(.Hidden)
+    assert w.get(alpha.title)?.text_spans == ["A"]
+    let custom = bevy.ui.NodeStyle { display: .Block, grow: 0.25 }
+    let _ = w.modify(alpha.content,{ mut n, _ =>
+        n.dock_panel_title = .Some("A changed")
+        n.layout_style = .Some(custom.clone())
+    })
+    let state = w.spawn_empty()?
+    w.add_child(alpha.content,state)?
+    tree.move_tab(a,second,.Some(0))?
+    assert ui.sync(mut w,tree,mut focus)?.is_empty()
+    assert w.children(split) == order
+    assert w.children(right.strip) == [alpha.header,gamma.header] && w.children(left.strip) == [beta.header]
+    assert w.children(right.area) == [alpha.content] && w.children(right.hidden) == [gamma.content]
+    assert w.get(alpha.title)?.text_spans == ["A changed"] && w.get(alpha.content)?.layout_style == .Some(custom.clone())
+    let _ = w.modify(alpha.content,{ mut n, _ => n.dock_panel_title = .None })
+    ui.sync_titles(mut w)
+    assert w.get(alpha.title)?.text_spans == ["A"]
+    let _ = tree.remove_tab(b)?
+    assert ui.sync(mut w,tree,mut focus)?.is_empty()
+    assert w.children(dock) == [right.entity]
+    assert w.get(right.entity)?.pane.is_none() && w.get(right.entity)?.layout_style is .Some(s) && s.basis == .Auto
+    assert !w.contains(handle) && !w.contains(split) && !w.contains(beta.header) && !w.contains(beta.content)
+    assert w.parent(state) == .Some(alpha.content) && w.get(alpha.content)?.layout_style == .Some(custom)
+}
+
+test "Dock UI separates cloned trees and replaces changed panels even when identifiers match" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let first = w.spawn(bevy.ui.UiNode {})?
+    let other = w.spawn(bevy.ui.UiNode {})?
+    let focus = bevy.input_focus.InputFocus.new()
+    let a = DockUi.new(first)
+    let b = DockUi.new(other)
+    let tree = DockTree.new()
+    let root = tree.root()
+    let first_id = tree.add_tab(root,"one")?
+    let _ = a.sync(mut w,tree,mut focus)?
+    let snapshot = tree.clone()
+    let _ = tree.remove_tab(first_id)?
+    let _ = b.sync(mut w,snapshot,mut focus)?
+    let .Some(left) = a.tab(first_id) else { assert false; return }
+    let .Some(right) = b.tab(first_id) else { assert false; return }
+    assert left.content != right.content && left.header != right.header
+    let replacement = DockTree.new()
+    let replacement_id = replacement.add_tab(root,"two")?
+    assert replacement_id == first_id
+    let added = a.sync(mut w,replacement,mut focus)?
+    let .Some(next) = a.tab(first_id) else { assert false; return }
+    assert added == [next.content] && w.contains(right.content)
+    assert !w.contains(left.content) && !w.contains(left.title) && !w.contains(left.header)
+    assert w.get(next.title)?.text_spans == ["two"] && w.get(right.title)?.text_spans == ["one"]
+    assert w.get(next.content)?.dock_panel is .Some(panel) && panel.dock == first && panel.tab == first_id && panel.panel == "two"
+}

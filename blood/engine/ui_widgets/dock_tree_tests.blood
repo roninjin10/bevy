@@ -1,0 +1,117 @@
+namespace bevy.ui_widgets
+
+test "Dock tree starts empty, activates new tabs and resolves duplicate titles in visual order" {
+    let tree = DockTree.new()
+    let root = tree.root()
+    assert root == DockNodeId { value: 0 }
+    let .Some(empty) = tree.leaf(root) else { assert false; return }
+    assert empty.active.is_none() && empty.tabs.is_empty() && !empty.persistent
+    let a = tree.add_tab(root,"scene")?
+    let b = tree.add_tab(root,"scene")?
+    assert a != b && tree.find_panel("scene") == .Some((root,a))
+    assert tree.find_panel("missing").is_none() && tree.find_leaf_for_tab(b) == .Some(root)
+    assert tree.leaf(root) is .Some(leaf) && leaf.active == .Some(b) && leaf.tab_index(b) == .Some(1)
+    tree.set_active(root,a)?
+    assert tree.leaf(root) is .Some(active) && active.active == .Some(a)
+    tree.set_persistent(root,true)?
+    assert tree.leaf(root) is .Some(pinned) && pinned.persistent
+    let missing = DockNodeId { value: 99 }
+    let unknown = DockTabId { value: 20 }
+    assert (try tree.add_tab(missing,"invalid")) == .Err(.NodeNotFound(missing))
+    assert (try tree.set_active(root,unknown)) is .Err(e) && e == .TabNotInLeaf(root,unknown)
+    assert tree.add_tab(root,"third")? == DockTabId { value: 2 }
+}
+
+test "Dock tree keeps tab identifiers distinct from node identifiers and visits every depth first" {
+    let tree = DockTree.new()
+    let root = tree.root()
+    let _ = tree.add_tab(root,"viewport")?
+    let (left,outliner) = tree.split(root,.Left,"outline")?
+    let first = tree.root()
+    let (right,inspector) = tree.split(root,.Right,"inspector")?
+    assert tree.root() == first
+    let (bottom,assets) = tree.split(root,.Bottom,"assets")?
+    let .Some(mid) = tree.parent_of(bottom) else { assert false; return }
+    assert tree.iter_dfs() == [(first,0u64),(left,1),(mid,1),(root,2),(bottom,2),(right,1)]
+    assert tree.leaves() == [left,root,bottom,right]
+    assert tree.find_leaf_for_tab(outliner) == .Some(left) && tree.find_leaf_for_tab(inspector) == .Some(right)
+    assert tree.find_panel("assets") == .Some((bottom,assets))
+    assert tree.parent_of(root) == .Some(mid) && tree.parent_of(first).is_none()
+    assert (try tree.add_tab(first,"wrong")) == .Err(.NotALeaf(first))
+    assert (try tree.split(DockNodeId { value: 99 },.Top,"wrong")) == .Err(.NodeNotFound(DockNodeId { value: 99 }))
+    assert tree.node(mid) is .Some(.Split(s)) && s.orientation == .Vertical && s.children[0].node == root
+    let .Some(.Split(s)) = tree.node(first) else { assert false; return }
+    assert s.orientation == .Horizontal && s.children.len() == 3
+    assert s.children[0].size == 1.0 && s.children[1].size == 0.5 && s.children[2].size == 0.5
+}
+
+test "Dock tab reordering clamps after removal and chooses the nearest remaining active neighbor" {
+    let tree = DockTree.new()
+    let root = tree.root()
+    let a = tree.add_tab(root,"A")?
+    let b = tree.add_tab(root,"B")?
+    let c = tree.add_tab(root,"C")?
+    tree.move_tab(a,root,.Some(1))?
+    assert tree.leaf(root) is .Some(leaf) && leaf.tabs[0].id == b && leaf.tabs[1].id == a && leaf.active == .Some(a)
+    let removed = tree.remove_tab(a)?
+    assert removed.id == a && removed.panel == "A"
+    assert tree.leaf(root) is .Some(active) && active.active == .Some(c)
+    tree.move_tab(b,root,.Some(100))?
+    assert tree.leaf(root) is .Some(reordered) && reordered.tabs[1].id == b
+    let _ = tree.remove_tab(b)?
+    assert tree.leaf(root) is .Some(last) && last.active == .Some(c)
+    let _ = tree.remove_tab(c)?
+    assert tree.root() == root && tree.leaf(root) is .Some(empty) && empty.active_tab().is_none()
+    assert (try tree.remove_tab(a)) == .Err(.TabNotFound(a))
+}
+
+test "Dock moves preserve identity, collapse empty splits and retain persistent groups" {
+    let tree = DockTree.new()
+    let root = tree.root()
+    let a = tree.add_tab(root,"viewport")?
+    let b = tree.add_tab(root,"assets")?
+    let (group,log) = tree.split(root,.Top,"log")?
+    let split = tree.root()
+    let new_group = tree.move_tab_to_edge(b,split,.Left)?
+    assert tree.leaves() == [new_group,group,root]
+    assert tree.find_panel("assets") == .Some((new_group,b))
+    tree.set_persistent(group,true)?
+    tree.move_tab(log,new_group,.None)?
+    assert tree.leaves() == [new_group,group,root]
+    assert tree.leaf(group) is .Some(pinned) && pinned.tabs.is_empty() && pinned.active.is_none()
+    tree.set_persistent(group,false)?
+    tree.simplify()
+    assert tree.leaves() == [new_group,root] && tree.node(split).is_none() && tree.node(group).is_none()
+    tree.move_tab(a,new_group,.Some(0))?
+    assert tree.root() == new_group && tree.leaves() == [new_group]
+    assert tree.leaf(new_group) is .Some(dst) && dst.active_tab() is .Some(entry) && entry.id == a
+    assert tree.find_panel("log") == .Some((new_group,log))
+    let new_root = tree.move_tab_to_edge(log,new_group,.Bottom)?
+    assert tree.leaves() == [new_group,new_root]
+    let other = tree.clone()
+    let _ = tree.remove_tab(log)?
+    assert tree.root() == new_group && other.find_panel("log") == .Some((new_root,log))
+}
+
+test "Dock split sizes validate the full edit before mutating and keep ratios on flatten" {
+    let tree = DockTree.new()
+    let root = tree.root()
+    let a = tree.add_tab(root,"A")?
+    let (b,_) = tree.split(root,.Right,"B")?
+    let parent = tree.root()
+    tree.set_sizes(parent,[6.0,4.0])?
+    for invalid in [0.0f32,-1.0,std.f32.NAN,std.f32.INFINITY] {
+        assert (try tree.set_sizes(parent,[5.0,invalid])) is .Err(.InvalidSizes)
+    }
+    assert (try tree.set_sizes(parent,[1.0])) is .Err(.InvalidSizes)
+    assert (try tree.set_sizes(root,[])) is .Err(e) && e == .NotASplit(root)
+    assert (try tree.move_tab(a,parent,.None)) is .Err(e) && e == .NotALeaf(parent)
+    let missing = DockNodeId { value: 777 }
+    assert (try tree.move_tab_to_edge(a,missing,.Left)) == .Err(.NodeNotFound(missing))
+    assert (try tree.move_tab(a,missing,.None)) is .Err(e) && e == .NodeNotFound(missing)
+    assert tree.find_leaf_for_tab(a) == .Some(root)
+    let (c,_) = tree.split(root,.Left,"C")?
+    assert tree.leaves() == [c,root,b]
+    let .Some(.Split(s)) = tree.node(parent) else { assert false; return }
+    assert s.children[0].size == 3.0 && s.children[1].size == 3.0 && s.children[2].size == 4.0
+}
