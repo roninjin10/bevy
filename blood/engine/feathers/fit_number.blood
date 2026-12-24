@@ -1,0 +1,165 @@
+namespace bevy.feathers
+
+priv fn digit_end(s: str,start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) >= 48 && s.byte(i) <= 57 { i += 1 }
+    i
+}
+
+priv fn after_sign(s: str,i: u64) -> u64 {
+    if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i+1 } else { i }
+}
+
+@derive(Copy)
+priv struct Magnitude {
+    end: u64
+    mantissa: u64
+    significant: u64
+    integer: bool
+}
+
+priv fn leading_number(s: str) -> Option<Magnitude> {
+    let start = after_sign(s,0)
+    let point = digit_end(s,start)
+    let fraction = point < s.len() && s.byte(point) == 46
+    let mantissa = if fraction { digit_end(s,point+1) } else { point }
+    let end = mantissa
+    if end < s.len() && (s.byte(end) == 101 || s.byte(end) == 69) {
+        let from = after_sign(s,end+1)
+        let to = digit_end(s,from)
+        if to > from { end = to }
+    }
+    let count = 0u64
+    let significant = 0u64
+    for i in start..mantissa {
+        let c = s.byte(i)
+        if c == 46 || (count == 0 && c == 48) { continue }
+        count += 1
+        if c != 48 { significant = count }
+    }
+    if significant == 0 { return .None }
+    .Some(Magnitude { end,mantissa,significant,integer: !fraction && end == mantissa })
+}
+
+priv fn exponent_text(move digits: str,power: i64) -> str {
+    let start = after_sign(digits,0)
+    let text = digits[0..start+1].clone()
+    if digits.len() > start+1 { text.push("."); text.push(digits[start+1..digits.len()]) }
+    text.push("e")
+    text.push(std.text.show(power))
+    move text
+}
+
+pub fn format_number(value: bevy.ui_widgets.NumericValue) -> str {
+    let m = value.as_f64().abs()
+    if m == 0.0 { return "0" }
+    if m.is_nan() { return "NaN" }
+    if !m.is_finite() { return if value.as_f64() < 0.0 { "-inf" } else { "inf" } }
+    let label = value.display()
+    if (m >= 1.0e-6 && m < 1.0e15) || value.format() == .I64 || value.format() == .I32 { return move label }
+    let start = after_sign(label,0)
+    let point = digit_end(label,start)
+    let digits = label[start..label.len()].clone().replace(".","")
+    let first = 0u64
+    let last = digits.len()
+    while first < last && digits.byte(first) == 48 { first += 1 }
+    while last > first && digits.byte(last-1) == 48 { last -= 1 }
+    if first == last { return "0" }
+    let significant = label[..start].clone()
+    significant.push(digits[first..last])
+    exponent_text(move significant,point.to_i64()-start.to_i64()-first.to_i64()-1)
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count = 0u64
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn candidate(
+    mut shortest: Option<str>,move text: str,suffix: str,fits: (str) -> bool from {}
+) -> bool {
+    text.push(suffix)
+    let found = fits(text)
+    if found || !(shortest is .Some(old) && char_count(old) <= char_count(text)) { shortest = .Some(move text) }
+    found
+}
+
+priv fn decimal_text(digits: str,power: i64) -> str {
+    let start = after_sign(digits,0)
+    let point = power+1
+    let text = digits[..start].clone()
+    if point <= 0 {
+        text.push("0.")
+        for _ in point..0 { text.push("0") }
+        text.push(digits[start..digits.len()])
+    } else if start+point.to_u64() >= digits.len() {
+        text.push(digits[start..digits.len()])
+        for _ in digits.len()..start+point.to_u64() { text.push("0") }
+    } else {
+        let split = start+point.to_u64()
+        text.push(digits[start..split])
+        text.push(".")
+        text.push(digits[split..digits.len()])
+    }
+    move text
+}
+
+/// Try decreasing significant digits, preferring decimal notation at
+/// each precision. The caller measures actual glyphs or character counts.
+pub fn fit_number_text(full: str,fits: (str) -> bool from {}) -> str from {} {
+    if fits(full) { return full.clone() }
+    let .Some(m) = leading_number(full) else { return full.clone() }
+    let suffix = full[m.end..full.len()]
+    let digits: Vec<u8> = []
+    let places = 0u64
+    let count = m.significant
+    if m.integer {
+        let first = after_sign(full,0)
+        while first < m.end && full.byte(first) == 48 { first += 1 }
+        for i in 0..(m.end-first) { digits.push(full.byte(m.end-1-i)-48) }
+    } else {
+        let .Ok(value) = try bevy.ui_widgets.NumericValue.parse_from(full[..m.end],.F64) else { return full.clone() }
+        if !value.as_f64().is_finite() { return full.clone() }
+        let (exact,scale) = bevy.ui_widgets.exact_decimal(value.as_f64())
+        digits = move exact
+        places = scale
+        count = std.num.min(count,17)
+    }
+    if digits.is_empty() { return full.clone() }
+    let shortest: Option<str> = .None
+    while count > 0 {
+        let (text,power) = rounded_significand(digits,places,count,full.starts_with("-"))
+        if !m.integer && m.mantissa == m.end && count.to_i64() > power {
+            if candidate(mut shortest,decimal_text(text,power),suffix,fits) { break }
+        }
+        if candidate(mut shortest,exponent_text(move text,power),suffix,fits) { break }
+        count -= 1
+    }
+    if move shortest is .Some(text) { move text } else { full.clone() }
+}
+
+priv fn rounded_significand(digits: [u8],places: u64,count: u64,negative: bool) -> (str,i64) from {} {
+    let rounded: Vec<u8> = []
+    for digit in digits { rounded.push(digit) }
+    let skip = if rounded.len() > count { rounded.len()-count } else { 0u64 }
+    bevy.ui_widgets.round_decimal_digits(mut rounded,skip,false)
+    let power = rounded.len().to_i64()-places.to_i64()-1
+    let text = if negative { "-" } else { "" }
+    let end = skip
+    while end < rounded.len()-1 && rounded[end] == 0 { end += 1 }
+    for i in 0..(rounded.len()-end) { std.text.push_u64(mut text,rounded[rounded.len()-1-i].to_u64()) }
+    (move text,power)
+}
+
+/// Converting units can expose low bits that do not carry display
+/// precision. Round to six significant digits for f32 and fifteen otherwise.
+pub fn format_display_value(value: f64,fmt: bevy.ui_widgets.NumericFormat) -> str {
+    if !value.is_finite() || value == 0.0 { return format_number(.F64(value)) }
+    let (digits,places) = bevy.ui_widgets.exact_decimal(value)
+    let (text,power) = rounded_significand(digits,places,if fmt == .F32 { 6 } else { 15 },value < 0.0)
+    let display = exponent_text(move text,power)
+    let target: bevy.ui_widgets.NumericFormat = if fmt == .F32 { .F32 } else { .F64 }
+    let parsed = bevy.ui_widgets.NumericValue.parse_from(display,target) ?? bevy.ui_widgets.NumericValue.from_f64(value,target)
+    format_number(parsed)
+}

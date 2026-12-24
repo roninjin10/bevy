@@ -1,0 +1,185 @@
+namespace bevy.feathers
+
+pub struct FeathersNumberInput {
+    pub id: bevy.ecs.Entity
+    pub label: Option<bevy.ecs.Entity> = .None
+    pub interior_label: Option<bevy.ecs.Entity> = .None
+    pub decrement: bevy.ecs.Entity
+    pub increment: bevy.ecs.Entity
+    pub text: FeathersTextInput
+    pub editor: NumberEditor
+    priv focused: bool = false
+}
+
+pub fn FeathersNumberInput.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,move editor: NumberEditor,mut focus: bevy.input_focus.InputFocus
+) -> FeathersNumberInput from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    FeathersNumberInput.spawn_with(mut w,parent,move editor,FeathersNumberInputProps {},mut focus)?
+}
+
+pub fn FeathersNumberInput.spawn_with(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,move editor: NumberEditor,props: FeathersNumberInputProps,mut focus: bevy.input_focus.InputFocus
+) -> FeathersNumberInput from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let text = FeathersTextInput.spawn(mut w,parent,editor.label(),FeathersTextInputProps { max_characters: .Some(30) },mut focus)?
+    text.number_display = .Some(NumberInputDisplay { full: editor.label() })
+    let id = text.container
+    errdefer { let _ = w.despawn(id) }
+    let prefix = props.label_text.is_some()
+    let inside = props.interior_label_text.is_some()
+    text.justify = if inside { .Right } else { .Center }
+    let _ = w.modify(id,{ mut n,_ =>
+        n.theme.border = .Some(props.sigil_color.clone())
+        if move n.layout_style.take() is .Some(style) {
+            style.gap = bevy.ui.Val2.px(0.0,0.0)
+            if prefix { style.border.left = .Px(4.0) }
+            style.padding = bevy.ui.UiRect.all(.Px(0.0))
+            n.layout_style = .Some(move style)
+        }
+    })
+    let _ = w.modify(text.id,{ mut n,_ =>
+        n.style.radius = (if prefix { RoundedCorners.Right } else { RoundedCorners.All }).to_border_radius(4.0)
+        if move n.layout_style.take() is .Some(style) {
+            if inside { style.padding = bevy.ui.UiRect.horizontal(.Px(20.0)) }
+            style.align_self = .Some(.Stretch)
+            style.align_items = .Center
+            n.layout_style = .Some(move style)
+        }
+    })
+    let decrement = number_step_button(mut w,text.id,.Decrement)?
+    let increment = number_step_button(mut w,text.id,.Increment)?
+    let field = FeathersNumberInput { id,decrement,increment,text: move text,editor: move editor }
+    if props.label_text is .Some(name) {
+        field.label = .Some(number_prefix(mut w,id,name)?)
+        let _ = w.modify(decrement,{ mut n,_ => n.style.radius = RoundedCorners.None.to_border_radius(4.0) })
+    }
+    if props.interior_label_text is .Some(name) {
+        field.interior_label = .Some(number_caption(mut w,field.text.id,name,true)?)
+    }
+    field.set_disabled(mut w,field.editor.disabled)?
+    move field
+}
+
+pub fn FeathersNumberInput.set_value(mut field: FeathersNumberInput,value: bevy.ui_widgets.NumericValue) {
+    field.editor.set_value(value)
+    let label = field.editor.label()
+    if field.editor.mode == .Editing {
+        if field.text.field.input.value() != label { field.text.set_text(move label) }
+        return
+    }
+    let same = field.text.number_display is .Some(fit) && fit.full == label
+    if !same { field.text.number_display = .Some(NumberInputDisplay { full: label.clone() }) }
+    if same && field.text.shortened() && field.text.field.input.pending_edits.is_empty() { return }
+    if field.text.field.input.value() != label || !field.text.field.input.pending_edits.is_empty() {
+        field.text.set_text(move label)
+        field.text.field.input.queue_edit(.TextStart(false))
+    }
+}
+
+pub fn FeathersNumberInput.set_disabled(
+    mut field: FeathersNumberInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,disabled: bool
+) fails { bevy.ecs.ComponentError } {
+    field.editor.set_disabled(disabled)
+    field.text.set_disabled(mut w,disabled)?
+    field.text.field.widget.mode = if disabled { .ReadOnly } else { .Static }
+    sync_cursor(mut w,field.text.id,disabled,.ColResize)?
+}
+
+priv fn number_style(
+    field: FeathersNumberInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,theme: ThemeProps,hovered: bool
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let id = field.text.id
+    let disabled = field.editor.disabled
+    let state = widget_state(disabled,field.editor.mode is .Scrubbing(_),hovered)
+    let node = w.get(id)?
+    let level = node.theme_context
+    let pos = if field.editor.options.soft is .Some(range) { range.thumb_position(field.editor.value) } else { 0.0f32 }
+    let bar = theme.context_color(slider_bar(state),level)
+    let track = if field.focused { theme.context_color(bevy.feathers.tokens.TEXT_INPUT_BG,level) }
+        else { theme.context_color(slider_track(state),level) }
+    let gradient = slider_gradient(bar,track,(100.0*pos).clamp(0.0,100.0))
+    if node.background_gradient.len() != 1 || node.background_gradient[0] != gradient {
+        let _ = w.modify(id,{ mut n,_ => n.background_gradient = [gradient.clone()] })
+    }
+    sync_cursor(mut w,id,disabled,if field.editor.mode == .Editing { .Text } else { .ColResize })?
+}
+
+priv fn number_change(
+    source: bevy.ecs.Entity,value: bevy.ui_widgets.NumericValue,is_final: bool
+) -> bevy.ui_widgets.ValueChange<bevy.ui_widgets.NumericValue> {
+    bevy.ui_widgets.ValueChange { source,value,is_final }
+}
+
+priv fn number_modifier(input: bevy.ui_widgets.UiInput) -> StepModifier {
+    if input.held(.Control) { return .Control }
+    if input.held(.Shift) { return .Shift }
+    if input.held(.Alt) { return .Alt }
+    .Normal
+}
+
+pub fn FeathersNumberInput.update(
+    mut field: FeathersNumberInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut view: bevy.ui_widgets.UiInput,
+    theme: ThemeProps,scale: f32
+) -> Vec<bevy.ui_widgets.ValueChange<bevy.ui_widgets.NumericValue>> from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let changes: Vec<bevy.ui_widgets.ValueChange<bevy.ui_widgets.NumericValue>> = []
+    let id = field.text.id
+    let node = w.get(id)?
+    let width = (node.computed.size.x*node.computed.inverse_scale_factor).max(1.0)
+    let geo = bevy.ui_widgets.TextInputGeometry.from_node(node.computed,node.global,scale)
+    let focused = view.focus.is_focused(id)
+    let shift = view.held(.Shift)
+    let pressed = false
+    view.pointer_input(id,{ e,mut captures =>
+        match e.kind {
+            .Press { button: .Primary,.. } => pressed = field.editor.press(width.to_f64()),
+            .DragStart { button: .Primary,hit } => {
+                if field.editor.mode is .Scrubbing(_) { captures.capture(e.pointer_id,id,hit) }
+            },
+            .Drag { button: .Primary,distance,delta } => {
+                let dx = geo.transform.transform_vector(delta.scale(1.0/scale)).x
+                if field.editor.drag(distance.length(),dx,shift) is .Some(value) {
+                    changes.push(number_change(field.id,value,false))
+                }
+            },
+            .Release { button: .Primary,.. } | .DragEnd { button: .Primary,.. } => {
+                if !(field.editor.mode is .Scrubbing(_)) { return }
+                let _ = captures.release(e.pointer_id)
+                if field.editor.release() is .Some(value) {
+                    changes.push(number_change(field.id,value,true))
+                } else {
+                    field.text.field.widget.mode = .Editable
+                    field.text.set_text(field.editor.label())
+                    let _ = field.text.field.widget.press(mut field.text.field.input,geo,.Primary,e.location.position,1,false)
+                }
+            },
+            .Cancel(_) => { field.editor.cancel(); let _ = captures.release(e.pointer_id) },
+            _ => {}
+        }
+    })
+    if focused && !field.focused && !pressed && field.editor.start_edit() {
+        field.text.set_text(field.editor.label())
+        field.text.field.input.queue_edit(.SelectAll)
+    }
+    let modifier = number_modifier(view)
+    view.key_input(id,{ key =>
+        if !key.state.is_pressed() || field.text.field.input.is_composing() { return }
+        if key.key_code == .ArrowUp || key.key_code == .ArrowDown {
+            if field.editor.arrow(field.text.field.input.value(),field.text.shortened(),if key.key_code == .ArrowUp { .Increment } else { .Decrement },modifier) is .Some(value) {
+                changes.push(number_change(field.id,value,true))
+            }
+        }
+    })
+    if field.text.action == .Submit || (!focused && field.focused && field.editor.mode == .Editing) {
+        if field.editor.finish(field.text.field.input.value(),field.text.shortened()) is .Some(value) {
+            changes.push(number_change(field.id,value,true))
+        }
+        let accepted = field.editor.value
+        field.set_value(accepted)
+    }
+    field.focused = focused
+    field.text.field.widget.mode = if field.editor.disabled { .ReadOnly }
+        else if field.editor.mode == .Editing { .Editable } else { .Static }
+    if field.interior_label is .Some(label) { picker_visible(mut w,label,field.editor.mode != .Editing)? }
+    number_steps(field,mut w,mut view,mut changes)?
+    number_style(field,mut w,theme,view.hovered(w,id))?
+    move changes
+}

@@ -9,6 +9,7 @@ pub struct ColorInputPopup {
     pub rg: FeathersColorPlane
     pub hs: FeathersColorPlane
     pub rows: Vec<bevy.ecs.Entity> = []
+    pub numbers: Vec<FeathersNumberInput> = []
     pub sliders: Vec<FeathersColorSlider> = []
     pub hex: FeathersTextInput
     pub swatch: FeathersColorSwatch
@@ -75,6 +76,7 @@ priv fn build_picker(
     for entity in [wheel.id,rg.id,hs.id] { picker_size(mut w,entity,264.0) }
     let rows: Vec<bevy.ecs.Entity> = []
     let sliders: Vec<FeathersColorSlider> = []
+    let numbers: Vec<FeathersNumberInput> = []
     let names = ["Red","Green","Blue","Hue","Saturation","Lightness","Alpha"]
     for channel in [ColorChannel.Red,.Green,.Blue,.HslHue,.HslSaturation,.HslLightness,.Alpha] {
         let row = child(mut w,id,bevy.ui.NodeStyle {
@@ -84,11 +86,30 @@ priv fn build_picker(
             channel,value: state.channel_value(channel) ?? 0.0
         },mut focus)?
         let _ = w.modify(slider.id,{ mut n,_ => n.accessible_label = .Some(names[rows.len()].clone()) })
+        let limit: f32 = match channel {
+            .HslHue => 360.0,.HslSaturation | .HslLightness => 100.0,_ => 255.0
+        }
+        let step: f64 = match channel { .Red | .Green | .Blue => 20.0,.HslHue => 30.0,_ => 10.0 }
+        let editor = NumberEditor.new(.F32(state.number(channel) ?? 0.0),StandardUnits {},NumberInputOptions {
+            hard: .Some(.F32(0.0,limit)),precision: .Some(1),step: .Some(NumberInputStep { value: step })
+        })
+        let number = FeathersNumberInput.spawn(mut w,row,move editor,mut focus)?
+        let _ = w.modify(number.id,{ mut n,_ =>
+            if move n.layout_style.take() is .Some(style) {
+                style.grow = 0.0
+                style.shrink = 0.0
+                style.width.preferred = .Px(72.0)
+                n.layout_style = .Some(move style)
+            }
+        })
+        let _ = w.modify(number.text.id,{ mut n,_ => n.accessible_label = .Some(names[rows.len()].clone()) })
+        numbers.push(move number)
         rows.push(row)
         sliders.push(slider)
     }
     let bottom = child(mut w,id,bevy.ui.NodeStyle { gap: bevy.ui.Val2.px(4.0,0.0) },.Px(0.0))?
     let hex = FeathersTextInput.spawn(mut w,bottom,state.rgb.to_hex(),FeathersTextInputProps { max_characters: .Some(9) },mut focus)?
+    hex.justify = .Center
     let _ = w.modify(hex.id,{ mut n,_ =>
         n.accessible_label = .Some("Hex color")
         n.theme.font = .Some(InheritableFont { font: .Family("Fira Mono"),font_size: .Px(13.0) })
@@ -98,7 +119,7 @@ priv fn build_picker(
         if move n.layout_style.take() is .Some(s) { s.grow = 1.0; n.layout_style = .Some(move s) }
     })
     let recent = FeathersColorSwatchGrid.spawn(mut w,id,bevy.math.UVec2.new(12,2),0.0,mut focus)?
-    ColorInputPopup { id,modes: move buttons,wheel,rg,hs,rows: move rows,sliders: move sliders,hex: move hex,swatch,recent: move recent }
+    ColorInputPopup { id,modes: move buttons,wheel,rg,hs,rows: move rows,sliders: move sliders,numbers: move numbers,hex: move hex,swatch,recent: move recent }
 }
 
 priv fn picker_visible(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,visible: bool) fails { bevy.ecs.EntityError } {
@@ -127,15 +148,54 @@ priv fn sync_picker_controls(
     p.hs.set(mut w,.HueSaturation,bevy.math.Vec3.new(state.hsl.hue/360.0,state.hsl.saturation,0.5))?
     for i in 0..p.sliders.len() {
         let slider = p.sliders[i]
-        picker_visible(mut w,p.rows[i],i == 6 || ((i < 3) == (state.mode == .RGPlane)))?
+        picker_visible(mut w,p.rows[i],picker_row_visible(state.mode,i))?
         let .Some(value) = state.channel_value(slider.channel) else { continue }
         if w.get(slider.id)?.slider is .Some(s) && s.value != value {
             let _ = bevy.ui_widgets.slider_self_update(mut w,bevy.ui_widgets.ValueChange { source: slider.id,value,is_final: true })
         }
         slider.set_base(mut w,state.to_color())?
+        if state.number(slider.channel) is .Some(amount) {
+            if p.numbers[i].editor.value != .F32(amount) { p.numbers[i].set_value(.F32(amount)) }
+        }
     }
     picker_visible(mut w,p.hex.container,state.mode == .RGPlane)?
     p.hex.set_text(state.rgb.to_hex())
     p.swatch.set_color(mut w,state.to_color())?
     p.recent.update(mut w,settings.recent_colors,.Some(selected),mut focus)?
+}
+
+
+priv fn picker_row_visible(mode: ColorInputMode,i: u64) -> bool {
+    i == 6 || ((i < 3) == (mode == .RGPlane))
+}
+
+pub fn FeathersColorInput.visit_fields(
+    mut input: FeathersColorInput,theme: ThemeProps,visit: (mut FeathersTextInput,ThemeProps) -> ()
+) {
+    let .Some(p) = move input.popup.take() else { return }
+    defer { input.popup = .Some(move p) }
+    if input.state.mode == .RGPlane { visit(mut p.hex,theme) }
+    for i in 0..p.numbers.len() {
+        if picker_row_visible(input.state.mode,i) { visit(mut p.numbers[i].text,theme) }
+    }
+}
+
+pub fn FeathersColorInput.update_numbers(
+    mut input: FeathersColorInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,
+    mut view: bevy.ui_widgets.UiInput,theme: ThemeProps,scale: f32
+) -> Vec<bevy.ui_widgets.ValueChange<bevy.color.Color>> from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let .Some(p) = move input.popup.take() else { return [] }
+    defer { input.popup = .Some(move p) }
+    let changes: Vec<bevy.ui_widgets.ValueChange<bevy.color.Color>> = []
+    for i in 0..p.numbers.len() {
+        if !picker_row_visible(input.state.mode,i) { continue }
+        let edits = p.numbers[i].update(mut w,mut view,theme,scale)?
+        for edit in edits {
+            let .F32(amount) = edit.value else { continue }
+            if input.state.number_edit(p.sliders[i].channel,amount) is .Some(color) {
+                changes.push(bevy.ui_widgets.ValueChange { source: input.menu.id,value: color,is_final: edit.is_final })
+            }
+        }
+    }
+    move changes
 }

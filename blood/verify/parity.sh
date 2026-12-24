@@ -149,6 +149,22 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin feathers > .blood/reference/feathers.bin
 sed -e '/^use bevy_/d' -e '/^#\[component/d' -e 's/Component, //g' -e 's/, Reflect//g' -e 's/(range, value) => {/(_, _) => {/' -e '/warn_once!/d' ../crates/bevy_ui_widgets/src/numeric.rs > .blood/reference/numeric.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin numeric > .blood/reference/numeric.bin
+number=../crates/bevy_feathers/src/controls/number_input.rs
+{
+    sed -n '/^const BASE_DRAG_SPEED:/p; /^pub struct SoftLimit(/p; /^pub struct HardLimit(/p' "$number"
+    echo '#[derive(Clone, Copy)]'
+    sed -n '/^pub struct NumberInputPrecision(/p; /^impl NumberInputPrecision {/,/^}/p' "$number"
+    echo '#[derive(Clone, Copy)]'
+    sed -n '/^pub struct NumberInputStep(/p; /^impl NumberInputStep {/,/^}/p; /^impl Default for NumberInputStep {/,/^}/p' "$number"
+    echo '#[derive(Default)]'
+    sed -n '/^pub enum NumberInputWrap {/,/^}/p; /^struct DragState {/,/^}/p; /^fn drag_speed_and_precision(/,/^}/p; /^fn precision_for_drag_speed(/,/^}/p; /^fn drag_value_with_limits(/,/^}/p; /^fn dragged_value(/,/^}/p; /^fn chevron_value(/,/^}/p; /^fn effective_precision(/,/^}/p; /^fn apply_hard_limit(/,/^}/p' "$number"
+} > .blood/reference/number_types.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin number > .blood/reference/number.bin
+{
+    sed -n '/^pub trait UnitsFormat:/,/^}/p; /^pub fn format_display_value(/,/^}/p; /^pub fn format_number(/,/^}/p; /^fn format_value(/,/^}/p; /^fn fit_number_text(/,/^}/p; /^fn split_leading_number(/,/^}/p; /^fn trim_fraction_zeros(/,/^}/p; /^fn rounded_numbers(/,/^}/p; /^fn parse_value(/,/^}/p; /^fn parse_number(/,/^}/p; /^pub struct Dimensionless;/,/^impl StandardUnitKind for RatioPercent {/p' "$number"
+    sed -n '/^impl StandardUnitKind for RatioPercent {/,/^}/p' "$number" | sed '1d'
+} > .blood/reference/units_types.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin units > .blood/reference/units.bin
 split_src=../crates/bevy_ui_widgets/src/split_pane.rs
 {
     sed -n '/^pub struct SplitPaneDragState {/,/^}/p' "$split_src"

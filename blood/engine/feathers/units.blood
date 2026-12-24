@@ -1,0 +1,114 @@
+namespace bevy.feathers
+
+pub struct UnitItem {
+    pub suffix: str
+    pub aliases: Vec<str> = []
+    pub scale: f64 = 1.0
+}
+
+pub struct StandardUnits {
+    pub canonical: UnitItem = UnitItem { suffix: "" }
+    pub display: Option<UnitItem> = .None
+    pub editing: Option<UnitItem> = .None
+    pub alternatives: Vec<UnitItem> = []
+}
+
+pub struct UnitsRegistry {
+    priv items: Map<str,StandardUnits> = Map.new()
+    priv plain: StandardUnits = StandardUnits {}
+}
+
+pub fn UnitsRegistry.new() -> UnitsRegistry {
+    let registry = UnitsRegistry {}
+    registry.insert("none",StandardUnits {})
+    registry.insert("length_meters",StandardUnits {
+        canonical: UnitItem { suffix: "m" },
+        alternatives: [
+            UnitItem { suffix: "km",scale: 1000.0 },UnitItem { suffix: "cm",scale: 0.01 },
+            UnitItem { suffix: "mm",scale: 0.001 },UnitItem { suffix: "ft",scale: 0.3048 },
+            UnitItem { suffix: "in",scale: 0.0254 },UnitItem { suffix: "mi",scale: 1609.34 }
+        ]
+    })
+    registry.insert("time_seconds",StandardUnits {
+        canonical: UnitItem { suffix: "s" },
+        alternatives: [
+            UnitItem { suffix: "ks",scale: 1000.0 },UnitItem { suffix: "cs",scale: 0.01 },
+            UnitItem { suffix: "ms",scale: 0.001 }
+        ]
+    })
+    let degrees = 3.141592653589793f64/180.0
+    registry.insert("angle_degrees",StandardUnits {
+        canonical: UnitItem { suffix: "rad" },
+        display: .Some(UnitItem { suffix: "°",scale: degrees }),
+        editing: .Some(UnitItem { suffix: "d",aliases: ["deg"],scale: degrees })
+    })
+    registry.insert("ratio_percent",StandardUnits { display: .Some(UnitItem { suffix: "%",scale: 0.01 }) })
+    move registry
+}
+
+pub fn UnitsRegistry.insert(mut registry: UnitsRegistry,move name: str,move units: StandardUnits) {
+    registry.items.insert(move name,move units)
+}
+
+pub fn UnitsRegistry.resolve(registry: UnitsRegistry,name: Option<str>) -> view StandardUnits from { registry } {
+    if name is .Some(id) && registry.items.get_view(id) is .Some(unit) { return unit }
+    registry.plain
+}
+
+priv fn accepts_suffix(item: UnitItem,suffix: str) -> bool {
+    if suffix == item.suffix { return true }
+    for alias in item.aliases { if suffix == alias { return true } }
+    false
+}
+
+pub fn StandardUnits.scale(units: StandardUnits) -> UnitScale {
+    let display = if units.display is .Some(item) { item.scale } else { units.canonical.scale }
+    UnitScale { canonical: units.canonical.scale,display }
+}
+
+priv fn suffix_scale(units: StandardUnits,suffix: str) -> Option<f64> {
+    if suffix.is_empty() { return .Some(units.scale().display) }
+    if accepts_suffix(units.canonical,suffix) { return .Some(units.canonical.scale) }
+    if units.display is .Some(item) { if accepts_suffix(item,suffix) { return .Some(item.scale) } }
+    if units.editing is .Some(item) { if accepts_suffix(item,suffix) { return .Some(item.scale) } }
+    for item in units.alternatives { if accepts_suffix(item,suffix) { return .Some(item.scale) } }
+    .None
+}
+
+pub fn StandardUnits.parse(
+    units: StandardUnits,text: str,fmt: bevy.ui_widgets.NumericFormat
+) -> Option<bevy.ui_widgets.NumericValue> {
+    let s = text.trim()
+    let end = s.len()
+    if units.display.is_some() || !units.canonical.suffix.is_empty() {
+        end = 0
+        let dot = false
+        let exponent = false
+        for i in 0..s.len() {
+            let c = s.byte(i)
+            if c == 32 || c == 9 { continue }
+            if c == 46 && !dot && !exponent { dot = true }
+            else if (c == 69 || c == 101) && !exponent { exponent = true }
+            else if !(c == 43 || c == 45 || (c >= 48 && c <= 57)) { break }
+            end = i+1
+        }
+    }
+    let .Ok(value) = try bevy.ui_widgets.NumericValue.parse_from(s[..end].trim(),.F64) else { return .None }
+    let typed = suffix_scale(units,s[end..s.len()].trim())?
+    let scale = units.scale()
+    let display = value.as_f64()*typed/scale.display
+    .Some(bevy.ui_widgets.NumericValue.from_f64(scale.to_canonical(display),fmt))
+}
+
+pub fn StandardUnits.format(units: StandardUnits,value: bevy.ui_widgets.NumericValue,editing: bool) -> str from {} {
+    let scale = units.scale()
+    let display = scale.to_display(value.as_f64())
+    let item = units.display ?? units.canonical
+    if editing && units.editing is .Some(typed) { item = typed }
+    let shown = display*scale.display/item.scale
+    let text = if scale.display == scale.canonical && item.scale == scale.display {
+        format_number(bevy.ui_widgets.NumericValue.from_f64(shown,value.format()))
+    } else { format_display_value(shown,value.format()) }
+    text.push(item.suffix)
+    move text
+}

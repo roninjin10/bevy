@@ -1,0 +1,94 @@
+namespace bevy.feathers
+
+test "Feathers number precision and steps retain short decimals and stop at f64 integer resolution" {
+    assert number_round(425.0,-1) == 430.0 && number_round(-425.0,-1) == -430.0
+    assert number_round(0.625,2) == 0.63 && number_round(-0.625,2) == -0.63
+    assert number_round(12345.0,-400) == 0.0 && number_round(1.23456789012345,400) == 1.23456789012345
+    assert number_round(1.0e-22,400) == 1.0e-22
+    assert NumberInputStep.default().value == 1.0
+    for pair in [(1000.0f64,-3i32),(125.0,0),(0.2,1),(0.125,3),(0.000000000000001,15)] {
+        let (value,places) = pair
+        let step = NumberInputStep { value }
+        assert step.decimal_places() == .Some(places)
+        assert step.snap(value*1.5) == 2.0*value
+        assert step.snap(-value*1.5) == -2.0*value
+    }
+    for value in [0.0f64,-1.0,std.f64.INFINITY,std.f64.NAN] {
+        let step = NumberInputStep { value }
+        assert !step.valid() && step.decimal_places().is_none() && step.snap(2.4) == 2.4
+    }
+    let step = NumberInputStep { value: 1.0/3.0 }
+    assert step.decimal_places().is_none()
+    assert step.effective_precision(.Some(2),true).is_none()
+    assert step.effective_precision(.Some(2),false) == .Some(2)
+    let small = NumberInputStep { value: 0.005 }
+    assert small.effective_precision(.Some(1),true) == .Some(3)
+    assert small.effective_precision(.Some(4),true) == .Some(4)
+}
+
+test "Feathers number chevrons skip unrepresentable targets, snap without double stepping and enforce hard bounds" {
+    let opts = NumberInputOptions {}
+    assert opts.chevron(.I32(6),true) == .I32(7)
+    opts.step = .Some(NumberInputStep { value: 0.2 })
+    assert opts.chevron(.I64(3),false) == .I64(2)
+    opts.snap_to_step = true
+    assert opts.chevron(.F64(0.6),true) == .F64(0.8)
+    assert opts.chevron(.F64(0.2+0.4),false) == .F64(0.4)
+    assert opts.chevron(.F64(-0.7),false) == .F64(-0.8)
+    opts.step = .Some(NumberInputStep { value: 0.01 })
+    assert opts.chevron(.I32(3),true) == .I32(3)
+    assert opts.chevron(.F32(100000000.0),false) == .F32(100000000.0)
+    opts.step = .Some(NumberInputStep { value: 0.0 })
+    assert opts.chevron(.F32(9.0),false) == .F32(9.0)
+    opts.step = .None
+    opts.hard = .Some(.I32(-2,2))
+    assert opts.chevron(.I32(2),true) == .I32(2)
+    opts.wrap = .Wrap
+    assert opts.chevron(.I32(1),true) == .I32(-2)
+    assert opts.chevron(.I32(2),true) == .I32(-1)
+    assert opts.chevron(.I32(-2),false) == .I32(1)
+}
+
+test "Feathers number drag snaps in display units, follows soft limits and wraps against hard limits" {
+    let opts = NumberInputOptions {
+        units: UnitScale { canonical: 100.0,display: 1.0 },
+        soft: .Some(.F64(0.0,1.0)),hard: .Some(.F64(0.0,2.0)),
+        precision: .Some(0),step: .Some(NumberInputStep { value: 0.25 }),snap_to_step: true
+    }
+    assert opts.dragged(.F64(0.5),5.31,.None) == .F64(0.5525)
+    assert opts.dragged(.F64(0.5),100.0,.None) == .F64(1.0)
+    assert opts.dragged(.F64(0.5),-100.0,.None) == .F64(0.0)
+    assert opts.chevron(.F64(1.0),true) == .F64(1.0025)
+    opts.wrap = .Wrap
+    assert opts.dragged(.F64(0.5),175.0,.None) == .F64(0.25)
+    opts.hard = .None
+    assert opts.dragged(.F64(0.5),175.0,.None) == .F64(1.0)
+    opts.snap_to_step = false
+    assert opts.dragged(.F64(0.5),5.31,.Some(3)) == .F64(0.55)
+    opts.precision = .None
+    assert opts.dragged(.F64(0.5),5.31,.Some(1)) == .F64(55.3/100.0)
+}
+
+test "Feathers number scrubbing accumulates fine motion and picks a speed from bounds, step, format, precision or value" {
+    let opts = NumberInputOptions {}
+    let drag = opts.begin_drag(.F64(324.0),100.0)
+    assert drag.speed == 1.0 && drag.precision == .Some(0)
+    assert !drag.advance(0.5,0.5,false)
+    assert drag.advance(1.0,0.5,false) && drag.value(opts) == .F64(325.0)
+    assert drag.advance(2.0,1.0,true) && drag.value(opts) == .F64(324.6)
+    assert drag.advance(0.0,-2.0,false) && drag.value(opts) == .F64(322.6)
+    assert drag.precision == .Some(1)
+    assert opts.begin_drag(.F32(-0.125),100.0).speed == 0.01
+    assert opts.begin_drag(.F64(1000.0),100.0).speed == 10.0
+    opts.precision = .Some(3)
+    assert opts.begin_drag(.F32(5.0),100.0).speed == 0.001
+    assert opts.begin_drag(.I32(20),100.0).speed == 0.01
+    opts.step = .Some(NumberInputStep { value: 5.0 })
+    assert opts.begin_drag(.I64(10),100.0).speed == 0.05
+    opts.soft = .Some(.F64(-20.0,20.0))
+    opts.units = UnitScale { canonical: 10.0,display: 2.0 }
+    let ranged = opts.begin_drag(.F64(3.0),100.0)
+    assert ranged.speed == 2.0 && ranged.precision.is_none()
+    assert ranged.advance(2.0,2.0,true)
+    assert ranged.value(opts) == .F64(3.08) && ranged.precision.is_none()
+}

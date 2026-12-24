@@ -1,0 +1,162 @@
+namespace bevy.feathers
+
+/// Preserve the original value once scaling it would lose more digits
+/// than rounding. The integer powers through 10^22 are exact in binary64.
+pub fn number_round(value: f64,precision: i32) -> f64 {
+    let places = std.num.max(-22i32,std.num.min(precision,22))
+    let factor = 1.0f64
+    for _ in 0..(if places < 0 { -places } else { places }).to_u64() { factor *= 10.0 }
+    if places < 0 { return (value/factor).round()*factor }
+    let scaled = value*factor
+    if scaled.abs() > 9007199254740992.0 { return value }
+    scaled.round()/factor
+}
+
+@derive(Copy,Eq)
+pub struct NumberInputStep { pub value: f64 = 1.0 }
+
+pub fn NumberInputStep.default() -> NumberInputStep { NumberInputStep {} }
+
+pub fn NumberInputStep.valid(step: NumberInputStep) -> bool { step.value.is_finite() && step.value > 0.0 }
+
+pub fn NumberInputStep.snap(step: NumberInputStep,display: f64) -> f64 {
+    if !step.valid() { return display }
+    (display/step.value).round()*step.value
+}
+
+pub fn NumberInputStep.decimal_places(step: NumberInputStep) -> Option<i32> {
+    if !step.valid() { return .None }
+    for i in 0..31 {
+        let places = i.to_i32()-15
+        if number_round(step.value,places) == step.value { return .Some(places) }
+    }
+    .None
+}
+
+pub fn NumberInputStep.effective_precision(step: NumberInputStep,precision: Option<i32>,snap_to_step: bool) -> Option<i32> {
+    if !snap_to_step || !step.valid() { return precision }
+    let places = step.decimal_places()?
+    .Some(std.num.max(precision ?? places,places))
+}
+
+@derive(Copy,Eq)
+pub enum NumberInputWrap { NoWrap, Wrap }
+
+@derive(Copy,Eq)
+pub struct UnitScale { pub canonical: f64 = 1.0, pub display: f64 = 1.0 }
+
+pub fn UnitScale.to_display(s: UnitScale,value: f64) -> f64 { value*s.canonical/s.display }
+pub fn UnitScale.to_canonical(s: UnitScale,value: f64) -> f64 { value*s.display/s.canonical }
+
+@derive(Eq)
+pub struct NumberInputOptions {
+    pub units: UnitScale = UnitScale {}
+    pub soft: Option<bevy.ui_widgets.NumericRange> = .None
+    pub hard: Option<bevy.ui_widgets.NumericRange> = .None
+    pub precision: Option<i32> = .None
+    pub step: Option<NumberInputStep> = .None
+    pub snap_to_step: bool = false
+    pub wrap: NumberInputWrap = .NoWrap
+}
+
+pub fn NumberInputOptions.hard_limit(
+    opts: NumberInputOptions,value: bevy.ui_widgets.NumericValue
+) -> bevy.ui_widgets.NumericValue {
+    let .Some(range) = opts.hard else { return value }
+    if opts.wrap == .Wrap { range.wrap(value) } else { range.clamp(value) }
+}
+
+/// The offset and step are expressed in display units. Wrapping takes
+/// precedence over the soft range to allow dragging across a boundary.
+pub fn NumberInputOptions.dragged(
+    opts: NumberInputOptions,base: bevy.ui_widgets.NumericValue,offset: f64,adaptive: Option<i32>
+) -> bevy.ui_widgets.NumericValue {
+    let display = opts.units.to_display(base.as_f64())+offset
+    let precision = if opts.precision.is_some() { opts.precision } else { adaptive }
+    if opts.snap_to_step && opts.step is .Some(step) {
+        display = step.snap(display)
+        precision = step.effective_precision(precision,true)
+    }
+    if precision is .Some(p) { display = number_round(display,p) }
+    let value = bevy.ui_widgets.NumericValue.from_f64(opts.units.to_canonical(display),base.format())
+    if !(opts.wrap == .Wrap && opts.hard.is_some()) && opts.soft is .Some(range) { value = range.clamp(value) }
+    opts.hard_limit(value)
+}
+
+pub fn NumberInputOptions.chevron(
+    opts: NumberInputOptions,value: bevy.ui_widgets.NumericValue,increment: bool
+) -> bevy.ui_widgets.NumericValue {
+    let step = opts.step ?? NumberInputStep.default()
+    if !step.valid() { return opts.hard_limit(value) }
+    let display = opts.units.to_display(value.as_f64())
+    let origin = if opts.snap_to_step { 0.0f64 } else { display }
+    let position = if opts.snap_to_step { display/step.value } else { 0.0f64 }
+    let precision: Option<i32> = if opts.snap_to_step { step.effective_precision(opts.precision,true) } else { .None }
+    let slop = (4.0*std.f64.EPSILON*position.abs().max(1.0)).min(0.25)
+    let steps = if increment { (position+slop).floor() } else { (position-slop).ceil() }
+    // A tiny display step can map back to the same stored integer or float.
+    for _ in 0..16 {
+        steps += if increment { 1.0 } else { -1.0 }
+        let target = origin+steps*step.value
+        if precision is .Some(p) { target = number_round(target,p) }
+        let next = bevy.ui_widgets.NumericValue.from_f64(opts.units.to_canonical(target),value.format())
+        if next != value { return opts.hard_limit(next) }
+    }
+    opts.hard_limit(value)
+}
+
+@derive(Copy,Eq)
+pub struct NumberDrag {
+    pub base: bevy.ui_widgets.NumericValue
+    pub speed: f64
+    pub precision: Option<i32> = .None
+    pub offset: f64 = 0.0
+    pub max_distance: f32 = 0.0
+    priv fine: bool = false
+}
+
+priv fn display_span(units: UnitScale,range: bevy.ui_widgets.NumericRange) -> f64 {
+    let (lo,hi) = match range {
+        .F32(a,b) => (a.to_f64(),b.to_f64()),
+        .F64(a,b) => (a,b),
+        .I32(a,b) => (a.to_f64(),b.to_f64()),
+        .I64(a,b) => (a.to_f64(),b.to_f64())
+    }
+    units.to_display(hi)-units.to_display(lo)
+}
+
+pub fn NumberInputOptions.begin_drag(
+    opts: NumberInputOptions,base: bevy.ui_widgets.NumericValue,width: f64
+) -> NumberDrag {
+    let speed = 0.01f64
+    let precision: Option<i32> = .None
+    if opts.soft is .Some(range) { speed = display_span(opts.units,range)/width.max(1.0) }
+    else if opts.step is .Some(step) { speed *= step.value }
+    else if base.format() == .F32 || base.format() == .F64 {
+        if opts.precision is .Some(places) { speed = 10.0f64.pow(-places.to_f64()) }
+        else {
+            let m = opts.units.to_display(base.as_f64()).abs()
+            let decade = if m >= 1.0 { m.log10().floor() } else { 0.0f64 }
+            speed *= 10.0f64.pow(decade)
+            precision = .Some(if decade.is_finite() { 2-decade.to_i32() } else { -std.i32.MAX })
+        }
+    }
+    NumberDrag { base,speed,precision }
+}
+
+pub fn NumberDrag.advance(mut drag: NumberDrag,distance: f32,dx: f32,shift: bool) -> bool {
+    drag.max_distance = drag.max_distance.max(distance)
+    if drag.max_distance <= 0.5 { return false }
+    let delta = dx.to_f64()*drag.speed
+    if shift {
+        delta *= 0.1
+        if !drag.fine && drag.precision is .Some(p) { drag.precision = .Some(p+1) }
+        drag.fine = true
+    }
+    drag.offset += delta
+    true
+}
+
+pub fn NumberDrag.value(drag: NumberDrag,opts: NumberInputOptions) -> bevy.ui_widgets.NumericValue {
+    opts.dragged(drag.base,drag.offset,drag.precision)
+}
