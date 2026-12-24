@@ -1,0 +1,91 @@
+namespace bevy.feathers
+
+test "Feathers select clips its caption, limits the popup and sizes it in rounded logical pixels" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let focus = bevy.input_focus.InputFocus.new()
+    let root = w.spawn(bevy.ui.UiNode {})?
+    for limit in [0u64,1,6,8] {
+        let options = list_rows_from_strings(["One","Two","Three"],.Some(1))
+        let select = FeathersSelect.spawn(mut w,root,FeathersSelectProps {
+            options: move options,max_visible: limit,corners: .Right
+        },mut focus)?
+        assert select.options.len() == 3 && select.rows.len() == 3
+        assert select.options[1].value == OptionIndex { index: 1 }
+        assert select.caption(w)? == "Two"
+        assert w.get(select.menu.button.caption)?.style.overflow.x == .Clip
+        assert w.get(select.menu.button.id)?.style.radius == bevy.ui.BorderRadius.px(0.0,4.0,4.0,0.0)
+        assert w.get(select.list.id)?.layout_style is .Some(l) && l.height.max == .Px(limit.to_f32().max(1.0)*28.0)
+        let .Some(popup) = select.menu.popup else { assert false; return }
+        assert w.visibility(popup) == .Some(.Hidden)
+        assert w.get(popup)?.layout_style is .Some(p) && p.width.min == .Auto
+        let _ = w.modify(select.menu.id,{ mut n,_ => n.computed.size.x = 181.0; n.computed.inverse_scale_factor = 0.5 })
+        select.sync_width(mut w)?
+        assert w.get(popup)?.layout_style is .Some(next) && next.width.min == .Px(91.0)
+        let _ = w.modify(select.menu.id,{ mut n,_ => n.computed.size.x = 0.0 })
+        select.sync_width(mut w)?
+        assert w.get(popup)?.layout_style is .Some(last) && last.width.min == .Px(91.0)
+    }
+}
+
+@derive(Copy,Eq,bevy.feathers.SelectVariants)
+priv enum Season { Winter,Summer }
+
+test "Feathers select sends one final change for a new typed value and closes silently on reselection" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = bevy.ui_widgets.UiWidgets.install(mut w)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let menus = bevy.ui_widgets.MenuPlugin.new()
+    let root = w.spawn(bevy.ui.UiNode {})?
+    let options: Vec<SelectOption<Season>> = [SelectOption { label: "Cold",value: Season.Winter,selected: true },SelectOption { label: "Hot",value: Season.Summer }]
+    let select = FeathersSelect.spawn(mut w,root,FeathersSelectProps {
+        options: move options
+    },mut focus)?
+    let .Some(popup) = select.menu.popup else { assert false; return }
+    let row = select.rows[1].id
+    for reselect in [false,true] {
+        assert select.respond(mut w,.MenuToggle(select.menu.button.id),mut focus)?.is_none()
+        assert menus.sync(mut w,mut focus)?.is_empty() && focus.is_focused(select.list.id)
+        assert w.visibility(popup) == .Some(.Visible)
+        let change = select.set_selected(mut w,widgets,bevy.ui_widgets.SetSelected { entity: select.menu.id,row },mut focus)?
+        if reselect { assert change.is_none() }
+        else {
+            assert change == .Some(bevy.ui_widgets.ValueChange { source: select.menu.id,value: row,is_final: true })
+            assert select.value(row) == .Some(.Summer) && select.caption(w)? == "Hot"
+        }
+        assert w.visibility(popup) == .Some(.Hidden) && focus.is_focused(select.menu.button.id)
+        assert w.get(select.rows[0].id)?.list_item is .Some(prev) && !prev.selected
+        assert w.get(row)?.list_item is .Some(item) && item.selected
+    }
+}
+
+test "Feathers select rejects foreign and disabled rows and preserves focus after outside dismissal" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = bevy.ui_widgets.UiWidgets.install(mut w)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let root = w.spawn(bevy.ui.UiNode {})?
+    let options = list_rows_from_strings(["Locked","Ready"],.Some(9))
+    options[0].disabled = true
+    let select = FeathersSelect.spawn(mut w,root,FeathersSelectProps { options: move options },mut focus)?
+    let other = FeathersListRow.spawn(mut w,root,bevy.ui_widgets.ListItem {})?
+    assert select.caption(w)? == "" && select.value(other.id).is_none()
+    let .Some(popup) = select.menu.popup else { assert false; return }
+    let _ = select.respond(mut w,.MenuToggle(select.menu.button.id),mut focus)?
+    for row in [other.id,select.rows[0].id] {
+        let change = select.set_selected(mut w,widgets,bevy.ui_widgets.SetSelected { entity: select.menu.id,row },mut focus)?
+        assert change.is_none() && w.visibility(popup) == .Some(.Visible)
+    }
+    let request = bevy.ui_widgets.SetSelected { entity: root,row: select.rows[1].id }
+    assert select.set_selected(mut w,widgets,request,mut focus)?.is_none()
+    focus.set(root,.Navigated)
+    let _ = select.respond(mut w,.MenuDismiss(popup),mut focus)?
+    assert focus.is_focused(root) && w.visibility(popup) == .Some(.Hidden)
+}
+
+test "Feathers select derives ordered labels and typed defaults directly from enum variants" {
+    let options = list_rows_from_enum<Season>(.Some(.Summer))
+    assert options.len() == 2
+    assert options[0].label == "Winter" && options[0].value == .Winter && !options[0].selected
+    assert options[1].label == "Summer" && options[1].value == .Summer && options[1].selected
+    let none = list_rows_from_enum<Season>(.None)
+    assert !none[0].selected && !none[1].selected
+}

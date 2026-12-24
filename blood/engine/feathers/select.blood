@@ -1,0 +1,122 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq)
+pub struct OptionIndex { pub index: u64 }
+
+pub struct SelectOption<T> {
+    pub label: str
+    pub value: T
+    pub selected: bool = false
+    pub disabled: bool = false
+}
+
+pub fn list_rows_from_strings(labels: [str],selected: Option<u64>) -> Vec<SelectOption<OptionIndex>> from {} {
+    let options: Vec<SelectOption<OptionIndex>> = []
+    for i in 0..labels.len() {
+        options.push(SelectOption { label: labels[i].clone(),value: OptionIndex { index: i },selected: selected == .Some(i) })
+    }
+    move options
+}
+
+pub struct FeathersSelectProps<T> {
+    pub options: Vec<SelectOption<T>> = []
+    pub corners: RoundedCorners = .All
+    pub max_visible: u64 = 8
+}
+
+/// The list owns the live selection. Each row maps to its typed application value.
+pub struct FeathersSelect<T> {
+    pub menu: FeathersMenu
+    pub list: FeathersListView
+    pub rows: Vec<FeathersListRow>
+    pub options: Vec<SelectOption<T>>
+}
+
+pub fn FeathersSelect.spawn<T>(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,move props: FeathersSelectProps<T>,mut focus: bevy.input_focus.InputFocus
+) -> FeathersSelect<T> from { props } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let menu = FeathersMenu.spawn(mut w,parent,FeathersMenuProps { corners: props.corners },mut focus)?
+    errdefer { let _ = w.despawn(menu.id) }
+    let _ = w.modify(menu.button.id,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(s) {
+            s.grow = 1.0
+            s.width.min = .Px(0.0)
+            n.layout_style = .Some(move s)
+        }
+    })
+    let _ = w.modify(menu.button.caption,{ mut n,_ =>
+        n.style.overflow.x = .Clip
+        if move n.layout_style.take() is .Some(s) { s.width.min = .Px(0.0); n.layout_style = .Some(move s) }
+    })
+    let .Some(popup) = menu.popup else { fail .MissingComponent }
+    let list = FeathersListView.spawn(mut w,popup,mut focus)?
+    let limit = props.max_visible.to_f32().max(1.0)*28.0
+    let _ = w.modify(list.id,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(s) { s.height.max = .Px(limit); n.layout_style = .Some(move s) }
+    })
+    let rows: Vec<FeathersListRow> = []
+    for option in props.options {
+        let row = FeathersListRow.spawn(mut w,list.inner,bevy.ui_widgets.ListItem { selected: option.selected,disabled: option.disabled })?
+        let _ = w.modify(row.id,{ mut n,_ => n.accessible_label = .Some(option.label.clone()) })
+        rows.push(row)
+    }
+    FeathersSelect { menu,list,rows: move rows,options: move props.options }
+}
+
+pub fn FeathersSelect.value<T: std.Copy>(select: FeathersSelect<T>,row: bevy.ecs.Entity) -> Option<T> {
+    for i in 0..select.rows.len() {
+        if select.rows[i].id == row { return .Some(select.options[i].value) }
+    }
+    .None
+}
+
+pub fn FeathersSelect.caption<T>(
+    select: FeathersSelect<T>,w: bevy.ecs.World<bevy.ui.UiNode>
+) -> str from {} fails { bevy.ecs.EntityError } {
+    for i in 0..select.rows.len() {
+        if w.get(select.rows[i].id)?.list_item is .Some(item) && item.selected { return select.options[i].label.clone() }
+    }
+    ""
+}
+
+pub fn FeathersSelect.sync_width<T>(
+    select: FeathersSelect<T>,mut w: bevy.ecs.World<bevy.ui.UiNode>
+) fails { bevy.ecs.EntityError } {
+    let .Some(popup) = select.menu.popup else { return }
+    let computed = w.get(select.menu.id)?.computed
+    let width = (computed.size.x*computed.inverse_scale_factor).round()
+    if width <= 0.0 { return }
+    if w.get(popup)?.layout_style is .Some(style) && style.width.min != .Px(width) {
+        let _ = w.modify(popup,{ mut n,_ =>
+            if move n.layout_style.take() is .Some(s) { s.width.min = .Px(width); n.layout_style = .Some(move s) }
+        })
+    }
+}
+
+pub fn FeathersSelect.respond<T: std.Copy>(
+    mut select: FeathersSelect<T>,mut w: bevy.ecs.World<bevy.ui.UiNode>,response: bevy.ui_widgets.WidgetResponse,
+    mut focus: bevy.input_focus.InputFocus
+) -> Option<bevy.ui_widgets.ValueChange<bevy.ecs.Entity>> fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let result: Option<bevy.ui_widgets.ValueChange<bevy.ecs.Entity>> = .None
+    match response {
+        .List(change) if change.source == select.list.id => {
+            if select.value(change.value).is_none() { return .None }
+            bevy.ui_widgets.listbox_update_selection(mut w,change)
+            result = .Some(bevy.ui_widgets.ValueChange { source: select.menu.id,value: change.value,is_final: true })
+            select.menu.close(mut w)?
+        },
+        .Reselect(event) if event.source == select.list.id => select.menu.close(mut w)?,
+        _ => { if select.menu.respond(mut w,response,mut focus)? != .Closed { return .None } }
+    }
+    if focus.is_focus_within(w,select.menu.id) { focus.set(select.menu.button.id,.Navigated) }
+    result
+}
+
+pub fn FeathersSelect.set_selected<T: std.Copy>(
+    mut select: FeathersSelect<T>,mut w: bevy.ecs.World<bevy.ui.UiNode>,widgets: bevy.ui_widgets.UiWidgets,request: bevy.ui_widgets.SetSelected,
+    mut focus: bevy.input_focus.InputFocus
+) -> Option<bevy.ui_widgets.ValueChange<bevy.ecs.Entity>> fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    if request.entity != select.menu.id || select.value(request.row).is_none() { return .None }
+    let response = widgets.set_selected(w,bevy.ui_widgets.SetSelected { entity: select.list.id,row: request.row })
+    select.respond(mut w,response,mut focus)?
+}

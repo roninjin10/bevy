@@ -6,6 +6,8 @@ pub enum MenuTransition { Ignored,Opened,Closed,Focused }
 @derive(Copy,Eq)
 pub struct FeathersMenuProps {
     pub lazy: bool = false
+    pub corners: RoundedCorners = .All
+    pub arrow: bool = true
     pub tool: bool = false
 }
 
@@ -13,6 +15,7 @@ pub struct FeathersMenuProps {
 pub struct FeathersMenu {
     pub id: bevy.ecs.Entity
     pub button: FeathersButton
+    pub arrow: Option<bevy.ecs.Entity> = .None
     pub popup: Option<bevy.ecs.Entity> = .None
     pub lazy: bool
 }
@@ -44,6 +47,17 @@ priv fn spawn_menu_popup(
     popup
 }
 
+pub fn chevron_down(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let arrow = icon(mut w,parent,bevy.asset.AssetId.default_id<bevy.image.Svg>())?
+    let _ = w.modify(arrow,{ mut n,_ =>
+        n.style.transform.rotation = bevy.math.Rot2.turn_fraction(0.25)
+        if move n.layout_style.take() is .Some(s) { s.shrink = 0.0; n.layout_style = .Some(move s) }
+    })
+    arrow
+}
+
 pub fn FeathersMenu.spawn(
     mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,props: FeathersMenuProps,mut focus: bevy.input_focus.InputFocus
 ) -> FeathersMenu fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
@@ -51,12 +65,18 @@ pub fn FeathersMenu.spawn(
         height: bevy.ui.AxisStyle { preferred: .Px(24.0) },justify: .Stretch,align_items: .Stretch
     },.Px(0.0))?
     errdefer { let _ = w.despawn(id) }
-    let button = FeathersButton.spawn(mut w,id,FeathersButtonProps { tool: props.tool },mut focus)?
+    let button = FeathersButton.spawn(mut w,id,FeathersButtonProps { tool: props.tool,corners: props.corners },mut focus)?
     let _ = w.modify(button.id,{ mut n,_ =>
         n.menu_button = true
         if n.control is .Some(c) { c.activate_on_press = true; n.control = .Some(c) }
     })
     let menu = FeathersMenu { id,button,lazy: props.lazy }
+    if props.arrow {
+        let spacer = if props.tool { bevy.ui.NodeStyle { width: bevy.ui.AxisStyle { min: .Px(2.0) } } }
+            else { bevy.ui.NodeStyle { grow: 1.0 } }
+        let _ = child(mut w,button.id,move spacer,.Px(0.0))?
+        menu.arrow = .Some(chevron_down(mut w,button.id)?)
+    }
     if !props.lazy { menu.popup = .Some(spawn_menu_popup(mut w,id)?) }
     menu
 }
@@ -94,6 +114,11 @@ pub fn FeathersMenu.respond(
     let visible = menu.popup is .Some(id) && w.visibility(id) == .Some(.Visible)
     if action == .CloseAll || action == .CloseSubmenu || (action == .Toggle && visible) {
         if !visible { return .Ignored }
+        // A menu choice dispatches FocusRoot before CloseAll. A focus loss
+        // outside this menu has already chosen a different destination.
+        if (response is .MenuChoice(_,_) || response is .MenuDismiss(_)) && focus.is_focus_within(w,menu.id) {
+            focus.set(menu.button.id,.Navigated)
+        }
         menu.close(mut w)?
         return .Closed
     }
