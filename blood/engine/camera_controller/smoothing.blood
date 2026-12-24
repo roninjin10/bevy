@@ -1,0 +1,118 @@
+namespace bevy.camera_controller
+
+@derive(Copy)
+pub struct Smoothing {
+    pub pan: bevy.time.Duration = bevy.time.Duration { nanos: 10000000 }
+    pub orbit: bevy.time.Duration = bevy.time.Duration { nanos: 30000000 }
+    pub zoom: bevy.time.Duration = bevy.time.Duration { nanos: 60000000 }
+}
+
+@derive(Copy)
+pub struct InputStreamEntry<T> {
+    pub time: bevy.time.Duration
+    pub sample: T
+    pub fraction_remaining: f32
+    pub smoothed_value: T
+}
+
+/// Newest-first views into a bounded ring. All operations take a timestamp
+/// from the same monotonic clock so input can also be replayed exactly.
+pub struct InputQueue<T> {
+    priv samples: Vec<InputStreamEntry<T>>
+    priv zero: T
+    priv head: u64 = 0
+}
+
+pub fn InputQueue.new<T: std.Copy + bevy.curve.VectorSpace>(value: T, now: bevy.time.Duration) -> InputQueue<T> {
+    let zero = value.origin()
+    let q = InputQueue { samples: Vec.with_capacity<InputStreamEntry<T>>(256), zero }
+    let interval = bevy.time.Duration.from_nanos(16666668).seconds()
+    let i = 255u64
+    while i > 0 {
+        let age = bevy.time.Duration.from_nanos(((interval*i.to_f32()).to_f64()*1000000000.0).round_ties_even().to_u64())
+        if age <= now {
+            q.samples.push(InputStreamEntry { time: now.minus(age), sample: zero, smoothed_value: zero, fraction_remaining: 1.0 })
+        }
+        i -= 1
+    }
+    if !q.samples.is_empty() { q.head = q.samples.len()-1 }
+    move q
+}
+
+pub fn InputQueue.len<T>(q: InputQueue<T>) -> u64 { q.samples.len() }
+
+priv fn slot<T>(q: InputQueue<T>, age: u64) -> u64 { (q.head + 256 - age) % 256 }
+
+pub fn InputQueue.smoothed<T: std.Copy>(q: InputQueue<T>, i: u64) -> Option<(bevy.time.Duration,T)> {
+    if i >= q.len() { return .None }
+    let entry = q.samples[slot(q,i)]
+    .Some((entry.time,entry.smoothed_value))
+}
+
+pub fn InputQueue.unsmoothed<T: std.Copy>(q: InputQueue<T>, i: u64) -> Option<(bevy.time.Duration,T)> {
+    if i >= q.len() { return .None }
+    let entry = q.samples[slot(q,i)]
+    .Some((entry.time,entry.sample))
+}
+
+pub fn InputQueue.latest_smoothed<T: std.Copy>(q: InputQueue<T>) -> Option<T> {
+    let (_,value) = q.smoothed(0)?
+    .Some(value)
+}
+
+pub fn InputQueue.process_input<T: std.Copy + bevy.curve.VectorSpace>(
+    mut q: InputQueue<T>, now: bevy.time.Duration, sample: T, smoothing: bevy.time.Duration
+) {
+    let active = 0u64
+    for i in 0..q.len() {
+        if now.minus(q.samples[slot(q,i)].time) > smoothing { active = i; break }
+    }
+    let fraction = 1.0f32 / (active+1).to_f32()
+    let value = sample.times(fraction)
+    for i in 0..q.len() {
+        let index = slot(q,i)
+        let remaining = q.samples[index].fraction_remaining
+        if i >= active && remaining <= 0.0 { continue }
+        let amount = if i < active { remaining.min(fraction) } else { remaining }
+        value = value.plus(q.samples[index].sample.times(amount))
+        q.samples[index].fraction_remaining = (remaining-amount).max(0.0)
+    }
+    let entry = InputStreamEntry { time: now, sample, fraction_remaining: 1.0-fraction, smoothed_value: value }
+    if q.len() < 256 {
+        q.head = q.len()
+        q.samples.push(entry)
+    } else {
+        q.head = (q.head+1)%256
+        q.samples[q.head] = entry
+    }
+}
+
+pub fn InputQueue.average_smoothed_value<T: std.Copy + bevy.curve.VectorSpace>(
+    q: InputQueue<T>, now: bevy.time.Duration, window: bevy.time.Duration
+) -> T {
+    let sum = q.zero.origin()
+    let count = 0u64
+    for i in 0..q.len() {
+        let entry = q.samples[slot(q,i)]
+        if now.minus(entry.time) >= window { break }
+        sum = if i == 0 { entry.smoothed_value } else { sum.plus(entry.smoothed_value) }
+        count += 1
+    }
+    // Bevy counts reductions, so the divisor is the number of intervals.
+    sum.times(1.0f32 / count.saturating_sub(1).to_f32())
+}
+
+pub fn InputQueue.approx_smoothed<T: std.Copy + bevy.curve.VectorSpace>(
+    q: InputQueue<T>, now: bevy.time.Duration, window: bevy.time.Duration, modifier: (T) -> T from {}
+) -> T {
+    let sum = q.zero.origin()
+    let count = 0u64
+    for i in 0..q.len() {
+        let entry = q.samples[slot(q,i)]
+        if now.minus(entry.time) >= window { break }
+        let value = modifier(entry.sample)
+        sum = if i == 0 { value } else { sum.plus(value) }
+        count += 1
+    }
+    sum.times(1.0f32 / count.to_f32())
+}

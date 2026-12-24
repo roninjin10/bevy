@@ -1,0 +1,59 @@
+namespace bevy.camera_controller
+
+pub const ZOOM_EVENT: str = "bevy.camera_controller.ZoomEvent"
+
+@derive(Copy, Eq)
+pub enum PanCameraStep { Controller, ToCursor }
+
+@derive(Copy)
+pub struct PanCameraPlugin {}
+
+pub struct PanRuntime {
+    priv root: bevy.ecs.Entity
+    priv drags: Map<bevy.ecs.Entity,DragObserver> = Map.new()
+    priv reader: bevy.ecs.MessageCursor<ControllerComponent>
+}
+
+pub fn PanCameraPlugin.build<S>(
+    mut app: bevy.app.App<S>, mut world: bevy.ecs.World<ControllerComponent>, system: (PanCameraStep) -> S from {}
+) -> PanRuntime from {} fails { bevy.app.AppError } {
+    app.add_plugin("bevy.camera_controller.PanCameraPlugin",{ mut a =>
+        try a.chain_in_set(.BeforeFixed,"bevy.camera_controller.pan",[system(.Controller),system(.ToCursor)])
+    })?
+    let .Ok(root) = try world.add_observer(bevy.reflect.TypeId.of<bevy.picking.PointerEvent>()) else { fail .PluginBuildFailed }
+    let _ = world.register_message(ZOOM_EVENT)
+    let .Some(events) = world.messages(ZOOM_EVENT) else { fail .PluginBuildFailed }
+    PanRuntime { root, reader: events.cursor() }
+}
+
+pub fn PanRuntime.run_world(
+    mut runtime: PanRuntime, step: PanCameraStep, mut world: bevy.ecs.World<ControllerComponent>,
+    input: bevy.input.InputState, dt: f32
+) needs { bevy.math.Trigonometry } fails { bevy.ecs.ComponentError } {
+    let ty = bevy.reflect.TypeId.of<PanCamera>()
+    let .Some(query) = camera_query(world,[ty.clone()]) else { return }
+    let .Ok(id) = try world.single(query) else { return }
+    let .Some(original) = world.transform(id) else { return }
+    let pose = original
+    match step {
+        .Controller => {
+            let .Some(.Pan(value)) = world.get_typed(id,ty) else { return }
+            if !value.enabled { return }
+            let pan = value.clone()
+            let event = run_pancamera_controller(mut pan,mut pose,input,dt)
+            let _ = world.insert_typed(id,.Pan(move pan))?
+            if event is .Some(zoom) { let _ = world.write_message(ZOOM_EVENT,.Zoom(zoom)) }
+        },
+        .ToCursor => {
+            let .Ok(window_id) = try world.single(bevy.ecs.Query { filter: .With(bevy.ecs.WINDOW) }) else { return }
+            let .Some(window) = world.window(window_id) else { return }
+            let .Some(global) = world.global_transform(id) else { return }
+            let .Some(.Camera(view)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return }
+            let .Some(events) = world.messages(ZOOM_EVENT) else { return }
+            while runtime.reader.read_next(events) is .Some(message) {
+                if message is .Zoom(zoom) { zoom.pan_to_cursor(window,view,global,mut pose) }
+            }
+        },
+    }
+    write_pose(mut world,id,pose)
+}

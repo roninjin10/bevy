@@ -1,0 +1,66 @@
+namespace parity
+
+priv fn controller_number(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data,at))
+}
+
+priv fn controller_trace(data: [u8]) needs { std.sys.Stdio, bevy.math.Trigonometry, bevy.math.Exponential } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 475136 { fail .ControllerMismatch }
+    let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+    let cursor = bevy.camera_controller.FreeCameraCursor {}
+    let options = bevy.window.CursorOptions {}
+    let free = bevy.camera_controller.FreeCamera {}
+    let state = bevy.camera_controller.FreeCameraState.new()
+    let pose = bevy.transform.Transform {}
+    let flat = bevy.transform.Transform {}
+    let pan = bevy.camera_controller.PanCamera {}
+    let keys = [bevy.input.KeyCode.KeyW,.KeyS,.KeyA,.KeyD,.KeyQ,.KeyE,.ShiftLeft,.KeyM,.Numpad1,.Numpad3,.Numpad7,.ControlLeft,.Equal,.Minus]
+    for frame in 0..4096 {
+        let at = frame * 116
+        let mask = std.bytes.load_u32_le(data,at)
+        let dt = bevy.time.Duration.from_nanos(std.bytes.load_u32_le(data,at+4).to_u64()).seconds()
+        input.keyboard.codes.clear()
+        for i in 0..keys.len() {
+            if ((mask >> i.to_u32()) & 1) == 1 {
+                input.keyboard.codes.press(keys[i])
+            } else { input.keyboard.codes.release(keys[i]) }
+        }
+        input.pointer.buttons.clear()
+        if data[at+8] != 0 { input.pointer.buttons.press(.Right) } else { input.pointer.buttons.release(.Right) }
+        input.pointer.motion.delta = bevy.math.Vec2.new(controller_number(data,at+12),controller_number(data,at+16))
+        input.pointer.scroll.delta.y = controller_number(data,at+20)
+        input.pointer.scroll.unit = if frame%3 == 0 { .Pixel } else { .Line }
+        if frame%32 == 0 {
+            state = bevy.camera_controller.FreeCameraState.new()
+            pan = bevy.camera_controller.PanCamera {}
+            pose = bevy.transform.Transform {}
+            flat = bevy.transform.Transform {}
+        }
+        state.enabled = frame%19 != 0
+        pan.enabled = state.enabled
+        free.vertical_movement_axis = if frame%2 == 0 { .World } else { .Local }
+        let change = bevy.camera_controller.run_freecamera_controller(free,mut state,mut cursor,mut pose,input,dt)
+        change.apply(true,mut options)
+        bevy.camera_controller.rotate_freecam_to(mut state,mut pose,dt)
+        let _ = bevy.camera_controller.run_pancamera_controller(mut pan,mut flat,input,dt)
+        if options.visible != (data[at+9] != 0) || state.rotation_curve.is_some() != (data[at+10] != 0) {
+            std.sys.Stdio.write_out("Controller flags at frame $frame differ\n")?
+            fail .ControllerMismatch
+        }
+        let v = state.velocity
+        let t = pose.translation
+        let r = pose.rotation
+        let p = flat.translation
+        let q = flat.rotation
+        let values = [state.pitch,state.yaw,state.speed_multiplier,v.x,v.y,v.z,t.x,t.y,t.z,
+            r.xyz.x,r.xyz.y,r.xyz.z,r.w,p.x,p.y,p.z,q.xyz.x,q.xyz.y,q.xyz.z,q.w,flat.scale.x,flat.scale.y,flat.scale.z]
+        for i in 0..values.len() {
+            let want = controller_number(data,at+24+4*i)
+            let actual = values[i]
+            if want.to_bits() != actual.to_bits() {
+                std.sys.Stdio.write_out("Controller frame $frame field $i got $actual expected $want\n")?
+                fail .ControllerMismatch
+            }
+        }
+    }
+}

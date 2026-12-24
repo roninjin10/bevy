@@ -1,0 +1,49 @@
+namespace bevy.camera_controller
+
+test "Pan orbit start validates anchors and keeps zoom samples when switching from orbit" {
+    let cam = PanOrbitCamera {}.with_initial_anchor_depth(7.0)
+    assert cam.last_anchor_depth() == -7.0 && !cam.current_motion.is_moving()
+    cam.enabled_motion.pan = false
+    cam.start_pan(tick(5000),.Some(bevy.math.DVec3.new(0.0,0.0,-4.0)))
+    assert cam.motion_inputs().is_none() && cam.last_anchor_depth() == -7.0
+    cam.start_orbit(tick(5000),.Some(bevy.math.DVec3.new(0.0,0.0,0.0)))
+    assert cam.anchor_view_space().get()? == bevy.math.DVec3.new(0.0,0.0,-7.0)
+    assert cam.current_motion.is_orbiting() && cam.is_actively_controlled(tick(5000))
+    cam.send_zoom_input(tick(5000),8.0)
+    cam.start_zoom(tick(5001),.Some(bevy.math.DVec3.new(3.0,2.0,-9.0)))
+    cam.send_screenspace_input(tick(5001),bevy.math.Vec2.new(3.0,4.0))
+    assert cam.current_motion.is_zooming_only() && !cam.is_actively_controlled(tick(5001))
+    let .Some(inputs) = cam.motion_inputs() else { assert false; return }
+    assert inputs.smooth_zoom_velocity() == 2.0 && inputs.smooth_orbit_velocity() == STILL
+    cam.end_move(tick(5010))
+    assert !cam.current_motion.is_moving() && cam.anchor_view_space().is_none()
+    assert cam.is_actively_controlled(tick(5089)) && !cam.is_actively_controlled(tick(5090))
+    cam.start_orbit(tick(5100),.Some(bevy.math.DVec3.new(4.0,std.f64.NAN,2.0)))
+    assert cam.anchor_view_space().get()? == bevy.math.DVec3.new(0.0,0.0,-9.0)
+}
+
+test "Pan orbit disabled control freezes input and motion release respects momentum debounce" {
+    let cam = PanOrbitCamera {}
+    cam.start_pan(tick(5000),.None)
+    assert cam.current_motion.is_panning()
+    cam.send_screenspace_input(tick(5000),bevy.math.Vec2.new(8.0,0.0))
+    cam.enabled = false
+    cam.send_screenspace_input(tick(5002),bevy.math.Vec2.new(0.0,6.0))
+    cam.end_move(tick(5002))
+    assert cam.motion_inputs().is_none() && cam.current_motion.is_user_controlled()
+    cam.enabled = true
+    cam.end_move(tick(5005))
+    assert cam.current_motion.is_moving() && !cam.current_motion.is_user_controlled()
+    assert cam.current_motion.momentum_duration(tick(5009)) == .Some(tick(4))
+    let .Some(delta) = next_motion(mut cam,tick(0)) else { assert false; return }
+    assert delta.pan == bevy.math.DVec2.new(4.0,0.0) && delta.zoom == 0.0
+    assert next_motion(mut cam,tick(1000)).is_none() && !cam.current_motion.is_moving()
+    cam.start_orbit(tick(6000),.Some(bevy.math.DVec3.new(0.0,1.0,3.0)))
+    assert cam.last_anchor_depth() == -3.0 && cam.anchor_view_space().get()?.z == 3.0
+    cam.sensitivity.zoom = 1.5
+    cam.sensitivity.orbit.x = 2.0
+    cam.send_screenspace_input(tick(6000),bevy.math.Vec2.new(6.0,-2.0))
+    cam.send_zoom_input(tick(6000),8.0)
+    let .Some(orbit) = next_motion(mut cam,tick(0)) else { assert false; return }
+    assert orbit.orbit == bevy.math.DVec2.new(6.0,-1.0) && orbit.zoom == 3.0
+}

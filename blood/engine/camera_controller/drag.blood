@@ -1,0 +1,80 @@
+namespace bevy.camera_controller
+
+@derive(Copy)
+priv struct DragObserver { id: bevy.ecs.Entity, count: u64 }
+
+priv fn interested(world: bevy.ecs.World<ControllerComponent>, window: bevy.ecs.Entity) -> bool {
+    if world.window(window).is_none() { return false }
+    let .Some(pan) = world.typed_id(bevy.reflect.TypeId.of<PanCamera>()) else { return false }
+    let ty = bevy.reflect.TypeId.of<WindowTarget>()
+    for id in world.query(bevy.ecs.Query { filter: .With(pan) }) {
+        let .Some(.Target(target)) = world.get_typed(id,ty) else { continue }
+        match target.window {
+            .Primary => if world.has_component(window,bevy.ecs.PRIMARY_WINDOW) { return true },
+            .Entity(viewed) => if viewed == window { return true },
+        }
+    }
+    false
+}
+
+priv fn drag_start(
+    mut runtime: PanRuntime, mut world: bevy.ecs.World<ControllerComponent>, window: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError } {
+    if !interested(world,window) { return }
+    if runtime.drags.lookup(window) is .Some(existing) && world.contains(existing.id) {
+        runtime.drags.insert(window,DragObserver { id: existing.id, count: existing.count+1 })
+        return
+    }
+    let observer = world.observe(bevy.reflect.TypeId.of<bevy.picking.PointerEvent>(),[window])?
+    runtime.drags.insert(window,DragObserver { id: observer, count: 1 })
+}
+
+priv fn drag_end(mut runtime: PanRuntime, mut world: bevy.ecs.World<ControllerComponent>, window: bevy.ecs.Entity) {
+    let .Some(existing) = runtime.drags.remove(window) else { return }
+    if existing.count > 1 {
+        runtime.drags.insert(window,DragObserver { id: existing.id, count: existing.count-1 })
+    } else { let _ = world.despawn(existing.id) }
+}
+
+priv fn drag_cameras(
+    mut world: bevy.ecs.World<ControllerComponent>, button: bevy.picking.PointerButton, delta: bevy.math.Vec2
+) {
+    let ty = bevy.reflect.TypeId.of<PanCamera>()
+    let .Some(query) = camera_query(world,[ty.clone()]) else { return }
+    for id in world.query(query) {
+        let .Some(.Pan(pan)) = world.get_typed(id,ty) else { continue }
+        let .Some(global) = world.global_transform(id) else { continue }
+        if !pan.enabled || !pan.mouse_pan_settings.enabled || pan.mouse_pan_settings.button != button { return }
+        let .Some(.Camera(camera)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { continue }
+        let .Some(original) = world.transform(id) else { continue }
+        let .Ok(screen) = try camera.world_to_viewport(global,original.translation) else { continue }
+        let .Ok(point) = try camera.viewport_to_world_2d(global,screen.sub(delta)) else { continue }
+        let pose = original
+        pose.translation = point.extend(original.translation.z)
+        write_pose(mut world,id,pose)
+    }
+}
+
+/// Resolve the observer before changing the world. A pointer over a child
+/// can bubble to its window even when the window has no parent in the UI.
+pub fn PanRuntime.handle_pointer(
+    mut runtime: PanRuntime, mut world: bevy.ecs.World<ControllerComponent>, event: bevy.picking.PointerEvent
+) fails { bevy.ecs.EntityError } {
+    let target: Option<bevy.ecs.Entity> = .None
+    event.trigger(world,{ mut on,mut e =>
+        if e.kind is .Drag { .. } {
+            if runtime.drags.lookup(e.entity) is .Some(handle) && handle.id == on.observer() {
+                target = .Some(e.entity)
+            }
+        } else if on.observer() == runtime.root && world.has_component(e.entity,bevy.ecs.WINDOW) {
+            target = .Some(e.entity)
+        }
+    })
+    let .Some(window) = target else { return }
+    match event.kind {
+        .DragStart { .. } => drag_start(mut runtime,mut world,window)?,
+        .DragEnd { .. } => drag_end(mut runtime,mut world,window),
+        .Drag { button,delta,.. } => drag_cameras(mut world,button,delta),
+        _ => {},
+    }
+}

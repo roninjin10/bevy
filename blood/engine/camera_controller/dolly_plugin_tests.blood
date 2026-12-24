@@ -1,0 +1,51 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+priv enum DollySystem { Orbit(OrbitStep), Zoom(DollyStep), Render }
+
+test "Dolly zoom plugin receives after rendering, advances before camera sync and drops despawned targets" {
+    provide { bevy.math.PortableTrig } {
+        let app = bevy.app.App.new<DollySystem>()
+        app.add_time()?
+        MinimalPanOrbitCameraPlugin.build(mut app,{ step => .Orbit(step) })?
+        let zoom = DollyZoomPlugin.build(mut app,{ step => .Zoom(step) })?
+        app.add_system(.PostUpdate,.Render)
+        let world = bevy.ecs.World.new<ControllerComponent>()?
+        let id = world.spawn_typed([.Camera(perspective_view())])?
+        let other = world.spawn_typed([.Camera(perspective_view())])?
+        let original = bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection { fov: 1.0 })
+        let target = bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection { fov: 0.5 })
+        for camera in [id,other] {
+            attach_pan_orbit_camera(mut world,camera,PanOrbitCamera.default(),original)?
+            zoom.trigger(DollyZoomTrigger { camera,target_projection: target })
+        }
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        let redraw = bevy.ecs.Messages.new<bevy.window.RequestRedraw>()
+        let ty = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+        let sequence: Vec<DollySystem> = []
+        let fovs: Vec<f32> = []
+        for frame in 0..3 {
+            if frame == 1 { assert game.world.despawn(other) }
+            game.update(.Duration(tick(150)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+                if frame == 0 { sequence.push(call.system) }
+                match call.system {
+                    .Zoom(step) => {
+                        if (try zoom.run_world(step,mut w,mut redraw,call.real.delta)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+                    },
+                    .Orbit(step) => {
+                        if (try step.run_world(mut w,mut redraw,call.real.delta)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+                    },
+                    .Render => {
+                        if w.get_typed(id,ty) is .Some(.Projection(.Perspective(p))) { fovs.push(p.fov) }
+                    },
+                }
+                .Ok(())
+            })?
+            assert zoom.active.len() == 2-frame
+        }
+        assert sequence == [DollySystem.Zoom(.Update),.Orbit(.Position),.Orbit(.Orthographic),.Orbit(.Perspective),.Render,.Zoom(.Receive)]
+        assert redraw.len() == 4 && fovs.len() == 3
+        assert fovs[0] == 1.0 && (fovs[1]-0.75).abs() < 0.0001 && fovs[2] == 0.5
+        assert game.world.get_typed(id,ty) is .Some(.Projection(.Perspective(p))) && p.near > 0.2
+    }
+}

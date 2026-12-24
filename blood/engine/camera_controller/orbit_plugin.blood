@@ -1,0 +1,86 @@
+namespace bevy.camera_controller
+
+pub const SYNC_CAMERA_POSITION: str = "bevy.camera_controller.SyncCameraPosition"
+
+@derive(Copy, Eq)
+pub enum OrbitStep { Position, Orthographic, Perspective }
+
+@derive(Copy)
+pub struct MinimalPanOrbitCameraPlugin {}
+
+priv fn install_orbit<S>(
+    mut app: bevy.app.App<S>, system: (OrbitStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.order_sets(.PreUpdate,bevy.picking.LAST,SYNC_CAMERA_POSITION)?
+    app.chain_in_set(.PreUpdate,SYNC_CAMERA_POSITION,[system(.Position),system(.Orthographic),system(.Perspective)])?
+}
+
+pub fn MinimalPanOrbitCameraPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (OrbitStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.camera_controller.MinimalPanOrbitCameraPlugin",{ mut a => try install_orbit(mut a,system) })?
+}
+
+pub fn attach_pan_orbit_camera(
+    mut world: bevy.ecs.World<ControllerComponent>, id: bevy.ecs.Entity,
+    move cam: PanOrbitCamera, projection: bevy.camera.Projection
+) fails { bevy.ecs.ComponentError } {
+    world.require_spatial(id,[.Transform(bevy.transform.Transform {})],{ _,_,_ => })?
+    world.insert_bundle(id,[.Orbit(move cam),.Projection(projection)])?
+}
+
+pub fn edit_orbit(
+    mut world: bevy.ecs.World<ControllerComponent>, id: bevy.ecs.Entity,
+    edit: (mut PanOrbitCamera) -> () from {}
+) -> bool {
+    let .Some(key) = world.typed_id(bevy.reflect.TypeId.of<PanOrbitCamera>()) else { return false }
+    world.modify_component(id,key,{ mut value,_ =>
+        let old = std.mem.replace(mut value,.Orbit(PanOrbitCamera.default()))
+        match move old {
+            .Orbit(cam) => {
+                edit(mut cam)
+                value = .Orbit(move cam)
+            },
+            _ => assert false,
+        }
+    })
+}
+
+pub fn OrbitStep.run_world(
+    step: OrbitStep, mut world: bevy.ecs.World<ControllerComponent>,
+    mut redraw: bevy.ecs.Messages<bevy.window.RequestRedraw>, dt: bevy.time.Duration
+) needs { bevy.math.Trigonometry } fails { bevy.ecs.ComponentError } {
+    let cam_type = bevy.reflect.TypeId.of<PanOrbitCamera>()
+    let projection_type = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+    let .Some(query) = camera_query(world,[cam_type.clone(),projection_type.clone()]) else { return }
+    for id in world.query(query) {
+        let .Some(.Projection(original)) = world.get_typed(id,projection_type) else { continue }
+        let projection = original
+        let .Some(pose) = world.transform(id) else { continue }
+        let transform = pose
+        match step {
+            .Position => {
+                let .Some(.Orbit(controller)) = world.get_typed(id,cam_type) else { continue }
+                if !controller.enabled || controller.current_motion is .Stationary { continue }
+                let .Some(.Camera(camera)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { continue }
+                let view = camera.clone()
+                let _ = edit_orbit(mut world,id,{ mut cam =>
+                    let delta = cam.update_transform_and_projection(view,CameraPose.read(pose),mut projection,dt)
+                    if cam.current_motion.is_moving() { let _ = redraw.write(bevy.window.RequestRedraw {}) }
+                    if delta is .Some(change) { change.apply_delta(mut transform) }
+                })
+            },
+            .Orthographic => {
+                if projection.is_perspective() { continue }
+                let _ = edit_orbit(mut world,id,{ mut cam => cam.update_orthographic(mut projection,mut transform) })
+            },
+            .Perspective => {
+                if !projection.is_perspective() { continue }
+                let .Some(.Orbit(controller)) = world.get_typed(id,cam_type) else { continue }
+                controller.update_perspective(mut projection)
+            },
+        }
+        if projection != original { let _ = world.insert_typed(id,.Projection(projection))? }
+        write_pose(mut world,id,transform)
+    }
+}

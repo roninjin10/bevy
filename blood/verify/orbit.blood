@@ -1,0 +1,77 @@
+namespace parity
+
+priv fn orbit_trace(data: [u8]) needs { std.sys.Stdio, bevy.math.Trigonometry } fails {
+    VerificationError,std.sys.IoError,bevy.ecs.EntityError,bevy.ecs.ComponentError
+} {
+    if data.len() != 155648 { fail .OrbitMismatch }
+    let world = bevy.ecs.World.new<bevy.camera_controller.ControllerComponent>()?
+    let id = world.spawn_empty()?
+    let events = bevy.ecs.Messages.new<bevy.window.RequestRedraw>()
+    let config = bevy.reflect.TypeId.of<bevy.camera_controller.PanOrbitCamera>()
+    let projection_id = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+    let now = bevy.time.Duration { secs: 10 }
+    for i in 0..2048 {
+        let at = i*76
+        let ortho = bevy.camera.OrthographicProjection.default_2d()
+        ortho.scale = 0.25
+        let projection: bevy.camera.Projection = if i % 2 == 0 { .Orthographic(ortho) }
+            else { .Perspective(bevy.camera.PerspectiveProjection { fov: std.f32.PI/2.0 }) }
+        projection.update(400.0,200.0)
+        let camera = bevy.camera.Camera {
+            computed: bevy.camera.ComputedCameraValues {
+                clip_from_view: projection.get_clip_from_view(),
+                target_info: .Some(bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2 { x: 800,y: 400 },scale_factor: 2.0 })
+            }
+        }
+        let _ = world.insert_typed(id,.Camera(move camera))?
+        let cam = bevy.camera_controller.PanOrbitCamera.default()
+        cam.orthographic.scale_to_near_clip = 40.0
+        cam.smoothing = bevy.camera_controller.Smoothing { pan: bevy.time.Duration {}, orbit: bevy.time.Duration {}, zoom: bevy.time.Duration {} }
+        let anchor = bevy.math.DVec3.new((i%13).to_f64()*0.2-1.0,(i%7).to_f64()/8.0,-3.0-(i%23).to_f64())
+        match i%8 {
+            0 | 1 => cam.start_pan(now,.Some(anchor)),
+            2 | 3 => cam.start_zoom(now,.Some(anchor)),
+            4 | 5 => cam.start_orbit(now,.Some(anchor)),
+            _ => { cam.orbit_constraint = .Free; cam.start_orbit(now,.Some(anchor)) },
+        }
+        cam.send_screenspace_input(now,bevy.math.Vec2.new((i*53%201).to_f32()-100.0,(i*71%251).to_f32()-125.0))
+        cam.send_zoom_input(now,(i%31).to_f32()-15.0)
+        cam.enabled = i%37 != 0
+        let initial = bevy.transform.Transform { translation: bevy.math.Vec3.new(4.0,2.0,-5.0) }
+        world.insert_spatial(id,[.Transform(initial)])?
+        bevy.camera_controller.attach_pan_orbit_camera(mut world,id,move cam,projection)?
+        events.clear()
+        for step in [bevy.camera_controller.OrbitStep.Position,.Orthographic,.Perspective] {
+            step.run_world(mut world,mut events,bevy.time.Duration {})?
+        }
+        let .Some(t) = world.transform(id) else { fail .OrbitMismatch }
+        let .Some(.Projection(p)) = world.get_typed(id,projection_id) else { fail .OrbitMismatch }
+        let .Some(.Orbit(state)) = world.get_typed(id,config) else { fail .OrbitMismatch }
+        let .Some(point) = state.anchor_view_space() else { fail .OrbitMismatch }
+        if events.len() != std.bytes.load_u32_le(data,at).to_u64() { fail .OrbitMismatch }
+        let a = match p {
+            .Orthographic(o) => [o.near,o.far,o.scale],
+            .Perspective(v) => [v.near,v.far,v.fov],
+        }
+        let v = t.translation
+        let q = t.rotation
+        let fields = [v.x,v.y,v.z,q.xyz.x,q.xyz.y,q.xyz.z,q.w,a[0],a[1],a[2]]
+        for j in 0..fields.len() {
+            let actual = fields[j]
+            let want = std.f32.from_bits(std.bytes.load_u32_le(data,at+4+4*j))
+            if actual.to_bits() != want.to_bits() {
+                std.sys.Stdio.write_out("Orbit frame $i field $j got $actual expected $want\n")?
+                fail .OrbitMismatch
+            }
+        }
+        let coords = [point.x,point.y,point.z,state.last_anchor_depth()]
+        for j in 0..4 {
+            let actual = coords[j]
+            let want = std.f64.from_bits(std.bytes.load_u64_le(data,at+44+8*j))
+            if actual.to_bits() != want.to_bits() {
+                std.sys.Stdio.write_out("Orbit frame $i anchor $j got $actual expected $want\n")?
+                fail .OrbitMismatch
+            }
+        }
+    }
+}

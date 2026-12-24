@@ -15,6 +15,13 @@ case "$batch_size" in
 esac
 
 mkdir -p .blood/reference
+cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin controllers > .blood/reference/controllers.bin
+cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin orbit > .blood/reference/orbit.bin
+cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin transitions > .blood/reference/transitions.bin
+cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin gizmos > .blood/reference/gizmos.bin
+if [ "$clean_target" = 1 ]; then
+    cargo clean --quiet --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target
+fi
 cargo run --quiet --locked --manifest-path verify/diagnostic/Cargo.toml --target-dir verify/diagnostic/target --bin diagnostics > .blood/reference/diagnostics.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/diagnostic/Cargo.toml --target-dir verify/diagnostic/target

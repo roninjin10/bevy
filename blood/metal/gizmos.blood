@@ -1,0 +1,127 @@
+namespace bevy_metal
+
+pub struct GizmoView {
+    pub clip_from_world: bevy.math.Mat4 = bevy.math.Mat4.identity()
+    pub view_from_clip: bevy.math.Mat4 = bevy.math.Mat4.identity()
+    pub world_from_local: bevy.math.Mat4 = bevy.math.Mat4.identity()
+    pub layers: bevy.camera.RenderLayers = bevy.camera.RenderLayers.default_layers()
+}
+
+@derive(bevy.render.ShaderType)
+priv struct GizmoParams {
+    clip_from_local: bevy.math.Mat4
+    view_from_clip: bevy.math.Mat4
+    world_from_clip: bevy.math.Mat4
+    size: bevy.math.Vec2
+    width: f32
+    depth_bias: f32
+    gap: f32
+    line: f32
+    offset: f32
+    perspective: u32
+    style: u32
+    list_count: u32
+    joint: u32 = 0
+    resolution: u32 = 0
+}
+
+pub fn Device.gizmo_pipeline(
+    d: Device,format: bevy.image.TextureFormat
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    make_pipeline(d,format,.Gizmos)?
+}
+
+priv fn append_gizmo_stream(
+    mut words: Vec<u32>,positions: [bevy.math.Vec3],colors: [bevy.color.LinearRgba]
+) fails { MetalError } {
+    if positions.len() != colors.len() { fail .InvalidLayout }
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let c = colors[i]
+        for v in [p.x,p.y,p.z,1.0,c.red,c.green,c.blue,c.alpha] { words.push(v.to_bits()) }
+    }
+}
+
+pub fn Device.gizmo_pipeline_3d(
+    d: Device,format: bevy.image.TextureFormat
+) -> MeshPipeline needs { Metal } fails { MetalError } {
+    build_pipeline(d,format,.Gizmos,true)?
+}
+
+pub fn Device.draw_gizmos_3d(
+    d: Device,mut target: GpuImage,depth: ViewDepthTexture,load: bevy.camera.Camera3dDepthLoadOp,
+    pipeline: MeshPipeline,g: bevy.gizmos.GizmoBuffer,config: bevy.gizmos.GizmoConfig,view: GizmoView
+) -> bool needs { Metal } fails { MetalError } {
+    if depth.owner.ptr != d.device.ptr { fail .WrongDevice }
+    let size = target.info.texture_descriptor.size
+    if size.width != depth.size.x || size.height != depth.size.y { fail .InvalidExtent }
+    let binding = DepthBinding { handle: depth.handle,load }
+    draw_lines(d,mut target,pipeline,g,config,view,.Some(binding))?
+}
+
+pub fn Device.draw_gizmos(
+    d: Device,mut target: GpuImage,pipeline: MeshPipeline,g: bevy.gizmos.GizmoBuffer,
+    config: bevy.gizmos.GizmoConfig,view: GizmoView
+) -> bool needs { Metal } fails { MetalError } {
+    draw_lines(d,mut target,pipeline,g,config,view,.None)?
+}
+
+/// Draw a pair per independent line and a sliding pair per polyline. NaN
+/// separators remain in the stream so a strip never joins its neighbor.
+priv fn draw_lines(
+    d: Device,mut target: GpuImage,pipeline: MeshPipeline,g: bevy.gizmos.GizmoBuffer,
+    config: bevy.gizmos.GizmoConfig,view: GizmoView,depth: Option<DepthBinding>
+) -> bool needs { Metal } fails { MetalError } {
+    if pipeline.gizmo_depth.is_some() != depth.is_some() { fail .InvalidTarget }
+    if !config.enabled || !config.render_layers.intersects(view.layers) { return false }
+    if pipeline.owner.ptr != d.device.ptr { fail .WrongDevice }
+    if pipeline.kind != .Gizmos || pipeline.format != target_format(target) { fail .InvalidTarget }
+    let list = g.list_positions.len()
+    let strip = g.strip_positions.len()
+    if list%2 != 0 || list+strip > 0xffffffff { fail .InvalidLayout }
+    let count = list/2 + (if strip > 0 { strip-1 } else { 0 })
+    if count == 0 { return false }
+    let data = Vec.with_capacity<u32>((list+strip)*8)
+    append_gizmo_stream(mut data,g.list_positions,g.list_colors)?
+    append_gizmo_stream(mut data,g.strip_positions,g.strip_colors)?
+    let size = target.info.texture_descriptor.size
+    let line = config.line
+    let (style,gap,mark) = match line.style {
+        .Solid => (0u32,1.0f32,1.0f32),
+        .Dotted => (1u32,1.0f32,1.0f32),
+        .Dashed { gap_scale,line_scale } => (2u32,gap_scale,line_scale),
+    }
+    let params = GizmoParams {
+        clip_from_local: view.clip_from_world.mul(view.world_from_local),
+        view_from_clip: view.view_from_clip,world_from_clip: view.clip_from_world.inverse(),
+        size: bevy.math.Vec2.new(size.width.to_f32(),size.height.to_f32()),
+        width: line.width,depth_bias: config.depth_bias,gap,line: mark,offset: line.animation_offset,
+        perspective: if line.perspective { 1 } else { 0 },style,list_count: (list/2).to_u32()
+    }
+    let .Ok(words) = try bevy.render.shader_words(params,.Uniform) else { fail .InvalidLayout }
+    let vertices = line.joints.vertex_count()
+    if vertices > 0xffffffff { fail .OutOfBounds }
+    let joins: Vec<u32> = []
+    if vertices > 0 && strip > 2 {
+        params.joint = match line.joints { .None => 0, .Bevel => 1, .Miter => 2, .Round(_) => 3 }
+        if line.joints is .Round(n) { params.resolution = n }
+        let .Ok(extra) = try bevy.render.shader_words(params,.Uniform) else { fail .InvalidLayout }
+        joins = move extra
+    }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let buffer = d.upload(data)?
+    defer { buffer.release() }
+    let ColorPass { commands,encoder } = begin_color_pass(d,target,0,0,.None,depth)?
+    if pipeline.gizmo_depth is .Some(state) { Metal.bind_depth(encoder,state) }
+    Metal.bind_pipeline(encoder,pipeline.state)
+    Metal.bind_vertex(encoder,buffer.handle,0,0)
+    Metal.bind_params(encoder,words,words.len()*4,1)
+    Metal.draw_instances(encoder,4,0,4,count)
+    if !joins.is_empty() {
+        Metal.bind_params(encoder,joins,joins.len()*4,1)
+        Metal.draw_instances(encoder,3,0,vertices,strip-2)
+    }
+    submit(encoder,commands)?
+    true
+}

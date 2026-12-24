@@ -1,0 +1,83 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+pub enum DollyStep { Update, Receive }
+
+@derive(Copy)
+pub struct DollyZoomPlugin {}
+
+@derive(Copy)
+pub struct DollyZoomTrigger {
+    pub camera: bevy.ecs.Entity
+    pub target_projection: bevy.camera.Projection
+}
+
+priv fn install_dolly<S>(
+    mut app: bevy.app.App<S>, system: (DollyStep) -> S from {}
+) fails { bevy.app.AppError } {
+    let label = "bevy.camera_controller.DollyZoom"
+    app.order_sets(.PreUpdate,label,SYNC_CAMERA_POSITION)?
+    app.add_system_in_set(.PreUpdate,label,system(.Update))?
+    // Swap projections only after the frame has been rendered.
+    app.add_system(.Last,system(.Receive))
+}
+
+pub fn DollyZoomPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (DollyStep) -> S from {}
+) -> DollyZoom from {} fails { bevy.app.AppError } {
+    app.add_plugin("bevy.camera_controller.DollyZoomPlugin",{ mut a => try install_dolly(mut a,system) })?
+    DollyZoom.new()
+}
+
+pub fn DollyZoom.trigger(mut state: DollyZoom, event: DollyZoomTrigger) {
+    let _ = state.pending.write(event)
+}
+
+priv fn change_lens(
+    mut world: bevy.ecs.World<ControllerComponent>, id: bevy.ecs.Entity,
+    update: (bevy.camera.Camera,mut PanOrbitCamera,mut bevy.camera.Projection,mut bevy.transform.Transform) -> () from {}
+) fails { bevy.ecs.ComponentError } {
+    let .Some(.Camera(view)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return }
+    let .Some(.Projection(original)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Projection>()) else { return }
+    let .Some(t) = world.transform(id) else { return }
+    let camera = view.clone()
+    let projection = original
+    let pose = t
+    if !edit_orbit(mut world,id,{ mut cam => update(camera,mut cam,mut projection,mut pose) }) { return }
+    if projection != original { let _ = world.insert_typed(id,.Projection(projection))? }
+    write_pose(mut world,id,pose)
+}
+
+pub fn DollyZoom.run_world(
+    mut state: DollyZoom, step: DollyStep, mut world: bevy.ecs.World<ControllerComponent>,
+    mut redraw: bevy.ecs.Messages<bevy.window.RequestRedraw>, dt: bevy.time.Duration
+) needs { bevy.math.Trigonometry } fails { bevy.ecs.ComponentError } {
+    match step {
+        .Receive => {
+            let pending = state.pending.drain()
+            for event in pending {
+                let id = event.camera
+                change_lens(mut world,id,{ view,mut cam,mut projection,mut pose =>
+                    let _ = redraw.write(bevy.window.RequestRedraw {})
+                    let previous: Option<EnabledMotion> = .None
+                    if state.active.lookup(id) is .Some(entry) { previous = .Some(entry.initial_enabled) }
+                    let next = begin_dolly(state,view,mut cam,mut projection,mut pose,event.target_projection,previous)
+                    if move next is .Some(value) { state.active.insert(id,move value) }
+                })?
+            }
+        },
+        .Update => {
+            let ids = state.active.keys()
+            for id in ids {
+                let .Some(entry) = state.active.remove(id) else { continue }
+                let keep = false
+                change_lens(mut world,id,{ view,mut cam,mut projection,mut pose =>
+                    let active = projection.is_perspective()
+                    keep = advance_dolly(mut entry,view,mut cam,mut projection,mut pose,state.animation_curve,dt)
+                    if active { let _ = redraw.write(bevy.window.RequestRedraw {}) }
+                })?
+                if keep { state.active.insert(id,move entry) }
+            }
+        },
+    }
+}

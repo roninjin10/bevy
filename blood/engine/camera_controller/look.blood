@@ -1,0 +1,81 @@
+namespace bevy.camera_controller
+
+@derive(Copy)
+pub struct LookToTrigger {
+    pub target_facing_direction: bevy.math.DVec3
+    pub target_up_direction: bevy.math.DVec3
+    pub camera: bevy.ecs.Entity
+}
+
+priv fn choose_up(
+    facing: bevy.math.DVec3, rotation: bevy.math.DQuat, constraint: OrbitConstraint
+) -> bevy.math.DVec3 needs { bevy.math.Trigonometry } {
+    if constraint is .Fixed { up,.. } {
+        let separation = angle(facing,up)
+        if separation > 0.01 && separation < std.f64.PI-0.01 { return up }
+    }
+    let best = UP
+    let minimum = std.f64.INFINITY
+    for axis in [LEFT.neg(),LEFT,UP,UP.neg(),FORWARD.neg(),FORWARD] {
+        let distance = look_to(facing,axis).angle_between(rotation)
+        if distance < minimum {
+            minimum = distance
+            best = axis
+        }
+    }
+    best
+}
+
+pub fn LookToTrigger.auto_snap_up_direction(
+    facing: bevy.math.DVec3, camera: bevy.ecs.Entity, rotation: bevy.math.DQuat, cam: PanOrbitCamera
+) -> LookToTrigger needs { bevy.math.Trigonometry } {
+    let up = choose_up(facing,rotation,cam.orbit_constraint)
+    LookToTrigger { camera,target_facing_direction: facing,target_up_direction: up.try_normalize() ?? UP }
+}
+
+priv struct LookToEntry {
+    timer: bevy.time.Timer
+    initial: bevy.math.DQuat
+    target: bevy.math.DQuat
+}
+
+pub struct LookTo {
+    pub animation_duration: bevy.time.Duration = bevy.time.Duration { nanos: 400000000 }
+    pub animation_curve: bevy.curve.CubicBezierEasing
+    priv active: Map<bevy.ecs.Entity,LookToEntry> = Map.new()
+    priv pending: bevy.ecs.Messages<LookToTrigger> = bevy.ecs.Messages.new<LookToTrigger>()
+}
+
+pub fn LookTo.new() -> LookTo {
+    LookTo { animation_curve: bevy.curve.CubicBezierEasing.new(
+        bevy.math.Vec2.new(0.25,0.0),bevy.math.Vec2.new(0.25,1.0)
+    ) }
+}
+
+// Both orientations stay constant even if the focus changes during the animation.
+priv fn look_entry(
+    transform: bevy.transform.Transform, event: LookToTrigger, duration: bevy.time.Duration
+) -> LookToEntry {
+    let pose = CameraPose.read(transform)
+    LookToEntry {
+        timer: bevy.time.Timer.new(duration,.Once),
+        initial: look_to(pose.forward(),pose.up()),
+        target: look_to(event.target_facing_direction,event.target_up_direction)
+    }
+}
+
+priv fn advance_look(
+    mut entry: LookToEntry, cam: PanOrbitCamera, mut transform: bevy.transform.Transform,
+    curve: bevy.curve.CubicBezierEasing, dt: bevy.time.Duration
+) -> bool needs { bevy.math.Trigonometry } {
+    entry.timer.tick(dt)
+    let progress = curve.ease(entry.timer.fraction()).to_f64()
+    let anchor = cam.anchor_view_space() ?? bevy.math.DVec3.new(0.0,0.0,cam.last_anchor_depth())
+    let original = CameraPose.read(transform)
+    let pivot = original.rotation.apply(anchor).add(original.position)
+    let rotation = entry.initial.slerp(entry.target,progress)
+    let pose = original
+    pose.rotate_around(pivot,rotation.mul(original.rotation.inverse()))
+    original.delta_to(pose).apply_delta(mut transform)
+    !entry.timer.just_finished()
+}

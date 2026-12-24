@@ -1,0 +1,68 @@
+namespace bevy.camera_controller
+
+priv fn perspective_view() -> bevy.camera.Camera {
+    let p = bevy.camera.PerspectiveProjection { fov: std.f32.PI/2.0,aspect_ratio: 2.0 }
+    let camera = orthographic_view()
+    camera.computed.clip_from_view = p.get_clip_from_view()
+    move camera
+}
+
+test "Orbit pan and zoom map logical pixels to world units at anchor depth" {
+    provide { bevy.math.PortableTrig } {
+        let cam = PanOrbitCamera.default()
+        let view = perspective_view()
+        let projection = bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection { fov: std.f32.PI/2.0,aspect_ratio: 2.0 })
+        let point = bevy.math.DVec3.new(0.0,0.0,-10.0)
+        assert length_per_pixel_at_view_space_pos(bevy.camera.Camera {},point).is_none()
+        assert length_per_pixel_at_view_space_pos(view,point.neg()).is_none()
+        assert cam.length_per_pixel_at_anchor(view).is_none()
+        cam.smoothing.zoom = tick(0)
+        cam.start_pan(tick(5000),.Some(point))
+        assert (cam.length_per_pixel_at_anchor(view).get()? - 0.1).abs() < 1e-8
+        cam.send_screenspace_input(tick(5000),bevy.math.Vec2.new(4.0,2.0))
+        cam.send_zoom_input(tick(5000),5.0)
+        let delta = cam.update_transform_and_projection(view,CameraPose {},mut projection,tick(16)).get()?
+        assert (delta.position.x + 0.4).abs() < 1e-6 && (delta.position.y - 0.2).abs() < 1e-6
+        assert (delta.position.z + 1.0/std.f64.PI).abs() < 1e-6
+        assert delta.world_point(cam.anchor_view_space().get()?).sub(point).length() < 1e-10
+        cam.update_perspective(mut projection)
+        assert projection is .Perspective(p) && p.near == cam.last_anchor_depth().abs().to_f32()*0.05
+    }
+}
+
+test "Orbit zoom limits stop perspective motion or pass through with a fixed anchor depth" {
+    provide { bevy.math.PortableTrig } {
+        let cam = PanOrbitCamera.default()
+        let view = perspective_view()
+        let projection = bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection {})
+        cam.zoom_limits.min_size_per_pixel = 0.5
+        cam.start_zoom(tick(5000),.None)
+        cam.send_zoom_input(tick(5000),4.0)
+        let first = cam.update_transform_and_projection(view,CameraPose {},mut projection,tick(16)).get()?
+        assert first.position == bevy.math.ZERO.as_dvec3()
+        cam.zoom_limits.zoom_through_objects = true
+        let next = cam.update_transform_and_projection(view,CameraPose {},mut projection,tick(16)).get()?
+        assert next.position.z < -0.6 && cam.last_anchor_depth() == -2.0
+        assert cam.update_transform_and_projection(bevy.camera.Camera {},CameraPose {},mut projection,tick(16)).is_none()
+    }
+}
+
+test "Orbit orthographic zoom adjusts scale and moves the clipping range without moving the world anchor" {
+    provide { bevy.math.PortableTrig } {
+        let cam = PanOrbitCamera.default()
+        let view = orthographic_view()
+        let projection = bevy.camera.Projection.Orthographic(bevy.camera.OrthographicProjection.default_2d())
+        let point = bevy.math.DVec3.new(0.0,0.0,-5.0)
+        cam.start_zoom(tick(5000),.Some(point))
+        cam.send_zoom_input(tick(5000),40.0)
+        let delta = cam.update_transform_and_projection(view,CameraPose {},mut projection,tick(16)).get()?
+        assert projection is .Orthographic(p) && p.scale == 0.985
+        assert delta.position.z == 0.0
+        cam.orthographic.scale_to_near_clip = 100.0
+        let pose = bevy.transform.Transform {}
+        cam.update_orthographic(mut projection,mut pose)
+        assert projection is .Orthographic(p) && p.near == 0.0 && p.far == 10.0
+        assert cam.last_anchor_depth() == -98.5 && pose.translation.z == 93.5
+        assert cam.anchor_world_space(pose.compute_affine()).get()? == point
+    }
+}

@@ -1,0 +1,101 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq, Hash)
+pub enum GizmoLineJoint { None, Miter, Round(u32), Bevel }
+
+pub fn GizmoLineJoint.vertex_count(joint: GizmoLineJoint) -> u64 {
+    match joint { .None => 0, .Miter => 6, .Round(n) => n.to_u64()*3, .Bevel => 3 }
+}
+
+@derive(Copy)
+pub enum GizmoLineStyle { Solid, Dotted, Dashed { gap_scale: f32,line_scale: f32 } }
+
+priv fn style_bits(value: f32) -> u32 {
+    if value == 0.0 { 0 } else { value.to_bits() }
+}
+
+// Compare the bit patterns of nonzero values, including NaN payloads. A
+// style must remain a valid pipeline cache key even with nonfinite scales.
+@derive(Copy, Eq, Hash)
+priv enum StyleKey { Solid, Dotted, Dashed(u32,u32) }
+
+priv fn style_key(style: GizmoLineStyle) -> StyleKey {
+    match style {
+        .Solid => .Solid,
+        .Dotted => .Dotted,
+        .Dashed { gap_scale,line_scale } => .Dashed(style_bits(gap_scale),style_bits(line_scale)),
+    }
+}
+
+impl std.Eq for GizmoLineStyle {
+    fn eq(a: Self,b: Self) -> bool { style_key(a) == style_key(b) }
+}
+
+impl std.Hash for GizmoLineStyle {
+    fn hash(value: Self) -> u64 { std.Hash.hash(style_key(value)) }
+}
+
+@derive(Copy, Eq)
+pub struct GizmoLineConfig {
+    pub width: f32 = 2.0
+    pub perspective: bool = false
+    pub style: GizmoLineStyle = .Solid
+    pub joints: GizmoLineJoint = .None
+    pub animation_offset: f32 = 0.0
+}
+
+pub struct GizmoConfig {
+    pub enabled: bool = true
+    pub line: GizmoLineConfig = GizmoLineConfig {}
+    pub depth_bias: f32 = 0.0
+    pub render_layers: bevy.camera.RenderLayers = bevy.camera.RenderLayers.default_layers()
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct DefaultGizmoConfigGroup {}
+
+pub struct GroupConfig<G> { pub config: GizmoConfig, pub extension: G }
+
+/// A derived component set supplies one typed payload per configuration
+/// group. The same payload identity supports dynamic lookups by TypeId.
+pub struct GizmoConfigStore<G> {
+    priv descriptors: Vec<bevy.ecs.ComponentDescriptor>
+    priv rows: Map<bevy.reflect.TypeId,GroupConfig<G>>
+}
+
+pub fn GizmoConfigStore.new<G: bevy.ecs.ComponentSet>() -> GizmoConfigStore<G> {
+    GizmoConfigStore { descriptors: bevy.ecs.ComponentSet.descriptors<G>(),rows: Map.new() }
+}
+
+pub fn GizmoConfigStore.len<G>(s: GizmoConfigStore<G>) -> u64 { s.rows.len() }
+
+pub fn GizmoConfigStore.insert<G: bevy.ecs.ComponentSet>(
+    mut s: GizmoConfigStore<G>,move config: GizmoConfig,move extension: G
+) {
+    let slot = bevy.ecs.ComponentSet.slot<G>(extension)
+    let id = s.descriptors[slot].id.clone()
+    s.rows.insert(move id,GroupConfig { config: move config,extension: move extension })
+}
+
+pub fn GizmoConfigStore.get_config_dyn<G>(
+    s: GizmoConfigStore<G>,id: bevy.reflect.TypeId
+) -> Option<view GroupConfig<G>> from { s } {
+    s.rows.get_view(id)
+}
+
+pub fn GizmoConfigStore.get_config<T: bevy.reflect.TypePath,G>(
+    s: GizmoConfigStore<G>
+) -> Option<view GroupConfig<G>> from { s } {
+    s.get_config_dyn(bevy.reflect.TypeId.of<T>())
+}
+
+pub fn GizmoConfigStore.edit<G: bevy.ecs.ComponentSet>(
+    mut s: GizmoConfigStore<G>,id: bevy.reflect.TypeId,update: (mut GroupConfig<G>) -> () from {}
+) -> bool {
+    let .Some(i) = s.rows.index_of_opt(id) else { return false }
+    let rows = s.rows.values_view_mut()
+    update(mut rows[i])
+    let slot = bevy.ecs.ComponentSet.slot<G>(rows[i].extension)
+    assert s.descriptors[slot].id == id
+    true
+}

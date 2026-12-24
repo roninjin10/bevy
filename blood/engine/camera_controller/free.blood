@@ -1,0 +1,159 @@
+namespace bevy.camera_controller
+
+priv fn snap_speed() -> f32 { std.f32.PI / 16.0 * 60.0 }
+
+@derive(Copy, Eq)
+pub enum VerticalMovementAxis { World, Local }
+
+@derive(bevy.reflect.TypePath)
+pub struct FreeCamera {
+    pub sensitivity: f32 = 0.2
+    pub key_forward: bevy.input.KeyCode = .KeyW
+    pub key_back: bevy.input.KeyCode = .KeyS
+    pub key_left: bevy.input.KeyCode = .KeyA
+    pub key_right: bevy.input.KeyCode = .KeyD
+    pub key_up: bevy.input.KeyCode = .KeyE
+    pub key_down: bevy.input.KeyCode = .KeyQ
+    pub key_run: bevy.input.KeyCode = .ShiftLeft
+    pub mouse_key_cursor_grab: bevy.input.MouseButton = .Right
+    pub keyboard_key_toggle_cursor_grab: bevy.input.KeyCode = .KeyM
+    pub key_snap_reverse: bevy.input.KeyCode = .ControlLeft
+    pub axis_top: bevy.input.KeyCode = .Numpad7
+    pub axis_right: bevy.input.KeyCode = .Numpad3
+    pub axis_front: bevy.input.KeyCode = .Numpad1
+    pub walk_speed: f32 = 5.0
+    pub run_speed: f32 = 15.0
+    pub scroll_factor: f32 = 0.04879016
+    pub friction: f32 = 40.0
+    pub rotation_speed: f32 = snap_speed()
+    pub vertical_movement_axis: VerticalMovementAxis = .World
+}
+
+@derive(bevy.reflect.TypePath)
+pub struct FreeCameraState {
+    pub enabled: bool = true
+    priv initialized: bool = false
+    pub rotation_curve: Option<RotationCurve> = .None
+    pub pitch: f32 = 0.0
+    pub yaw: f32 = 0.0
+    pub speed_multiplier: f32 = 1.0
+    pub velocity: bevy.math.Vec3 = bevy.math.ZERO
+}
+
+pub fn FreeCameraState.new() -> FreeCameraState { FreeCameraState {} }
+
+@derive(Copy)
+pub struct FreeCameraCursor {
+    pub toggled: bool = false
+    pub held: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum CursorChange { Unchanged, Lock, Release }
+
+priv fn axis(keys: bevy.input.ButtonInput<bevy.input.KeyCode>, positive: bevy.input.KeyCode, negative: bevy.input.KeyCode) -> f32 {
+    let value = 0.0f32
+    if keys.pressed(positive) { value += 1.0 }
+    if keys.pressed(negative) { value -= 1.0 }
+    value
+}
+
+priv fn travel(
+    config: FreeCamera, mut state: FreeCameraState, mut pose: bevy.transform.Transform,
+    input: bevy.input.InputState, dt: f32
+) needs { bevy.math.Exponential } {
+    let scroll = input.pointer.scroll.to_lines(input.pointer.pixels_per_line).delta.y
+    let multiplier = bevy.math.Exponential.exp(config.scroll_factor * scroll)
+    state.speed_multiplier = (state.speed_multiplier * multiplier).clamp(std.f32.EPSILON,std.f32.MAX)
+    let keys = input.keyboard.codes
+    let direction = bevy.math.Vec3.new(
+        axis(keys,config.key_right,config.key_left),
+        axis(keys,config.key_up,config.key_down),
+        axis(keys,config.key_forward,config.key_back)
+    )
+    if direction.try_normalize() is .Some(unit) {
+        let speed = if keys.pressed(config.key_run) { config.run_speed } else { config.walk_speed }
+        state.velocity = unit.scale(speed * state.speed_multiplier)
+    } else {
+        let friction = config.friction.clamp(0.0,std.f32.MAX)
+        let weight = 1.0f32 - bevy.math.Exponential.exp(-friction * dt)
+        state.velocity = state.velocity.scale(1.0 - weight)
+        if state.velocity.length_squared() < 0.000001 { state.velocity = bevy.math.ZERO }
+    }
+    if state.velocity == bevy.math.ZERO { return }
+    let up = if config.vertical_movement_axis == .World { bevy.math.Y } else { pose.up() }
+    let step = state.velocity.scale(dt)
+    let delta = pose.right().scale(step.x).add(up.scale(step.y)).add(pose.forward().scale(step.z))
+    pose.translation = pose.translation.add(delta)
+}
+
+pub fn run_freecamera_controller(
+    config: FreeCamera, mut state: FreeCameraState, mut cursor: FreeCameraCursor,
+    mut pose: bevy.transform.Transform, input: bevy.input.InputState, dt: f32
+) -> CursorChange needs { bevy.math.Trigonometry, bevy.math.Exponential } {
+    if !state.initialized {
+        set_angles(mut state,pose.rotation)
+        state.initialized = true
+    }
+    if !state.enabled {
+        if !(cursor.toggled || cursor.held) { return .Unchanged }
+        cursor = FreeCameraCursor {}
+        return .Release
+    }
+    let changed = cursor.update(config,input)
+    travel(config,mut state,mut pose,input,dt)
+    if cursor.toggled || cursor.held { look(config,mut state,mut pose,input.pointer.motion.delta) }
+    for touch in input.pointer.touches.iter() { look(config,mut state,mut pose,touch.delta()) }
+    start_snap(config,mut state,pose.rotation,input.keyboard.codes)
+    changed
+}
+
+pub fn CursorChange.apply(change: CursorChange, focused: bool, mut options: bevy.window.CursorOptions) {
+    if change == .Unchanged || (change == .Lock && !focused) { return }
+    options.grab_mode = if change == .Lock { .Locked } else { .None }
+    options.visible = change == .Release
+}
+
+priv fn FreeCameraCursor.update(mut cursor: FreeCameraCursor, config: FreeCamera, input: bevy.input.InputState) -> CursorChange {
+    let toggle = input.keyboard.codes.just_pressed(config.keyboard_key_toggle_cursor_grab)
+    let down = input.pointer.buttons.just_pressed(config.mouse_key_cursor_grab)
+    let up = input.pointer.buttons.just_released(config.mouse_key_cursor_grab)
+    if !toggle && !down && !up { return .Unchanged }
+    if toggle { cursor.toggled = !cursor.toggled }
+    if down { cursor.held = true }
+    if up { cursor.held = false }
+    if cursor.held || cursor.toggled { .Lock } else { .Release }
+}
+
+// Intrinsic YXZ, with the roll fixed to zero at either pole.
+priv fn set_angles(mut state: FreeCameraState, rotation: bevy.math.Quat) needs { bevy.math.Trigonometry } {
+    let m = bevy.math.Mat4.from_quat(rotation)
+    let cy = (m.y.y*m.y.y + m.x.y*m.x.y).sqrt()
+    state.yaw = if cy > 16.0 * std.f32.EPSILON { bevy.math.Trigonometry.atan2(m.z.x,m.z.z) } else { bevy.math.Trigonometry.atan2(-m.x.z,m.x.x) }
+    state.pitch = bevy.math.Trigonometry.atan2(-m.z.y,cy)
+}
+
+priv fn look(
+    config: FreeCamera, mut state: FreeCameraState, mut pose: bevy.transform.Transform, delta: bevy.math.Vec2
+) needs { bevy.math.Trigonometry } {
+    if delta.x == 0.0 && delta.y == 0.0 { return }
+    let radians_per_dot = 1.0f32 / 180.0
+    let pole = std.f32.PI * 0.5
+    state.pitch = (state.pitch - delta.y * radians_per_dot * config.sensitivity).clamp(-pole,pole)
+    state.yaw -= delta.x * radians_per_dot * config.sensitivity
+    // Bevy constructs a ZYX rotation with zero roll. Keep signed zeros at
+    // the poles so atan2 selects the same hemisphere after a snap.
+    let (sy,cy) = bevy.math.Trigonometry.sin_cos(state.yaw * 0.5)
+    let (sx,cx) = bevy.math.Trigonometry.sin_cos(state.pitch * 0.5)
+    let sc = 0.0f32 * cx
+    let ss = 0.0f32 * sx
+    pose.rotation = bevy.math.Quat {
+        xyz: bevy.math.Vec3.new(cy*sx - sy*sc,cy*ss + sy*cx,cy*sc - sy*sx),
+        w: cy*cx + sy*ss
+    }
+}
+
+priv fn axis_rotation(axis_vector: bevy.math.Vec3, angle: f32) -> bevy.math.Quat needs { bevy.math.Trigonometry } {
+    let (s,c) = bevy.math.Trigonometry.sin_cos(angle * 0.5)
+    bevy.math.Quat { xyz: axis_vector.scale(s), w: c }
+}

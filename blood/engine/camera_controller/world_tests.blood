@@ -1,0 +1,112 @@
+namespace bevy.camera_controller
+
+test "Free camera ECS attachment preserves state, filters missing cameras and respects single query and focus" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let w = bevy.ecs.World.new<ControllerComponent>()?
+        let a = w.spawn_empty()?
+        let b = w.spawn_empty()?
+        w.insert_window(a,[.Window(bevy.window.Window {}),.CursorOptions(bevy.window.CursorOptions {}),.PrimaryWindow])?
+        w.insert_window(b,[.Window(bevy.window.Window { focused: false }),.CursorOptions(bevy.window.CursorOptions {})])?
+        let cam = w.spawn_typed([.Camera(bevy.camera.Camera {})])?
+        let second = w.spawn_empty()?
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        input.keyboard.codes.press(.KeyW)
+        input.keyboard.codes.press(.KeyM)
+        let controller = FreeCameraCursor {}
+        attach_free_camera(mut w,cam,FreeCamera {})?
+        attach_free_camera(mut w,second,FreeCamera {})?
+        let step = FreeCameraStep.Controller
+        step.run_world(mut w,mut controller,input,0.2)?
+        assert w.transform(cam).get()?.translation.z == -1.0
+        assert !w.cursor_options(a).get()?.visible && w.cursor_options(b).get()?.visible
+        let ty = bevy.reflect.TypeId.of<FreeCameraState>()
+        attach_free_camera(mut w,cam,FreeCamera {})?
+        assert w.get_typed(cam,ty) is .Some(.FreeState(state)) && state.velocity.z == 5.0
+        assert w.insert_typed(second,.Camera(bevy.camera.Camera {}))?
+        input.keyboard.codes.clear()
+        step.run_world(mut w,mut controller,input,0.2)?
+        assert w.transform(cam).get()?.translation.z == -1.0
+        assert w.despawn(second)
+        let disabled = FreeCameraState.new()
+        disabled.enabled = false
+        let _ = w.insert_typed(cam,.FreeState(move disabled))?
+        step.run_world(mut w,mut controller,input,0.2)?
+        assert w.cursor_options(a).get()?.visible && w.cursor_options(b).get()?.visible
+    }
+}
+
+test "Pan camera ECS plugin routes cursor zoom once through the before-fixed message queue" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let world = bevy.ecs.World.new<ControllerComponent>()?
+        let window = world.spawn_empty()?
+        world.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+        assert world.modify_window(window,{ mut w => w.set_cursor_position(.Some(bevy.math.Vec2.new(300.0,50.0))) })
+        let id = world.spawn_typed([.Camera(orthographic_view())])?
+        attach_pan_camera(mut world,id,PanCamera { zoom_target: .Cursor },.Some(.Primary))?
+        let app = bevy.app.App.new<PanCameraStep>()
+        app.add_time()?
+        let runtime = PanCameraPlugin.build(mut app,mut world,{ step => step })?
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        input.pointer.scroll.delta.y = 5.0
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        let seen: Vec<PanCameraStep> = []
+        game.update(.Duration(bevy.time.Duration.from_nanos(16000000)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+            assert call.stage == .BeforeFixed
+            seen.push(call.system)
+            if (try runtime.run_world(call.system,mut w,input,call.real.delta.seconds())) is .Err(_) {
+                return .Err(.DispatchFailed(call.node))
+            }
+            .Ok(())
+        })?
+        assert seen == [PanCameraStep.Controller,.ToCursor]
+        let pose = game.world.transform(id).get()?
+        assert pose.scale.x == 0.5 && (pose.translation.x-50.0).abs() < 0.0001
+        runtime.run_world(.ToCursor,mut game.world,input,0.0)?
+        assert pose == game.world.transform(id).get()?
+        assert game.world.messages(ZOOM_EVENT).is_some()
+    }
+}
+
+test "Pan camera ECS drags install one window observer until the last drag ends" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let world = bevy.ecs.World.new<ControllerComponent>()?
+        let window = world.spawn_empty()?
+        let other = world.spawn_empty()?
+        world.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+        world.insert_window(other,[.Window(bevy.window.Window {})])?
+        let id = world.spawn_typed([.Camera(orthographic_view())])?
+        attach_pan_camera(mut world,id,PanCamera {},.Some(.Primary))?
+        let app = bevy.app.App.new<PanCameraStep>()
+        let runtime = PanCameraPlugin.build(mut app,mut world,{ step => step })?
+        let total = world.entity_count()
+        let zero = bevy.math.Vec2.splat(0.0)
+        let event = bevy.picking.PointerEvent {
+            entity: other, pointer_id: .Mouse,
+            location: bevy.picking.Location { target: .Window(other), position: zero },
+            kind: .DragStart { button: .Primary, hit: bevy.picking.HitData { camera: id, depth: 0.0 } }
+        }
+        runtime.handle_pointer(mut world,event)?
+        assert world.entity_count() == total
+        event.entity = window
+        event.location.target = .Window(window)
+        runtime.handle_pointer(mut world,event)?
+        runtime.handle_pointer(mut world,event)?
+        assert world.entity_count() == total + 1
+        let delta = bevy.math.Vec2.new(14.0,27.0)
+        event.kind = .Drag { button: .Secondary, distance: delta, delta }
+        runtime.handle_pointer(mut world,event)?
+        assert world.transform(id).get()?.translation == bevy.math.ZERO
+        event.kind = .Drag { button: .Primary, distance: delta, delta }
+        runtime.handle_pointer(mut world,event)?
+        let translated = world.transform(id).get()?.translation
+        assert translated.sub(bevy.math.Vec3.new(-14.0,27.0,0.0)).length_squared() < 0.00001
+        event.kind = .DragEnd { button: .Primary, distance: delta }
+        runtime.handle_pointer(mut world,event)?
+        assert world.entity_count() == total + 1
+        runtime.handle_pointer(mut world,event)?
+        assert world.entity_count() == total
+        event.kind = .Drag { button: .Primary, distance: delta, delta }
+        runtime.handle_pointer(mut world,event)?
+        assert world.transform(id).get()?.translation == translated
+    }
+}

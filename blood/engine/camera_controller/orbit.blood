@@ -1,0 +1,191 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+pub enum OrbitConstraint { Fixed { up: bevy.math.DVec3, can_pass_tdc: bool }, Free }
+
+@derive(Copy, Eq)
+pub struct EnabledMotion { pub pan: bool = true, pub orbit: bool = true, pub zoom: bool = true }
+
+@derive(Copy)
+pub struct Sensitivity {
+    pub orbit: bevy.math.Vec2 = bevy.math.Vec2 { x: 1.0, y: 1.0 }
+    pub zoom: f32 = 1.0
+}
+
+pub enum CurrentMotion {
+    Stationary
+    Momentum { velocity: Velocity, start: bevy.time.Duration }
+    UserControlled { anchor: bevy.math.DVec3, inputs: MotionInputs }
+}
+
+pub fn CurrentMotion.is_moving(m: CurrentMotion) -> bool {
+    match m {
+        .Stationary => false,
+        .UserControlled { .. } => true,
+        .Momentum { velocity,.. } => !(velocity is .None),
+    }
+}
+
+pub fn CurrentMotion.is_user_controlled(m: CurrentMotion) -> bool { m is .UserControlled { .. } }
+
+pub fn CurrentMotion.inputs(m: CurrentMotion) -> Option<view MotionInputs> from { m } {
+    let .UserControlled { inputs,.. } = m else { return .None }
+    .Some(inputs)
+}
+
+pub fn CurrentMotion.is_panning(m: CurrentMotion) -> bool { m.inputs() is .Some(v) && v.mode == .PanZoom }
+pub fn CurrentMotion.is_orbiting(m: CurrentMotion) -> bool { m.inputs() is .Some(v) && v.mode == .OrbitZoom }
+pub fn CurrentMotion.is_zooming_only(m: CurrentMotion) -> bool { m.inputs() is .Some(v) && v.mode == .Zoom }
+
+pub fn CurrentMotion.momentum_duration(m: CurrentMotion, now: bevy.time.Duration) -> Option<bevy.time.Duration> {
+    let .Momentum { start,.. } = m else { return .None }
+    .Some(now.minus(start))
+}
+
+@derive(bevy.reflect.TypePath)
+pub struct PanOrbitCamera {
+    pub enabled: bool = true
+    pub enabled_motion: EnabledMotion = EnabledMotion {}
+    pub zoom_limits: ZoomLimits = ZoomLimits {}
+    pub perspective: PerspectiveSettings = PerspectiveSettings {}
+    pub orthographic: OrthographicSettings = OrthographicSettings {}
+    pub smoothing: Smoothing = Smoothing {}
+    pub sensitivity: Sensitivity = Sensitivity {}
+    pub orbit_constraint: OrbitConstraint = .Fixed { up: bevy.math.DVec3 { x: 0.0, y: 1.0, z: 0.0 }, can_pass_tdc: false }
+    pub momentum: Momentum = Momentum {}
+    pub input_debounce: bevy.time.Duration = bevy.time.Duration { nanos: 80000000 }
+    pub current_motion: CurrentMotion = .Stationary
+    priv depth: f64 = -2.0
+}
+
+pub fn PanOrbitCamera.default() -> PanOrbitCamera { PanOrbitCamera {} }
+
+pub fn PanOrbitCamera.new(
+    orbit: OrbitConstraint, smoothness: Smoothing, sensitivity: Sensitivity, momentum: Momentum, depth: f64
+) -> PanOrbitCamera {
+    PanOrbitCamera { orbit_constraint: orbit, smoothing: smoothness, sensitivity, momentum, depth: -depth.abs() }
+}
+
+pub fn PanOrbitCamera.with_initial_anchor_depth(move cam: PanOrbitCamera, depth: f64) -> PanOrbitCamera {
+    cam.depth = -depth.abs()
+    move cam
+}
+
+pub fn PanOrbitCamera.last_anchor_depth(cam: PanOrbitCamera) -> f64 { -cam.depth.abs() }
+
+pub fn PanOrbitCamera.motion_inputs(cam: PanOrbitCamera) -> Option<view MotionInputs> from { cam } {
+    if !cam.enabled { return .None }
+    cam.current_motion.inputs()
+}
+
+pub fn PanOrbitCamera.anchor_view_space(cam: PanOrbitCamera) -> Option<bevy.math.DVec3> {
+    let .UserControlled { anchor,.. } = cam.current_motion else { return .None }
+    .Some(anchor)
+}
+
+pub fn PanOrbitCamera.is_actively_controlled(cam: PanOrbitCamera, now: bevy.time.Duration) -> bool {
+    if cam.current_motion.is_zooming_only() { return false }
+    if cam.current_motion.is_user_controlled() { return true }
+    cam.current_motion.momentum_duration(now) is .Some(elapsed) && elapsed < cam.input_debounce
+}
+
+priv fn valid_anchor(v: bevy.math.DVec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite() && v.dot(v).sqrt() >= std.f32.EPSILON.to_f64()
+}
+
+priv fn select_anchor(mut cam: PanOrbitCamera, requested: Option<bevy.math.DVec3>) -> bevy.math.DVec3 {
+    let selected = bevy.math.DVec3.new(0.0,0.0,cam.last_anchor_depth())
+    if requested is .Some(v) {
+        if valid_anchor(v) { selected = v }
+        else if v.z.is_finite() {
+            let fallback = bevy.math.DVec3.new(v.x,v.y,selected.z)
+            if valid_anchor(fallback) { selected = fallback }
+        }
+    }
+    cam.depth = selected.z
+    selected
+}
+
+pub fn PanOrbitCamera.start_pan(mut cam: PanOrbitCamera, now: bevy.time.Duration, anchor: Option<bevy.math.DVec3>) {
+    if !cam.enabled || !cam.enabled_motion.pan { return }
+    let point = select_anchor(mut cam,anchor)
+    cam.current_motion = .UserControlled { anchor: point, inputs: MotionInputs.new(.PanZoom,now) }
+}
+
+pub fn PanOrbitCamera.start_orbit(mut cam: PanOrbitCamera, now: bevy.time.Duration, anchor: Option<bevy.math.DVec3>) {
+    if !cam.enabled || !cam.enabled_motion.orbit { return }
+    let point = select_anchor(mut cam,anchor)
+    cam.current_motion = .UserControlled { anchor: point, inputs: MotionInputs.new(.OrbitZoom,now) }
+}
+
+pub fn PanOrbitCamera.start_zoom(mut cam: PanOrbitCamera, now: bevy.time.Duration, anchor: Option<bevy.math.DVec3>) {
+    if !cam.enabled || !cam.enabled_motion.zoom { return }
+    let point = select_anchor(mut cam,anchor)
+    let previous = std.mem.replace(mut cam.current_motion,.Stationary)
+    let inputs = match move previous {
+        .UserControlled { inputs: old,.. } => {
+            old.mode = .Zoom
+            move old
+        },
+        _ => MotionInputs.new(.Zoom,now),
+    }
+    cam.current_motion = .UserControlled { anchor: point, inputs: move inputs }
+}
+
+pub fn PanOrbitCamera.send_screenspace_input(mut cam: PanOrbitCamera, now: bevy.time.Duration, amount: bevy.math.Vec2) {
+    if !cam.enabled || !cam.current_motion.is_user_controlled() { return }
+    let active = std.mem.replace(mut cam.current_motion,.Stationary)
+    if move active is .UserControlled { anchor,inputs } {
+        inputs.send_screen(now,amount,cam.smoothing)
+        cam.current_motion = .UserControlled { anchor,inputs: move inputs }
+    }
+}
+
+pub fn PanOrbitCamera.send_zoom_input(mut cam: PanOrbitCamera, now: bevy.time.Duration, amount: f32) {
+    if !cam.enabled || !cam.current_motion.is_user_controlled() { return }
+    let active = std.mem.replace(mut cam.current_motion,.Stationary)
+    if move active is .UserControlled { anchor,inputs } {
+        inputs.zoom.process_input(now,amount,cam.smoothing.zoom)
+        cam.current_motion = .UserControlled { anchor,inputs: move inputs }
+    }
+}
+
+pub fn PanOrbitCamera.end_move(mut cam: PanOrbitCamera, now: bevy.time.Duration) {
+    if !cam.enabled { return }
+    let .UserControlled { anchor,inputs } = cam.current_motion else { return }
+    let velocity: Velocity = match inputs.mode {
+        .OrbitZoom => .Orbit { anchor,velocity: inputs.orbit_momentum(now,cam.momentum.init_orbit) },
+        .PanZoom => .Pan { anchor,velocity: inputs.pan_momentum(now,cam.momentum.init_pan) },
+        .Zoom => .None,
+    }
+    cam.current_motion = .Momentum { velocity,start: now }
+}
+
+@derive(Copy)
+priv struct MotionDelta {
+    anchor: bevy.math.DVec3
+    orbit: bevy.math.DVec2 = STILL
+    pan: bevy.math.DVec2 = STILL
+    zoom: f64 = 0.0
+}
+
+priv fn next_motion(mut cam: PanOrbitCamera, dt: bevy.time.Duration) -> Option<MotionDelta> {
+    if !cam.enabled { return .None }
+    if cam.current_motion is .UserControlled { anchor,inputs } {
+        let orbit = inputs.smooth_orbit_velocity()
+        return .Some(MotionDelta {
+            anchor, pan: inputs.smooth_pan_velocity(),
+            orbit: bevy.math.DVec2.new(orbit.x*cam.sensitivity.orbit.x.to_f64(),orbit.y*cam.sensitivity.orbit.y.to_f64()),
+            zoom: inputs.smooth_zoom_velocity() * cam.sensitivity.zoom.to_f64()
+        })
+    }
+    let .Momentum { velocity,start } = cam.current_motion else { return .None }
+    let updated = velocity
+    updated.decay(cam.momentum,dt)
+    cam.current_motion = .Momentum { velocity: updated,start }
+    match updated {
+        .None => { cam.current_motion = .Stationary; .None },
+        .Pan { anchor,velocity: v } => .Some(MotionDelta { anchor,pan: v }),
+        .Orbit { anchor,velocity: v } => .Some(MotionDelta { anchor,orbit: v }),
+    }
+}

@@ -1,0 +1,64 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+pub enum LookStep { Update, Receive }
+
+@derive(Copy)
+pub struct LookToPlugin {}
+
+priv fn install_look<S>(
+    mut app: bevy.app.App<S>, system: (LookStep) -> S from {}
+) fails { bevy.app.AppError } {
+    let label = "bevy.camera_controller.LookTo"
+    app.order_sets(.PreUpdate,label,SYNC_CAMERA_POSITION)?
+    app.add_system_in_set(.PreUpdate,label,system(.Update))?
+    app.add_system(.PostUpdate,system(.Receive))
+}
+
+pub fn LookToPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (LookStep) -> S from {}
+) -> LookTo from {} fails { bevy.app.AppError } {
+    app.add_plugin("bevy.camera_controller.LookToPlugin",{ mut a => try install_look(mut a,system) })?
+    LookTo.new()
+}
+
+pub fn LookTo.trigger(mut state: LookTo, event: LookToTrigger) {
+    let _ = state.pending.write(event)
+}
+
+pub fn LookTo.run_world(
+    mut state: LookTo, step: LookStep, mut world: bevy.ecs.World<ControllerComponent>,
+    mut redraw: bevy.ecs.Messages<bevy.window.RequestRedraw>, dt: bevy.time.Duration
+) needs { bevy.math.Trigonometry } {
+    match step {
+        .Receive => {
+            let pending = state.pending.drain()
+            for event in pending {
+                let id = event.camera
+                let .Some(t) = world.transform(id) else { continue }
+                let entry = look_entry(t,event,state.animation_duration)
+                if edit_orbit(mut world,id,{ mut cam => cam.current_motion = .Stationary }) {
+                    state.active.insert(id,move entry)
+                    let _ = redraw.write(bevy.window.RequestRedraw {})
+                }
+            }
+        },
+        .Update => {
+            let ids = state.active.keys()
+            let ty = bevy.reflect.TypeId.of<PanOrbitCamera>()
+            for id in ids {
+                let .Some(entry) = state.active.remove(id) else { continue }
+                let .Some(original) = world.transform(id) else {
+                    entry.timer.tick(dt)
+                    if !entry.timer.just_finished() { state.active.insert(id,move entry) }
+                    continue
+                }
+                let .Some(.Orbit(cam)) = world.get_typed(id,ty) else { continue }
+                let pose = original
+                if advance_look(mut entry,cam,mut pose,state.animation_curve,dt) { state.active.insert(id,move entry) }
+                write_pose(mut world,id,pose)
+                let _ = redraw.write(bevy.window.RequestRedraw {})
+            }
+        },
+    }
+}

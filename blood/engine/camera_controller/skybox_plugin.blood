@@ -1,0 +1,67 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+pub enum SkyboxStep { Spawn, Despawn, ApplyDeferred, Update }
+
+@derive(Copy)
+pub struct IndependentSkyboxPlugin {}
+
+pub fn IndependentSkyboxPlugin.build<S>(
+    mut app: bevy.app.App<S>,system: (SkyboxStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.camera_controller.IndependentSkyboxPlugin",{ mut a =>
+        try a.chain_in_set(.Update,"bevy.camera_controller.IndependentSkybox",
+            [system(.Spawn),system(.Despawn),system(.ApplyDeferred),system(.Update)])
+    })?
+}
+
+pub fn IndependentSkyboxes.run_world(
+    mut state: IndependentSkyboxes,step: SkyboxStep,mut world: bevy.ecs.World<ControllerComponent>
+) fails { bevy.ecs.ComponentError,bevy.ecs.CommandError,bevy.ecs.EntityError } {
+    match step {
+        .Spawn => state.spawn(mut world)?,
+        .Despawn => state.despawn(world),
+        .ApplyDeferred => state.apply(mut world)?,
+        .Update => state.update(mut world)?,
+    }
+}
+
+// Orthographic drivers retain the companion's last perspective lens. As in
+// Bevy, a viewport-only change waits for a transform or settings change.
+pub fn IndependentSkyboxes.update(
+    mut state: IndependentSkyboxes,mut world: bevy.ecs.World<ControllerComponent>
+) fails { bevy.ecs.ComponentError } {
+    let settings = bevy.reflect.TypeId.of<IndependentSkybox>()
+    let companion = bevy.reflect.TypeId.of<IndependentSkyboxCamera>()
+    let .Some(key) = world.typed_id(settings) else { return }
+    let .Some(sky) = world.typed_id(companion) else { return }
+    let projection = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+    let camera = bevy.reflect.TypeId.of<bevy.camera.Camera>()
+    let changed = world.query(bevy.ecs.Query {
+        filter: .All([.With(key),.Without(sky),.With(bevy.ecs.TRANSFORM),
+            .Or([.Changed(key),.Changed(bevy.ecs.TRANSFORM)])]),
+        since: .Some(state.last)
+    })
+    for id in changed {
+        let .Some(.Independent(config)) = world.get_typed(id,settings) else { continue }
+        let .Some(child) = config.camera else { continue }
+        if !world.has_component(child,sky) || world.transform(child).is_none() { continue }
+        let .Some(t) = world.transform(id) else { continue }
+        let .Some(.Projection(lens)) = world.get_typed(id,projection) else { continue }
+        let .Some(.Camera(driver)) = world.get_typed(id,camera) else { continue }
+        let .Some(.Camera(original)) = world.get_typed(child,camera) else { continue }
+        if world.get_typed(child,projection).is_none() { continue }
+        let pose = t
+        let next = original.clone()
+        next.viewport = driver.viewport
+        let fields: Vec<ControllerComponent> = [.Camera(move next)]
+        if lens is .Perspective(p) {
+            let perspective = p
+            if config.fov is .Fixed(angle) { perspective.fov = angle }
+            fields.push(.Projection(.Perspective(perspective)))
+        }
+        world.insert_bundle(child,move fields)?
+        let _ = world.edit_transform(child,{ mut dest => dest = pose })
+    }
+    state.last = world.advance_tick()
+}

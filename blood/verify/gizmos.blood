@@ -1,0 +1,54 @@
+namespace parity
+
+priv fn check_gizmo_stream(
+    data: [u8],at: u64,positions: [bevy.math.Vec3],colors: [bevy.color.LinearRgba],trial: u64
+) -> u64 needs { std.sys.Stdio } fails { VerificationError,std.sys.IoError } {
+    if at+4 > data.len() || positions.len() != colors.len() ||
+        std.bytes.load_u32_le(data,at).to_u64() != positions.len() { fail .GizmoMismatch }
+    let cursor = at+4
+    if cursor+28*positions.len() > data.len() { fail .GizmoMismatch }
+    for i in 0..positions.len() {
+        let p = positions[i]
+        let c = colors[i]
+        let fields = [p.x,p.y,p.z,c.red,c.green,c.blue,c.alpha]
+        for j in 0..7 {
+            let actual = fields[j]
+            let want = std.f32.from_bits(std.bytes.load_u32_le(data,cursor))
+            if actual.to_bits() != want.to_bits() && !(actual.is_nan() && want.is_nan()) {
+                std.sys.Stdio.write_out("Gizmo $trial vertex $i field $j got $actual expected $want at byte $cursor\n")?
+                fail .GizmoMismatch
+            }
+            cursor += 4
+        }
+    }
+    cursor
+}
+
+priv fn gizmo_trace(data: [u8]) needs { std.sys.Stdio,bevy.math.Trigonometry,bevy.color.ColorMath }
+    fails { VerificationError,std.sys.IoError } {
+    if data.len() != 640000 { fail .GizmoMismatch }
+    let g = bevy.gizmos.GizmoBuffer.new()
+    let at = 0u64
+    for i in 0..256 {
+        g.clear()
+        let t = bevy.math.Vec3.new((i%19).to_f32()-5.0,2.0,(i%7).to_f32()/4.0)
+        let r = if i%2 == 0 { bevy.math.Quat {} }
+            else { bevy.math.Quat { xyz: bevy.math.ONE.scale(0.5),w: 0.5 } }
+        let iso = bevy.math.Isometry3d.new(t,r)
+        let flat = bevy.math.Isometry2d.new(bevy.math.Vec2.new(t.x,t.y),bevy.math.QUARTER_TURN)
+        let size = bevy.math.Vec2.new((i%23).to_f32()*0.5,2.0)
+        let a = bevy.color.Color.Srgba(bevy.color.Srgba.rgba_u8(i.to_u8(),71,201,188))
+        let b = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 0.2,green: 2.0,blue: 0.0,alpha: 0.75 })
+        g.line_gradient(t,bevy.math.ZERO,a,b)
+        g.ray_2d(size,bevy.math.Vec2.new(0.0,1.0),b)
+        g.lineloop([bevy.math.X,t,bevy.math.Z],a)
+        g.rect_2d(flat,size,b)
+        g.rect(iso,size,a)
+        g.cube(bevy.transform.Transform { translation: t,rotation: r,scale: size.extend(1.0) },b)
+        g.circle(iso,size.x,b)
+        g.ellipse_2d(flat,size,a,12)
+        at = check_gizmo_stream(data,at,g.list_positions,g.list_colors,i)?
+        at = check_gizmo_stream(data,at,g.strip_positions,g.strip_colors,i)?
+    }
+    if at != data.len() { fail .GizmoMismatch }
+}

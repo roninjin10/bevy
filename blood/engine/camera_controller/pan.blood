@@ -1,0 +1,85 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+pub enum ZoomTarget { Center, Cursor }
+
+@derive(Copy, Eq)
+pub struct MousePanSettings {
+    pub enabled: bool = true
+    pub button: bevy.picking.PointerButton = .Primary
+}
+
+@derive(bevy.reflect.TypePath)
+pub struct PanCamera {
+    pub enabled: bool = true
+    pub zoom_factor: f32 = 1.0
+    pub min_zoom: f32 = 0.1
+    pub max_zoom: f32 = 5.0
+    pub zoom_speed: f32 = 0.1
+    pub zoom_target: ZoomTarget = .Center
+    pub key_zoom_in: Option<bevy.input.KeyCode> = .Some(.Equal)
+    pub key_zoom_out: Option<bevy.input.KeyCode> = .Some(.Minus)
+    pub pan_speed: f32 = 500.0
+    pub key_up: Option<bevy.input.KeyCode> = .Some(.KeyW)
+    pub key_down: Option<bevy.input.KeyCode> = .Some(.KeyS)
+    pub key_left: Option<bevy.input.KeyCode> = .Some(.KeyA)
+    pub key_right: Option<bevy.input.KeyCode> = .Some(.KeyD)
+    pub rotation_speed: f32 = std.f32.PI
+    pub key_rotate_ccw: Option<bevy.input.KeyCode> = .Some(.KeyQ)
+    pub key_rotate_cw: Option<bevy.input.KeyCode> = .Some(.KeyE)
+    pub mouse_pan_settings: MousePanSettings = MousePanSettings {}
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ZoomEvent { pub ratio: f32 }
+
+priv fn held(keys: bevy.input.ButtonInput<bevy.input.KeyCode>, key: Option<bevy.input.KeyCode>) -> bool {
+    let .Some(code) = key else { return false }
+    keys.pressed(code)
+}
+
+pub fn run_pancamera_controller(
+    mut pan: PanCamera, mut pose: bevy.transform.Transform, input: bevy.input.InputState, dt: f32
+) -> Option<ZoomEvent> needs { bevy.math.Trigonometry } {
+    if !pan.enabled { return .None }
+    let keys = input.keyboard.codes
+    let x = 0.0f32
+    let y = 0.0f32
+    if held(keys,pan.key_left) { x -= 1.0 }
+    if held(keys,pan.key_right) { x += 1.0 }
+    if held(keys,pan.key_down) { y -= 1.0 }
+    if held(keys,pan.key_up) { y += 1.0 }
+    if x != 0.0 || y != 0.0 {
+        let direction = pose.right().scale(x).add(pose.up().scale(y))
+        if direction.try_normalize() is .Some(unit) {
+            let delta = unit.scale(pan.pan_speed).scale(dt)
+            pose.translation.x += delta.x
+            pose.translation.y += delta.y
+        }
+    }
+    let angle = pan.rotation_speed * dt
+    if held(keys,pan.key_rotate_ccw) {
+        pose.rotation = axis_rotation(bevy.math.Z,angle).mul(pose.rotation)
+    }
+    if held(keys,pan.key_rotate_cw) {
+        pose.rotation = axis_rotation(bevy.math.Z,-angle).mul(pose.rotation)
+    }
+    let amount = 0.0f32
+    if held(keys,pan.key_zoom_in) { amount -= pan.zoom_speed }
+    if held(keys,pan.key_zoom_out) { amount += pan.zoom_speed }
+    amount += input.pointer.scroll.to_lines(input.pointer.pixels_per_line).delta.y * pan.zoom_speed
+    let previous = pan.zoom_factor
+    pan.zoom_factor = (previous-amount).clamp(pan.min_zoom,pan.max_zoom)
+    pose.scale = bevy.math.ONE.scale(pan.zoom_factor)
+    if pan.zoom_target == .Cursor { .Some(ZoomEvent { ratio: pan.zoom_factor / previous }) } else { .None }
+}
+
+pub fn ZoomEvent.pan_to_cursor(
+    event: ZoomEvent, window: bevy.window.Window, camera: bevy.camera.Camera,
+    global: bevy.transform.GlobalTransform, mut pose: bevy.transform.Transform
+) {
+    let .Some(cursor) = window.cursor_position() else { return }
+    let .Ok(world) = try camera.viewport_to_world_2d(global,cursor) else { return }
+    let difference = world.sub(pose.translation.xy()).scale(1.0 - event.ratio)
+    pose.translation = pose.translation.add(difference.extend(0.0))
+}

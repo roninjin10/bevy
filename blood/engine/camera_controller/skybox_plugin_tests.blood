@@ -1,0 +1,53 @@
+namespace bevy.camera_controller
+
+test "Independent skybox follows changed transforms and preserves perspective during orthographic viewing" {
+    let app = bevy.app.App.new<SkyboxStep>()
+    IndependentSkyboxPlugin.build(mut app,{ step => step })?
+    let world = bevy.ecs.World.new<ControllerComponent>()?
+    let viewport = bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(640,480) }
+    let lens = bevy.camera.PerspectiveProjection { fov: 1.1,aspect_ratio: 1.5,near: 0.25 }
+    let id = world.spawn_typed([
+        .Camera(bevy.camera.Camera { viewport: .Some(viewport) }),.Msaa(.Sample4),.Projection(.Perspective(lens))
+    ])?
+    world.insert_spatial(id,[.Transform(bevy.transform.Transform { translation: bevy.math.X })])?
+    let game = bevy.app.RunningApp.new(move app,move world)?
+    let skies = IndependentSkyboxes.new()
+    defer { skies.deinit(mut game.world) }
+    skies.insert(mut game.world,id,bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID),
+        IndependentSkybox { fov: .Auto })?
+    let camera = bevy.reflect.TypeId.of<bevy.camera.Camera>()
+    let projection = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+    let steps: Vec<SkyboxStep> = []
+    game.update(.Duration(tick(16)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+        steps.push(call.system)
+        let result: Option<()> = try skies.run_world(call.system,mut w)
+        if result.is_none() { return .Err(.DispatchFailed(call.node)) }
+        .Ok(())
+    })?
+    assert steps == [SkyboxStep.Spawn,.Despawn,.ApplyDeferred,.Update]
+    let child = skies.camera_for(game.world,id).get()?
+    assert game.world.transform(child).get()?.translation == bevy.math.X
+    assert game.world.get_typed(child,camera) is .Some(.Camera(c)) && c.viewport == .Some(viewport)
+    assert game.world.get_typed(child,projection) is .Some(.Projection(.Perspective(p))) && p == lens
+    let _ = game.world.insert_typed(id,.Camera(bevy.camera.Camera {}))?
+    let _ = game.world.insert_typed(id,.Projection(.Orthographic(bevy.camera.OrthographicProjection {})))?
+    skies.update(mut game.world)?
+    assert game.world.get_typed(child,camera) is .Some(.Camera(c)) && c.viewport == .Some(viewport)
+    let _ = game.world.edit_transform(id,{ mut t => t.translation = bevy.math.Y })
+    skies.update(mut game.world)?
+    assert game.world.transform(child).get()?.translation == bevy.math.Y
+    assert game.world.get_typed(child,camera) is .Some(.Camera(c)) && c.viewport.is_none()
+    assert game.world.get_typed(child,projection) is .Some(.Projection(.Perspective(p))) && p == lens
+    let _ = game.world.insert_typed(id,.Projection(.Perspective(lens)))?
+    skies.insert(mut game.world,id,bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID),
+        IndependentSkybox { fov: .Fixed(0.8) })?
+    skies.update(mut game.world)?
+    assert game.world.get_typed(child,projection) is .Some(.Projection(.Perspective(p))) && p.fov == 0.8 && p.near == 0.25
+    assert game.world.despawn(child)
+    for step in steps { skies.run_world(step,mut game.world)? }
+    let next = skies.camera_for(game.world,id).get()?
+    assert next != child && game.world.contains(next)
+    assert game.world.despawn(id)
+    for step in steps { skies.run_world(step,mut game.world)? }
+    assert !game.world.contains(next)
+}

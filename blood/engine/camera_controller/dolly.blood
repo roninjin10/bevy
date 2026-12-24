@@ -1,0 +1,105 @@
+namespace bevy.camera_controller
+
+priv const ZERO_FOV: f64 = 0.001
+
+// Convert half the height of the view at the focus distance to an ortho scale.
+priv fn ortho_factor(camera: bevy.camera.Camera, mode: bevy.camera.ScalingMode) -> f64 {
+    let .Some(size) = camera.logical_viewport_size() else { return 0.00278 }
+    let width = size.x.to_f64()
+    let height = size.y.to_f64()
+    let vertical = match mode {
+        .WindowSize => height,
+        .Fixed(_,h) | .FixedVertical(h) => h.to_f64(),
+        .FixedHorizontal(w) => height*w.to_f64()/width,
+        .AutoMin(w,h) => if width*h.to_f64() > w.to_f64()*height { h.to_f64() } else { height*w.to_f64()/width },
+        .AutoMax(w,h) => if width*h.to_f64() < w.to_f64()*height { h.to_f64() } else { height*w.to_f64()/width },
+    }
+    2.0 / vertical
+}
+
+priv struct ZoomEntry {
+    start: f32
+    target: bevy.camera.Projection
+    base: f64
+    timer: bevy.time.Timer
+    initial_enabled: EnabledMotion
+}
+
+pub struct DollyZoom {
+    pub animation_duration: bevy.time.Duration = bevy.time.Duration { nanos: 300000000 }
+    pub animation_curve: bevy.curve.CubicBezierEasing
+    priv pending: bevy.ecs.Messages<DollyZoomTrigger> = bevy.ecs.Messages.new<DollyZoomTrigger>()
+    priv active: Map<bevy.ecs.Entity,ZoomEntry> = Map.new()
+}
+
+pub fn DollyZoom.new() -> DollyZoom {
+    DollyZoom { animation_curve: bevy.curve.CubicBezierEasing.new(
+        bevy.math.Vec2.new(0.65,0.0),bevy.math.Vec2.new(0.35,1.0)
+    ) }
+}
+
+priv fn dolly(mut cam: PanOrbitCamera, mut transform: bevy.transform.Transform, forward: f64) {
+    cam.depth += forward
+    let change = CameraPose { position: FORWARD.scale(forward) }
+    change.apply_delta(mut transform)
+}
+
+priv fn begin_dolly(
+    state: DollyZoom, camera: bevy.camera.Camera, mut cam: PanOrbitCamera,
+    mut projection: bevy.camera.Projection, mut transform: bevy.transform.Transform,
+    target: bevy.camera.Projection, previous: Option<EnabledMotion>
+) -> Option<ZoomEntry> needs { bevy.math.Trigonometry } {
+    let (start,base) = match projection {
+        .Perspective(p) => {
+            if target is .Perspective(next) && (next.fov-p.fov).abs() <= std.f32.EPSILON { return .None }
+            (p.fov,bevy.math.Trigonometry.tan_f64(p.fov.to_f64()*0.5)*cam.depth.abs())
+        },
+        .Orthographic(o) => {
+            if target is .Orthographic(_) { return .None }
+            let half = o.scale.to_f64()/ortho_factor(camera,o.scaling_mode)
+            let distance = cam.depth.abs()-half/bevy.math.Trigonometry.tan_f64(ZERO_FOV*0.5)
+            dolly(mut cam,mut transform,distance)
+            (ZERO_FOV.to_f32(),half)
+        },
+    }
+    projection = .Perspective(bevy.camera.PerspectiveProjection { fov: start })
+    let initial_enabled = previous ?? cam.enabled_motion
+    cam.current_motion = .Stationary
+    cam.enabled_motion = EnabledMotion { pan: false,orbit: false,zoom: false }
+    .Some(ZoomEntry { start,target,base,initial_enabled,timer: bevy.time.Timer.new(state.animation_duration,.Once) })
+}
+
+priv fn advance_dolly(
+    mut entry: ZoomEntry, camera: bevy.camera.Camera, mut cam: PanOrbitCamera,
+    mut projection: bevy.camera.Projection, mut transform: bevy.transform.Transform,
+    curve: bevy.curve.CubicBezierEasing, dt: bevy.time.Duration
+) -> bool needs { bevy.math.Trigonometry } {
+    entry.timer.tick(dt)
+    let .Perspective(last) = projection else {
+        projection = entry.target
+        cam.enabled_motion = entry.initial_enabled
+        return false
+    }
+    let end = match entry.target {
+        .Perspective(p) => p.fov.to_f64(),
+        .Orthographic(_) => ZERO_FOV,
+    }
+    let fraction = curve.ease(entry.timer.fraction()).to_f64()
+    let fov = (1.0-fraction)*entry.start.to_f64()+fraction*end
+    let distance = entry.base/bevy.math.Trigonometry.tan_f64(last.fov.to_f64()*0.5)-entry.base/bevy.math.Trigonometry.tan_f64(fov*0.5)
+    dolly(mut cam,mut transform,distance)
+    if !entry.timer.just_finished() {
+        let next = last
+        next.fov = fov.to_f32()
+        projection = .Perspective(next)
+        return true
+    }
+    projection = entry.target
+    if entry.target is .Orthographic(o) {
+        let next = o
+        next.scale = (entry.base*ortho_factor(camera,o.scaling_mode)).to_f32()
+        projection = .Orthographic(next)
+    }
+    cam.enabled_motion = entry.initial_enabled
+    false
+}

@@ -1,0 +1,63 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct AnchorIndicator { pub enabled: bool = true }
+
+@derive(Copy)
+pub struct AnchorIndicatorPlugin {}
+
+priv fn install_indicator<S>(mut app: bevy.app.App<S>,move draw: S) fails { bevy.app.AppError } {
+    let label = "bevy.camera_controller.AnchorIndicator"
+    app.order_sets(.PostUpdate,bevy.transform.PROPAGATE,label)?
+    app.order_sets(.PostUpdate,bevy.camera.UPDATE_CAMERAS,label)?
+    app.add_system_in_set(.PostUpdate,label,move draw)?
+}
+
+pub fn AnchorIndicatorPlugin.build<S>(mut app: bevy.app.App<S>,move draw: S) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.camera_controller.AnchorIndicatorPlugin",move draw,{ mut a,move system =>
+        try install_indicator(mut a,move system)
+    })?
+}
+
+priv fn viewport_or_origin(
+    camera: bevy.camera.Camera,global: bevy.transform.GlobalTransform,p: bevy.math.Vec3
+) -> bevy.math.Vec2 {
+    camera.world_to_viewport(global,p) catch {
+        bevy.camera.ViewportConversionError.NoViewportSize | bevy.camera.ViewportConversionError.PastNearPlane |
+        bevy.camera.ViewportConversionError.PastFarPlane | bevy.camera.ViewportConversionError.InvalidData => bevy.math.Vec2.splat(0.0)
+    }
+}
+
+/// Size the ring in logical pixels. Move it toward the camera by its radius
+/// so a surface through the pivot does not hide it.
+pub fn draw_anchor(
+    world: bevy.ecs.World<ControllerComponent>,mut gizmos: bevy.gizmos.GizmoBuffer
+) needs { bevy.math.Trigonometry,bevy.color.ColorMath } {
+    let ty = bevy.reflect.TypeId.of<PanOrbitCamera>()
+    let .Some(key) = world.typed_id(ty) else { return }
+    let filter = bevy.reflect.TypeId.of<AnchorIndicator>()
+    let camera_type = bevy.reflect.TypeId.of<bevy.camera.Camera>()
+    for id in world.query(bevy.ecs.Query { filter: .With(key) }) {
+        if world.get_typed(id,filter) is .Some(.Indicator(setting)) && !setting.enabled { continue }
+        let .Some(.Orbit(controller)) = world.get_typed(id,ty) else { continue }
+        if !controller.current_motion.is_orbiting() { continue }
+        let .Some(.Camera(camera)) = world.get_typed(id,camera_type) else { continue }
+        let .Some(global) = world.global_transform(id) else { continue }
+        let .Some(point) = controller.anchor_world_space(global) else { continue }
+        let .Some((_,rotation,_)) = global.to_scale_rotation_translation() else { continue }
+        let anchor = point.as_vec3()
+        let .Some(right) = global.x.try_normalize() else { continue }
+        let .Some(up) = global.y.try_normalize() else { continue }
+        let start = viewport_or_origin(camera,global,anchor)
+        let end = viewport_or_origin(camera,global,anchor.add(right))
+        let scale = 8.0/end.sub(start).length()
+        let relative = global.translation.sub(anchor)
+        let center = anchor.add(relative.scale(1.0/relative.length()).scale(scale))
+        let white = bevy.color.Color.LinearRgba(bevy.color.LinearRgba {})
+        gizmos.circle(bevy.math.Isometry3d.new(center,rotation),scale,white)
+        let offset = 1.5*scale
+        for direction in [right.neg(),right,up,up.neg()] {
+            gizmos.ray(center.add(direction.scale(offset)),direction.scale(offset*0.4),white)
+        }
+    }
+}

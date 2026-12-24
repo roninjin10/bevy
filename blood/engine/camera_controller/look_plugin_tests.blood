@@ -1,0 +1,40 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+priv enum LookSystem { Look(LookStep), Sync }
+
+test "Look to receives requests in PostUpdate and rotates before sync even without a projection" {
+    provide { bevy.math.PortableTrig } {
+        let app = bevy.app.App.new<LookSystem>()
+        app.add_time()?
+        app.add_system_in_set(.PreUpdate,SYNC_CAMERA_POSITION,.Sync)?
+        let state = LookToPlugin.build(mut app,{ step => .Look(step) })?
+        let world = bevy.ecs.World.new<ControllerComponent>()?
+        let id = world.spawn_empty()?
+        let cam = PanOrbitCamera.default()
+        cam.start_pan(tick(1200),.None)
+        state.trigger(LookToTrigger.auto_snap_up_direction(LEFT,id,bevy.math.DQuat {},cam))
+        world.insert_spatial(id,[.Transform(bevy.transform.Transform {})])?
+        let _ = world.insert_typed(id,.Orbit(move cam))?
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        let redraw = bevy.ecs.Messages.new<bevy.window.RequestRedraw>()
+        let seen: Vec<bevy.math.DVec3> = []
+        for frame in 0..4 {
+            if frame == 1 {
+                let ty = bevy.reflect.TypeId.of<PanOrbitCamera>()
+                assert game.world.get_typed(id,ty) is .Some(.Orbit(c)) && c.current_motion is .Stationary
+            }
+            game.update(.Duration(tick(200)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+                match call.system {
+                    .Look(step) => state.run_world(step,mut w,mut redraw,call.real.delta),
+                    .Sync => if w.transform(id) is .Some(t) { seen.push(CameraPose.read(t).forward()) },
+                }
+                .Ok(())
+            })?
+        }
+        assert seen.len() == 4 && seen[0] == FORWARD
+        assert seen[1].x < -0.5 && seen[1].z < 0.0
+        assert seen[2].sub(LEFT).length() < 0.00001 && seen[2] == seen[3]
+        assert redraw.len() == 3 && state.active.len() == 0
+    }
+}

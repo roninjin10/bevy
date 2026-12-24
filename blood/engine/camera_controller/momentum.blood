@@ -1,0 +1,100 @@
+namespace bevy.camera_controller
+
+@derive(Copy)
+pub struct Momentum {
+    pub pan_damping: u8 = 160
+    pub pan_friction: f64 = 0.2
+    pub init_pan: bevy.time.Duration = bevy.time.Duration { nanos: 40000000 }
+    pub orbit_damping: u8 = 160
+    pub orbit_friction: f64 = 0.2
+    pub init_orbit: bevy.time.Duration = bevy.time.Duration { nanos: 60000000 }
+}
+
+@derive(Copy)
+pub enum Velocity {
+    None
+    Orbit { anchor: bevy.math.DVec3, velocity: bevy.math.DVec2 }
+    Pan { anchor: bevy.math.DVec3, velocity: bevy.math.DVec2 }
+}
+
+priv fn magnitude(v: bevy.math.DVec2) -> f64 { (v.x*v.x + v.y*v.y).sqrt() }
+
+priv fn brake(
+    v: bevy.math.DVec2, damping: u8, friction: f64, elapsed: bevy.time.Duration
+) -> Option<bevy.math.DVec2> {
+    let speed = magnitude(v)
+    if speed == 0.0 || !speed.is_finite() { return .None }
+    let force = damping.to_f64() / 256.0 * speed * 10.0 + friction * 40.0
+    let result = v.scale(1.0/speed).scale((speed-force*elapsed.seconds_f64()).max(0.0))
+    if magnitude(result) <= 0.001 { .None } else { .Some(result) }
+}
+
+pub fn Velocity.decay(mut value: Velocity, m: Momentum, dt: bevy.time.Duration) {
+    value = match value {
+        .None => .None,
+        .Pan { anchor,velocity } => if brake(velocity,m.pan_damping,m.pan_friction,dt) is .Some(v) {
+            .Pan { anchor,velocity: v }
+        } else { .None },
+        .Orbit { anchor,velocity } => if brake(velocity,m.orbit_damping,m.orbit_friction,dt) is .Some(v) {
+            .Orbit { anchor,velocity: v }
+        } else { .None },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum MotionMode { OrbitZoom, PanZoom, Zoom }
+
+pub struct MotionInputs {
+    pub mode: MotionMode
+    pub screen: InputQueue<bevy.math.Vec2>
+    pub zoom: InputQueue<f32>
+}
+
+pub fn MotionInputs.new(mode: MotionMode, now: bevy.time.Duration) -> MotionInputs {
+    MotionInputs {
+        mode, screen: InputQueue.new(bevy.math.Vec2.splat(0.0),now), zoom: InputQueue.new(0.0f32,now)
+    }
+}
+
+pub fn MotionInputs.send_screen(
+    mut m: MotionInputs, now: bevy.time.Duration, delta: bevy.math.Vec2, smoothing: Smoothing
+) {
+    if m.mode == .Zoom { return }
+    m.screen.process_input(now,delta,if m.mode == .OrbitZoom { smoothing.orbit } else { smoothing.pan })
+}
+
+priv const STILL: bevy.math.DVec2 = bevy.math.DVec2 { x: 0.0, y: 0.0 }
+
+priv fn finite_delta(value: bevy.math.Vec2) -> bevy.math.DVec2 {
+    if value.x.is_finite() && value.y.is_finite() { value.as_dvec2() } else { STILL }
+}
+
+pub fn MotionInputs.smooth_orbit_velocity(m: MotionInputs) -> bevy.math.DVec2 {
+    if m.mode != .OrbitZoom { return STILL }
+    finite_delta(m.screen.latest_smoothed() ?? bevy.math.Vec2.splat(0.0))
+}
+
+pub fn MotionInputs.smooth_pan_velocity(m: MotionInputs) -> bevy.math.DVec2 {
+    if m.mode != .PanZoom { return STILL }
+    finite_delta(m.screen.latest_smoothed() ?? bevy.math.Vec2.splat(0.0))
+}
+
+pub fn MotionInputs.orbit_momentum(m: MotionInputs, now: bevy.time.Duration, window: bevy.time.Duration) -> bevy.math.DVec2 {
+    if m.mode != .OrbitZoom { return STILL }
+    finite_delta(m.screen.average_smoothed_value(now,window))
+}
+
+pub fn MotionInputs.pan_momentum(m: MotionInputs, now: bevy.time.Duration, window: bevy.time.Duration) -> bevy.math.DVec2 {
+    if m.mode != .PanZoom { return STILL }
+    finite_delta(m.screen.average_smoothed_value(now,window))
+}
+
+pub fn MotionInputs.smooth_zoom_velocity(m: MotionInputs) -> f64 {
+    let value = m.zoom.latest_smoothed() ?? 0.0
+    if value.is_finite() { value.to_f64() } else { 0.0 }
+}
+
+pub fn MotionInputs.zoom_velocity_abs(m: MotionInputs, now: bevy.time.Duration, window: bevy.time.Duration) -> f64 {
+    let value = m.zoom.approx_smoothed(now,window,{ v => v.abs() })
+    if value.is_finite() { value.to_f64() } else { 0.0 }
+}

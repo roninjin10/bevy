@@ -1,0 +1,144 @@
+namespace bevy_metal
+
+priv fn gizmo_pixel(bytes: [u8],x: u64,y: u64) -> [u8] from { bytes } {
+    let i = (y*32+x)*4
+    bytes[i..i+4]
+}
+
+@target(os: "macos")
+test "Metal gizmo list and strip pixels use linear gradients, logical widths and independent strips" {
+    provide { Metal,bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let target = device.create_image(bevy.image.Image.new_target_texture(32,32,.Rgba8Unorm,.None)?,
+            bevy.image.ImagePlugin.default_nearest())?
+        defer { target.release() }
+        let pipeline = device.gizmo_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let g = bevy.gizmos.GizmoBuffer.new()
+        let red = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { green: 0.0,blue: 0.0 })
+        let blue = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 0.0,green: 0.0 })
+        g.line_gradient(bevy.math.X.neg(),bevy.math.X,red,blue)
+        g.linestrip([bevy.math.Vec3.new(-0.5,0.25,0.0),bevy.math.Vec3.new(-0.5,0.75,0.0)],red)
+        g.linestrip([bevy.math.Vec3.new(0.5,0.75,0.0),bevy.math.Vec3.new(0.5,0.25,0.0)],blue)
+        let view = GizmoView {}
+        let config = bevy.gizmos.GizmoConfig {}
+        device.clear_texture(mut target,0,0,ClearColor { alpha: 0.0 })?
+        assert device.draw_gizmos(mut target,pipeline,g,config,view)?
+        let bytes = target.read(0,0)?
+        assert gizmo_pixel(bytes,7,8) == [255u8,0,0,255]
+        assert gizmo_pixel(bytes,24,8) == [0u8,0,255,255]
+        assert gizmo_pixel(bytes,16,4)[3] == 0
+        assert gizmo_pixel(bytes,16,14)[3] == 0 && gizmo_pixel(bytes,16,17)[3] == 0
+        assert gizmo_pixel(bytes,16,15) == [124u8,0,131,255]
+        assert gizmo_pixel(bytes,0,16) == [251u8,0,4,255]
+        device.clear_texture(mut target,0,0,ClearColor { alpha: 0.0 })?
+        config.enabled = false
+        assert !device.draw_gizmos(mut target,pipeline,g,config,view)?
+        config.enabled = true
+        config.render_layers = bevy.camera.RenderLayers.layer(1)
+        assert !device.draw_gizmos(mut target,pipeline,g,config,view)?
+        assert gizmo_pixel(target.read(0,0)?,7,8)[3] == 0
+    }
+}
+
+@target(os: "macos")
+test "Metal gizmo dotted and dashed styles honor scales and offsets" {
+    provide { Metal,bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let target = device.create_image(bevy.image.Image.new_target_texture(32,32,.Rgba8Unorm,.None)?,
+            bevy.image.ImagePlugin.default_nearest())?
+        defer { target.release() }
+        let pipeline = device.gizmo_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let g = bevy.gizmos.GizmoBuffer.new()
+        g.line(bevy.math.X.neg(),bevy.math.X,.LinearRgba(bevy.color.LinearRgba {}))
+        let config = bevy.gizmos.GizmoConfig {}
+        for i in 0..3 {
+            config.line.style = if i == 0 { .Dotted } else { .Dashed { gap_scale: 1.0,line_scale: 3.0 } }
+            config.line.animation_offset = if i == 2 { 0.5 } else { 0.0 }
+            device.clear_texture(mut target,0,0,ClearColor { alpha: 0.0 })?
+            assert device.draw_gizmos(mut target,pipeline,g,config,GizmoView {})?
+            let bytes = target.read(0,0)?
+            for x in 0..32 {
+                let solid = if i == 0 { x%4 < 2 } else if i == 1 { x%8 < 6 } else { x%8 >= 2 }
+                assert (gizmo_pixel(bytes,x,16)[3] == 255) == solid
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "Metal gizmo joints fill only the outside of a strip corner and skip separator triangles" {
+    provide { Metal,bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let target = device.create_image(bevy.image.Image.new_target_texture(32,32,.Rgba8Unorm,.None)?,
+            bevy.image.ImagePlugin.default_nearest())?
+        defer { target.release() }
+        let pipeline = device.gizmo_pipeline(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let g = bevy.gizmos.GizmoBuffer.new()
+        let white = bevy.color.Color.LinearRgba(bevy.color.LinearRgba {})
+        g.line(bevy.math.X.neg().sub(bevy.math.Y),bevy.math.X.sub(bevy.math.Y),white)
+        g.linestrip([bevy.math.X.neg().scale(0.75),bevy.math.ZERO,bevy.math.Y.scale(0.75)],white)
+        g.linestrip([bevy.math.Vec3.new(0.75,0.75,0.0)],white)
+        let config = bevy.gizmos.GizmoConfig {}
+        config.line.width = 12.0
+        for joint in [bevy.gizmos.GizmoLineJoint.None,.Bevel,.Round(16),.Miter] {
+            config.line.joints = joint
+            device.clear_texture(mut target,0,0,ClearColor { alpha: 0.0 })?
+            assert device.draw_gizmos(mut target,pipeline,g,config,GizmoView {})?
+            let bytes = target.read(0,0)?
+            let covered = 0u64
+            for y in 16..22 {
+                for x in 16..22 { if gizmo_pixel(bytes,x,y)[3] == 255 { covered += 1 } }
+            }
+            assert gizmo_pixel(bytes,27,6)[3] == 0 && gizmo_pixel(bytes,10,14)[3] == 255
+            match joint {
+                .None => assert covered == 0,
+                .Bevel => assert covered == 15 || covered == 21,
+                .Round(_) => assert covered == 28,
+                .Miter => assert covered == 36,
+            }
+        }
+    }
+}
+
+@target(os: "macos")
+test "Metal gizmo 3D depth writes use strict reverse Z and bias can bring an occluded line forward" {
+    provide { Metal,bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let target = device.create_image(bevy.image.Image.new_target_texture(32,32,.Rgba8Unorm,.None)?,
+            bevy.image.ImagePlugin.default_nearest())?
+        defer { target.release() }
+        let depth = device.create_depth(32,32)?
+        defer { depth.release() }
+        let pipeline = device.gizmo_pipeline_3d(.Rgba8Unorm)?
+        defer { pipeline.release() }
+        let red = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { green: 0.0,blue: 0.0 })
+        let blue = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 0.0,green: 0.0 })
+        let config = bevy.gizmos.GizmoConfig {}
+        let view = GizmoView {}
+        let g = bevy.gizmos.GizmoBuffer.new()
+        device.clear_texture(mut target,0,0,ClearColor { alpha: 0.0 })?
+        for i in 0..4 {
+            g.clear()
+            let z = if i<2 { 0.5f32 } else { 0.25f32 }
+            let color = if i == 0 { red } else { blue }
+            g.line(bevy.math.Vec3.new(-1.0,0.0,z),bevy.math.Vec3.new(1.0,0.0,z),color)
+            let load: bevy.camera.Camera3dDepthLoadOp = if i == 0 { .Clear(0.0) } else { .Load }
+            if i == 3 { config.depth_bias = -0.75 }
+            assert device.draw_gizmos_3d(mut target,depth,load,pipeline,g,config,view)?
+            let bytes = target.read(0,0)?
+            if i < 3 { assert gizmo_pixel(bytes,12,15) == [255u8,0,0,255] }
+            else { assert gizmo_pixel(bytes,12,15) == [0u8,0,255,255] }
+        }
+        let wrong = device.create_depth(16,16)?
+        defer { wrong.release() }
+        assert (try device.draw_gizmos_3d(mut target,wrong,.Load,pipeline,g,config,view)) is .Err(.InvalidExtent)
+        assert (try device.draw_gizmos(mut target,pipeline,g,config,view)) is .Err(.InvalidTarget)
+    }
+}

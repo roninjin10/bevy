@@ -1,0 +1,115 @@
+namespace bevy.camera_controller
+
+priv const FORWARD: bevy.math.DVec3 = bevy.math.DVec3 { x: 0.0,y: 0.0,z: -1.0 }
+priv const LEFT: bevy.math.DVec3 = bevy.math.DVec3 { x: -1.0,y: 0.0,z: 0.0 }
+priv const UP: bevy.math.DVec3 = bevy.math.DVec3 { x: 0.0,y: 1.0,z: 0.0 }
+
+@derive(Copy, Eq)
+pub struct CameraPose {
+    pub position: bevy.math.DVec3 = bevy.math.DVec3 { x: 0.0,y: 0.0,z: 0.0 }
+    pub rotation: bevy.math.DQuat = bevy.math.DQuat {}
+}
+
+pub fn CameraPose.read(t: bevy.transform.Transform) -> CameraPose {
+    CameraPose { position: t.translation.as_dvec3(), rotation: t.rotation.as_dquat() }
+}
+
+pub fn CameraPose.forward(p: CameraPose) -> bevy.math.DVec3 { p.rotation.apply(FORWARD) }
+pub fn CameraPose.left(p: CameraPose) -> bevy.math.DVec3 { p.rotation.apply(LEFT) }
+pub fn CameraPose.up(p: CameraPose) -> bevy.math.DVec3 { p.rotation.apply(UP) }
+
+pub fn CameraPose.world_point(p: CameraPose, point: bevy.math.DVec3) -> bevy.math.DVec3 {
+    p.rotation.axes().mul_vec3(point).add(p.position)
+}
+
+pub fn CameraPose.rotate_around(mut p: CameraPose, point: bevy.math.DVec3, rotation: bevy.math.DQuat) {
+    p.position = point.add(rotation.apply(p.position.sub(point)))
+    p.rotation = rotation.mul(p.rotation).normalize()
+}
+
+pub fn CameraPose.apply_delta(delta: CameraPose, mut t: bevy.transform.Transform) {
+    t = t.mul_transform(bevy.transform.Transform {
+        translation: delta.position.as_vec3(),rotation: delta.rotation.as_quat()
+    })
+}
+
+pub fn CameraPose.delta_to(p: CameraPose, target: CameraPose) -> CameraPose {
+    let inverse = p.rotation.axes().inverse()
+    let axes = inverse.mul(target.rotation.axes())
+    let x = axes.x.scale(1.0/axes.x.length())
+    let y = axes.y.scale(1.0/axes.y.length())
+    let z = axes.z.scale(1.0/axes.z.length())
+    CameraPose {
+        position: inverse.mul_vec3(target.position).add(inverse.mul_vec3(p.position).neg()),
+        rotation: bevy.math.DQuat.from_axes(x,y,z)
+    }
+}
+
+pub fn PanOrbitCamera.anchor_world_space(
+    cam: PanOrbitCamera, global: bevy.transform.GlobalTransform
+) -> Option<bevy.math.DVec3> {
+    let anchor = cam.anchor_view_space()?
+    let (_,rotation,translation) = global.to_scale_rotation_translation()?
+    .Some(rotation.as_dquat().apply(anchor).add(translation.as_dvec3()))
+}
+
+pub fn look_to(direction: bevy.math.DVec3, up: bevy.math.DVec3) -> bevy.math.DQuat {
+    let back = direction.neg()
+    let alternate = if up.x.abs() > up.y.abs() { bevy.math.DVec3.new(-up.z,0.0,up.x) }
+        else { bevy.math.DVec3.new(0.0,up.z,-up.y) }
+    let right = up.cross(back).try_normalize() ?? alternate
+    bevy.math.DQuat.from_axes(right,back.cross(right),back)
+}
+
+priv fn angle(a: bevy.math.DVec3, b: bevy.math.DVec3) -> f64 needs { bevy.math.Trigonometry } {
+    let cosine = a.dot(b)/(a.length()*b.length())
+    bevy.math.Trigonometry.acos_f64(cosine.clamp(-1.0,1.0))
+}
+
+priv fn fixed_orbit(
+    mut pose: CameraPose, pivot: bevy.math.DVec3, delta: bevy.math.DVec2,
+    up: bevy.math.DVec3, allow_flip: bool
+) needs { bevy.math.Trigonometry } {
+    let epsilon = 0.001f32
+    let pitch = delta.y * 0.005
+    if !allow_flip {
+        let limit = angle(pose.forward(),if pitch >= 0.0 { up.neg() } else { up })
+        let distance = limit - epsilon.to_f64().min(limit)
+        pitch = pitch.clamp(-distance,distance)
+    }
+    let yaw = delta.x * 0.005
+    let turn = yaw.abs() > 0.00001
+    let tilt = pitch.abs() > 0.00001
+    if turn || tilt {
+        let rotation = if tilt { bevy.math.DQuat.from_axis_angle(pose.left(),pitch) } else { bevy.math.DQuat {} }
+        if turn {
+            let around = bevy.math.DQuat.from_axis_angle(up,yaw)
+            rotation = if tilt { around.mul(rotation) } else { around }
+        }
+        pose.rotate_around(pivot,rotation)
+    }
+    let upright = angle(pose.up(),up).abs().to_f32()
+    if upright > epsilon && upright < std.f32.PI*0.5-epsilon {
+        pose.rotation = look_to(pose.forward(),up)
+    } else if upright > std.f32.PI*0.5+epsilon && upright < std.f32.PI-epsilon {
+        pose.rotation = look_to(pose.forward(),up.neg())
+    }
+}
+
+pub fn CameraPose.orbit(
+    mut pose: CameraPose, anchor: bevy.math.DVec3, movement: bevy.math.DVec2, constraint: OrbitConstraint
+) needs { bevy.math.Trigonometry } {
+    let delta = bevy.math.DVec2.new(-movement.x,movement.y)
+    let distance = magnitude(delta)
+    if distance == 0.0 || !delta.x.is_finite() || !delta.y.is_finite() { return }
+    let pivot = pose.world_point(anchor)
+    match constraint {
+        .Fixed { up,can_pass_tdc } => fixed_orbit(mut pose,pivot,delta,up,can_pass_tdc),
+        .Free => {
+            let screen = bevy.math.DVec3.new(delta.x,delta.y,0.0).scale(1.0/distance)
+            let .Some(local) = screen.cross(FORWARD).try_normalize() else { return }
+            let .Some(axis) = pose.rotation.apply(local).try_normalize() else { return }
+            pose.rotate_around(pivot,bevy.math.DQuat.from_axis_angle(axis,distance*0.005))
+        },
+    }
+}

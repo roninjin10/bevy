@@ -1,0 +1,45 @@
+namespace bevy.camera_controller
+
+test "Independent skybox defers creation and preserves the image until the companion is gone" {
+    let world = bevy.ecs.World.new<ControllerComponent>()?
+    let assets = bevy.asset.Assets.new<bevy.image.Image>()
+    defer { assets.deinit() }
+    let skies = IndependentSkyboxes.new()
+    defer { skies.deinit(mut world) }
+    let id = world.spawn_typed([.Camera(bevy.camera.Camera { order: 30 })])?
+    let image = assets.add(bevy.image.Image.default())
+    let key = image.id()
+    skies.insert(mut world,id,move image,IndependentSkybox { brightness: 250.0 })?
+    skies.spawn(mut world)?
+    assert skies.camera_for(world,id).is_none()
+    for n in [1u32,2,4,8] { assert bevy.render.Msaa.from_samples(n).get()?.samples() == n }
+    assert bevy.render.Msaa.from_samples(3).is_none()
+    let _ = world.insert_typed(id,.Msaa(.Sample8))?
+    skies.spawn(mut world)?
+    let child = skies.camera_for(world,id).get()?
+    assert !world.contains(child)
+    let camera = bevy.reflect.TypeId.of<bevy.camera.Camera>()
+    assert world.get_typed(id,camera) is .Some(.Camera(c)) && c.clear_color is .None
+    let hdr = bevy.reflect.TypeId.of<bevy.camera.Hdr>()
+    assert world.get_typed(id,hdr).is_none()
+    skies.apply(mut world)?
+    assert world.get_typed(id,hdr) is .Some(.Hdr(_))
+    assert world.get_typed(child,hdr) is .Some(.Hdr(_))
+    assert world.get_typed(child,camera) is .Some(.Camera(c)) && c.order == -970 && c.clear_color is .None
+    assert world.get_typed(child,bevy.reflect.TypeId.of<bevy.render.Msaa>()) is .Some(.Msaa(.Sample8))
+    assert world.render_layers(child).get()?.layers().len() == 0
+    let sky = skies.skybox(world,child).get()?
+    assert sky.image is .Some(handle) && handle.id() == key
+    assert sky.brightness == 250.0 && sky.rotation == bevy.math.Quat {}
+    sky.deinit()
+    skies.spawn(mut world)?
+    skies.apply(mut world)?
+    assert skies.camera_for(world,id) == .Some(child)
+    world.remove_bundle(id,[bevy.reflect.TypeId.of<IndependentSkybox>()])?
+    skies.despawn(world)
+    assets.track()
+    assert world.contains(child) && assets.contains(key)
+    skies.apply(mut world)?
+    assets.track()
+    assert !world.contains(child) && !assets.contains(key)
+}

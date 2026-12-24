@@ -1,0 +1,150 @@
+namespace bevy.camera_controller
+
+test "Free camera moves using normalized input, run speed, exponential scrolling and drag" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let camera = FreeCamera {}
+        let state = FreeCameraState.new()
+        let cursor = FreeCameraCursor {}
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        let pose = bevy.transform.Transform {}
+        input.keyboard.codes.press(.KeyW)
+        input.keyboard.codes.press(.KeyD)
+        let change = run_freecamera_controller(camera,mut state,mut cursor,mut pose,input,0.2)
+        assert change == .Unchanged
+        assert (pose.translation.length_squared()-1.0).abs() < 0.00001
+        assert pose.translation.x == -pose.translation.z
+        input.keyboard.codes.press(.ShiftLeft)
+        input.keyboard.codes.release(.KeyD)
+        input.pointer.scroll.unit = .Pixel
+        input.pointer.scroll.delta.y = 200.0
+        let _ = run_freecamera_controller(camera,mut state,mut cursor,mut pose,input,0.1)
+        assert (state.speed_multiplier - 1.1025).abs() < 0.00001
+        assert (state.velocity.z - 16.5375).abs() < 0.00001
+        input.keyboard.codes.release_all()
+        input.pointer.scroll.delta.y = 0.0
+        let _ = run_freecamera_controller(camera,mut state,mut cursor,mut pose,input,0.025)
+        assert (state.velocity.z - 16.5375 / 2.7182818).abs() < 0.00001
+        let _ = run_freecamera_controller(camera,mut state,mut cursor,mut pose,input,1.0)
+        assert state.velocity == bevy.math.ZERO
+    }
+}
+
+test "Free camera distinguishes local from world ascent and inverts bindings" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let camera = FreeCamera {}
+        camera.key_up = .KeyQ
+        camera.key_down = .KeyE
+        let state = FreeCameraState.new()
+        let cursor = FreeCameraCursor {}
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        let pose = bevy.transform.Transform { rotation: bevy.math.Quat.axis_angle(bevy.math.X,std.f32.PI/2.0) }
+        input.keyboard.codes.press(.KeyQ)
+        let _ = run_freecamera_controller(camera,mut state,mut cursor,mut pose,input,1.0)
+        assert pose.translation == bevy.math.Y.scale(5.0)
+        camera.vertical_movement_axis = .Local
+        let _ = run_freecamera_controller(camera,mut state,mut cursor,mut pose,input,1.0)
+        assert (pose.translation.z-5.0).abs() < 0.00001
+        assert (pose.translation.y-5.0).abs() < 0.00001
+    }
+}
+
+test "Free camera toggle and hold cooperate, disabled controls restore every cursor" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let config = FreeCamera {}
+        let state = FreeCameraState.new()
+        let cursor = FreeCameraCursor {}
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        let pose = bevy.transform.Transform { rotation: bevy.math.Quat.axis_angle(bevy.math.Y,0.75) }
+        let options = bevy.window.CursorOptions {}
+        input.pointer.motion.delta = bevy.math.Vec2.new(90.0,-45.0)
+        let _ = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0)
+        assert (state.yaw-0.75).abs() < 0.00001 && state.pitch == 0.0
+        input.pointer.buttons.press(.Right)
+        let change = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0)
+        assert change == .Lock
+        change.apply(false,mut options)
+        assert options.visible && options.grab_mode == .None
+        change.apply(true,mut options)
+        assert !options.visible && options.grab_mode == .Locked
+        assert (state.yaw-0.65).abs() < 0.00001 && (state.pitch-0.05).abs() < 0.00001
+        input.pointer.buttons.clear()
+        input.keyboard.codes.press(.KeyM)
+        input.pointer.motion.delta.y = 2000.0
+        let _ = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0)
+        assert state.pitch == -std.f32.PI/2.0
+        input.keyboard.codes.clear()
+        input.pointer.buttons.release(.Right)
+        assert run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0) == .Lock
+        assert !cursor.held && cursor.toggled
+        state.enabled = false
+        let restore = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0)
+        assert restore == .Release && !cursor.toggled
+        restore.apply(false,mut options)
+        assert options.visible && options.grab_mode == .None
+        assert run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0) == .Unchanged
+    }
+}
+
+test "Free camera accepts touch without grab and runs both systems before fixed updates" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let app = bevy.app.App.new<FreeCameraStep>()
+        app.add_time()?
+        FreeCameraPlugin.build(mut app,{ step => step })?
+        let events = bevy.window.WindowMessages.new()
+        let input = bevy.input.InputState.new(events)
+        let contact = bevy.input.TouchInput {
+            phase: .Started, position: bevy.math.Vec2.new(10.0,20.0), window: bevy.ecs.PLACEHOLDER, id: 9
+        }
+        let _ = events.pointer.touch.write(contact.clone())
+        contact.phase = .Moved
+        contact.position.x += 180.0
+        let _ = events.pointer.touch.write(contact)
+        input.update(events)
+        let state = FreeCameraState.new()
+        let cursor = FreeCameraCursor {}
+        let pose = bevy.transform.Transform {}
+        let steps: Vec<FreeCameraStep> = []
+        let world = bevy.ecs.World.new<u8>()?
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        game.update(.Duration(bevy.time.Duration.from_nanos(50000000)),{ _,_ => .Ok(true) },{ call,mut _,mut _ =>
+            assert call.stage == .BeforeFixed
+            steps.push(call.system)
+            let _ = call.system.run(FreeCamera {},mut state,mut cursor,mut pose,input,call.real.delta.seconds())
+            .Ok(())
+        })?
+        assert steps == [FreeCameraStep.Controller,.Rotate]
+        assert (state.yaw+0.2).abs() < 0.000001 && !cursor.held
+    }
+}
+
+test "Free camera axis snap uses the shortest arc, respects priority and holds at its exact endpoint" {
+    provide { bevy.math.PortableTrig, bevy.math.PortableExp } {
+        let config = FreeCamera {}
+        config.rotation_speed = 1.0
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        let cursor = FreeCameraCursor {}
+        let pose = bevy.transform.Transform {}
+        let state = FreeCameraState.new()
+        input.keyboard.codes.press(.Numpad3)
+        let _ = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0)
+        let duration = state.rotation_curve.get()?.duration
+        assert (duration - std.f32.PI*0.5).abs() < 0.00001
+        rotate_freecam_to(mut state,mut pose,duration*0.5)
+        assert (pose.forward().x - 0.70710678).abs() < 0.00001
+        state.enabled = false
+        rotate_freecam_to(mut state,mut pose,1.0)
+        assert state.rotation_curve.get()?.elapsed == duration*0.5
+        state.enabled = true
+        rotate_freecam_to(mut state,mut pose,duration*0.5)
+        assert state.rotation_curve.is_some() && pose.forward().x > 0.99999
+        rotate_freecam_to(mut state,mut pose,0.01)
+        assert state.rotation_curve.is_none()
+        input.keyboard.codes.press(.Numpad1)
+        input.keyboard.codes.press(.Numpad7)
+        input.keyboard.codes.press(.ControlLeft)
+        let _ = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,0.0)
+        rotate_freecam_to(mut state,mut pose,5.0)
+        assert pose.forward().y < -0.99999 && pose.up().z < -0.99999
+        assert (state.pitch + std.f32.PI/2.0).abs() < 0.00001
+    }
+}

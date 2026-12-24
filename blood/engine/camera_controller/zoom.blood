@@ -1,0 +1,177 @@
+namespace bevy.camera_controller
+
+@derive(Copy)
+pub struct ZoomLimits {
+    pub min_size_per_pixel: f64 = 0.000001
+    pub max_size_per_pixel: f64 = 1e27
+    pub zoom_through_objects: bool = false
+}
+
+@derive(Copy)
+pub struct PerspectiveSettings {
+    pub near_min: f32 = 1e-9
+    pub near_max: f32 = std.f32.INFINITY
+    pub near_clip_multiplier: f32 = 0.05
+}
+
+@derive(Copy)
+pub struct OrthographicSettings {
+    pub scale_to_near_clip: f32 = 1000000.0
+    pub near_min: f32 = 1.0
+    pub near_max: f32 = 1000000.0
+    pub far_clip_multiplier: f32 = 1.0
+}
+
+priv fn project_coordinate(row: bevy.math.Vec4, point: bevy.math.DVec3) -> f64 {
+    row.xyz().as_dvec3().dot(point) + row.w.to_f64()
+}
+
+priv fn viewport_point(camera: bevy.camera.Camera, point: bevy.math.DVec3) -> Option<bevy.math.DVec2> {
+    let m = camera.clip_from_view()
+    let w = project_coordinate(m.row(3),point)
+    let z = project_coordinate(m.row(2),point) / w
+    if !(z >= 0.0 && z <= 1.0) { return .None }
+    let x = project_coordinate(m.row(0),point) / w
+    let y = project_coordinate(m.row(1),point) / w
+    if x.is_nan() || y.is_nan() { return .None }
+    let size = camera.logical_viewport_size()?.as_dvec2()
+    .Some(bevy.math.DVec2.new((x+1.0)*0.5*size.x,size.y-(y+1.0)*0.5*size.y))
+}
+
+pub fn length_per_pixel_at_view_space_pos(camera: bevy.camera.Camera, point: bevy.math.DVec3) -> Option<f64> {
+    let offset = point.length()
+    let a = viewport_point(camera,point)?
+    let b = viewport_point(camera,point.add(bevy.math.DVec3.new(offset,0.0,0.0)))?
+    let pixels = magnitude(bevy.math.DVec2.new(b.x-a.x,b.y-a.y))
+    let result = (1.0f64 / pixels).min(std.f64.MAX) * offset
+    if result.is_finite() { .Some(result) } else { .None }
+}
+
+pub fn PanOrbitCamera.length_per_pixel_at_anchor(cam: PanOrbitCamera, camera: bevy.camera.Camera) -> Option<f64> {
+    length_per_pixel_at_view_space_pos(camera,cam.anchor_view_space()?)
+}
+
+priv fn unproject(p: bevy.math.DVec3, w: f64) -> bevy.math.DVec3 {
+    bevy.math.DVec3.new(p.x/w,p.y/w,p.z/w)
+}
+
+priv fn view_offset(
+    camera: bevy.camera.Camera, projection: bevy.camera.Projection, depth: f64
+) -> Option<bevy.math.DVec2> needs { bevy.math.Trigonometry } {
+    match projection {
+        .Orthographic(p) => .Some(bevy.math.DVec2.new(-p.scale.to_f64(),p.scale.to_f64())),
+        .Perspective(p) => {
+            let size = camera.logical_viewport_size()?.as_dvec2()
+            if p.near == 0.0 || !p.near.is_finite() || p.aspect_ratio == 0.0 { return .None }
+            // Only four entries of the inverse reverse-Z projection are nonzero.
+            // Preserve the cofactor order and both perspective divides at the
+            // near and far samples. A simplified tangent changes the pan delta.
+            let (s,c) = bevy.math.Trigonometry.sin_cos_f64(p.fov.to_f64()*0.5)
+            let h = c/s
+            let w = h/p.aspect_ratio.to_f64()
+            let near = p.near.to_f64()
+            let determinant = w*(h*near)
+            let inverse = 1.0/determinant
+            let nx = (size.x*0.5-1.0)*2.0/size.x-1.0
+            let ny = (size.y-(size.y*0.5-1.0))*2.0/size.y-1.0
+            let projected = bevy.math.DVec3.new(h*near*inverse*nx,w*near*inverse*ny,-determinant*inverse)
+            let weight = w*h*inverse
+            let ray = unproject(projected,weight*std.f64.EPSILON).sub(unproject(projected,weight))
+            let x = ray.x/ray.z*depth
+            let y = ray.y/ray.z*depth
+            if !x.is_finite() || !y.is_finite() { return .None }
+            .Some(bevy.math.DVec2.new(x,y))
+        },
+    }
+}
+
+priv fn zoom_translation(
+    limits: ZoomLimits, mut projection: bevy.camera.Projection, anchor: bevy.math.DVec3, zoom: f64, size: f64
+) -> bevy.math.DVec3 {
+    let bounded = if size <= limits.min_size_per_pixel { zoom.min(0.0) }
+        else if size >= limits.max_size_per_pixel { zoom.max(0.0) } else { zoom }
+    let unit = anchor.try_normalize() ?? bevy.math.ZERO.as_dvec3()
+    match projection {
+        .Perspective(p) => {
+            let amount = if limits.zoom_through_objects {
+                zoom * size.clamp(limits.min_size_per_pixel,limits.max_size_per_pixel)
+            } else { bounded * size }
+            let scaled = unit.scale(amount)
+            let fov = p.fov.to_f64()
+            bevy.math.DVec3.new(scaled.x/fov,scaled.y/fov,scaled.z/fov)
+        },
+        .Orthographic(p) => {
+            let updated = p
+            updated.scale *= 1.0 - bounded.to_f32()*0.0015
+            projection = .Orthographic(updated)
+            let offset = unit.scale(bounded).scale(anchor.z.abs()).scale(0.0015)
+            bevy.math.DVec3.new(offset.x,offset.y,0.0)
+        },
+    }
+}
+
+priv fn set_anchor(mut cam: PanOrbitCamera, anchor: bevy.math.DVec3) {
+    let motion = std.mem.replace(mut cam.current_motion,.Stationary)
+    cam.current_motion = match move motion {
+        .Stationary => .Stationary,
+        .UserControlled { inputs,.. } => .UserControlled { anchor,inputs: move inputs },
+        .Momentum { velocity,start } => {
+            let next: Velocity = match velocity {
+                .None => .None,
+                .Pan { velocity: v,.. } => .Pan { anchor,velocity: v },
+                .Orbit { velocity: v,.. } => .Orbit { anchor,velocity: v },
+            }
+            .Momentum { velocity: next,start }
+        },
+    }
+}
+
+pub fn PanOrbitCamera.update_transform_and_projection(
+    mut cam: PanOrbitCamera, camera: bevy.camera.Camera, original: CameraPose,
+    mut projection: bevy.camera.Projection, dt: bevy.time.Duration
+) -> Option<CameraPose> needs { bevy.math.Trigonometry } {
+    let input = next_motion(mut cam,dt)?
+    let anchor = input.anchor
+    let offset = view_offset(camera,projection,anchor.z)?
+    let pan = bevy.math.DVec3.new(input.pan.x*offset.x,input.pan.y*offset.y,0.0)
+    let size = length_per_pixel_at_view_space_pos(camera,anchor) ?? 0.0
+    let zoom = zoom_translation(cam.zoom_limits,mut projection,anchor,input.zoom,size)
+    if cam.zoom_limits.zoom_through_objects && size < cam.zoom_limits.min_size_per_pixel &&
+        projection.is_perspective() && input.zoom > 0.0 { anchor = anchor.add(zoom) }
+    let moved = original
+    let shift = pan.add(zoom)
+    moved.position = moved.position.add(moved.rotation.apply(shift))
+    anchor = anchor.sub(shift)
+    moved.orbit(anchor,input.orbit,cam.orbit_constraint)
+    set_anchor(mut cam,anchor)
+    cam.depth = anchor.z
+    .Some(original.delta_to(moved))
+}
+
+pub fn PanOrbitCamera.update_perspective(cam: PanOrbitCamera, mut projection: bevy.camera.Projection) {
+    let .Perspective(value) = projection else { return }
+    let p = value
+    let settings = cam.perspective
+    p.near = (cam.depth.abs().to_f32()*settings.near_clip_multiplier).clamp(settings.near_min,settings.near_max)
+    projection = .Perspective(p)
+}
+
+pub fn PanOrbitCamera.update_orthographic(
+    mut cam: PanOrbitCamera, mut projection: bevy.camera.Projection, mut transform: bevy.transform.Transform
+) {
+    let .Orthographic(value) = projection else { return }
+    let p = value
+    let settings = cam.orthographic
+    let depth = cam.depth.abs().to_f32()
+    let distance = (settings.scale_to_near_clip*p.scale).clamp(settings.near_min,settings.near_max)
+    let amount = (depth-distance).to_f64()
+    cam.depth += amount
+    if cam.anchor_view_space() is .Some(anchor) {
+        set_anchor(mut cam,bevy.math.DVec3.new(anchor.x,anchor.y,anchor.z+amount))
+    }
+    p.near = 0.0
+    p.far = depth*(1.0+settings.far_clip_multiplier)
+    projection = .Orthographic(p)
+    let delta = CameraPose { position: FORWARD.scale(amount) }
+    delta.apply_delta(mut transform)
+}

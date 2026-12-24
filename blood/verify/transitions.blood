@@ -1,0 +1,81 @@
+namespace parity
+
+priv fn transition_trace(data: [u8]) needs { std.sys.Stdio, bevy.math.Trigonometry } fails {
+    VerificationError,std.sys.IoError,bevy.ecs.EntityError,bevy.ecs.ComponentError
+} {
+    if data.len() != 96768 { fail .TransitionMismatch }
+    let world = bevy.ecs.World.new<bevy.camera_controller.ControllerComponent>()?
+    let camera = bevy.camera.Camera { computed: bevy.camera.ComputedCameraValues {
+        target_info: .Some(bevy.camera.RenderTargetInfo { physical_size: bevy.math.UVec2 { x: 800,y: 400 },scale_factor: 2.0 })
+    } }
+    let id = world.spawn_typed([.Camera(move camera)])?
+    let events = bevy.ecs.Messages.new<bevy.window.RequestRedraw>()
+    let config = bevy.reflect.TypeId.of<bevy.camera_controller.PanOrbitCamera>()
+    let projection_id = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+    let dt = bevy.time.Duration { nanos: 40000000 }
+    let dolly = bevy.camera_controller.DollyZoom.new()
+    let look = bevy.camera_controller.LookTo.new()
+    for i in 0..192 {
+        let cam = bevy.camera_controller.PanOrbitCamera.default().with_initial_anchor_depth(2.0+(i%23).to_f64())
+        cam.enabled_motion.pan = i%2 == 0
+        let initial = bevy.transform.Transform { translation: bevy.math.Vec3.new(4.0,2.0,-5.0) }
+        let ortho = bevy.camera.Projection.Orthographic(bevy.camera.OrthographicProjection { scale: 0.05 })
+        let perspective = bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection {
+            fov: 0.5+(i%11).to_f32()*0.125
+        })
+        let start = if i%6 == 1 { ortho } else { perspective }
+        if i%6 < 3 {
+            let target = match i%6 {
+                0 => ortho,
+                1 => perspective,
+                _ => bevy.camera.Projection.Perspective(bevy.camera.PerspectiveProjection { fov: 1.45 }),
+            }
+            dolly.trigger(bevy.camera_controller.DollyZoomTrigger { camera: id,target_projection: target })
+        } else {
+            let facing = match i%6 {
+                3 => bevy.math.Y.as_dvec3(),
+                4 => bevy.math.X.as_dvec3().neg(),
+                _ => bevy.math.DVec3.new(1.0,(i%5).to_f64(),-2.0).try_normalize() ?? bevy.math.Y.as_dvec3(),
+            }
+            look.trigger(bevy.camera_controller.LookToTrigger.auto_snap_up_direction(facing,id,bevy.math.DQuat {},cam))
+        }
+        world.insert_spatial(id,[.Transform(initial)])?
+        bevy.camera_controller.attach_pan_orbit_camera(mut world,id,move cam,start)?
+        for frame in 0..12 {
+            let at = (i*12+frame)*42
+            events.clear()
+            dolly.run_world(.Update,mut world,mut events,dt)?
+            look.run_world(.Update,mut world,mut events,dt)
+            look.run_world(.Receive,mut world,mut events,dt)
+            dolly.run_world(.Receive,mut world,mut events,dt)?
+            let .Some(t) = world.transform(id) else { fail .TransitionMismatch }
+            let .Some(.Projection(p)) = world.get_typed(id,projection_id) else { fail .TransitionMismatch }
+            let .Some(.Orbit(state)) = world.get_typed(id,config) else { fail .TransitionMismatch }
+            let flags = data[at]
+            let m = state.enabled_motion
+            if (flags & 1 == 0) != p.is_perspective() || (flags & 2 != 0) != m.pan ||
+                (flags & 4 != 0) != m.orbit || (flags & 8 != 0) != m.zoom || events.len() != data[at+1].to_u64() {
+                std.sys.Stdio.write_out("Transition $i frame $frame flags or redraw mismatch\n")?
+                fail .TransitionMismatch
+            }
+            let lens = match p { .Orthographic(o) => o.scale, .Perspective(v) => v.fov }
+            let v = t.translation
+            let q = t.rotation
+            let fields = [v.x,v.y,v.z,q.xyz.x,q.xyz.y,q.xyz.z,q.w,lens]
+            for j in 0..fields.len() {
+                let actual = fields[j]
+                let want = std.f32.from_bits(std.bytes.load_u32_le(data,at+2+4*j))
+                if actual.to_bits() != want.to_bits() {
+                    std.sys.Stdio.write_out("Transition $i frame $frame field $j got $actual expected $want\n")?
+                    fail .TransitionMismatch
+                }
+            }
+            let depth = state.last_anchor_depth()
+            let expected = std.f64.from_bits(std.bytes.load_u64_le(data,at+34))
+            if depth.to_bits() != expected.to_bits() {
+                std.sys.Stdio.write_out("Transition $i frame $frame depth $depth expected $expected\n")?
+                fail .TransitionMismatch
+            }
+        }
+    }
+}

@@ -1,0 +1,65 @@
+namespace bevy.camera_controller
+
+@derive(Copy)
+pub struct RotationCurve {
+    pub elapsed: f32 = 0.0
+    pub duration: f32
+    pub start: bevy.math.Quat
+    pub target: bevy.math.Quat
+}
+
+priv fn start_snap(
+    config: FreeCamera, mut state: FreeCameraState, start: bevy.math.Quat,
+    keys: bevy.input.ButtonInput<bevy.input.KeyCode>
+) {
+    let reverse = keys.pressed(config.key_snap_reverse)
+    let pose = bevy.transform.Transform {}
+    if keys.just_pressed(config.axis_top) {
+        if reverse { pose.look_to(bevy.math.Vec3.new(0.0,-1.0,0.0),bevy.math.Vec3.new(0.0,0.0,-1.0)) }
+        else { pose.look_to(bevy.math.Y,bevy.math.Z) }
+    } else if keys.just_pressed(config.axis_right) {
+        pose.look_to(if reverse { bevy.math.Vec3.new(-1.0,0.0,0.0) } else { bevy.math.X },bevy.math.Y)
+    } else if keys.just_pressed(config.axis_front) {
+        pose.look_to(if reverse { bevy.math.Z } else { bevy.math.Vec3.new(0.0,0.0,-1.0) },bevy.math.Y)
+    } else { return }
+    let duration = pose.rotation.angle_between(start) / config.rotation_speed
+    if duration > 0.0 && duration.is_finite() {
+        state.rotation_curve = .Some(RotationCurve { duration, start, target: pose.rotation })
+    }
+}
+
+pub fn rotate_freecam_to(mut state: FreeCameraState, mut pose: bevy.transform.Transform, dt: f32) needs { bevy.math.Trigonometry } {
+    if !state.enabled { return }
+    let .Some(saved) = state.rotation_curve else { return }
+    let curve = saved
+    curve.elapsed += dt
+    pose.rotation = if curve.elapsed >= curve.duration { curve.target }
+        else if curve.elapsed <= 0.0 { curve.start }
+        else { curve.start.slerp(curve.target,curve.elapsed / curve.duration) }
+    state.rotation_curve = if curve.elapsed > curve.duration { .None } else { .Some(curve) }
+    set_angles(mut state,pose.rotation)
+}
+
+@derive(Copy, Eq)
+pub enum FreeCameraStep { Controller, Rotate }
+
+@derive(Copy)
+pub struct FreeCameraPlugin {}
+
+pub fn FreeCameraPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (FreeCameraStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.camera_controller.FreeCameraPlugin", { mut a =>
+        try a.chain_in_set(.BeforeFixed,"bevy.camera_controller.free",[system(.Controller),system(.Rotate)])
+    })?
+}
+
+pub fn FreeCameraStep.run(
+    step: FreeCameraStep, config: FreeCamera, mut state: FreeCameraState, mut cursor: FreeCameraCursor,
+    mut pose: bevy.transform.Transform, input: bevy.input.InputState, dt: f32
+) -> CursorChange needs { bevy.math.Trigonometry, bevy.math.Exponential } {
+    match step {
+        .Controller => run_freecamera_controller(config,mut state,mut cursor,mut pose,input,dt),
+        .Rotate => { rotate_freecam_to(mut state,mut pose,dt); .Unchanged },
+    }
+}

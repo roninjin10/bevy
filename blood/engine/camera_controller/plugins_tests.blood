@@ -1,0 +1,42 @@
+namespace bevy.camera_controller
+
+test "Orbit default group installs motion and transitions, opting into the indicator and skybox independently" {
+    provide { bevy.math.PortableTrig,bevy.color.PortableMath } {
+        for flags in 0..4 {
+            let app = bevy.app.App.new<PanOrbitStep>()
+            let settings = DefaultPanOrbitCameraPlugins {
+                anchor_indicator: flags & 1 != 0, independent_skybox: flags & 2 != 0
+            }
+            app.add_time()?
+            settings.build(mut app)?
+            let world = bevy.ecs.World.new<ControllerComponent>()?
+            let id = world.spawn_typed([.Camera(perspective_view()),.Msaa(.Sample4)])?
+            let cam = PanOrbitCamera.default()
+            cam.start_orbit(tick(1000),.None)
+            attach_pan_orbit_camera(mut world,id,move cam,.Perspective(bevy.camera.PerspectiveProjection {}))?
+            let game = bevy.app.RunningApp.new(move app,move world)?
+            let runtime = PanOrbitRuntime.new()
+            defer { runtime.deinit(mut game.world) }
+            if settings.independent_skybox {
+                runtime.skyboxes.insert(mut game.world,id,bevy.asset.Handle.uuid<bevy.image.Image>(bevy.asset.DEFAULT_UUID),
+                    IndependentSkybox {})?
+            }
+            let redraw = bevy.ecs.Messages.new<bevy.window.RequestRedraw>()
+            let g = bevy.gizmos.GizmoBuffer.new()
+            let seen: Vec<PanOrbitStep> = []
+            game.update(.Duration(tick(16)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+                let step = call.system
+                seen.push(step)
+                let result: Option<()> = try runtime.run_world(step,mut w,mut redraw,mut g,call.real.delta)
+                if result.is_none() { return .Err(.DispatchFailed(call.node)) }
+                .Ok(())
+            })?
+            assert seen.contains(.Dolly(.Receive)) && seen.contains(.Look(.Receive))
+            assert seen.contains(.Motion(.Position)) && redraw.len() == 1
+            assert seen.contains(.Indicator) == settings.anchor_indicator
+            assert (g.strip_positions.len() == 34) == settings.anchor_indicator
+            assert seen.contains(.Sky(.Update)) == settings.independent_skybox
+            assert runtime.skyboxes.camera_for(game.world,id).is_some() == settings.independent_skybox
+        }
+    }
+}

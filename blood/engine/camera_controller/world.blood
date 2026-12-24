@@ -1,0 +1,103 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct WindowTarget { pub window: bevy.window.WindowRef = .Primary }
+
+@derive(bevy.ecs.ComponentSet)
+pub enum ControllerComponent {
+    Camera(bevy.camera.Camera)
+    Free(FreeCamera)
+    FreeState(FreeCameraState)
+    Pan(PanCamera)
+    Zoom(ZoomEvent)
+    Target(WindowTarget)
+    Orbit(PanOrbitCamera)
+    Indicator(AnchorIndicator)
+    Hdr(bevy.camera.Hdr)
+    Camera3d(bevy.camera.Camera3d)
+    Msaa(bevy.render.Msaa)
+    Independent(IndependentSkybox)
+    SkyCamera(IndependentSkyboxCamera)
+    Projection(bevy.camera.Projection)
+}
+
+pub fn attach_free_camera(
+    mut world: bevy.ecs.World<ControllerComponent>, id: bevy.ecs.Entity, move config: FreeCamera
+) fails { bevy.ecs.ComponentError } {
+    world.require_spatial(id,[.Transform(bevy.transform.Transform {})],{ _,_,_ => })?
+    if world.get_typed(id,bevy.reflect.TypeId.of<FreeCameraState>()).is_none() {
+        let _ = world.insert_typed(id,.FreeState(FreeCameraState.new()))?
+    }
+    let _ = world.insert_typed(id,.Free(move config))?
+}
+
+priv fn camera_query(
+    world: bevy.ecs.World<ControllerComponent>, required: [bevy.reflect.TypeId]
+) -> Option<bevy.ecs.Query> from {} {
+    let filters: Vec<bevy.ecs.Filter> = [.With(bevy.ecs.TRANSFORM)]
+    filters.push(.With(world.typed_id(bevy.reflect.TypeId.of<bevy.camera.Camera>())?))
+    for ty in required { filters.push(.With(world.typed_id(ty)?)) }
+    .Some(bevy.ecs.Query { filter: .All(move filters) })
+}
+
+priv fn apply_to_windows(
+    change: CursorChange, mut world: bevy.ecs.World<ControllerComponent>
+) fails { bevy.ecs.ComponentError } {
+    if change == .Unchanged { return }
+    for id in world.query(bevy.ecs.Query { filter: .With(bevy.ecs.WINDOW) }) {
+        let .Some(original) = world.cursor_options(id) else { continue }
+        let .Some(window) = world.window(id) else { continue }
+        let updated = original
+        change.apply(window.focused,mut updated)
+        if original != updated { world.insert_window(id,[.CursorOptions(updated)])? }
+    }
+}
+
+priv fn write_pose(
+    mut world: bevy.ecs.World<ControllerComponent>, id: bevy.ecs.Entity, pose: bevy.transform.Transform
+) {
+    if world.transform(id) != .Some(pose) { let _ = world.edit_transform(id,{ mut t => t = pose }) }
+}
+
+pub fn FreeCameraStep.run_world(
+    step: FreeCameraStep, mut world: bevy.ecs.World<ControllerComponent>, mut cursor: FreeCameraCursor,
+    input: bevy.input.InputState, dt: f32
+) needs { bevy.math.Trigonometry, bevy.math.Exponential } fails { bevy.ecs.ComponentError } {
+    let settings = bevy.reflect.TypeId.of<FreeCamera>()
+    let state_id = bevy.reflect.TypeId.of<FreeCameraState>()
+    let query = if step == .Controller { camera_query(world,[state_id.clone(),settings.clone()]) }
+        else { camera_query(world,[state_id.clone()]) }
+    let .Some(q) = query else { return }
+    let .Ok(id) = try world.single(q) else { return }
+    let .Some(.FreeState(value)) = world.get_typed(id,state_id) else { return }
+    let .Some(original) = world.transform(id) else { return }
+    let pose = original
+    let state = value.clone()
+    let change = CursorChange.Unchanged
+    match step {
+        .Controller => {
+            let .Some(.Free(config)) = world.get_typed(id,settings) else { return }
+            change = run_freecamera_controller(config,mut state,mut cursor,mut pose,input,dt)
+        },
+        .Rotate => {
+            if !state.enabled || state.rotation_curve.is_none() { return }
+            rotate_freecam_to(mut state,mut pose,dt)
+        },
+    }
+    let _ = world.insert_typed(id,.FreeState(move state))?
+    write_pose(mut world,id,pose)
+    apply_to_windows(change,mut world)?
+}
+
+pub fn attach_pan_camera(
+    mut world: bevy.ecs.World<ControllerComponent>, id: bevy.ecs.Entity,
+    move pan: PanCamera, target: Option<bevy.window.WindowRef>
+) fails { bevy.ecs.ComponentError } {
+    world.require_spatial(id,[.Transform(bevy.transform.Transform {})],{ _,_,_ => })?
+    let _ = world.insert_typed(id,.Pan(move pan))?
+    if target is .Some(window) {
+        let _ = world.insert_typed(id,.Target(WindowTarget { window }))?
+    } else {
+        let _ = world.take_typed(id,bevy.reflect.TypeId.of<WindowTarget>())
+    }
+}

@@ -1,0 +1,152 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+pub enum SkyboxFov { Auto, Fixed(f32) }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct IndependentSkybox {
+    pub brightness: f32 = 500.0
+    pub rotation: bevy.math.Quat = bevy.math.Quat {}
+    pub skybox_cam_order_offset: i64 = -1000
+    pub fov: SkyboxFov = .Fixed(0.7853981633974483)
+    priv camera: Option<bevy.ecs.Entity> = .None
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct IndependentSkyboxCamera {
+    pub driven_by: bevy.ecs.Entity
+    pub brightness: f32
+    pub rotation: bevy.math.Quat
+}
+
+priv linear struct SkyImage {
+    id: bevy.ecs.Entity
+    image: bevy.asset.Handle<bevy.image.Image>
+}
+
+/// Each owner and companion holds a separate reference. Component replacement,
+/// command application and asset tracking may happen at different boundaries.
+pub linear struct IndependentSkyboxes {
+    priv images: Vec<SkyImage>
+    priv commands: bevy.ecs.Commands<ControllerComponent>
+    priv created: Vec<bevy.ecs.Entity> = []
+    priv last: bevy.ecs.Tick = bevy.ecs.Tick { value: 0 }
+}
+
+pub fn IndependentSkyboxes.new() -> IndependentSkyboxes {
+    IndependentSkyboxes { images: Vec.new_linear(),commands: bevy.ecs.Commands.new<ControllerComponent>() }
+}
+
+pub fn IndependentSkyboxes.deinit(move state: IndependentSkyboxes,mut world: bevy.ecs.World<ControllerComponent>) {
+    let IndependentSkyboxes { images,commands,.. } = move state
+    commands.discard(mut world)
+    for row in move images {
+        let SkyImage { image,.. } = move row
+        image.release()
+    }
+}
+
+priv fn drop_sky_image(mut state: IndependentSkyboxes,i: u64) {
+    let .Ok(row) = try state.images.swap_remove(i) else { assert false; return }
+    let SkyImage { image,.. } = move row
+    image.release()
+}
+
+priv fn image_for(state: IndependentSkyboxes,id: bevy.ecs.Entity) -> Option<u64> {
+    for i in 0..state.images.len_linear() {
+        if state.images.view_linear()[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+pub fn IndependentSkyboxes.insert(
+    mut state: IndependentSkyboxes,mut world: bevy.ecs.World<ControllerComponent>,id: bevy.ecs.Entity,
+    move image: bevy.asset.Handle<bevy.image.Image>,settings: IndependentSkybox
+) fails { bevy.ecs.ComponentError } {
+    let config = settings
+    config.camera = state.camera_for(world,id)
+    if (try world.insert_typed(id,.Independent(config))) is .Err(err) {
+        image.release()
+        fail err
+    }
+    if image_for(state,id) is .Some(i) { drop_sky_image(mut state,i) }
+    state.images.push_linear(SkyImage { id,image: move image })
+}
+
+pub fn IndependentSkyboxes.camera_for(
+    _state: IndependentSkyboxes,world: bevy.ecs.World<ControllerComponent>,id: bevy.ecs.Entity
+) -> Option<bevy.ecs.Entity> {
+    let .Independent(config) = world.get_typed(id,bevy.reflect.TypeId.of<IndependentSkybox>())? else { return .None }
+    config.camera
+}
+
+pub fn IndependentSkyboxes.skybox(
+    state: IndependentSkyboxes,world: bevy.ecs.World<ControllerComponent>,id: bevy.ecs.Entity
+) -> Option<bevy.light.Skybox> from {} {
+    let .SkyCamera(config) = world.get_typed(id,bevy.reflect.TypeId.of<IndependentSkyboxCamera>())? else { return .None }
+    let i = image_for(state,id)?
+    let sky = bevy.light.Skybox.from_image(state.images.view_linear()[i].image.share())
+    sky.brightness = config.brightness
+    sky.rotation = config.rotation
+    .Some(move sky)
+}
+
+pub fn IndependentSkyboxes.spawn(
+    mut state: IndependentSkyboxes,mut world: bevy.ecs.World<ControllerComponent>
+) fails { bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+    let ty = bevy.reflect.TypeId.of<IndependentSkybox>()
+    let .Some(key) = world.typed_id(ty) else { return }
+    let driven = bevy.reflect.TypeId.of<IndependentSkyboxCamera>()
+    for id in world.query(bevy.ecs.Query { filter: .With(key) }) {
+        let .Some(.Independent(source)) = world.get_typed(id,ty) else { continue }
+        if source.camera is .Some(old) && (world.get_typed(old,driven).is_some() || state.created.contains(old)) { continue }
+        let .Some(.Msaa(msaa)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.render.Msaa>()) else { continue }
+        let .Some(.Camera(camera)) = world.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { continue }
+        let .Some(index) = image_for(state,id) else { continue }
+        let owner = camera.clone()
+        owner.clear_color = .None
+        let config = source
+        let lens = bevy.camera.PerspectiveProjection {}
+        if config.fov is .Fixed(value) { lens.fov = value }
+        let child = state.commands.spawn_typed(mut world,[
+            .Camera3d(bevy.camera.Camera3d {}),.Hdr(bevy.camera.Hdr {}),.Msaa(msaa),
+            .Camera(bevy.camera.Camera { order: owner.order+config.skybox_cam_order_offset,clear_color: .None }),
+            .Projection(.Perspective(lens)),
+            .SkyCamera(IndependentSkyboxCamera { driven_by: id,brightness: config.brightness,rotation: config.rotation })
+        ])?
+        let image = state.images.view_linear()[index].image.share()
+        state.images.push_linear(SkyImage { id: child,image: move image })
+        state.created.push(child)
+        config.camera = .Some(child)
+        world.insert_bundle(id,[.Camera(move owner),.Independent(config)])?
+        state.commands.try_insert_typed(mut world,id,.Hdr(bevy.camera.Hdr {}),false)?
+    }
+}
+
+pub fn IndependentSkyboxes.despawn(mut state: IndependentSkyboxes,world: bevy.ecs.World<ControllerComponent>) {
+    let ty = bevy.reflect.TypeId.of<IndependentSkyboxCamera>()
+    let .Some(key) = world.typed_id(ty) else { return }
+    let driver = bevy.reflect.TypeId.of<IndependentSkybox>()
+    for id in world.query(bevy.ecs.Query { filter: .With(key) }) {
+        let .Some(.SkyCamera(sky)) = world.get_typed(id,ty) else { continue }
+        if world.get_typed(sky.driven_by,driver).is_none() { state.commands.try_despawn(id) }
+    }
+}
+
+pub fn IndependentSkyboxes.apply(
+    mut state: IndependentSkyboxes,mut world: bevy.ecs.World<ControllerComponent>
+) fails { bevy.ecs.ComponentError,bevy.ecs.CommandError } {
+    state.commands.apply(mut world)?
+    for id in state.created {
+        world.insert_spatial(id,[.Transform(bevy.transform.Transform {}),.RenderLayers(bevy.camera.RenderLayers.none())])?
+    }
+    state.created.clear()
+    let sky = bevy.reflect.TypeId.of<IndependentSkyboxCamera>()
+    let config = bevy.reflect.TypeId.of<IndependentSkybox>()
+    let i = state.images.len_linear()
+    while i > 0 {
+        i -= 1
+        let id = state.images.view_linear()[i].id
+        if world.get_typed(id,sky).is_none() && world.get_typed(id,config).is_none() { drop_sky_image(mut state,i) }
+    }
+}

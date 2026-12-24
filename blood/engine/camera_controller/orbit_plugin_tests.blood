@@ -1,0 +1,41 @@
+namespace bevy.camera_controller
+
+@derive(Copy, Eq)
+priv enum ScheduleStep { Picking, Motion(OrbitStep) }
+
+test "Orbit plugin runs after picking, applies both cameras and requests redraw only while moving" {
+    provide { bevy.math.PortableTrig } {
+        let app = bevy.app.App.new<ScheduleStep>()
+        app.add_time()?
+        MinimalPanOrbitCameraPlugin.build(mut app,{ step => .Motion(step) })?
+        app.add_system_in_set(.PreUpdate,bevy.picking.LAST,.Picking)?
+        let world = bevy.ecs.World.new<ControllerComponent>()?
+        let perspective = world.spawn_typed([.Camera(perspective_view())])?
+        let ortho = world.spawn_typed([.Camera(orthographic_view())])?
+        let controller = PanOrbitCamera.default()
+        controller.start_pan(tick(5000),.None)
+        controller.send_screenspace_input(tick(5000),bevy.math.Vec2.new(4.0,2.0))
+        attach_pan_orbit_camera(mut world,perspective,move controller,.Perspective(bevy.camera.PerspectiveProjection {
+            fov: std.f32.PI/2.0, aspect_ratio: 2.0
+        }))?
+        attach_pan_orbit_camera(mut world,ortho,PanOrbitCamera.default(),.Orthographic(bevy.camera.OrthographicProjection.default_2d()))?
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        let events = bevy.window.WindowMessages.new()
+        let steps: Vec<ScheduleStep> = []
+        game.update(.Duration(tick(16)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+            steps.push(call.system)
+            if call.system is .Motion(step) {
+                if (try step.run_world(mut w,mut events.redraw,call.real.delta)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+            }
+            .Ok(())
+        })?
+        assert steps == [ScheduleStep.Picking,.Motion(.Position),.Motion(.Orthographic),.Motion(.Perspective)]
+        assert events.redraw.len() == 1
+        let p = game.world.transform(perspective).get()?.translation
+        assert (p.x + 0.08).abs() < 0.00001 && (p.y - 0.04).abs() < 0.00001
+        assert game.world.transform(ortho).get()?.translation.z == 999998.0
+        let ty = bevy.reflect.TypeId.of<bevy.camera.Projection>()
+        assert game.world.get_typed(ortho,ty) is .Some(.Projection(.Orthographic(o))) && o.far == 4.0
+        assert game.world.get_typed(perspective,ty) is .Some(.Projection(.Perspective(v))) && v.near == 0.1
+    }
+}
