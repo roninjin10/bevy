@@ -1,0 +1,74 @@
+namespace bevy.ui
+
+priv fn scroll_view(
+    mut w: bevy.ecs.World<UiNode>, top: f32, height: f32, content: f32
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError } {
+    w.spawn(UiNode {
+        style: NodeGeometry { overflow: Overflow { y: .Scroll } },
+        computed: ComputedNode { size: bevy.math.Vec2.new(100.0,height), content_size: bevy.math.Vec2.new(100.0,content) },
+        global: UiGlobalTransform { affine: bevy.math.Affine2 { translation: bevy.math.Vec2.new(50.0,top + height * 0.5) } }
+    })?
+}
+
+test "Scroll into view matches the nearest edge for small, oversized, spanning and out-of-range boxes" {
+    let cases = [
+        [240.0f32,260.0,0.0,160.0], [-50.0,-30.0,200.0,150.0], [40.0,60.0,0.0,0.0],
+        [150.0,300.0,0.0,150.0], [-200.0,-50.0,300.0,150.0], [450.0,470.0,0.0,300.0],
+        [-30.0,140.0,60.0,60.0], [-200.0,-195.0,140.0,0.0]
+    ]
+    for c in cases {
+        let w = bevy.ecs.World.new<UiNode>()?
+        let parent = scroll_view(mut w, 0.0, 100.0, 400.0)?
+        let id = scroll_view(mut w, c[0], c[1]-c[0], 0.0)?
+        w.add_child(parent, id)?
+        assert w.modify(parent, { mut n, _ => n.computed.scroll_position.y = c[2]; n.style.scroll.y = c[2] })
+        w.clear_trackers()
+        let changed = ScrollIntoView.new(id).apply(mut w)
+        assert w.get(parent)?.style.scroll.y == c[3]
+        assert (changed == 1) == (c[2] != c[3])
+        assert w.bundle_changed(parent) == (changed == 1)
+    }
+}
+
+test "Scroll into view walks nested ports in one pass and stops at the nearest, fixed or ignored boundary" {
+    for i in 0..5 {
+        let w = bevy.ecs.World.new<UiNode>()?
+        let outer = scroll_view(mut w, 0.0,100.0,1000.0)?
+        let inner = scroll_view(mut w, 300.0,100.0,400.0)?
+        let item = scroll_view(mut w, 640.0,20.0,0.0)?
+        w.add_child(outer, inner)?
+        w.add_child(inner, item)?
+        let request = ScrollIntoView.new(item)
+        if i == 1 { request.container = .Nearest }
+        if i >= 2 { assert w.modify(inner, { mut n, _ => n.fixed = true; n.ghost = i == 3 }) }
+        if i == 4 { assert w.modify(item, { mut n, _ => n.style.ignore_scroll.y = true }) }
+        let _ = request.apply(mut w)
+        assert w.get(inner)?.style.scroll.y == (if i == 4 { 0.0 } else { 260.0 })
+        assert w.get(outer)?.style.scroll.y == (if i == 0 || i == 3 { 300.0 } else { 0.0 })
+        assert w.despawn(item) && request.apply(mut w) == 0
+    }
+}
+
+test "Only navigated focus scrolls and logical offsets include the border and scrollbar gutter" {
+    let w = bevy.ecs.World.new<UiNode>()?
+    let outer = scroll_view(mut w, 0.0,100.0,400.0)?
+    let child = scroll_view(mut w, 240.0,20.0,0.0)?
+    w.add_child(outer,child)?
+    assert w.modify(outer, { mut n, _ =>
+        n.style.overflow.x = .Scroll
+        n.computed.content_size.x = 200.0
+        n.computed.inverse_scale_factor = 0.5
+        n.computed.border = BorderRect.new(5.0,10.0,1.0,2.0)
+        n.computed.scrollbar_size = bevy.math.Vec2.new(10.0,8.0)
+    })
+    assert w.modify(child, { mut n, _ => n.global.affine.translation.x = 300.0 })
+    let focus = bevy.input_focus.InputFocus.new()
+    for cause in [bevy.input_focus.FocusCause.Pressed,.Auto,.Navigated] {
+        focus.set(child, cause)
+        focus.clear()
+        let events = focus.process_recorded_changes()
+        let changed = scroll_navigated_focus(mut w, events)
+        assert changed == (if cause == .Navigated { 1u64 } else { 0u64 })
+    }
+    assert w.get(outer)?.style.scroll == bevy.math.Vec2.new(62.5,85.0)
+}

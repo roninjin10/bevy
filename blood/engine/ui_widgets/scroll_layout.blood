@@ -1,0 +1,100 @@
+namespace bevy.ui_widgets
+
+/// Logical length and offset from the leading edge of the track.
+pub fn thumb_size_and_pos(content: f32, visible: f32, track: f32, minimum: f32, offset: f32) -> (f32, f32) {
+    if !(content > visible) { return (track, 0.0) }
+    let length = (track * visible / content).max(minimum).min(track)
+    let range = content - visible
+    (length, offset.clamp(0.0, range) * (track - length) / range)
+}
+
+priv fn border_side(
+    value: bevy.ui.Val, ctx: bevy.ui.ValContext, width: f32, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> f32 {
+    let resolved: Option<f32> = try value.resolve(ctx, width, calculate)
+    resolved ?? 0.0
+}
+
+priv fn thumb_border(
+    border: bevy.ui.UiRect, ctx: bevy.ui.ValContext, size: bevy.math.Vec2,
+    calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> bevy.ui.BorderRect {
+    let left = border_side(border.left, ctx, size.x, calculate)
+    let right = border_side(border.right, ctx, size.x, calculate)
+    let top = border_side(border.top, ctx, size.x, calculate)
+    let bottom = border_side(border.bottom, ctx, size.x, calculate)
+    let rx = if size.x < left + right { size.x / (left + right) } else { 1.0 }
+    let ry = if size.y < top + bottom { size.y / (top + bottom) } else { 1.0 }
+    bevy.ui.BorderRect.new(left * rx, right * rx, top * ry, bottom * ry)
+}
+
+@derive(Copy)
+priv struct ThumbPlacement {
+    transform: bevy.ui.UiGlobalTransform
+    size: bevy.math.Vec2
+    center: bevy.math.Vec2
+}
+
+priv fn placement(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity
+) -> Option<ThumbPlacement> {
+    let .Ok(track) = try w.get(id) else { return .None }
+    let .Some(bar) = track.scrollbar else { return .None }
+    if !w.matches_default_filters(bar.target) { return .None }
+    let .Ok(area) = try w.get(bar.target) else { return .None }
+    if area.scrollbar_thumb.is_some() { return .None }
+    let m = measure_scroll(bar, area, track.computed)
+    let (length, start) = thumb_size_and_pos(m.content, m.visible, m.track, bar.min_thumb_length, m.offset)
+    let center = start + 0.5 * (length - m.track)
+    let size = track.computed.size.scale(track.computed.inverse_scale_factor)
+    let horizontal = bar.orientation == .Horizontal
+    .Some(ThumbPlacement {
+        transform: track.global,
+        size: if horizontal { bevy.math.Vec2.new(length, size.y) } else { bevy.math.Vec2.new(size.x, length) },
+        center: if horizontal { bevy.math.Vec2.new(center, 0.0) } else { bevy.math.Vec2.new(0.0, center) }
+    })
+}
+
+priv fn place_thumb(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, place: ThumbPlacement,
+    base: bevy.ui.ValContext, calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> bool {
+    if !w.matches_default_filters(id) { return false }
+    let .Ok(child) = try w.get(id) else { return false }
+    let .Some(thumb) = child.scrollbar_thumb else { return false }
+    let ctx = child.context(base)
+    if ctx.scale_factor <= 0.0 { return false }
+    ctx.em_size = child.computed.em_size.px
+    ctx.rem_size = child.computed.rem_size.px
+    let size = place.size.scale(ctx.scale_factor)
+    let border = thumb_border(thumb.border, ctx, size, calculate)
+    let radius = thumb.border_radius.resolve(ctx, size, calculate)
+    let local = child.style.transform.compute_affine(ctx, size, calculate)
+    let global = place.transform.compose(local).compose(bevy.math.Affine2 { translation: place.center.scale(ctx.scale_factor) })
+    let inv = 1.0 / ctx.scale_factor
+    if child.computed.size == size && child.computed.unrounded_size == size &&
+        child.computed.inverse_scale_factor == inv && child.computed.border == border &&
+        child.computed.border_radius == radius && child.global == global { return false }
+    w.modify(id, { mut n, _ =>
+        n.computed.size = size
+        n.computed.unrounded_size = size
+        n.computed.inverse_scale_factor = inv
+        n.computed.border = border
+        n.computed.border_radius = radius
+        n.global = global
+    })
+}
+
+/// Both the viewport and the track must have their final physical size
+/// before placing a thumb. Thumb children need no layout style.
+pub fn update_scrollbar_thumbs(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, track: bevy.ecs.Entity, ctx: bevy.ui.ValContext,
+    calculate: (u64, mut bevy.ui.CalcContext) -> f32
+) -> u64 {
+    let changed = 0u64
+    let .Some(place) = placement(world, track) else { return 0 }
+    for child in world.children(track) {
+        if place_thumb(mut world, child, place, ctx, calculate) { changed += 1 }
+    }
+    changed
+}

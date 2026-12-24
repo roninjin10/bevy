@@ -1,0 +1,125 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Scrollbar {
+    pub target: bevy.ecs.Entity
+    pub orientation: ControlOrientation
+    pub min_thumb_length: f32
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ScrollbarDragState { pub dragging: bool = false, priv origin: f32 = 0.0 }
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct ScrollbarThumb {
+    pub border_radius: bevy.ui.BorderRadius = bevy.ui.BorderRadius {}
+    pub border: bevy.ui.UiRect = bevy.ui.UiRect {}
+    pub drag: ScrollbarDragState = ScrollbarDragState {}
+}
+
+@derive(Copy)
+priv enum ScrollUpdate {
+    Propagate, Consume, Position(bevy.ecs.Entity, bevy.math.Vec2), Drag(bevy.ecs.Entity, ScrollbarDragState)
+}
+
+priv fn apply_scroll(update: ScrollUpdate, mut world: bevy.ecs.World<bevy.ui.UiNode>) {
+    match update {
+        .Position(id, pos) => {
+            let _ = world.modify(id, { mut node, _ => node.style.scroll = pos })
+        },
+        .Drag(id, drag) => {
+            let _ = world.modify(id, { mut node, _ =>
+                if move node.scrollbar_thumb.take() is .Some(thumb) {
+                    thumb.drag = drag
+                    node.scrollbar_thumb = .Some(move thumb)
+                }
+            })
+        },
+        _ => {}
+    }
+}
+
+@derive(Copy)
+priv struct ScrollAxis { content: f32, visible: f32, track: f32, offset: f32 }
+
+priv fn measure_scroll(bar: Scrollbar, area: bevy.ui.UiNode, track: bevy.ui.ComputedNode) -> ScrollAxis {
+    let node = area.computed
+    let o = bar.orientation
+    ScrollAxis {
+        content: axis(o, node.content_size) * node.inverse_scale_factor,
+        visible: axis(o, node.size.sub(node.scrollbar_size)) * node.inverse_scale_factor,
+        track: axis(o, track.size) * track.inverse_scale_factor,
+        offset: axis(o, area.style.scroll)
+    }
+}
+
+pub fn page_offset(content: f32, visible: f32, offset: f32, click: f32) -> f32 {
+    let next = if click > offset { offset + visible } else { offset - visible }
+    next.clamp(0.0, (content - visible).max(0.0))
+}
+
+priv fn Scrollbar.adjust(bar: Scrollbar, area: bevy.ui.UiNode, metrics: ScrollAxis, offset: f32) -> ScrollUpdate {
+    if offset == metrics.offset { return .Consume }
+    let pos = area.style.scroll
+    if bar.orientation == .Horizontal { pos.x = offset } else { pos.y = offset }
+    .Position(bar.target, pos)
+}
+
+priv fn wheel(
+    node: bevy.ui.UiNode, event: bevy.picking.PointerEvent, ratio: bevy.input.MouseScrollPixelsPerLine
+) -> ScrollUpdate {
+    let .Scroll { x, y, .. } = event.to_pixels(ratio).kind else { return .Propagate }
+    let scale = node.computed.inverse_scale_factor
+    let max_range = node.computed.content_size.scale(scale).sub(node.computed.size.scale(scale)).max(bevy.math.Vec2.splat(0.0))
+    let pos = node.style.scroll
+    if node.style.overflow.x == .Scroll { pos.x = (pos.x - x).clamp(0.0, max_range.x) }
+    if node.style.overflow.y == .Scroll { pos.y = (pos.y - y).clamp(0.0, max_range.y) }
+    if pos == node.style.scroll { .Consume } else { .Position(event.entity, pos) }
+}
+
+priv fn scroll_pointer(
+    w: bevy.ecs.World<bevy.ui.UiNode>, node: bevy.ui.UiNode, event: bevy.picking.PointerEvent,
+    mut captures: bevy.picking.PointerCaptureMap, scale: f32, ratio: bevy.input.MouseScrollPixelsPerLine
+) -> ScrollUpdate {
+    if node.scroll_area && event.kind is .Scroll { .. } { return wheel(node, event, ratio) }
+    if event.kind is .Press { .. } {
+        if node.scrollbar_thumb.is_some() && w.parent(event.entity).is_some() { return .Consume }
+        let .Some(bar) = node.scrollbar else { return .Propagate }
+        if scale <= 0.0 || node.computed.inverse_scale_factor <= 0.0 { return .Consume }
+        let pos = event.location.position.scale(1.0 / node.computed.inverse_scale_factor).div(bevy.math.Vec2.splat(scale))
+        let .Some(local) = node.computed.normalize_point(node.global.affine, pos) else { return .Consume }
+        if !w.matches_default_filters(bar.target) { return .Consume }
+        let .Ok(area) = try w.get(bar.target) else { return .Consume }
+        if area.scrollbar.is_some() { return .Consume }
+        let m = measure_scroll(bar, area, node.computed)
+        let click = (axis(bar.orientation, local) + 0.5) * m.content
+        let next = page_offset(m.content, m.visible, m.offset, click)
+        return bar.adjust(area, m, next)
+    }
+    let .Some(thumb) = node.scrollbar_thumb else { return .Propagate }
+    let id = event.entity
+    let .Some(parent) = w.parent(id) else { return .Propagate }
+    if event.kind is .DragEnd { .. } || event.kind is .Cancel(_) {
+        if !thumb.drag.dragging { return .Consume }
+        if event.kind is .DragEnd { .. } { let _ = captures.release(event.pointer_id) }
+        return .Drag(id, ScrollbarDragState {})
+    }
+    let start = event.kind is .DragStart { .. }
+    if !start && !(event.kind is .Drag { .. }) { return .Propagate }
+    let ignored: ScrollUpdate = if start { .Consume } else { .Propagate }
+    if !w.matches_default_filters(parent) { return ignored }
+    let .Ok(track) = try w.get(parent) else { return ignored }
+    let .Some(bar) = track.scrollbar else { return ignored }
+    if !w.matches_default_filters(bar.target) { return .Consume }
+    let .Ok(area) = try w.get(bar.target) else { return .Consume }
+    let m = measure_scroll(bar, area, track.computed)
+    if event.kind is .DragStart { hit, .. } {
+        captures.capture(event.pointer_id, id, hit)
+        return .Drag(id, ScrollbarDragState { dragging: true, origin: m.offset })
+    }
+    let .Drag { distance, .. } = event.kind else { return .Propagate }
+    if !thumb.drag.dragging || area.scrollbar.is_some() || scale <= 0.0 { return .Consume }
+    let delta = axis(bar.orientation, distance) / scale
+    let next = thumb.drag.origin + (delta * m.content) / m.track.max(1.0)
+    bar.adjust(area, m, next.clamp(0.0, (m.content - m.visible).max(0.0)))
+}

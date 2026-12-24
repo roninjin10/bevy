@@ -1,0 +1,190 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ListBox { pub active: Option<bevy.ecs.Entity> = .None, pub multi_select: bool = false }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ListItem { pub selected: bool = false, pub disabled: bool = false }
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct SetSelected { pub entity: bevy.ecs.Entity, pub row: bevy.ecs.Entity }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ReselectListRow { pub source: bevy.ecs.Entity, pub row: bevy.ecs.Entity }
+
+impl bevy.ecs.EntityEvent for ReselectListRow {
+    fn event_target(event: Self) -> bevy.ecs.Entity { event.source }
+    fn set_event_target(mut event: Self, target: bevy.ecs.Entity) { event.source = target }
+    fn propagates() -> bool { false }
+    fn auto_propagates() -> bool { false }
+}
+
+pub fn attach_list_box(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, list: ListBox, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let _ = world.get(id)?
+    if !world.has_component(id, bevy.ecs.FOCUSABLE) { world.insert_focus(id, [.Focusable], mut focus)? }
+    let _ = world.modify(id, { mut node, _ => node.list_box = .Some(list) })
+}
+
+priv fn list_commit(list: bevy.ecs.Entity, row: bevy.ecs.Entity, selected: bool) -> WidgetResponse {
+    if selected { .Reselect(ReselectListRow { source: list, row }) }
+    else { .List(ValueChange { source: list, value: row, is_final: true }) }
+}
+
+priv fn active_descendant(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, active: Option<bevy.ecs.Entity>
+) {
+    let .Ok(node) = try w.get(id) else { return }
+    let .Some(list) = node.list_box else { return }
+    if list.active == active { return }
+    list.active = active
+    let _ = w.modify(id, { mut n, _ => n.list_box = .Some(list) })
+}
+
+pub fn list_focus_changes(mut w: bevy.ecs.World<bevy.ui.UiNode>, events: [bevy.input_focus.FocusEvent]) {
+    for event in events {
+        if event is .Lost(id) { active_descendant(mut w, id, .None); continue }
+        let .Gained(id, _) = event else { continue }
+        if !w.matches_default_filters(id) { continue }
+        let .Ok(node) = try w.get(id) else { continue }
+        let .Some(list) = node.list_box else { continue }
+        if list.active.is_some() { continue }
+        let active: Option<bevy.ecs.Entity> = .None
+        descendants(w, id, { row, child =>
+            let .Some(item) = child.list_item else { return true }
+            if item.disabled { return true }
+            if active.is_none() || item.selected { active = .Some(row) }
+            !item.selected
+        })
+        active_descendant(mut w, id, active)
+    }
+}
+
+@derive(Copy)
+priv struct ListNavigation {
+    list: bevy.ecs.Entity
+    row: bevy.ecs.Entity
+    moved: bool
+}
+
+priv fn navigate_list(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, request: ListNavigation, mut visible: bevy.input_focus.InputFocusVisible
+) {
+    if request.moved {
+        visible.value = true
+        active_descendant(mut world, request.list, .Some(request.row))
+    }
+    let scroll = bevy.ui.ScrollIntoView { entity: request.row, container: .Nearest }
+    let _ = scroll.apply(mut world)
+}
+
+priv fn list_key(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, list: ListBox, key: bevy.input.KeyboardInput,
+    mut navigation: Option<ListNavigation>
+) -> WidgetResponse {
+    if !key.state.is_pressed() || key.repeat { return .Propagate }
+    match key.key_code {
+        .ArrowUp | .ArrowDown | .ArrowLeft | .ArrowRight | .Home | .End | .Enter | .Space | .NumpadEnter => {},
+        _ => { return .Propagate }
+    }
+    let rows: Vec<(bevy.ecs.Entity, ListItem)> = []
+    let selected: Option<u64> = .None
+    let active: Option<u64> = .None
+    descendants(w, id, { row, node =>
+        if node.list_item is .Some(item) {
+            if item.selected && selected.is_none() { selected = .Some(rows.len()) }
+            if list.active == .Some(row) { active = .Some(rows.len()) }
+            rows.push((row,item))
+        }
+        true
+    })
+    if rows.is_empty() { return .Consume }
+    let current = active ?? (selected ?? rows.len())
+    let last = rows.len() - 1
+    let next = match key.key_code {
+        .ArrowUp | .ArrowLeft => if current == 0 || current > last { last } else { current - 1 },
+        .ArrowDown | .ArrowRight => if current >= last { 0u64 } else { current + 1 },
+        .Home => 0u64,
+        .End => last,
+        _ => {
+            if current > last { return .Consume }
+            let (row, item) = rows[current]
+            if item.disabled { return .Consume }
+            return list_commit(id, row, item.selected)
+        }
+    }
+    navigation = .Some(ListNavigation { list: id, row: rows[next].0, moved: current != next })
+    .Consume
+}
+
+priv fn list_click(
+    w: bevy.ecs.World<bevy.ui.UiNode>, list: bevy.ecs.Entity, original: bevy.ecs.Entity,
+    mut active: Option<(bevy.ecs.Entity, bevy.ecs.Entity)>
+) -> WidgetResponse {
+    let row = original
+    loop {
+        if w.matches_default_filters(row) && (try w.get(row)) is .Ok(node) {
+            if row != original && node.list_box.is_some() { return .Propagate }
+            if node.list_item is .Some(item) {
+                active = .Some((list,row))
+                if item.disabled { return .Propagate }
+                break
+            }
+        }
+        let .Some(parent) = w.parent(row) else { return .Propagate }
+        row = parent
+    }
+    let selected: Option<bevy.ecs.Entity> = .None
+    descendants(w, list, { id, node =>
+        if node.list_item is .Some(item) {
+            if !item.disabled && item.selected { selected = .Some(id); return false }
+        }
+        true
+    })
+    list_commit(list, row, selected == .Some(row))
+}
+
+pub fn UiWidgets.set_selected(
+    plugin: UiWidgets, w: bevy.ecs.World<bevy.ui.UiNode>, request: SetSelected
+) -> WidgetResponse {
+    let response: WidgetResponse = .Propagate
+    let event = request
+    w.trigger_entity(mut event, { mut on, mut e =>
+        if on.observer() != plugin.select_observer || !w.matches_default_filters(e.entity) || !w.matches_default_filters(e.row) { return }
+        let .Ok(list) = try w.get(e.entity) else { return }
+        if list.list_box.is_none() { return }
+        let .Ok(node) = try w.get(e.row) else { return }
+        if node.list_item is .Some(item) {
+            if !item.disabled { response = list_commit(e.entity, e.row, item.selected) }
+        }
+    })
+    move response
+}
+
+/// The stock observer selects a single row. Disabled descendants keep
+/// their existing selection, including in a multi-select list.
+pub fn listbox_update_selection(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, event: ValueChange<bevy.ecs.Entity>
+) {
+    let list = event.source
+    if !w.matches_default_filters(list) || !((try w.get(list)) is .Ok(group) && group.list_box.is_some()) {
+        let cursor = w.parent(event.value)
+        loop {
+            let .Some(id) = cursor else { return }
+            if w.matches_default_filters(id) && (try w.get(id)) is .Ok(n) && n.list_box.is_some() { list = id; break }
+            cursor = w.parent(id)
+        }
+    }
+    let updates: Vec<(bevy.ecs.Entity, ListItem)> = []
+    descendants(w, list, { id, node =>
+        if node.list_item is .Some(item) {
+            if !item.disabled && item.selected != (id == event.value) {
+                item.selected = id == event.value
+                updates.push((id, item))
+            }
+        }
+        true
+    })
+    for (id,item) in updates { let _ = w.modify(id, { mut n, _ => n.list_item = .Some(item) }) }
+}

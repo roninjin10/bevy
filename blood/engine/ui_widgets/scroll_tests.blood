@@ -1,0 +1,145 @@
+namespace bevy.ui_widgets
+
+priv struct ScrollFixture {
+    world: bevy.ecs.World<bevy.ui.UiNode>
+    widgets: UiWidgets
+    area: bevy.ecs.Entity
+    track: bevy.ecs.Entity
+    thumb: bevy.ecs.Entity
+    focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
+    visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    capture: bevy.picking.PointerCaptureMap = bevy.picking.PointerCaptureMap.new()
+}
+
+priv fn scroll_fixture(orientation: ControlOrientation) -> ScrollFixture fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError } {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut world)?
+    let area = world.spawn(bevy.ui.UiNode {
+        scroll_area: true,
+        style: bevy.ui.NodeGeometry {
+            overflow: bevy.ui.Overflow { x: .Hidden, y: .Scroll }, scroll: bevy.math.Vec2.new(40.0,60.0)
+        },
+        computed: bevy.ui.ComputedNode {
+            size: bevy.math.Vec2.new(220.0,180.0), content_size: bevy.math.Vec2.new(800.0,480.0),
+            scrollbar_size: bevy.math.Vec2.splat(20.0), inverse_scale_factor: 0.5
+        }
+    })?
+    let track = world.spawn(bevy.ui.UiNode {
+        scrollbar: .Some(Scrollbar { target: area, orientation, min_thumb_length: 32.0 }),
+        computed: bevy.ui.ComputedNode {
+            size: if orientation == .Vertical { bevy.math.Vec2.new(20.0,240.0) } else { bevy.math.Vec2.new(240.0,20.0) },
+            inverse_scale_factor: 0.5
+        }
+    })?
+    let thumb = world.spawn(bevy.ui.UiNode {
+        scrollbar_thumb: .Some(ScrollbarThumb {
+            border: bevy.ui.UiRect.all(.Percent(75.0)),
+            border_radius: bevy.ui.BorderRadius.all(bevy.ui.CornerRadius.circular(.Px(2.0)))
+        })
+    })?
+    world.add_child(track, thumb)?
+    ScrollFixture { world: move world, widgets, track, thumb, area }
+}
+
+priv fn scroll_event(mut f: ScrollFixture, target: bevy.ecs.Entity, kind: bevy.picking.PointerEventKind) -> WidgetResponse from {} {
+    let e = slider_pointer(target, kind)
+    f.widgets.pointer(mut f.world, e, mut f.capture, mut f.focus, mut f.visible, 2.0)
+}
+
+test "Scroll area receives bubbled line and pixel wheel input and clamps only axes with scroll overflow" {
+    let f = scroll_fixture(.Vertical)?
+    let child = f.world.spawn(bevy.ui.UiNode {})?
+    f.world.add_child(f.area, child)?
+    let hit = bevy.picking.HitData { camera: f.area, depth: 0.0 }
+    f.widgets.pixels_per_line = bevy.input.MouseScrollPixelsPerLine { value: 32.0 }
+    assert scroll_event(mut f, child, .Scroll { hit, unit: .Line, x: 3.0, y: -1.5, phase: .Moved }) == .Consume
+    assert f.world.get(f.area)?.style.scroll == bevy.math.Vec2.new(40.0,108.0)
+    assert scroll_event(mut f, child, .Scroll { hit, unit: .Pixel, x: 1.0, y: -64.0, phase: .Moved }) == .Consume
+    assert f.world.get(f.area)?.style.scroll == bevy.math.Vec2.new(40.0,150.0)
+    assert f.world.modify(f.area, { mut n, _ => n.style.overflow.x = .Scroll })
+    assert scroll_event(mut f, child, .Scroll { hit, unit: .Pixel, x: -300.0, y: 300.0, phase: .Moved }) == .Consume
+    assert f.world.get(f.area)?.style.scroll == bevy.math.Vec2.new(290.0,0.0)
+    let thumb = f.thumb
+    assert scroll_event(mut f, thumb, .Scroll { hit, unit: .Line, x: 0.0, y: 1.0, phase: .Moved }) == .Propagate
+}
+
+test "Scrollbar track pages account for the gutter and thumb capture uses total scaled distance from the start" {
+    let f = scroll_fixture(.Vertical)?
+    let hit = bevy.picking.HitData { camera: f.area, depth: 0.0 }
+    let thumb = f.thumb
+    let track = f.track
+    assert scroll_event(mut f, thumb, .Press { button: .Primary, hit, count: 1 }) == .Consume
+    assert f.world.get(f.area)?.style.scroll.y == 60.0
+    assert scroll_event(mut f, track, .Press { button: .Primary, hit, count: 1 }) == .Consume
+    assert f.world.get(f.area)?.style.scroll.y == 140.0
+    assert scroll_event(mut f, thumb, .DragStart { button: .Secondary, hit }) == .Consume
+    assert f.capture.is_captured(.Mouse)
+    let delta = bevy.math.Vec2.new(100.0,-80.0)
+    assert scroll_event(mut f, thumb, .Drag { button: .Secondary, distance: delta, delta }) == .Consume
+    assert f.world.get(f.area)?.style.scroll == bevy.math.Vec2.new(40.0,60.0)
+    assert scroll_event(mut f, thumb, .Drag { button: .Secondary, distance: delta, delta }) == .Consume
+    assert f.world.get(f.area)?.style.scroll.y == 60.0
+    assert scroll_event(mut f, thumb, .DragEnd { button: .Secondary, distance: delta }) == .Consume
+    assert !f.capture.is_captured(.Mouse)
+    assert scroll_event(mut f, thumb, .Drag { button: .Secondary, distance: delta, delta }) == .Consume
+    assert f.world.get(f.area)?.style.scroll.y == 60.0
+}
+
+test "Scrollbar layout scales the thumb, compresses borders, honors minimum length and leaves stable ticks" {
+    let f = scroll_fixture(.Horizontal)?
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.splat(600.0), scale_factor: 2.0 }
+    assert bevy.ui.update_computed_nodes(mut f.world, ctx, { _, mut _ => 0.0 }) == 1
+    let node = f.world.get(f.thumb)?
+    assert node.computed.size == bevy.math.Vec2.new(64.0,20.0)
+    assert node.computed.unrounded_size == node.computed.size && node.computed.inverse_scale_factor == 0.5
+    assert node.computed.border == bevy.ui.BorderRect.new(32.0,32.0,10.0,10.0)
+    assert node.computed.border_radius.top_left == bevy.math.Vec2.splat(4.0)
+    assert (node.global.affine.translation.x - (40.0 * 88.0 / 300.0 - 44.0) * 2.0).abs() < 0.0001
+    assert node.global.affine.translation.y == 0.0
+    f.world.clear_trackers()
+    assert bevy.ui.update_computed_nodes(mut f.world, ctx, { _, mut _ => 0.0 }) == 0
+    assert !f.world.bundle_changed(f.thumb)
+    assert f.world.modify(f.area, { mut a, _ => a.computed.content_size.x = 190.0 })
+    assert bevy.ui.update_computed_nodes(mut f.world, ctx, { _, mut _ => 0.0 }) == 1
+    assert f.world.get(f.thumb)?.computed.size == bevy.math.Vec2.new(240.0,20.0)
+    assert f.world.get(f.thumb)?.global.affine.translation.x == 0.0
+}
+
+test "Scrollbar vertical placement clamps offsets, while cancellation and stale targets never mutate scroll" {
+    let f = scroll_fixture(.Vertical)?
+    let ctx = bevy.ui.ValContext { scale_factor: 2.0 }
+    let hit = bevy.picking.HitData { camera: f.area, depth: 0.0 }
+    let thumb = f.thumb
+    let track = f.track
+    assert f.world.modify(f.area, { mut n, _ => n.style.scroll.y = 500.0 })
+    assert bevy.ui.update_computed_nodes(mut f.world, ctx, { _, mut _ => 0.0 }) == 1
+    assert f.world.get(thumb)?.computed.size == bevy.math.Vec2.new(20.0, 80.0)
+    assert f.world.get(thumb)?.global.affine.translation == bevy.math.Vec2.new(0.0, 80.0)
+    assert scroll_event(mut f, thumb, .DragStart { button: .Primary, hit }) == .Consume
+    assert scroll_event(mut f, thumb, .Cancel(hit)) == .Consume
+    assert f.world.get(thumb)?.scrollbar_thumb is .Some(t) && !t.drag.dragging
+    let delta = bevy.math.Vec2.new(0.0, -1000.0)
+    assert scroll_event(mut f, thumb, .Drag { button: .Primary, distance: delta, delta }) == .Consume
+    assert f.world.get(f.area)?.style.scroll.y == 500.0
+    assert f.world.despawn(f.area)
+    let fresh = f.world.spawn(bevy.ui.UiNode { scroll_area: true })?
+    assert scroll_event(mut f, track, .Press { button: .Primary, hit, count: 1 }) == .Consume
+    assert f.world.get(fresh)?.style.scroll == bevy.math.Vec2.splat(0.0)
+    assert bevy.ui.update_computed_nodes(mut f.world, ctx, { _, mut _ => 0.0 }) == 0
+}
+
+test "Scrollbar horizontal drag with a vanishing track clamps against the viewport" {
+    let f = scroll_fixture(.Horizontal)?
+    let hit = bevy.picking.HitData { camera: f.area, depth: 0.0 }
+    let track = f.track
+    let thumb = f.thumb
+    assert f.world.modify(track, { mut n, _ => n.computed.size.x = 0.0 })
+    assert scroll_event(mut f, track, .Press { button: .Primary, hit, count: 1 }) == .Consume
+    assert f.world.get(f.area)?.style.scroll.x == 40.0
+    assert scroll_event(mut f, thumb, .DragStart { button: .Middle, hit }) == .Consume
+    let delta = bevy.math.Vec2.new(2.0, 1.0)
+    assert scroll_event(mut f, thumb, .Drag { button: .Middle, distance: delta, delta }) == .Consume
+    assert f.world.get(f.area)?.style.scroll == bevy.math.Vec2.new(300.0,60.0)
+    assert scroll_event(mut f, thumb, .Drag { button: .Middle, distance: delta.scale(-1.0), delta }) == .Consume
+    assert f.world.get(f.area)?.style.scroll == bevy.math.Vec2.new(0.0,60.0)
+}

@@ -159,6 +159,17 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
 cursor_src=../crates/bevy_winit/src/cursor/custom_cursor.rs
 sed -n '/^pub(crate) fn calculate_effective_rect(/,/^}/p; /^pub(crate) fn extract_rgba_pixels(/,/^}/p; /^pub(crate) fn extract_and_transform_rgba_pixels(/,/^}/p; /^pub(crate) fn transform_hotspot(/,/^}/p' "$cursor_src" | sed 's/bytemuck::cast_ref::<\[u8; 4\], f32>(chunk)/f32::from_ne_bytes(*chunk)/;s/ops::round/f32::round/' > .blood/reference/cursor_image.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin cursor_image > .blood/reference/cursor_image.bin
+scrollbar_src=../crates/bevy_ui_widgets/src/scrollbar.rs
+sed -n '/^        fn size_and_pos(/,/^        }$/p; /^        fn adjust_scroll_pos(/,/^        }$/p' "$scrollbar_src" > .blood/reference/scrollbar.rs
+sed -n '/^fn nearest_delta(/,/^}/p' ../crates/bevy_ui/src/scroll_into_view.rs >> .blood/reference/scrollbar.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin scrollbar > .blood/reference/scrollbar.bin
+{
+    echo 'fn navigate(event: &Key, list_items: &[(Entity,bool,bool)], active_descendant: ActiveDescendant, focus_visible: &mut Visible, commands: &mut Changes) { let listbox = 9;'
+    sed -n '/^fn listbox_on_key_input(/,/^}/p' ../crates/bevy_ui_widgets/src/list.rs |
+        sed -n '/^        if event.state/,/^            let key_code/p; /^            if list_items.is_empty()/,/^        }$/p'
+    echo '}'
+} > .blood/reference/listbox.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin listbox > .blood/reference/listbox.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

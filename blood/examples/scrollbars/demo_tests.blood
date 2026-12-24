@@ -1,0 +1,69 @@
+namespace scrollbars
+
+priv fn shade_at(image: [u8], x: u64, y: u64, red: u8, blue: u8) -> bool {
+    let at = (640 * y + x) * 4
+    (image[at].to_f32() - red.to_f32()).abs() <= 1.0 &&
+        (image[at+1].to_f32() - red.to_f32()).abs() <= 1.0 &&
+        (image[at+2].to_f32() - blue.to_f32()).abs() <= 1.0 && image[at+3] == 255
+}
+
+priv fn thumb_range(image: [u8], vertical: bool, cross: u64) -> (u64,u64) {
+    let start = 640u64
+    let end = 0u64
+    for i in 0..(if vertical { 480u64 } else { 640u64 }) {
+        let x = if vertical { cross } else { i }
+        let y = if vertical { i } else { cross }
+        if shade_at(image,x,y,124,135) {
+            if i < start { start = i }
+            end = i
+        }
+    }
+    (start, end)
+}
+
+priv fn changed(a: [u8], b: [u8], start: u64, end: u64) -> u64 {
+    let count = 0u64
+    for y in start..end {
+        for x in 195..425 {
+            let at = (y * 640 + x) * 4
+            if a[at] != b[at] { count += 1 }
+        }
+    }
+    count
+}
+
+@target(os: "macos")
+test "Scrollbar demo clips text and icons, responds to wheel input, and lights the hovered thumb" {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let start = ui_example.capture(Showcase {}, .Headless)?
+        assert start.len() == 640 * 480 * 4
+        let (v0,v1) = thumb_range(start, true, 440)
+        let track = 0u64
+        for y in 255..450 { if shade_at(start,205,y,124,135) { track = y } }
+        assert v0 < 100 && v1 > v0 + 100 && v1 < 245
+        assert track > 300 && track < 420
+        let (h0,h1) = thumb_range(start, false, track-2)
+        assert h0 >= 195 && h0 < 205 && h1 > 285 && h1 < 340
+        let actions: Vec<ui_example.MouseStep> = [
+            .Move(240.0, 120.0), .Wheel(.Line, 0.0, -1.0),
+            .Move(235.0, (track-25).to_f64()), .Wheel(.Pixel, -38.0, 0.0),
+            .Move(50.0, 430.0)
+        ]
+        let moved = ui_example.capture_input(Showcase {}, .Headless, actions)?
+        let (v2,v3) = thumb_range(moved, true, 440)
+        let (h2,h3) = thumb_range(moved, false, track-2)
+        assert v2 > v0 + 30 && v3 > v1 + 30
+        assert h2 > h0 + 10 && h3 > h1 + 10
+        assert changed(start, moved, 90, 190) > 500
+        assert changed(start, moved, track-42, track-10) > 300
+        for y in 65..420 {
+            for x in [175u64,190,450,480] {
+                assert shade_at(moved,x,y,26,26)
+            }
+        }
+        let hover: Vec<ui_example.MouseStep> = [.Move(440.0, 120.0)]
+        let lit = ui_example.capture_input(Showcase {}, .Headless, hover)?
+        assert shade_at(lit,440,120,255,255)
+        assert ui_example.capture_input(Showcase {}, .Hidden, actions)? == moved
+    }
+}

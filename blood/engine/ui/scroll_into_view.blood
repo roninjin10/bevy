@@ -1,0 +1,87 @@
+namespace bevy.ui
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum ScrollIntoViewContainer { All, Nearest }
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct ScrollIntoView {
+    pub entity: bevy.ecs.Entity
+    pub container: ScrollIntoViewContainer = .All
+}
+
+pub fn ScrollIntoView.new(entity: bevy.ecs.Entity) -> ScrollIntoView { ScrollIntoView { entity } }
+
+/// An oversized target aligns its trailing edge when entering from above
+/// and its leading edge from below. If it spans the port, leave it alone.
+pub fn nearest_delta(start: f32, end: f32, view_start: f32, view_end: f32) -> f32 {
+    let fits = end - start <= view_end - view_start
+    let before = start < view_start
+    let after = end > view_end
+    if before && after { return 0.0 }
+    if (before && fits) || (after && !fits) { return start - view_start }
+    if before || after { end - view_end } else { 0.0 }
+}
+
+priv fn scroll_move(view: UiNode, ignore: IgnoreScroll, target: bevy.math.Rect, mut pos: bevy.math.Vec2) -> bevy.math.Vec2 {
+    let node = view.computed
+    let origin = view.global.affine.translation
+    let port = node.padding_box()
+    let min = port.min.add(origin)
+    let max = port.max.sub(node.scrollbar_size).add(origin)
+    let extent = node.content_size.add(node.scrollbar_size.min(node.size)).sub(node.size)
+        .add(node.border.min_inset).add(node.border.max_inset).max(bevy.math.Vec2.splat(0.0))
+    let current = node.scroll_position
+    let next = current
+    if view.style.overflow.x == .Scroll && !ignore.x {
+        let delta = nearest_delta(target.min.x, target.max.x, min.x, max.x)
+        next.x = (current.x + delta).clamp(0.0,extent.x)
+        if next.x != current.x { pos.x = next.x * node.inverse_scale_factor }
+    }
+    if view.style.overflow.y == .Scroll && !ignore.y {
+        let delta = nearest_delta(target.min.y, target.max.y, min.y, max.y)
+        next.y = (current.y + delta).clamp(0.0,extent.y)
+        if next.y != current.y { pos.y = next.y * node.inverse_scale_factor }
+    }
+    next.sub(current)
+}
+
+/// Resolve from the innermost port out. Move the target rectangle by the
+/// actual clamped displacement, so every ancestor sees the new position
+/// without a second layout pass. Return the number of updated views.
+pub fn ScrollIntoView.apply(request: ScrollIntoView, mut w: bevy.ecs.World<UiNode>) -> u64 {
+    if !w.matches_default_filters(request.entity) { return 0 }
+    let .Ok(node) = try w.get(request.entity) else { return 0 }
+    let target = bevy.math.Rect.from_center_size(node.global.affine.translation, node.computed.size)
+    let child = request.entity
+    let changed = 0u64
+    while w.parent(child) is .Some(parent) {
+        if !w.matches_default_filters(child) { break }
+        let ignore = IgnoreScroll {}
+        if (try w.get(child)) is .Ok(below) {
+            if below.fixed && !below.ghost { break }
+            ignore = below.style.ignore_scroll
+        }
+        child = parent
+        if !w.matches_default_filters(parent) { break }
+        let .Ok(view) = try w.get(parent) else { continue }
+        if view.style.overflow.x != .Scroll && view.style.overflow.y != .Scroll { continue }
+        let pos = view.style.scroll
+        let moved = scroll_move(view, ignore, target, mut pos)
+        if pos != view.style.scroll {
+            let _ = w.modify(parent, { mut n, _ => n.style.scroll = pos })
+            changed += 1
+        }
+        target.min = target.min.sub(moved)
+        target.max = target.max.sub(moved)
+        if request.container == .Nearest { break }
+    }
+    changed
+}
+
+pub fn scroll_navigated_focus(mut w: bevy.ecs.World<UiNode>, events: [bevy.input_focus.FocusEvent]) -> u64 {
+    let changed = 0u64
+    for event in events {
+        if event is .Gained(id, .Navigated) { changed += ScrollIntoView.new(id).apply(mut w) }
+    }
+    changed
+}

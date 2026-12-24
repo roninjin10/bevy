@@ -1,0 +1,85 @@
+namespace parity
+
+priv fn ui_listbox(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    if data.len() != 245760 { fail .UiListboxMismatch }
+    let compared: Option<()> = try compare_listbox(data)
+    if compared.is_none() { fail .UiListboxMismatch }
+}
+
+priv fn compare_listbox(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.HierarchyError
+} {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = bevy.ui_widgets.UiWidgets.install(mut world)?
+    let window = world.spawn_empty()?
+    let list = world.spawn(bevy.ui.UiNode {
+        style: bevy.ui.NodeGeometry { overflow: bevy.ui.Overflow { y: .Scroll } },
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(10.0), content_size: bevy.math.Vec2.splat(100.0) }
+    })?
+    let rows: Vec<bevy.ecs.Entity> = []
+    for j in 0..4 {
+        let id = world.spawn(bevy.ui.UiNode {
+            computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(2.0) },
+            global: bevy.ui.UiGlobalTransform { affine: bevy.math.Affine2 {
+                translation: bevy.math.Vec2.new(0.0,9.0 + j.to_f32()*10.0)
+            } }
+        })?
+        world.add_child(list,id)?
+        rows.push(id)
+    }
+    rows.push(world.spawn_empty()?)
+    let focus = bevy.input_focus.InputFocus.from_entity(list)
+    let messages = bevy.input.KeyboardMessages.new()
+    let reader = messages.keys.cursor()
+    let codes: Vec<bevy.input.KeyCode> = [.ArrowLeft,.ArrowUp,.ArrowRight,.ArrowDown,.Home,.End,.Space,.Enter,.NumpadEnter,.Tab]
+    for i in 0..61440 {
+        for j in 0..4 {
+            let bit = 1u64 << j
+            let item = bevy.ui_widgets.ListItem { selected: ((i / 16) & bit) != 0, disabled: (i & bit) != 0 }
+            let _ = world.modify(rows[j], { mut n, _ => n.list_item = .Some(item) })
+        }
+        let initial = i / 10240
+        let active: Option<bevy.ecs.Entity> = if initial == 0 { .None } else { .Some(rows[initial-1]) }
+        let _ = world.modify(list, { mut n, _ =>
+            n.list_box = .Some(bevy.ui_widgets.ListBox { active })
+            n.style.scroll.y = 0.0
+        })
+        let visible = bevy.input_focus.InputFocusVisible {}
+        let _ = messages.keys.write(bevy.input.KeyboardInput {
+            key_code: codes[i / 256 % 10], logical_key: .Enter, text: .None, window,
+            repeat: i / 2560 % 2 != 0, state: if i / 5120 % 2 == 0 { .Pressed } else { .Released }
+        })
+        let events = widgets.keyboard(mut world, mut focus, mut visible, messages.keys, mut reader)
+        messages.keys.clear()
+        let node = world.get(list)?
+        let .Some(state) = node.list_box else { fail .UiListboxMismatch }
+        let actual = [255u8,255,255,255]
+        actual[1] = if visible.value { 1 } else { 0 }
+        if events.len() > 1 { fail .UiListboxMismatch }
+        if events.len() == 1 {
+            actual[2] = 254
+            let event = events[0]
+            if event.selected() is .Some(change) {
+                if change.source != list || !change.is_final { fail .UiListboxMismatch }
+                for j in 0..4 { if rows[j] == change.value { actual[2] = j.to_u8() } }
+            } else if event is .Reselect(r) {
+                if r.source != list { fail .UiListboxMismatch }
+                for j in 0..4 { if rows[j] == r.row { actual[2] = (j + 4).to_u8() } }
+            }
+        }
+        if state.active.is_some() { actual[0] = 254 }
+        if node.style.scroll.y != 0.0 { actual[3] = 254 }
+        for j in 0..5 {
+            if state.active == .Some(rows[j]) { actual[0] = j.to_u8() }
+            if node.style.scroll.y == 5.0 + j.to_f32() * 10.0 { actual[3] = j.to_u8() }
+        }
+        for k in 0..4 {
+            let expected = data[i*4+k]
+            let got = actual[k]
+            if expected != got {
+                std.sys.Stdio.write_out("List key case $i field $k expected $expected got $got\n")?
+                fail .UiListboxMismatch
+            }
+        }
+    }
+}

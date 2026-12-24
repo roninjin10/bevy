@@ -1,0 +1,131 @@
+namespace bevy.ui_widgets
+
+priv struct ListFixture {
+    w: bevy.ecs.World<bevy.ui.UiNode>
+    widgets: UiWidgets
+    list: bevy.ecs.Entity
+    rows: Vec<bevy.ecs.Entity> = []
+    focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
+    visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    capture: bevy.picking.PointerCaptureMap = bevy.picking.PointerCaptureMap.new()
+}
+
+priv fn list_fixture() -> ListFixture fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut w)?
+    let list = w.spawn(bevy.ui.UiNode {
+        style: bevy.ui.NodeGeometry { overflow: bevy.ui.Overflow { y: .Scroll } },
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(40.0), content_size: bevy.math.Vec2.new(40.0,80.0) }
+    })?
+    let f = ListFixture { w: move w, widgets, list }
+    attach_list_box(mut f.w, list, ListBox {}, mut f.focus)?
+    for i in 0..4 {
+        let row = f.w.spawn(bevy.ui.UiNode {
+            list_item: .Some(ListItem { disabled: i == 1, selected: i == 2 }),
+            computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.splat(20.0) },
+            global: bevy.ui.UiGlobalTransform { affine: bevy.math.Affine2 {
+                translation: bevy.math.Vec2.new(0.0, i.to_f32() * 20.0 - 10.0)
+            } }
+        })?
+        f.w.add_child(list,row)?
+        f.rows.push(row)
+    }
+    move f
+}
+
+priv fn list_keys(mut f: ListFixture, codes: [bevy.input.KeyCode]) -> Vec<WidgetResponse> from {} {
+    let messages = bevy.input.KeyboardMessages.new()
+    let reader = messages.keys.cursor()
+    for code in codes { let _ = messages.keys.write(keystroke(code,.Enter,.None)) }
+    f.widgets.keyboard(mut f.w, mut f.focus, mut f.visible, messages.keys, mut reader)
+}
+
+test "List box keyboard navigation wraps through disabled rows without committing selection" {
+    let f = list_fixture()?
+    assert f.w.has_component(f.list, bevy.ecs.FOCUSABLE)
+    f.focus.set(f.list, .Navigated)
+    list_focus_changes(mut f.w, f.focus.process_recorded_changes())
+    assert f.w.get(f.list)?.list_box is .Some(list) && list.active == .Some(f.rows[2])
+    assert list_keys(mut f,[.ArrowUp,.Space]).is_empty()
+    assert f.visible.value && f.w.get(f.list)?.list_box is .Some(a) && a.active == .Some(f.rows[1])
+    let again = list_keys(mut f,[.ArrowRight,.NumpadEnter])
+    assert again.len() == 1 && again[0] == .Reselect(ReselectListRow { source: f.list, row: f.rows[2] })
+    assert list_keys(mut f,[.End]).is_empty()
+    assert f.w.get(f.list)?.style.scroll.y == 40.0
+    let changed = list_keys(mut f,[.ArrowDown,.Enter])
+    assert changed.len() == 1 && changed[0].selected() == .Some(ValueChange { source: f.list, value: f.rows[0], is_final: true })
+    assert f.w.get(f.rows[2])?.list_item is .Some(old) && old.selected
+    changed[0].self_update(mut f.w)
+    for i in 0..4 { assert f.w.get(f.rows[i])?.list_item is .Some(item) && item.selected == (i == 0) }
+    assert list_keys(mut f,[.Home,.ArrowLeft]).is_empty()
+    assert f.w.get(f.list)?.list_box is .Some(b) && b.active == .Some(f.rows[3])
+    f.focus.clear()
+    list_focus_changes(mut f.w, f.focus.process_recorded_changes())
+    assert f.w.get(f.list)?.list_box is .Some(c) && c.active.is_none()
+}
+
+test "List box pointer picks through captions, records disabled rows and emits reselection separately" {
+    let f = list_fixture()?
+    let caption = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.rows[1], caption)?
+    let disabled = f.widgets.pointer(mut f.w, control_event(caption,true),mut f.capture,mut f.focus,mut f.visible,1.0)
+    assert disabled == .Propagate && f.w.get(f.list)?.list_box is .Some(a) && a.active == .Some(f.rows[1])
+    let selected = f.widgets.pointer(mut f.w, control_event(f.rows[2],true),mut f.capture,mut f.focus,mut f.visible,1.0)
+    let request = SetSelected { entity: f.list, row: f.rows[2] }
+    assert selected == f.widgets.set_selected(f.w, request)
+    assert f.widgets.set_selected(f.w, SetSelected { entity: f.list, row: f.rows[1] }) == .Propagate
+    let observer = f.w.add_observer(bevy.reflect.TypeId.of<ReselectListRow>())?
+    let count = 0u64
+    selected.emit(f.w, { mut on, event =>
+        assert on.observer() == observer && on.original_event_target() == f.list
+        assert event is .Reselect(r) && r.row == f.rows[2]
+        count += 1
+    })
+    assert count == 1
+    f.w.add_child(f.rows[0], caption)?
+    let changed = f.widgets.pointer(mut f.w, control_event(caption,true),mut f.capture,mut f.focus,mut f.visible,1.0)
+    assert changed.selected() is .Some(change) && change.source == f.list && change.value == f.rows[0]
+    assert f.w.get(f.list)?.list_box is .Some(b) && b.active == .Some(f.rows[0])
+}
+
+test "List box focus skips disabled selections and falls back from a despawned active row" {
+    let f = list_fixture()?
+    let disabled = f.rows[1]
+    assert f.w.modify(disabled, { mut n, _ => n.list_item = .Some(ListItem { disabled: true, selected: true }) })
+    f.focus.set(f.list, .Pressed)
+    list_focus_changes(mut f.w, f.focus.process_recorded_changes())
+    assert f.w.get(f.list)?.list_box is .Some(lb) && lb.active == .Some(f.rows[2])
+    assert f.w.despawn(f.rows[2])
+    assert list_keys(mut f,[.ArrowDown]).is_empty()
+    assert f.w.get(f.list)?.list_box is .Some(lb) && lb.active == .Some(f.rows[3])
+    let changes = list_keys(mut f,[.Space])
+    assert changes.len() == 1
+    changes[0].self_update(mut f.w)
+    assert f.w.get(disabled)?.list_item is .Some(a) && a.selected
+    assert f.w.get(f.rows[3])?.list_item is .Some(b) && b.selected
+    let stale = SetSelected { entity: f.list, row: f.rows[2] }
+    assert f.widgets.set_selected(f.w, stale) == .Propagate
+    assert f.w.despawn(f.rows[0]) && f.w.despawn(f.rows[1]) && f.w.despawn(f.rows[3])
+    assert list_keys(mut f,[.ArrowLeft,.End,.Enter]).is_empty()
+}
+
+test "List box nested boundaries retain click ownership and update descendants from an external selection source" {
+    let f = list_fixture()?
+    let inner = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.rows[0],inner)?
+    attach_list_box(mut f.w, inner, ListBox { multi_select: true }, mut f.focus)?
+    let header = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(inner,header)?
+    assert f.widgets.pointer(mut f.w,control_event(header,true),mut f.capture,mut f.focus,mut f.visible,1.0) == .Propagate
+    assert f.w.get(f.list)?.list_box is .Some(outer) && outer.active.is_none()
+    let group = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(inner,group)?
+    let row = f.w.spawn(bevy.ui.UiNode { list_item: .Some(ListItem {}) })?
+    f.w.add_child(group,row)?
+    let click = f.widgets.pointer(mut f.w,control_event(row,true),mut f.capture,mut f.focus,mut f.visible,1.0)
+    assert click.selected() is .Some(c) && c.source == inner && c.value == row
+    listbox_update_selection(mut f.w,ValueChange { source: group, value: row, is_final: true })
+    assert f.w.get(row)?.list_item is .Some(item) && item.selected
+    assert f.w.get(f.rows[2])?.list_item is .Some(old) && old.selected
+    assert f.w.get(f.list)?.list_box is .Some(outer) && outer.active.is_none()
+}
