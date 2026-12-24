@@ -1,0 +1,125 @@
+namespace bevy.scene
+
+@derive(Copy)
+pub struct ScenePlugin {}
+
+pub fn ScenePlugin.build<S>(mut app: bevy.app.App<S>,move system: S) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.scene",move system,{ mut a,move run =>
+        a.add_system(.SpawnScene,move run)
+        .Ok(())
+    })?
+}
+
+priv linear struct PendingScene<B> {
+    entity: bevy.ecs.Entity
+    patch: ScenePatch<B>
+}
+
+pub linear struct QueuedScenes<B> {
+    priv pending: Vec<PendingScene<B>>
+    priv related: Vec<PendingList<B>>
+    priv lists: Vec<PendingList<B>>
+    priv requests: Vec<bevy.asset.AssetId<ResolvedScene<B>>> = []
+}
+
+@derive(Copy,Eq)
+pub enum SceneTarget { Single(bevy.ecs.Entity),Related(bevy.ecs.Entity),Independent }
+
+pub struct SceneReport {
+    pub target: SceneTarget
+    pub roots: Vec<bevy.ecs.Entity> = []
+    pub outcome: SceneOutcome
+}
+
+pub enum SceneOutcome {
+    Applied
+    Despawned
+    LoadFailed(bevy.asset.AssetIndex)
+    ResolveFailed(ResolveSceneError)
+    ApplyFailed(ApplySceneError)
+}
+
+pub fn QueuedScenes.new<B>() -> QueuedScenes<B> {
+    QueuedScenes {
+        pending: Vec.new_linear<PendingScene<B>>(),
+        related: Vec.new_linear<PendingList<B>>(),
+        lists: Vec.new_linear<PendingList<B>>()
+    }
+}
+
+pub fn QueuedScenes.len<B>(queue: QueuedScenes<B>) -> u64 { queue.pending.len_linear()+queue.related.len_linear()+queue.lists.len_linear() }
+
+pub fn QueuedScenes.release<B>(move queue: QueuedScenes<B>) {
+    let QueuedScenes { pending,related,lists,.. } = move queue
+    release_lists(move related)
+    release_lists(move lists)
+    for item in move pending {
+        let PendingScene { patch,.. } = move item
+        patch.release()
+    }
+}
+
+pub fn QueuedScenes.take_requests<B>(
+    mut queue: QueuedScenes<B>
+) -> Vec<bevy.asset.AssetId<ResolvedScene<B>>> {
+    std.mem.take(mut queue.requests)
+}
+
+pub fn QueuedScenes.queue_spawn_scene<B>(
+    mut queue: QueuedScenes<B>,mut world: bevy.ecs.World<B>,mut assets: bevy.asset.AssetServer<ResolvedScene<B>>,
+    move source: bevy.bsn.Bsn
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.asset.ParseAssetPathError } {
+    let patch = ScenePatch.load(mut assets,move source)?
+    errdefer { patch.release() }
+    let entity = world.spawn_empty()?
+    for id in patch.requested() { queue.requests.push(id) }
+    queue.pending.push_linear(PendingScene { entity,patch: move patch })
+    entity
+}
+
+priv fn finish_patch<B: SceneBundle + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Clone + std.Storable>(
+    move patch: ScenePatch<B>,entity: bevy.ecs.Entity,mut world: bevy.ecs.World<B>,
+    assets: bevy.asset.AssetServer<ResolvedScene<B>>,reg: bevy.ecs.ComponentRegistry<B>,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) -> SceneOutcome from {} {
+    defer { patch.release() }
+    if !world.contains(entity) { return .Despawned }
+    if patch.state(assets) is .Failed(id) { return .LoadFailed(id) }
+    if (try patch.resolve(assets,reg)) is .Err(e) { return .ResolveFailed(move e) }
+    let .Some(scene) = patch.resolved.take() else { return .ApplyFailed(.UnresolvedScene) }
+    if (try apply_to(move scene,mut world,entity,dispatch)) is .Err(e) { return .ApplyFailed(e) }
+    .Applied
+}
+
+/// A pending load does not prevent independent scenes from spawning.
+/// Never apply to a recycled entity index. Each completion carries the
+/// original entity and the stage that failed.
+pub fn QueuedScenes.spawn_queued<B: SceneBundle + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Clone + std.Storable>(
+    mut queue: QueuedScenes<B>,mut world: bevy.ecs.World<B>,assets: bevy.asset.AssetServer<ResolvedScene<B>>,
+    reg: bevy.ecs.ComponentRegistry<B>
+) -> Vec<SceneReport> from {} {
+    let reports: Vec<SceneReport> = []
+    spawn_pass(mut queue,mut world,assets,reg,mut reports,{ _,mut _,mut _ => })
+    move reports
+}
+
+priv fn spawn_pass<B: SceneBundle + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Clone + std.Storable>(
+    mut queue: QueuedScenes<B>,mut world: bevy.ecs.World<B>,assets: bevy.asset.AssetServer<ResolvedScene<B>>,
+    reg: bevy.ecs.ComponentRegistry<B>,mut reports: Vec<SceneReport>,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) {
+    let work = std.mem.replace(mut queue.pending,Vec.new_linear<PendingScene<B>>())
+    for item in move work {
+        if world.contains(item.entity) && item.patch.state(assets) == .Loading {
+            queue.pending.push_linear(move item)
+            continue
+        }
+        let PendingScene { entity,patch } = move item
+        let outcome = finish_patch(move patch,entity,mut world,assets,reg,dispatch)
+        let roots: Vec<bevy.ecs.Entity> = []
+        if outcome is .Applied { roots.push(entity) }
+        reports.push(SceneReport { target: .Single(entity),roots: move roots,outcome: move outcome })
+    }
+    spawn_lists(mut queue.related,mut reports,mut world,assets,reg,dispatch)
+    spawn_lists(mut queue.lists,mut reports,mut world,assets,reg,dispatch)
+}

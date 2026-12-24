@@ -1,0 +1,50 @@
+namespace bevy.scene
+
+test "Scene queue applies single scenes then related lists then independent lists even when enqueued in reverse" {
+    let w = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let parent = w.spawn_empty()?
+    let before = w.entity_count()
+    queue.queue_spawn_scene_list(mut assets,bevy.bsn.parse_list("[#One -- #Two]")?)?
+    queue.queue_spawn_related_scenes(parent,mut assets,bevy.bsn.parse_list("[#Three -- #Four]")?)?
+    assert w.entity_count() == before
+    let root = queue.queue_spawn_scene(mut w,mut assets,bevy.bsn.parse_bsn("#Single")?)?
+    assert queue.len() == 3
+    let reports = queue.spawn_queued(mut w,assets,reg)
+    assert reports.len() == 3 && reports[0].roots == [root]
+    assert reports[1].target == .Related(parent) && reports[1].roots == w.children(parent)
+    assert reports[2].target == .Independent && reports[2].roots.len() == 2
+    assert w.name(reports[1].roots[1]) == .Some("Four") && w.name(reports[2].roots[0]) == .Some("One")
+    assert w.entity_count() == before+5 && queue.len() == 0
+}
+
+test "Scene queue postpones a whole list, cancels missing parents and isolates resolution failures" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let count = world.entity_count()
+    let parent = world.spawn_empty()?
+    queue.queue_spawn_related_scenes(parent,mut assets,bevy.bsn.parse_list("[:\"shared\"]")?)?
+    queue.queue_spawn_scene_list(mut assets,bevy.bsn.parse_list("[#First -- :\"shared\"]")?)?
+    queue.queue_spawn_scene_list(mut assets,bevy.bsn.parse_list("[#Next -- Bad]")?)?
+    let ids = queue.take_requests()
+    assert ids.len() == 1 && world.despawn(parent)
+    let reports = queue.spawn_queued(mut world,assets,reg)
+    assert reports.len() == 2 && reports[0].outcome is .Despawned && reports[0].roots.is_empty()
+    assert reports[1].outcome is .ResolveFailed(.UnknownType("Bad"))
+    assert world.entity_count() == count && queue.len() == 1
+    assert assets.complete(ids[0],named("Last"),[])
+    assets.update(bevy.ecs.Tick { value: 1 })
+    let ready = queue.spawn_queued(mut world,assets,reg)
+    assert ready.len() == 1 && ready[0].outcome is .Applied && ready[0].roots.len() == 2
+    assert world.name(ready[0].roots[1]) == .Some("Last")
+    assets.update(bevy.ecs.Tick { value: 2 })
+    assert assets.get(ids[0]).is_none()
+}

@@ -1,0 +1,71 @@
+namespace bevy.scene
+
+priv fn scene_key(index: u64) -> bevy.ecs.SceneEntityReference {
+    bevy.ecs.SceneEntityReference.new("actors.blood",42,5,index,1)
+}
+
+test "Scene bindings resolve forward and cyclic links across roots and children with fresh identities per spawn" {
+    let world = bevy.ecs.World.new<Linked>()?
+    let a = ResolvedScene.new<Linked>()
+    let b = ResolvedScene.new<Linked>()
+    let c = ResolvedScene.new<Linked>()
+    a.bind(scene_key(1))
+    b.bind(scene_key(2))
+    c.bind(scene_key(3))
+    a.bind(scene_key(4))
+    let child = a.reference(.SceneEntityReference(scene_key(3)))?
+    let root = c.reference(.SceneEntityReference(scene_key(1)))?
+    let alias = b.reference(.SceneEntityReference(scene_key(4)))?
+    a.insert_template(.Edge(Link { target: child,foreign: child }))
+    a.insert_template(.Other(child))
+    c.insert_template(.Edge(Link { target: root,foreign: root }))
+    b.insert_template(.Edge(Link { target: alias,foreign: alias }))
+    b.add_child(move c)
+    let list = ResolvedSceneListRoot.new<Linked>()
+    list.scenes.push(move a)
+    list.scenes.push(move b)
+    let base = world.entity_count()
+    let _ = world.add_observer(bevy.reflect.TypeId.of<Ready>())?
+    let seen: Vec<bevy.ecs.Entity> = []
+    let roots = list.spawn_observed(mut world,.None,{ w,mut _,mut e =>
+        if seen.is_empty() {
+            let .Some(.Edge(link)) = w.get_typed(e.entity,bevy.reflect.TypeId.of<Link>()) else { assert false; return }
+            assert w.contains(link.target) && w.parent(link.target).is_none()
+        }
+        seen.push(e.entity)
+    })?
+    let nested = world.children(roots[1])[0]
+    assert seen == [roots[0],nested,roots[1]]
+    assert world.get_typed(roots[0],bevy.reflect.TypeId.of<Link>()) is .Some(.Edge(link)) && link.target == nested && link.foreign == child
+    assert world.get_typed(roots[0],bevy.reflect.TypeId.of<bevy.ecs.Entity>()) is .Some(.Other(raw)) && raw == child
+    assert world.get_typed(nested,bevy.reflect.TypeId.of<Link>()) is .Some(.Edge(t)) && t.target == roots[0]
+    assert world.get_typed(roots[1],bevy.reflect.TypeId.of<Link>()) is .Some(.Edge(t)) && t.target == roots[0]
+    let next = list.spawn(mut world)?
+    assert world.entity_count() == base+7
+    let second = world.children(next[1])[0]
+    assert second != nested && world.get_typed(next[0],bevy.reflect.TypeId.of<Link>()) is .Some(.Edge(t)) && t.target == second
+}
+
+test "Scene bindings support an existing root and direct external entity templates" {
+    let w = bevy.ecs.World.new<Linked>()?
+    let owner = w.spawn_empty()?
+    let external = w.spawn_empty()?
+    let root = ResolvedScene.new<Linked>()
+    root.bind(scene_key(1))
+    let child = ResolvedScene.new<Linked>()
+    let target = child.reference(.SceneEntityReference(scene_key(1)))?
+    child.insert_template(.Edge(Link { target,foreign: external }))
+    root.add_child(move child)
+    let direct = root.reference(.Entity(external))?
+    root.insert_template(.Edge(Link { target: direct,foreign: external }))
+    root.apply(mut w,owner)?
+    let id = w.children(owner)[0]
+    assert w.get_typed(id,bevy.reflect.TypeId.of<Link>()) is .Some(.Edge(t)) && t.target == owner
+    assert w.get_typed(owner,bevy.reflect.TypeId.of<Link>()) is .Some(.Edge(t)) && t.target == external
+    let bad = ResolvedScene.new<Linked>()
+    let slot = bad.reference(.None)?
+    bad.insert_template(.Edge(Link { target: slot,foreign: external }))
+    let count = w.entity_count()
+    assert (try bad.spawn(mut w)) is .Err(.Template(.Unspecified))
+    assert w.entity_count() == count
+}

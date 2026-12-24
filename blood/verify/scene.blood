@@ -1,0 +1,69 @@
+namespace parity
+
+priv fn scene_trace(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError,VerificationError } {
+    let at = 0u64
+    for i in 0..128 {
+        if at+2 > data.len() { fail .SceneMismatch }
+        let len = std.bytes.load_u16_le(data,at).to_u64()
+        at += 2
+        if at+len+2 > data.len() { fail .SceneMismatch }
+        let .Ok(source) = try std.bytes.to_str(data[at..at+len]) else { fail .SceneMismatch }
+        at += len
+        let n = std.bytes.load_u16_le(data,at).to_u64()
+        at += 2
+        if at+n > data.len() { fail .SceneMismatch }
+        let actual = scene_record(source,i >= 64) catch { _ => { fail .SceneMismatch } }
+        let bytes = actual.view_of()
+        if bytes != data[at..at+n] {
+            let j = 0u64
+            while j < n && j < bytes.len() && bytes[j] == data[at+j] { j += 1 }
+            std.sys.Stdio.write_out("Scene case $i source '$source' mismatch at byte $j of $n, got ${bytes.len()} bytes\n")?
+            fail .SceneMismatch
+        }
+        at += n
+    }
+    if at != data.len() { fail .SceneMismatch }
+}
+
+@derive(Copy,bevy.scene.SceneBundle,bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum SceneTracePiece { Value(u64) }
+
+priv fn ready_index(events: [bevy.ecs.Entity],id: bevy.ecs.Entity) -> u8 fails { VerificationError } {
+    for i in 0..events.len() { if events[i] == id && i < 255 { return i.to_u8() } }
+    fail .SceneMismatch
+}
+
+priv fn scene_record(source: str,queued: bool) -> std.bytes.Bytes from {}
+    fails { VerificationError,bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.asset.ParseAssetPathError,
+        bevy.bsn.ParseError,bevy.scene.ResolveSceneError,bevy.scene.ApplySceneError } {
+    let world = bevy.ecs.World.new<SceneTracePiece>()?
+    let reg = bevy.ecs.ComponentRegistry.new<SceneTracePiece>()?
+    let _ = world.add_observer(bevy.reflect.TypeId.of<bevy.scene.Ready>())?
+    let input = bevy.bsn.parse_list(source.clone())?
+    let events: Vec<bevy.ecs.Entity> = []
+    if queued {
+        let assets = bevy.asset.AssetServer.new<bevy.scene.ResolvedScene<SceneTracePiece>>()
+        defer { assets.deinit() }
+        let queue = bevy.scene.QueuedScenes.new<SceneTracePiece>()
+        defer { queue.release() }
+        queue.queue_spawn_scene_list(mut assets,move input)?
+        let reports = queue.spawn_queued_observed(mut world,mut assets,reg,{ _,mut _,mut e,mut _ =>
+            events.push(e.entity)
+        })?
+        if reports.len() != 1 || !(reports[0].outcome is .Applied) { fail .SceneMismatch }
+    } else {
+        let list = bevy.scene.resolve_list(input,reg)?
+        let _ = list.spawn_observed(mut world,.None,{ _,mut _,mut e => events.push(e.entity) })?
+    }
+    let out = std.bytes.Bytes.new()
+    for id in events {
+        let .Some(name) = world.name(id) else { fail .SceneMismatch }
+        out.push_str(name)
+        out.push_byte(0)
+        if world.parent(id) is .Some(p) { out.push_byte(ready_index(events,p)?) }
+        else { out.push_byte(255) }
+        for child in world.children(id) { out.push_byte(ready_index(events,child)?) }
+        out.push_byte(255)
+    }
+    move out
+}

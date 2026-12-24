@@ -1,0 +1,51 @@
+namespace bevy.scene
+
+test "Scene patch load retains nested cached dependencies, coalesces paths, waits and resolves once" {
+    let reg = registry()?
+    let server = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { server.deinit() }
+    let world = bevy.ecs.World.new<Piece>()?
+    let path = bevy.asset.AssetPath.parse("scene://gear/hat.bsn#Cap")?
+    {
+        let scene = bevy.bsn.parse_bsn("#Players Children [ :\"scene://gear/hat.bsn#Cap\" #A -- :\"scene://gear/./hat.bsn#Cap\" #B ]")?
+        let patch = ScenePatch.load(mut server,move scene)?
+        defer { patch.release() }
+        assert patch.dependency_count() == 2 && patch.requested().len() == 1
+        let .Some(id) = server.id_for_path(path) else { assert false; return }
+        assert patch.requested()[0] == id && server.load_state(id) == .Loading
+        assert patch.state(server) == .Loading
+        assert (try patch.spawn(mut world)) is .Err(.UnresolvedScene)
+        assert server.complete(id,resolve(bevy.bsn.parse_bsn("Stats{hits:7}")?,reg)?,[])
+        assert patch.state(server) == .Loading
+        server.update(bevy.ecs.Tick { value: 1 })
+        assert patch.state(server) == .Loaded
+        patch.resolve(server,reg)?
+        assert (try patch.resolve(server,reg)) is .Err(.MissingScene)
+        let root = patch.spawn(mut world)?
+        let children = world.children(root)
+        assert children.len() == 2 && world.name(children[0]) == .Some("A") && world.name(children[1]) == .Some("B")
+        for entity in children {
+            assert world.get_typed(entity,bevy.reflect.TypeId.of<Stats>()) is .Some(.Stats(s)) && s.hits == 7
+        }
+        let other = world.spawn_empty()?
+        patch.apply(mut world,other)?
+        assert world.name(other) == .Some("Players") && world.children(other).len() == 2
+    }
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert server.id_for_path(path).is_none()
+}
+
+test "Scene patch reports an indirect dependency failure even if the cached base has arrived" {
+    let server = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { server.deinit() }
+    let patch = ScenePatch.load(mut server,bevy.bsn.parse_bsn(":\"base\"")?)?
+    defer { patch.release() }
+    let child = server.reserve_load()
+    defer { child.release() }
+    assert server.complete(patch.requested()[0],named("Base"),[child.id()])
+    server.update(bevy.ecs.Tick { value: 1 })
+    assert patch.state(server) == .Loading
+    assert server.fail_load(child.id(),"missing child")
+    server.update(bevy.ecs.Tick { value: 2 })
+    assert patch.state(server) is .Failed(_)
+}

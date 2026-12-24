@@ -1,0 +1,69 @@
+namespace bevy.scene
+
+priv fn named(name: str) -> ResolvedScene<Piece> from {} {
+    let scene = ResolvedScene.new<Piece>()
+    scene.name = .Some(name.clone())
+    move scene
+}
+
+test "Scene spawning instantiates reusable components and ordered children, triggering Ready bottom up" {
+    let w = bevy.ecs.World.new<Piece>()?
+    let before = w.entity_count()
+    let watcher = w.add_observer(bevy.reflect.TypeId.of<Ready>())?
+    let root = named("Player")
+    root.insert_template(.Score(12))
+    let sword = named("Sword")
+    sword.insert_template(.Caption("steel"))
+    sword.add_child(named("Blade"))
+    root.add_child(move sword)
+    root.add_child(named("Shield"))
+    let seen: Vec<str> = []
+    let player = root.spawn_observed(mut w,{ world,mut on,mut event =>
+        assert on.observer() == watcher && event.entity == on.original_event_target()
+        let .Some(name) = world.name(event.entity) else { assert false; return }
+        if name == "Sword" {
+            assert world.children(event.entity).len() == 1
+            assert world.parent(event.entity).is_some()
+            assert world.get_typed(event.entity,bevy.reflect.TypeId.of<str>()) is .Some(.Caption(v)) && v == "steel"
+        }
+        seen.push(name.to_owned())
+    })?
+    assert seen == ["Blade","Sword","Shield","Player"]
+    let ids = w.children(player)
+    assert ids.len() == 2 && w.name(ids[0]) == .Some("Sword") && w.name(ids[1]) == .Some("Shield")
+    let second = root.spawn(mut w)?
+    assert w.despawn(player) && w.entity_count() == before+5
+    assert w.get_typed(second,bevy.reflect.TypeId.of<u64>()) is .Some(.Score(12))
+    assert w.children(second).len() == 2 && !w.contains(ids[0])
+}
+
+test "Scene apply replaces included component slots, preserving other live state and prior children" {
+    let w = bevy.ecs.World.new<Piece>()?
+    let before = w.entity_count()
+    let entity = w.spawn_typed([.Score(42),.Stats(Stats { hits: 10 })])?
+    let child = w.spawn_empty()?
+    w.add_child(entity,child)?
+    let update = named("Wizard")
+    update.insert_template(.Score(12))
+    update.add_child(named("Staff"))
+    update.apply(mut w,entity)?
+    assert w.get_typed(entity,bevy.reflect.TypeId.of<u64>()) is .Some(.Score(12))
+    assert w.get_typed(entity,bevy.reflect.TypeId.of<Stats>()) is .Some(.Stats(t)) && t.hits == 10
+    let children = w.children(entity)
+    assert children.len() == 2 && children[0] == child && w.name(children[1]) == .Some("Staff")
+    assert w.despawn(entity)
+    assert (try update.apply(mut w,entity)) is .Err(.Component(.NotSpawned))
+    assert w.entity_count() == before
+}
+
+@derive(Copy,bevy.ecs.ComponentSet,SceneBundle)
+priv enum Duplicate { A(u32),B(u32) }
+
+test "Scene spawn discards a newly allocated entity on component failure" {
+    let w = bevy.ecs.World.new<Duplicate>()?
+    let before = w.entity_count()
+    let scene = ResolvedScene.new<Duplicate>()
+    scene.insert_template(.A(8))
+    assert (try scene.spawn(mut w)) is .Err(.Component(.DuplicateType))
+    assert w.entity_count() == before
+}

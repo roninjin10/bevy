@@ -1,0 +1,132 @@
+namespace bevy.scene
+
+pub enum ResolveSceneError {
+    UnknownType(str)
+    UnknownRelationship(str)
+    MissingSceneDependency(str)
+    MissingScene
+    MissingDefault(str)
+    InvalidAssetPath(bevy.asset.ParseAssetPathError)
+    MultipleCached(str)
+    LateCached(str)
+    Clone(bevy.reflect.ReflectCloneError)
+    Decode(bevy.reflect.DeserializeError)
+    Patch(bevy.reflect.ApplyError)
+    Build(bevy.ecs.ReflectComponentError)
+}
+
+// Lower into the reflection reader's value representation. This avoids
+// formatting text and parsing it a second time and shares range checks.
+priv fn as_value(value: bevy.bsn.BsnValue) -> bevy.ron.Value from {} fails { ResolveSceneError } {
+    match value {
+        .Int(n) => {
+            if n.high != 0 { fail .Decode(.OutOfRange("u64")) }
+            .Unsigned(n.low)
+        },
+        .Float(n) => .Float(n),
+        .String(s) => .Text(s.clone()),
+        .Bool(b) => .Ident(if b { "true" } else { "false" }),
+        .Type(t) => template_value(t,false)?,
+    }
+}
+
+priv fn template_value(t: bevy.bsn.BsnType,scalar: bool) -> bevy.ron.Value from {} fails { ResolveSceneError } {
+    let path = t.path.segments
+    if path.is_empty() { fail .UnknownType("") }
+    let name = t.variant.clone() ?? path[path.len()-1].clone()
+    match t.fields {
+        .Unit => .Ident(move name),
+        .NamedFields(fields) => {
+            let pairs = Vec.with_capacity<(str,bevy.ron.Value)>(fields.len())
+            for field in fields { pairs.push((field.name.clone(),as_value(field.value)?)) }
+            .RepeatedRecord(move name,move pairs,0)
+        },
+        .UnnamedFields(fields) => {
+            if scalar && fields.len() == 1 { return as_value(fields[0])? }
+            let items = Vec.with_capacity<bevy.ron.Value>(fields.len())
+            for field in fields { items.push(as_value(field)?) }
+            .Tuple(move name,move items)
+        },
+    }
+}
+
+priv fn lookup(types: bevy.reflect.TypeRegistry,path: str) -> bevy.reflect.TypeId from {} fails { ResolveSceneError } {
+    if types.get_with_type_path(path) is .Some(entry) { return entry.id.clone() }
+    if types.get_with_short_type_path(path) is .Some(entry) { return entry.id.clone() }
+    fail .UnknownType(path.clone())
+}
+
+priv fn merge_patch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut templates: Map<bevy.reflect.TypeId,bevy.reflect.DynamicValue>,reg: bevy.ecs.ComponentRegistry<B>,
+    root: ResolvedScene<B>,t: bevy.bsn.BsnType
+) fails { ResolveSceneError } {
+    let path = t.path.to_type_path()
+    let id = lookup(reg.types,path)?
+    if !templates.contains(id) {
+        let .Some(component) = reg.get(id) else { fail .UnknownType(move path) }
+        if root.indices.lookup(component.slot_index()) is .Some(slot) {
+            let value = bevy.ecs.ReflectComponents.snapshot(root.components[slot]) catch { e => { fail .Clone(move e) } }
+            templates.insert(id.clone(),move value)
+        } else if reg.types.make_default(id) is .Some(base) {
+            templates.insert(id.clone(),move base)
+        }
+    }
+    if t.fields is .Unit {
+        if !templates.contains(id) { fail .MissingDefault(move path) }
+        return
+    }
+    let raw = template_value(t,reg.types.get_type_info(id) is .Some(.Opaque))?
+    let value = reg.types.from_ron(id,raw) catch { e => { fail .Decode(move e) } }
+    if templates.index_of_opt(id) is .Some(index) {
+        let items = templates.values_view_mut()
+        items[index].try_apply(value) catch { e => { fail .Patch(move e) } }
+    } else { templates.insert(move id,move value) }
+}
+
+pub fn resolve<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    source: bevy.bsn.Bsn,reg: bevy.ecs.ComponentRegistry<B>
+) -> ResolvedScene<B> from {} fails { ResolveSceneError } {
+    resolve_with(source,reg,{ _ => .None })?
+}
+
+/// The caller supplies the asset lookup. A cached prototype is copied
+/// once at resolution so later edits cannot change an existing instance.
+pub fn resolve_with<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    source: bevy.bsn.Bsn,reg: bevy.ecs.ComponentRegistry<B>,
+    cached: (bevy.asset.AssetPath) -> Option<ResolvedScene<B>> from {}
+) -> ResolvedScene<B> from {} fails { ResolveSceneError } {
+    let root = ResolvedScene.new<B>()
+    let inherited: Option<str> = .None
+    let started = false
+    let templates = Map.new<bevy.reflect.TypeId,bevy.reflect.DynamicValue>()
+    for entry in source.entries {
+        match entry {
+            .Name(name) => root.name = .Some(name.clone()),
+            .CachedScene(.Asset(path)) => {
+                let asset = bevy.asset.AssetPath.parse(path) catch { e => { fail .InvalidAssetPath(e) } }
+                let .Some(base) = cached(asset) else { fail .MissingSceneDependency(path.clone()) }
+                if inherited is .Some(first) { fail .MultipleCached(first.clone()) }
+                if started { fail .LateCached(path.clone()) }
+                inherited = .Some(path.clone())
+                root = move base
+            },
+            .FromTemplatePatch(t) => merge_patch(mut templates,reg,root,t)?,
+            .RelatedSceneList { relationship_target_path,scene_list } => {
+                let path = relationship_target_path.to_type_path()
+                if path != "Children" && path != "bevy_ecs::hierarchy::Children" && path != "bevy_ecs::prelude::Children" {
+                    fail .UnknownRelationship(move path)
+                }
+                for child in scene_list { root.add_child(resolve_with(child,reg,cached)?) }
+            },
+        }
+        started = true
+    }
+    let values = templates.values_view()
+    let keys = templates.keys_view()
+    for i in 0..keys.len() {
+        let .Some(component) = reg.get(keys[i]) else { fail .UnknownType(keys[i].canonical.clone()) }
+        let value = component.build_value(values[i]) catch { e => { fail .Build(move e) } }
+        root.insert_template(move value)
+    }
+    move root
+}

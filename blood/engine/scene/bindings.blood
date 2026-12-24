@@ -1,0 +1,52 @@
+namespace bevy.scene
+
+priv struct Bindings {
+    keys: Vec<bevy.ecs.SceneEntityReference> = []
+    targets: Vec<bevy.ecs.EntityTemplate> = []
+}
+
+pub fn ResolvedScene.bind<B>(mut scene: ResolvedScene<B>,move key: bevy.ecs.SceneEntityReference) {
+    scene.bindings.keys.push(move key)
+}
+
+/// Use the reserved placeholder index and a node-local generation as a
+/// temporary token in a marked entity field. Resolve it only at spawn.
+pub fn ResolvedScene.reference<B>(
+    mut scene: ResolvedScene<B>,move target: bevy.ecs.EntityTemplate
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError } {
+    if scene.bindings.targets.len() >= 4294967295 { fail .TooManyEntities }
+    let token = bevy.ecs.Entity.new(bevy.ecs.PLACEHOLDER.index_u32(),scene.bindings.targets.len().to_u32())?
+    scene.bindings.targets.push(move target)
+    token
+}
+
+priv fn acquire<B>(
+    mut world: bevy.ecs.World<B>,refs: bevy.ecs.SceneEntityReferences,bindings: Bindings
+) -> (bevy.ecs.Entity,bool) fails { ApplySceneError } {
+    if !bindings.keys.is_empty() && refs.lookup(bindings.keys[0]) is .Some(existing) {
+        return (existing,false)
+    }
+    let fresh = world.spawn_empty() catch { e => { fail .Entity(e) } }
+    (fresh,true)
+}
+
+priv fn insert_bound<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    mut world: bevy.ecs.World<B>,mut refs: bevy.ecs.SceneEntityReferences,id: bevy.ecs.Entity,
+    move bindings: Bindings,move components: Vec<B>,move name: Option<str>
+) fails { ApplySceneError } {
+    for key in bindings.keys { refs.set(key,id) }
+    if bindings.targets.is_empty() {
+        world.insert_bundle(id,move components) catch { e => { fail .Component(e) } }
+    } else {
+        let mapper = bevy.ecs.EntityMapper.new()
+        for i in 0..bindings.targets.len() {
+            let token = bevy.ecs.Entity.new(bevy.ecs.PLACEHOLDER.index_u32(),i.to_u32()) catch { e => { fail .Entity(e) } }
+            let target = bindings.targets[i].build_template(mut refs,mut world) catch { e => { fail .Template(e) } }
+            mapper.set_mapped(token,target)
+        }
+        let mapped = Vec.with_capacity<B>(components.len())
+        for value in move components { mapped.push(SceneBundle.map_scene_entities<B>(move value,mut mapper)) }
+        world.insert_bundle(id,move mapped) catch { e => { fail .Component(e) } }
+    }
+    if move name is .Some(label) { world.insert_input(id,[.Name(move label)]) catch { e => { fail .Component(e) } } }
+}

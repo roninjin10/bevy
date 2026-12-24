@@ -1,0 +1,43 @@
+namespace bevy.scene
+
+test "Scene commands queued by Ready observers finish in the same spawn stage without spinning on pending assets" {
+    let w = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let _ = w.add_observer(bevy.reflect.TypeId.of<Ready>())?
+    let first = queue.queue_spawn_scene(mut w,mut assets,bevy.bsn.parse_bsn("#Start")?)?
+    let next = bevy.bsn.parse_bsn("#Next")?
+    let late = bevy.bsn.parse_bsn(":\"waiting\"")?
+    let children = bevy.bsn.parse_list("[#Left -- #Right]")?
+    let last = bevy.bsn.parse_list("[#Last]")?
+    let seen: Vec<str> = []
+    let reports = queue.spawn_queued_observed(mut w,mut assets,reg,{ world,mut on,mut event,mut commands =>
+        assert on.original_event_target() == event.entity
+        let .Some(label) = world.name(event.entity) else { assert false; return }
+        seen.push(label.to_owned())
+        if label == "Start" {
+            commands.queue_spawn_related_scenes(first,children.clone())
+            commands.queue_spawn_scene(next.clone())
+            commands.queue_spawn_scene(late.clone())
+        }
+        if label == "Left" {
+            assert world.parent(event.entity) == .Some(first)
+            commands.queue_spawn_scene_list(last.clone())
+        }
+    })?
+    assert seen == ["Start","Next","Left","Right","Last"]
+    assert reports.len() == 4 && reports[0].target == .Single(first)
+    assert reports[2].roots == w.children(first) && reports[3].target == .Independent
+    assert queue.len() == 1
+    let ids = queue.take_requests()
+    assert ids.len() == 1 && assets.complete(ids[0],named("Late"),[])
+    assets.update(bevy.ecs.Tick { value: 1 })
+    let finished = queue.spawn_queued_observed(mut w,mut assets,reg,{ world,mut _,mut e,mut _ =>
+        assert world.name(e.entity) == .Some("Late")
+        seen.push("Late")
+    })?
+    assert finished.len() == 1 && seen.len() == 6 && queue.len() == 0
+}

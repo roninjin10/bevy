@@ -1,0 +1,131 @@
+namespace parity
+
+priv fn bsn_trace(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError,VerificationError } {
+    let at = 0u64
+    for i in 0..2048 {
+        if at+2 > data.len() { fail .BsnMismatch }
+        let len = std.bytes.load_u16_le(data,at).to_u64()
+        at += 2
+        if at+len+2 > data.len() { fail .BsnMismatch }
+        let .Ok(source) = try std.bytes.to_str(data[at..at+len]) else { fail .BsnMismatch }
+        at += len
+        let n = std.bytes.load_u16_le(data,at).to_u64()
+        at += 2
+        if at+n > data.len() { fail .BsnMismatch }
+        let actual = bsn_record(source)
+        let bytes = actual.view_of()
+        if bytes != data[at..at+n] {
+            let j = 0u64
+            while j < n && j < bytes.len() && bytes[j] == data[at+j] { j += 1 }
+            std.sys.Stdio.write_out("BSN case $i source '$source' mismatch at byte $j of $n, got ${bytes.len()} bytes\n")?
+            fail .BsnMismatch
+        }
+        at += n
+    }
+    if at != data.len() { fail .BsnMismatch }
+}
+
+priv fn bsn_text(mut out: std.bytes.Bytes,text: str) {
+    out.push_u16_le(text.len().to_u16())
+    out.push_str(text)
+}
+
+priv fn bsn_int(mut out: std.bytes.Bytes,n: bevy.bsn.Int) {
+    out.push_byte(4)
+    out.push_u64_le(n.low)
+    out.push_u64_le(n.high)
+}
+
+priv fn bsn_token(mut out: std.bytes.Bytes,token: bevy.bsn.Token) {
+    match token {
+        .Bool(v) => { out.push_byte(1); out.push_byte(if v { 1 } else { 0 }) },
+        .Ident(s) => { out.push_byte(2); bsn_text(mut out,s) },
+        .StringLit(s) => { out.push_byte(3); bsn_text(mut out,s) },
+        .Int(n) => bsn_int(mut out,n),
+        .Float(n) => { out.push_byte(5); out.push_u64_le(n.to_bits()) },
+        _ => bsn_text(mut out,bevy.reflect.VariantName.variant_name(token)),
+    }
+}
+
+priv fn bsn_path(mut out: std.bytes.Bytes,path: bevy.bsn.Path) {
+    out.push_byte(if path.leading_colon { 1 } else { 0 })
+    bsn_text(mut out,path.to_type_path())
+}
+
+priv fn bsn_value(mut out: std.bytes.Bytes,value: bevy.bsn.BsnValue) {
+    match value {
+        .Bool(b) => bsn_token(mut out,.Bool(b)),
+        .String(s) => { out.push_byte(3); bsn_text(mut out,s) },
+        .Int(n) => bsn_int(mut out,n),
+        .Float(n) => bsn_token(mut out,.Float(n)),
+        .Type(t) => { out.push_byte(6); bsn_type(mut out,t) },
+    }
+}
+
+priv fn bsn_type(mut out: std.bytes.Bytes,t: bevy.bsn.BsnType) {
+    bsn_path(mut out,t.path)
+    if t.variant.is_some() { out.push_byte(255) }
+    match t.fields {
+        .Unit => out.push_byte(0),
+        .NamedFields(fields) => {
+            out.push_byte(1)
+            out.push_u16_le(fields.len().to_u16())
+            for field in fields { bsn_text(mut out,field.name); bsn_value(mut out,field.value) }
+        },
+        .UnnamedFields(fields) => {
+            out.push_byte(2)
+            out.push_u16_le(fields.len().to_u16())
+            for field in fields { bsn_value(mut out,field) }
+        },
+    }
+}
+
+priv fn bsn_scene(mut out: std.bytes.Bytes,scene: bevy.bsn.Bsn) {
+    out.push_u16_le(scene.entries.len().to_u16())
+    for entry in scene.entries {
+        match entry {
+            .Name(name) => { out.push_byte(1); bsn_text(mut out,name) },
+            .CachedScene(.Asset(asset)) => { out.push_byte(2); bsn_text(mut out,asset) },
+            .FromTemplatePatch(t) => { out.push_byte(3); bsn_type(mut out,t) },
+            .RelatedSceneList { relationship_target_path,scene_list } => {
+                out.push_byte(4)
+                bsn_path(mut out,relationship_target_path)
+                out.push_u16_le(scene_list.len().to_u16())
+                for child in scene_list { bsn_scene(mut out,child) }
+            },
+        }
+    }
+}
+
+priv fn bsn_record(s: str) -> std.bytes.Bytes from {} {
+    let out = std.bytes.Bytes.new()
+    let lexer = bevy.bsn.Lexer.new(s.clone())
+    loop {
+        match (try lexer.next()) {
+            .Ok(.Some(item)) => {
+                out.push_byte(1)
+                out.push_u16_le(item.span.offset.to_u16())
+                out.push_u16_le(item.span.line.to_u16())
+                bsn_text(mut out,item.span.fragment)
+                bsn_token(mut out,item.token)
+            },
+            .Ok(.None) => { break },
+            .Err(.UnexpectedChar(c)) => { out.push_byte(2); out.push_u32_le(c); break },
+        }
+    }
+    out.push_byte(0)
+    let stream = bevy.bsn.ParseStream.new(s.clone())
+    match (try stream.parse<bevy.bsn.Bsn>()) {
+        .Ok(scene) => { out.push_byte(0); bsn_scene(mut out,scene) },
+        .Err(.LexError(.UnexpectedChar(c))) => { out.push_byte(1); out.push_u32_le(c) },
+        .Err(.UnexpectedToken(t)) => { out.push_byte(2); out.push_u16_le(t.span.offset.to_u16()) },
+        .Err(.EndOfInput) => out.push_byte(3),
+        .Err(.SpannedMessage { message,token }) => {
+            out.push_byte(4)
+            bsn_text(mut out,message)
+            out.push_u16_le(token.span.offset.to_u16())
+        },
+        .Err(.Message(message)) => { out.push_byte(5); bsn_text(mut out,message) },
+    }
+    move out
+}

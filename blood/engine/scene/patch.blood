@@ -1,0 +1,115 @@
+namespace bevy.scene
+
+/// Retain a strong handle per dependency until the patch is released.
+/// requested() contains only fresh loads for an asset provider to start.
+pub linear struct ScenePatch<B> {
+    priv source: Option<bevy.bsn.Bsn>
+    priv dependencies: Dependencies<B>
+    priv resolved: Option<ResolvedScene<B>> = .None
+}
+
+priv fn collect_dependencies(source: bevy.bsn.Bsn,mut paths: Vec<bevy.asset.AssetPath>)
+    fails { bevy.asset.ParseAssetPathError } {
+    for entry in source.entries {
+        match entry {
+            .CachedScene(.Asset(path)) => paths.push(bevy.asset.AssetPath.parse(path)?),
+            .RelatedSceneList { scene_list,.. } => {
+                for child in scene_list { collect_dependencies(child,mut paths)? }
+            },
+            _ => {},
+        }
+    }
+}
+
+pub fn ScenePatch.load<B>(
+    mut assets: bevy.asset.AssetServer<ResolvedScene<B>>,move source: bevy.bsn.Bsn
+) -> ScenePatch<B> from {} fails { bevy.asset.ParseAssetPathError } {
+    let paths: Vec<bevy.asset.AssetPath> = []
+    collect_dependencies(source,mut paths)?
+    ScenePatch { source: .Some(move source),dependencies: request_dependencies(mut assets,paths) }
+}
+
+priv linear struct Dependencies<B> {
+    priv handles: Vec<bevy.asset.Handle<ResolvedScene<B>>>
+    priv fresh: Vec<bevy.asset.AssetId<ResolvedScene<B>>> = []
+}
+
+priv fn request_dependencies<B>(
+    mut assets: bevy.asset.AssetServer<ResolvedScene<B>>,paths: [bevy.asset.AssetPath]
+) -> Dependencies<B> from {} {
+    let patch = Dependencies { handles: Vec.new_linear<bevy.asset.Handle<ResolvedScene<B>>>() }
+    for path in paths {
+        let (handle,start) = assets.request(path)
+        if start { patch.fresh.push(handle.id()) }
+        patch.handles.push_linear(move handle)
+    }
+    move patch
+}
+
+priv fn release_dependencies<B>(move patch: Dependencies<B>) {
+    let Dependencies { handles,.. } = move patch
+    for handle in move handles { handle.release() }
+}
+
+priv fn count_dependencies<B>(patch: Dependencies<B>) -> u64 { patch.handles.len_linear() }
+
+priv fn requested_dependencies<B>(patch: Dependencies<B>) -> [bevy.asset.AssetId<ResolvedScene<B>>] from { patch } {
+    patch.fresh
+}
+
+priv fn dependency_state<B>(
+    patch: Dependencies<B>,assets: bevy.asset.AssetServer<ResolvedScene<B>>
+) -> bevy.asset.LoadState {
+    let pending = false
+    for handle in patch.handles.view_linear() {
+        let .Some(states) = assets.states(handle.id()) else { pending = true; continue }
+        if states.asset is .Failed(_) { return states.asset }
+        if states.recursive is .Failed(_) { return states.recursive }
+        if states.asset != .Loaded || states.recursive != .Loaded { pending = true }
+    }
+    if pending { .Loading } else { .Loaded }
+}
+
+pub fn ScenePatch.release<B>(move patch: ScenePatch<B>) {
+    let ScenePatch { dependencies,.. } = move patch
+    release_dependencies(move dependencies)
+}
+
+pub fn ScenePatch.dependency_count<B>(patch: ScenePatch<B>) -> u64 { count_dependencies(patch.dependencies) }
+
+pub fn ScenePatch.requested<B>(patch: ScenePatch<B>) -> [bevy.asset.AssetId<ResolvedScene<B>>] from { patch } {
+    requested_dependencies(patch.dependencies)
+}
+
+pub fn ScenePatch.state<B>(
+    patch: ScenePatch<B>,assets: bevy.asset.AssetServer<ResolvedScene<B>>
+) -> bevy.asset.LoadState { dependency_state(patch.dependencies,assets) }
+
+priv fn cached_scene<B: SceneBundle>(
+    assets: bevy.asset.AssetServer<ResolvedScene<B>>,path: bevy.asset.AssetPath
+) -> Option<ResolvedScene<B>> from {} {
+    let id = assets.id_for_path(path)?
+    let scene = assets.get(id)?
+    .Some(SceneBundle.copy_scene<B>(scene))
+}
+
+pub fn ScenePatch.resolve<B: SceneBundle + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Clone + std.Storable>(
+    mut patch: ScenePatch<B>,assets: bevy.asset.AssetServer<ResolvedScene<B>>,reg: bevy.ecs.ComponentRegistry<B>
+) fails { ResolveSceneError } {
+    let .Some(source) = patch.source.take() else { fail .MissingScene }
+    patch.resolved = .Some(resolve_with(source,reg,{ path => cached_scene(assets,path) })?)
+}
+
+pub fn ScenePatch.spawn<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    patch: ScenePatch<B>,mut world: bevy.ecs.World<B>
+) -> bevy.ecs.Entity fails { ApplySceneError } {
+    let .Some(scene) = patch.resolved else { fail .UnresolvedScene }
+    scene.spawn(mut world)?
+}
+
+pub fn ScenePatch.apply<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    patch: ScenePatch<B>,mut world: bevy.ecs.World<B>,entity: bevy.ecs.Entity
+) fails { ApplySceneError } {
+    let .Some(scene) = patch.resolved else { fail .UnresolvedScene }
+    scene.apply(mut world,entity)?
+}

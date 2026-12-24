@@ -1,0 +1,98 @@
+namespace bevy.scene
+
+@derive(Copy)
+pub enum ApplySceneError {
+    Entity(bevy.ecs.EntityError)
+    Component(bevy.ecs.ComponentError)
+    Hierarchy(bevy.ecs.HierarchyError)
+    Template(bevy.ecs.EntityTemplateError)
+    UnresolvedScene
+}
+
+@derive(Copy,bevy.reflect.TypePath,bevy.ecs.EntityEvent)
+pub struct Ready { pub entity: bevy.ecs.Entity }
+
+priv fn drain_ready<B>(
+    world: bevy.ecs.World<B>,mut stack: Vec<bevy.ecs.Entity>,depth: u64,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) {
+    while stack.len() > depth {
+        let .Some(entity) = stack.try_pop() else { break }
+        let event = Ready { entity }
+        world.trigger_entity(mut event,{ mut on,mut ready => dispatch(world,mut on,mut ready) })
+    }
+}
+
+priv fn spawn_child<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    mut world: bevy.ecs.World<B>,mut refs: bevy.ecs.SceneEntityReferences,parent: bevy.ecs.Entity,move node: Descendant<B>
+) -> bevy.ecs.Entity from {} fails { ApplySceneError } {
+    let Descendant { components,name,bindings,.. } = move node
+    let (entity,fresh) = acquire(mut world,refs,bindings)?
+    errdefer { if fresh { let _ = world.despawn(entity) } }
+    insert_bound(mut world,mut refs,entity,move bindings,move components,move name)?
+    world.add_child(parent,entity) catch { e => { fail .Hierarchy(e) } }
+    entity
+}
+
+priv fn apply_to<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    move scene: ResolvedScene<B>,mut world: bevy.ecs.World<B>,id: bevy.ecs.Entity,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) fails { ApplySceneError } {
+    let refs = bevy.ecs.SceneEntityReferences.new()
+    apply_bound(move scene,mut world,mut refs,id,dispatch)?
+}
+
+priv fn apply_bound<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    move scene: ResolvedScene<B>,mut world: bevy.ecs.World<B>,mut refs: bevy.ecs.SceneEntityReferences,id: bevy.ecs.Entity,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) fails { ApplySceneError } {
+    let ResolvedScene { name,components,descendants,bindings,.. } = move scene
+    insert_bound(mut world,mut refs,id,move bindings,move components,move name)?
+    spawn_descendants(mut world,mut refs,id,move descendants,dispatch)?
+}
+
+priv fn spawn_descendants<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    mut world: bevy.ecs.World<B>,mut refs: bevy.ecs.SceneEntityReferences,id: bevy.ecs.Entity,move nodes: Vec<Descendant<B>>,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) fails { ApplySceneError } {
+    let stack: Vec<bevy.ecs.Entity> = [id]
+    for node in move nodes {
+        drain_ready(world,mut stack,node.depth,dispatch)
+        let parent = stack[node.depth-1]
+        let entity = spawn_child(mut world,mut refs,parent,move node)?
+        stack.push(entity)
+    }
+    drain_ready(world,mut stack,0,dispatch)
+}
+
+pub fn ResolvedScene.apply<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    scene: ResolvedScene<B>,mut world: bevy.ecs.World<B>,id: bevy.ecs.Entity
+) fails { ApplySceneError } {
+    apply_to(SceneBundle.copy_scene<B>(scene),mut world,id,{ _,mut _,mut _ => })?
+}
+
+priv fn spawn_root<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    move scene: ResolvedScene<B>,mut world: bevy.ecs.World<B>,mut refs: bevy.ecs.SceneEntityReferences,parent: Option<bevy.ecs.Entity>,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) -> bevy.ecs.Entity from {} fails { ApplySceneError } {
+    let (entity,fresh) = acquire(mut world,refs,scene.bindings)?
+    errdefer { if fresh { let _ = world.despawn(entity) } }
+    if parent is .Some(id) { world.add_child(id,entity) catch { e => { fail .Hierarchy(e) } } }
+    apply_bound(move scene,mut world,mut refs,entity,dispatch)?
+    entity
+}
+
+pub fn ResolvedScene.spawn_observed<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    scene: ResolvedScene<B>,mut world: bevy.ecs.World<B>,
+    dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready) -> () from {}
+) -> bevy.ecs.Entity from {} fails { ApplySceneError } {
+    let refs = bevy.ecs.SceneEntityReferences.new()
+    spawn_root(SceneBundle.copy_scene<B>(scene),mut world,mut refs,.None,dispatch)?
+}
+
+pub fn ResolvedScene.spawn<B: SceneBundle + bevy.ecs.ComponentSet + std.Clone + std.Storable>(
+    scene: ResolvedScene<B>,mut world: bevy.ecs.World<B>
+) -> bevy.ecs.Entity from {} fails { ApplySceneError } {
+    let refs = bevy.ecs.SceneEntityReferences.new()
+    spawn_root(SceneBundle.copy_scene<B>(scene),mut world,mut refs,.None,{ _,mut _,mut _ => })?
+}

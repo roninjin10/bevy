@@ -1,0 +1,42 @@
+namespace bevy.scene
+
+test "Scene patch includes cached components and related scenes first without modifying the shared asset" {
+    let assets = bevy.asset.Assets.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let reg = registry()?
+    let base = resolve(bevy.bsn.parse_bsn("#Base Stats { hits: 90, speed: 3.5 } u64(6) Children [#Sword]")?,reg)?
+    let handle = assets.add(move base)
+    let id = handle.id()
+    handle.release()
+    let document = bevy.bsn.parse_bsn(":\"actors.bsn#Hero\" #Player Stats { hits: 99 } Children [#Shield]")?
+    let patch = resolve_with(document,reg,{ path =>
+        if path.display() != "actors.bsn#Hero" { return .None }
+        let .Some(scene) = assets.get(id) else { return .None }
+        .Some(scene.to_owned())
+    })?
+    let w = bevy.ecs.World.new<Piece>()?
+    let root = patch.spawn(mut w)?
+    assert w.name(root) == .Some("Player")
+    assert w.get_typed(root,bevy.reflect.TypeId.of<Stats>()) is .Some(.Stats(s)) && s == Stats { hits: 99,speed: 3.5 }
+    assert w.get_typed(root,bevy.reflect.TypeId.of<u64>()) is .Some(.Score(6))
+    let kids = w.children(root)
+    assert kids.len() == 2 && w.name(kids[0]) == .Some("Sword") && w.name(kids[1]) == .Some("Shield")
+    let .Some(orig) = assets.get(id) else { assert false; return }
+    assert orig.name == .Some("Base") && orig.templates()[0] == .Stats(Stats { hits: 90,speed: 3.5 })
+    assets.track()
+    assert assets.is_empty() && patch.spawn(mut w)? != root
+}
+
+test "Scene patch rejects a second cached scene or one following a name, component or relationship" {
+    let reg = registry()?
+    for text in ["#Named :\"a\"","Stats :\"a\"","Children[] :\"a\""] {
+        let source = bevy.bsn.parse_bsn(text.clone())?
+        assert (try resolve_with(source,reg,{ _ => .Some(named("Base")) })) is .Err(.LateCached("a"))
+    }
+    let duplicate = bevy.bsn.parse_bsn(":\"a\" :\"b\"")?
+    assert (try resolve_with(duplicate,reg,{ _ => .Some(named("Base")) })) is .Err(.MultipleCached("a"))
+    let missing = bevy.bsn.parse_bsn("Stats :\"a\"")?
+    assert (try resolve(missing,reg)) is .Err(.MissingSceneDependency("a"))
+    let broken = bevy.bsn.parse_bsn(":\"file#\"")?
+    assert (try resolve(broken,reg)) is .Err(.InvalidAssetPath(.MissingLabel))
+}

@@ -1,0 +1,72 @@
+namespace bevy.scene
+
+test "Scene queue reserves empty roots immediately and applies ready patches in SpawnScene before PostUpdate" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let app = bevy.app.App.new<bevy.app.Stage>()
+    app.add_system(.Update,.Update)
+    app.add_system(.PostUpdate,.PostUpdate)
+    ScenePlugin.build(mut app,.SpawnScene)?
+    assert (try ScenePlugin.build(mut app,.SpawnScene)) is .Err(_)
+    let late = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn(":\"hero.bsn\" #First Stats { hits: 33 }")?)?
+    let now = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn("#Immediate")?)?
+    let also = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn(":\"hero.bsn\" #Second")?)?
+    assert world.contains(late) && world.name(late).is_none() && world.name(now).is_none()
+    let ids = queue.take_requests()
+    assert ids.len() == 1 && queue.take_requests().is_empty() && queue.len() == 3
+    let stages: Vec<bevy.app.Stage> = []
+    app.update(.Duration(bevy.time.Duration {}),{ stage,_ =>
+        stages.push(stage)
+        if stage == .Update { assert world.name(now).is_none() }
+        if stage == .SpawnScene {
+            let reports = queue.spawn_queued(mut world,assets,reg)
+            assert reports.len() == 1 && reports[0].target == .Single(now) && reports[0].outcome is .Applied
+        }
+        if stage == .PostUpdate { assert world.name(now) == .Some("Immediate") }
+        .Ok(())
+    })?
+    assert stages == [.Update,.SpawnScene,.PostUpdate]
+    assert queue.len() == 2 && world.name(late).is_none()
+    let base = resolve(bevy.bsn.parse_bsn("Stats{hits:17} str(\"hero\") Children[#Sword]")?,reg)?
+    assert assets.complete(ids[0],move base,[])
+    assert queue.spawn_queued(mut world,assets,reg).is_empty()
+    assets.update(bevy.ecs.Tick { value: 1 })
+    let ready = queue.spawn_queued(mut world,assets,reg)
+    assert queue.len() == 0 && ready.len() == 2 && ready[0].target == .Single(late) && ready[1].target == .Single(also)
+    assert world.name(late) == .Some("First") && world.name(also) == .Some("Second")
+    assert world.get_typed(late,bevy.reflect.TypeId.of<Stats>()) is .Some(.Stats(s)) && s.hits == 33
+    assert world.get_typed(also,bevy.reflect.TypeId.of<Stats>()) is .Some(.Stats(s)) && s.hits == 17
+    assert world.children(late).len() == 1 && world.children(also).len() == 1
+    assets.update(bevy.ecs.Tick { value: 2 })
+    assert assets.get(ids[0]).is_none()
+    assert world.get_typed(also,bevy.reflect.TypeId.of<str>()) is .Some(.Caption(text)) && text == "hero"
+}
+
+test "Scene queue drops stale entities, reports load and resolve failures independently and releases pending handles" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let dead = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn(":\"a\"")?)?
+    let failed = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn(":\"b\"")?)?
+    let unknown = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn("NotRegistered")?)?
+    assert world.despawn(dead)
+    let fresh = world.spawn_empty()?
+    let ids = queue.take_requests()
+    assert ids.len() == 2 && assets.fail_load(ids[1],"missing")
+    assets.update(bevy.ecs.Tick { value: 1 })
+    let reports = queue.spawn_queued(mut world,assets,reg)
+    assert reports.len() == 3 && reports[0].target == .Single(dead) && reports[0].outcome is .Despawned
+    assert reports[1].target == .Single(failed) && reports[1].outcome is .LoadFailed(_)
+    assert reports[2].target == .Single(unknown) && reports[2].outcome is .ResolveFailed(.UnknownType("NotRegistered"))
+    assert world.contains(fresh) && world.name(fresh).is_none()
+    assert queue.len() == 0 && queue.spawn_queued(mut world,assets,reg).is_empty()
+    assets.update(bevy.ecs.Tick { value: 2 })
+    assert assets.states(ids[0]).is_none() && assets.states(ids[1]).is_none()
+}

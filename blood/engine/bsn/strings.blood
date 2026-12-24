@@ -1,0 +1,47 @@
+namespace bevy.bsn
+
+priv fn hex_value(b: u8) -> u32 {
+    if b <= 57 { return b.to_u32()-48 }
+    std.text.ascii_lower(b).to_u32()-87
+}
+
+/// The span excludes both quotes and retains the escape spelling.
+/// Only commit the cursor after the closing quote is found.
+priv fn quoted(mut cursor: Lexer) -> SpannedToken from {} fails { LexError } {
+    let start = cursor.at+1
+    let line = cursor.row
+    let i = start
+    let out = std.bytes.Bytes.new()
+    let escaping = false
+    while i < cursor.input.len() {
+        let b = cursor.input.byte(i)
+        i += 1
+        if b == 10 { line += 1 }
+        if escaping {
+            escaping = false
+            match b {
+                110 => out.push_byte(10),
+                114 => out.push_byte(13),
+                116 => out.push_byte(9),
+                48 => out.push_byte(0),
+                34 | 92 => out.push_byte(b),
+                120 => {
+                    if i+1 < cursor.input.len() && std.text.is_ascii_hexdigit(cursor.input.byte(i)) &&
+                        std.text.is_ascii_hexdigit(cursor.input.byte(i+1)) {
+                        let _ = out.push_scalar(16*hex_value(cursor.input.byte(i))+hex_value(cursor.input.byte(i+1)))
+                        i += 2
+                    } else { out.push_byte(92); out.push_byte(120) }
+                },
+                _ => { out.push_byte(92); out.push_byte(b) },
+            }
+        } else if b == 92 { escaping = true }
+        else if b == 34 {
+            let .Ok(text) = try out.into_str() else { fail .UnexpectedChar(34) }
+            let span = Span { fragment: cursor.input[start..i-1].clone(),offset: start,line: cursor.row }
+            cursor.at = i
+            cursor.row = line
+            return SpannedToken { token: .StringLit(move text),span: move span }
+        } else { out.push_byte(b) }
+    }
+    fail .UnexpectedChar(34)
+}

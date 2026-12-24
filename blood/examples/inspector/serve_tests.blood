@@ -1,0 +1,59 @@
+namespace inspector
+
+test "Inspector studio advertises its world and the real browser sees lights, meshes and their hierarchy" {
+    provide { std.sys.Host,bevy.color.PortableMath } {
+        let state = demo()?
+        let host = serve_studio(mut state,0)?
+        defer { close_studio(move host) }
+        assert host.http.port > 0
+        let session = bevy.inspector.RemoteSession.new()
+        defer { session.close() }
+        let source = bevy.inspector.RemoteSource { host: "127.0.0.1",port: host.http.port }
+        assert session.bind(.Some(move source))
+        let labels = bevy.dev_tools.LabelResolutionRegistry.defaults()
+        let deadline = std.sys.Clock.now()+3000000000
+        while session.connection.snapshot.shown().is_empty() && std.sys.Clock.now() < deadline {
+            session.tick(state.registry,labels,bevy.time.Duration {})
+            poll_studio(mut host,mut state)?
+        }
+        assert session.connection.state is .Connected(info) && info.app_name == "Studio" && info.sub_app == "main"
+        let .Some(rows) = session.connection.snapshot.take_rows() else { assert false; return }
+        assert rows.len() == 9
+        let fill = false
+        let globe = false
+        for row in rows {
+            if row.entity == state.fill {
+                assert row.components.parent == .Some(state.rig)
+                assert row.components.name == .Some("Fill light")
+                fill = true
+            }
+            if row.components.name == .Some("Globe") { globe = true }
+        }
+        assert fill && globe
+        assert host.http.connections() == 0
+    }
+}
+
+test "Inspector studio serves diagnostics during a real Metal capture only when requested" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let .Some(opts) = studio_args(["--serve"]) else { assert false; return }
+        assert opts.mode == .Window && opts.serve
+        assert studio_args(["--serve","--browser"]).is_none()
+        assert studio_args(["--window"]) is .Some(window) && !window.serve
+        let state = demo()?
+        let host = serve_studio(mut state,0)?
+        let client = bevy.remote.BrpClient.localhost(host.http.port)
+        let service: Option<StudioHost> = .Some(move host)
+        defer { close_service(move service) }
+        let call = client.start_call("diagnostics.list",.None)?
+        defer { call.close() }
+        let deadline = std.sys.Clock.now()+3000000000
+        while !call.sent() && std.sys.Clock.now() < deadline { let _ = call.poll_once()? }
+        assert call.sent()
+        let pixels = render_studio(mut state,.Headless,[.Move(0.0,0.0),.Move(0.0,0.0),.Move(0.0,0.0)],mut service)?
+        assert pixels.len() == WIDTH.to_u64()*HEIGHT.to_u64()*4
+        let .Some(reply) = call.poll_once()? else { assert false; return }
+        assert reply.payload is .Result(value) && std.text.contains(value.encode(),"fps")
+        assert service is .Some(s) && s.http.connections() == 0
+    }
+}

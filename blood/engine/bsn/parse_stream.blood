@@ -1,0 +1,121 @@
+namespace bevy.bsn
+
+@derive(Eq)
+pub enum ParseError {
+    LexError(LexError)
+    UnexpectedToken(SpannedToken)
+    EndOfInput
+    SpannedMessage { message: str,token: SpannedToken }
+    Message(str)
+}
+
+pub struct ParseStream {
+    priv lexer: Lexer
+    priv depth: u32 = 0
+    priv buffered: Option<SpannedToken> = .None
+    priv invalid: Option<LexError> = .None
+}
+
+pub fn ParseStream.new(move input: str) -> ParseStream {
+    ParseStream { lexer: Lexer.new(move input) }
+}
+
+pub fn ParseStream.peek_token(mut input: ParseStream) -> Option<view SpannedToken> from { input } {
+    if input.buffered.is_none() && input.invalid.is_none() {
+        match (try input.lexer.next()) {
+            .Ok(item) => input.buffered = move item,
+            .Err(e) => input.invalid = .Some(e),
+        }
+    }
+    if input.buffered is .Some(item) { .Some(item) } else { .None }
+}
+
+pub fn ParseStream.peek(mut input: ParseStream,token: Token) -> bool {
+    input.peek_token() is .Some(item) && item.token == token
+}
+
+pub fn ParseStream.is_empty(mut input: ParseStream) -> bool { input.peek_token().is_none() }
+
+pub fn ParseStream.is_empty_or_closing_delimiter(mut input: ParseStream) -> bool {
+    let .Some(item) = input.peek_token() else { return true }
+    match item.token {
+        .RBracket | .RParen | .RBrace => true,
+        _ => false,
+    }
+}
+
+pub fn ParseStream.next_token(mut input: ParseStream) -> Option<SpannedToken> from {} fails { ParseError } {
+    if input.invalid.take() is .Some(e) { fail .LexError(e) }
+    if input.buffered.is_some() { return input.buffered.take() }
+    input.lexer.next() catch { e => { fail .LexError(e) } }
+}
+
+priv fn require_token(mut input: ParseStream) -> SpannedToken from {} fails { ParseError } {
+    let .Some(item) = input.next_token()? else { fail .EndOfInput }
+    move item
+}
+
+pub fn ParseStream.expect(mut input: ParseStream,token: Token) fails { ParseError } {
+    let item = require_token(mut input)?
+    if item.token != token { fail .UnexpectedToken(move item) }
+}
+
+priv fn ident(mut input: ParseStream) -> str from {} fails { ParseError } {
+    let item = require_token(mut input)?
+    if !(item.token is .Ident(_)) { fail .UnexpectedToken(move item) }
+    let .Ident(name) = move item.token else { fail .EndOfInput }
+    move name
+}
+
+@derive(Eq)
+pub struct Path {
+    pub leading_colon: bool = false
+    pub segments: Vec<str>
+}
+
+pub fn Path.to_type_path(path: Path) -> str from {} { std.text.join(path.segments,"::") }
+
+pub fn ParseStream.path(mut input: ParseStream) -> Path from {} fails { ParseError } {
+    let leading_colon = input.peek(.DoubleColon)
+    if leading_colon { input.expect(.DoubleColon)? }
+    let segments: Vec<str> = [ident(mut input)?]
+    while input.peek(.DoubleColon) {
+        input.expect(.DoubleColon)?
+        segments.push(ident(mut input)?)
+    }
+    Path { leading_colon,segments: move segments }
+}
+
+pub trait Parse {
+    fn parse(mut input: ParseStream) -> Self from {} fails { ParseError }
+}
+
+pub fn ParseStream.parse<T: Parse>(mut input: ParseStream) -> T from {} fails { ParseError } {
+    Parse.parse<T>(mut input)?
+}
+
+pub fn ParseStream.error(mut input: ParseStream,move message: str) -> ParseError from {} {
+    let .Some(item) = input.peek_token() else { return .Message(move message) }
+    .SpannedMessage { message: move message,token: item.to_owned() }
+}
+
+impl Parse for Path {
+    fn parse(mut input: ParseStream) -> Self fails { ParseError } { input.path()? }
+}
+
+priv fn delimited<T: Parse + std.Storable>(
+    mut input: ParseStream,open: Token,separator: Token,close: Token
+) -> Vec<T> from {} fails { ParseError } {
+    if input.depth >= 256 { fail input.error("Nesting limit exceeded") }
+    input.expect(open)?
+    input.depth += 1
+    defer { input.depth -= 1 }
+    let values: Vec<T> = []
+    while !input.is_empty_or_closing_delimiter() {
+        values.push(input.parse<T>()?)
+        if input.is_empty_or_closing_delimiter() { break }
+        input.expect(separator)?
+    }
+    input.expect(close)?
+    move values
+}

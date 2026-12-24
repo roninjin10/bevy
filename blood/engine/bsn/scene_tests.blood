@@ -1,0 +1,48 @@
+namespace bevy.bsn
+
+test "BSN root parses Bevy's nested scene example including cached scenes and relationship paths" {
+    let root = parse_bsn("\n#A\n:\"inherited.bsn\"\nbevy_transform::Transform { x: 1.0 }\nChildren [\n    bevy_transform::Transform\n    Foo { nested: Bar { value: 1 } }\n    Marker\n    Score(0, 1)\n    --\n    #B\n    Marker\n    Children [\n        #C\n    ]\n]\n")?
+    assert root.entries.len() == 4
+    assert root.entries[0] == .Name("A") && root.entries[1] == .CachedScene(.Asset("inherited.bsn"))
+    let .FromTemplatePatch(t) = root.entries[2] else { assert false; return }
+    assert t.path.to_type_path() == "bevy_transform::Transform"
+    assert t.fields == .NamedFields([BsnNamedField { name: "x",value: .Float(1.0) }])
+    let .RelatedSceneList { relationship_target_path,scene_list } = root.entries[3] else { assert false; return }
+    assert relationship_target_path.segments == ["Children"] && scene_list.len() == 2
+    let a = scene_list[0].entries
+    assert a.len() == 4 && a[0].is_patch("bevy_transform::Transform") && a[2].is_patch("Marker")
+    let .FromTemplatePatch(foo) = a[1] else { assert false; return }
+    let .NamedFields(fields) = foo.fields else { assert false; return }
+    assert fields[0].name == "nested" && fields[0].value is .Type(bar) && bar.path.segments == ["Bar"]
+    assert a[3] is .FromTemplatePatch(score) && score.fields == .UnnamedFields([.Int(Int {}),.Int(Int { low: 1 })])
+    let b = scene_list[1].entries
+    assert b.len() == 3 && b[0] == .Name("B") && b[1].is_patch("Marker")
+    assert b[2] is .RelatedSceneList { scene_list: list,.. } && list[0].entries == [.Name("C")]
+}
+
+test "BSN scene lists preserve empty items, trailing separators and prefix parsing" {
+    let stream = ParseStream.new("::ui::Children[-- A ---- B --] -- C")
+    let first = stream.parse<Bsn>()?
+    assert stream.peek(.DoubleMinus) && first.entries.len() == 1
+    let .RelatedSceneList { relationship_target_path,scene_list } = first.entries[0] else { assert false; return }
+    assert relationship_target_path.leading_colon && relationship_target_path.to_type_path() == "ui::Children"
+    assert scene_list.len() == 4 && scene_list[0].entries.is_empty() && scene_list[2].entries.is_empty()
+    assert scene_list[1].entries[0].is_patch("A") && scene_list[3].entries[0].is_patch("B")
+    stream.expect(.DoubleMinus)?
+    assert stream.parse<Bsn>()?.entries[0].is_patch("C")
+    assert parse_bsn("")?.entries.is_empty()
+    assert (try parse_bsn("A -- B")) is .Err(.UnexpectedToken(t)) && t.token == .DoubleMinus
+    assert (try parse_bsn("A ?")) is .Err(.LexError(.UnexpectedChar(63)))
+    assert (try parse_bsn("Children [ A")) is .Err(.EndOfInput)
+    assert (try parse_bsn(":Foo")) is .Err(.UnexpectedToken(item)) && item.token == .Ident("Foo")
+}
+
+test "BSN nesting limit includes the 256th list and reports the next opening bracket" {
+    let source = "#Leaf"
+    for _ in 0..256 { source = "Children[$source]" }
+    assert parse_bsn(source.clone())?.entries.len() == 1
+    let input = ParseStream.new("Children[$source]")
+    let .Err(.SpannedMessage { message,token }) = try input.parse<Bsn>() else { assert false; return }
+    assert token.token == .LBracket && token.span.offset == 256*9+8
+    assert message == "Nesting limit exceeded" && input.depth == 0
+}

@@ -1,0 +1,39 @@
+namespace bevy.scene
+
+test "Scene list parses ordered roots and spawns them independently or related before Ready" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let _ = world.add_observer(bevy.reflect.TypeId.of<Ready>())?
+    let source = bevy.bsn.parse_list("[ #First Children[#Nested] -- #Second Stats { hits: 9 } -- ]")?
+    let list = resolve_list(source,reg)?
+    assert list.scenes.len() == 2
+    let roots = list.spawn(mut world)?
+    assert roots.len() == 2 && world.parent(roots[0]).is_none() && world.parent(roots[1]).is_none()
+    assert world.name(roots[0]) == .Some("First") && world.name(roots[1]) == .Some("Second")
+    let parent = world.spawn_empty()?
+    let events: Vec<bevy.ecs.Entity> = []
+    let children = list.spawn_observed(mut world,.Some(parent),{ w,mut _,mut event =>
+        assert w.parent(event.entity).is_some()
+        events.push(event.entity)
+    })?
+    assert children.len() == 2 && children != roots && world.children(parent) == children
+    assert world.get_typed(children[1],bevy.reflect.TypeId.of<Stats>()) is .Some(.Stats(v)) && v.hits == 9
+    assert events == [world.children(children[0])[0],children[0],children[1]]
+    assert world.despawn(parent)
+    let count = world.entity_count()
+    assert (try list.spawn_related(mut world,parent)) is .Err(.Hierarchy(_))
+    assert world.entity_count() == count && world.contains(roots[1])
+}
+
+test "Scene list rejects invalid suffixes and failed members and preserves empty entries" {
+    let reg = registry()?
+    let input = bevy.bsn.ParseStream.new("[-- #A -- --] #Next")
+    let list = input.parse<bevy.bsn.BsnSceneList>()?
+    assert list.items.len() == 3 && list.items[0].entries.is_empty() && list.items[2].entries.is_empty()
+    assert input.parse<bevy.bsn.Bsn>()?.entries.len() == 1
+    assert (try bevy.bsn.parse_list("[] #Next")) is .Err(.UnexpectedToken(_))
+    assert (try bevy.bsn.parse_list("[#Bad")) is .Err(_)
+    assert resolve_list(bevy.bsn.parse_list("[]")?,reg)?.scenes.is_empty()
+    let invalid = bevy.bsn.parse_list("[#First -- Unknown -- #Last]")?
+    assert (try resolve_list(invalid,reg)) is .Err(.UnknownType("Unknown"))
+}

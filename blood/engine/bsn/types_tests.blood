@@ -1,0 +1,36 @@
+namespace bevy.bsn
+
+test "BSN types parse unit, empty, positional, nested and named fields in source order" {
+    let input = ParseStream.new("::Foo::Marker A{} B() C(1, .5, true, \"abc\", inner::D { v: E(7), v: false },)")
+    let unit = input.parse<BsnType>()?
+    assert unit.path.leading_colon && unit.variant.is_none() && unit.fields is .Unit
+    assert input.parse<BsnType>()?.fields is .NamedFields(empty) && empty.is_empty()
+    assert input.parse<BsnType>()?.fields is .UnnamedFields(empty) && empty.is_empty()
+    let last = input.parse<BsnType>()?
+    let .UnnamedFields(values) = last.fields else { assert false; return }
+    assert values.len() == 5
+    assert values[0] == .Int(Int { low: 1 }) && values[1] == .Float(0.5)
+    assert values[2] == .Bool(true) && values[3] == .String("abc")
+    let .Type(nested) = values[4] else { assert false; return }
+    assert nested.path.to_type_path() == "inner::D"
+    let .NamedFields(fields) = nested.fields else { assert false; return }
+    assert fields.len() == 2 && fields[0].name == "v" && fields[1].name == "v"
+    assert fields[0].value is .Type(t) && t.fields is .UnnamedFields(v) && v[0] == .Int(Int { low: 7 })
+    assert fields[1].value == .Bool(false) && input.is_empty()
+}
+
+test "BSN value errors retain the offending token and leave missing values distinct from unclosed fields" {
+    let input = ParseStream.new("Point {\nx: -1 }")
+    let .Err(.SpannedMessage { message,token }) = try input.parse<BsnType>() else { assert false; return }
+    assert message == "Expected a value type"
+    assert token.token == .Minus && token.span.line == 1 && token.span.offset == 11
+    assert input.peek(.Minus)
+    let unclosed = ParseStream.new("Point(1,")
+    assert (try unclosed.parse<BsnType>()) is .Err(.EndOfInput)
+    let missing = ParseStream.new("Point{x:")
+    assert (try missing.parse<BsnType>()) is .Err(.Message("Expected a value type"))
+    let wrong = ParseStream.new("Point(1 2)")
+    assert (try wrong.parse<BsnType>()) is .Err(.UnexpectedToken(t)) && t.token == .Int(Int { low: 2 })
+    let crossed = ParseStream.new("Point{a:1)")
+    assert (try crossed.parse<BsnType>()) is .Err(.UnexpectedToken(t)) && t.token == .RParen
+}

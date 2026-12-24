@@ -1,0 +1,51 @@
+namespace bevy.scene
+
+impl std.Default for Stats { fn default() -> Self { Stats {} } }
+
+priv fn registry() -> bevy.ecs.ComponentRegistry<Piece> fails { bevy.ecs.ComponentError,bevy.reflect.ReflectCloneError } {
+    let reg = bevy.ecs.ComponentRegistry.new<Piece>()?
+    bevy.reflect.TypeRegistry.register_default<Stats>(mut reg.types)?
+    move reg
+}
+
+test "Scene resolution turns BSN patches and child lists into a reusable typed hierarchy" {
+    let reg = registry()?
+    let w = bevy.ecs.World.new<Piece>()?
+    let source = bevy.bsn.parse_bsn("#Player Stats { hits: 19 } u64(32) Stats { speed: 2.25 } Children [#Hat Stats -- #Boots str(\"speed\") Children [ #Left -- #Right ]]")?
+    let root = resolve(source,reg)?
+    let id = root.spawn(mut w)?
+    assert w.name(id) == .Some("Player")
+    let stats = bevy.reflect.TypeId.of<Stats>()
+    assert w.get_typed(id,stats) is .Some(.Stats(v)) && v == Stats { hits: 19,speed: 2.25 }
+    assert w.get_typed(id,bevy.reflect.TypeId.of<u64>()) is .Some(.Score(32))
+    let children = w.children(id)
+    assert children.len() == 2
+    assert w.name(children[0]) == .Some("Hat") && w.get_typed(children[0],stats) is .Some(.Stats(v)) && v == Stats {}
+    assert w.get_typed(children[1],bevy.reflect.TypeId.of<str>()) is .Some(.Caption(t)) && t == "speed"
+    let feet = w.children(children[1])
+    assert feet.len() == 2 && w.name(feet[0]) == .Some("Left") && w.name(feet[1]) == .Some("Right")
+}
+
+test "Scene resolution distinguishes unregistered types, unknown fields, invalid numeric ranges and missing templates" {
+    let reg = registry()?
+    assert (try resolve(bevy.bsn.parse_bsn("Unknown")?,reg)) is .Err(.UnknownType("Unknown"))
+    assert (try resolve(bevy.bsn.parse_bsn("Stats { unknown: 1 }")?,reg)) is .Err(.Decode(.UnknownField("unknown")))
+    assert (try resolve(bevy.bsn.parse_bsn("Stats { hits: 4294967296 }")?,reg)) is .Err(.Decode(.OutOfRange(_)))
+    assert (try resolve(bevy.bsn.parse_bsn("u64(18446744073709551616)")?,reg)) is .Err(.Decode(.OutOfRange(_)))
+    assert (try resolve(bevy.bsn.parse_bsn("Children[Missing]")?,reg)) is .Err(.UnknownType("Missing"))
+    assert (try resolve(bevy.bsn.parse_bsn("Targets[]")?,reg)) is .Err(.UnknownRelationship("Targets"))
+    assert (try resolve(bevy.bsn.parse_bsn(":\"hero.bsn\"")?,reg)) is .Err(.MissingSceneDependency("hero.bsn"))
+    let raw = bevy.ecs.ComponentRegistry.new<Piece>()?
+    assert (try resolve(bevy.bsn.parse_bsn("Stats")?,raw)) is .Err(.MissingDefault("Stats"))
+}
+
+test "Scene resolution accepts the fully qualified prelude Children path" {
+    let reg = registry()?
+    let world = bevy.ecs.World.new<Piece>()?
+    let source = bevy.bsn.parse_bsn("::bevy_ecs::prelude::Children[#A] ::bevy_ecs::hierarchy::Children[#B]")?
+    let entity = resolve(source,reg)?.spawn(mut world)?
+    let ids = world.children(entity)
+    assert ids.len() == 2 && world.name(ids[0]) == .Some("A") && world.name(ids[1]) == .Some("B")
+    let other = bevy.bsn.parse_bsn("custom::Children[#C]")?
+    assert (try resolve(other,reg)) is .Err(.UnknownRelationship("custom::Children"))
+}

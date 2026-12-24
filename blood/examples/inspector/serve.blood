@@ -1,0 +1,55 @@
+namespace inspector
+
+priv linear struct StudioHost {
+    http: bevy.remote.RemoteHttpServer
+    service: bevy.remote.BrpServer
+}
+
+priv fn serve_studio(mut state: Inspector,port: u16) -> StudioHost from {}
+    needs { std.sys.Net } fails { bevy.app.AppError,std.sys.IoError } {
+    let config = bevy.remote.RemoteHttpPlugin { port }
+    let schedules = bevy.remote.BrpSchedules.from_app(mut state.app,state.world)?
+    let http = config.listen(false)?
+    let address = "http://127.0.0.1:${http.port}"
+    let service = bevy.remote.BrpServer { app_name: "Studio",schedules: move schedules,address: .Some(move address) }
+    StudioHost { http: move http,service: move service }
+}
+
+priv fn close_studio(move host: StudioHost) needs { std.sys.Net } {
+    let StudioHost { http,.. } = move host
+    http.close()
+}
+
+priv fn exchange_store<U: StudioSource>(mut system: U,mut service: bevy.remote.BrpServer) {
+    let _ = system.inspect({ mut state =>
+        std.mem.swap(mut state.store,mut service.diagnostics)
+        true
+    })
+}
+
+priv fn poll_studio<U: StudioSource>(mut host: StudioHost,mut system: U)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    exchange_store(mut system,mut host.service)
+    defer { exchange_store(mut system,mut host.service) }
+    let _ = host.http.poll_world(host.service,system.studio().world,system.studio().registry)?
+}
+
+@derive(Copy)
+priv struct StudioOptions { mode: bevy_example.Mode,serve: bool = false }
+
+priv fn studio_args(args: [str]) -> Option<StudioOptions> {
+    if args.len() == 1 && args[0] == "--serve" { return .Some(StudioOptions { mode: .Window,serve: true }) }
+    .Some(StudioOptions { mode: bevy_example.Mode.parse(args)? })
+}
+
+priv fn close_service(move service: Option<StudioHost>) needs { std.sys.Net } {
+    if move service is .Some(host) { close_studio(move host) }
+}
+
+priv fn finish_studio<U: StudioSource>(mut state: U,mut service: Option<StudioHost>)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    defer { let _ = state.inspect({ mut s => s.world.clear_trackers(); true }) }
+    let .Some(host) = service.take() else { return }
+    defer { close_service(std.mem.replace(mut service,.Some(move host))) }
+    poll_studio(mut host,mut state)?
+}
