@@ -15,6 +15,10 @@ case "$batch_size" in
 esac
 
 mkdir -p .blood/reference
+cargo run --quiet --locked --manifest-path verify/diagnostic/Cargo.toml --target-dir verify/diagnostic/target --bin diagnostics > .blood/reference/diagnostics.bin
+if [ "$clean_target" = 1 ]; then
+    cargo clean --quiet --manifest-path verify/diagnostic/Cargo.toml --target-dir verify/diagnostic/target
+fi
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin glyphs > .blood/reference/glyphs.bin
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin layout > .blood/reference/text_layout.bin
 cargo run --quiet --locked --manifest-path verify/fonts/Cargo.toml --target-dir verify/fonts/target --bin pairs > .blood/reference/pairs.bin
@@ -332,6 +336,9 @@ if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi
 
+rustc --edition=2024 --crate-name bevy_fuzzy --crate-type rlib ../crates/bevy_fuzzy/src/lib.rs -o .blood/reference/libbevy_fuzzy.rlib
+rustc --edition=2024 verify/fuzzy.rs --extern bevy_fuzzy=.blood/reference/libbevy_fuzzy.rlib -o .blood/reference/fuzzy
+.blood/reference/fuzzy > .blood/reference/fuzzy.bin
 rustc --edition=2024 verify/timer.rs -o .blood/reference/timer
 .blood/reference/timer > .blood/reference/timer.bin
 

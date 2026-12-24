@@ -1,0 +1,119 @@
+namespace bevy.diagnostic
+
+pub struct LogDiagnosticsPlugin {
+    pub debug: bool = false
+    pub wait_duration: bevy.time.Duration = bevy.time.Duration { secs: 1 }
+    pub filter: Option<Set<DiagnosticPath>> = .None
+}
+
+pub struct LogDiagnosticsState {
+    pub debug: bool
+    priv timer: bevy.time.Timer
+    priv filtering: bool
+    priv filter: Set<DiagnosticPath>
+}
+
+pub fn LogDiagnosticsPlugin.filtered(move paths: Set<DiagnosticPath>) -> LogDiagnosticsPlugin {
+    LogDiagnosticsPlugin { filter: .Some(move paths) }
+}
+
+pub fn LogDiagnosticsPlugin.build<S>(
+    move plugin: LogDiagnosticsPlugin, mut app: bevy.app.App<S>, move system: S
+) -> LogDiagnosticsState from {} fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.diagnostic.LogDiagnosticsPlugin", move system, { mut a,move task =>
+        a.add_system(.PostUpdate, move task)
+        .Ok(())
+    })?
+    let filtering = plugin.filter.is_some()
+    let filter = if move plugin.filter is .Some(paths) { move paths } else { Set.new<DiagnosticPath>() }
+    LogDiagnosticsState {
+        timer: bevy.time.Timer.new(plugin.wait_duration, .Repeating),
+        debug: plugin.debug, filtering, filter: move filter
+    }
+}
+
+pub fn LogDiagnosticsState.set_timer_duration(mut state: LogDiagnosticsState, duration: bevy.time.Duration) {
+    state.timer.duration = duration
+    state.timer.reset()
+}
+
+pub fn LogDiagnosticsState.add_filter(mut state: LogDiagnosticsState, path: DiagnosticPath) -> bool {
+    state.filtering = true
+    state.filter.insert(path.clone())
+}
+
+pub fn LogDiagnosticsState.extend_filter(mut state: LogDiagnosticsState, paths: [DiagnosticPath]) {
+    state.filtering = true
+    for path in paths { let _ = state.filter.insert(path.clone()) }
+}
+
+pub fn LogDiagnosticsState.remove_filter(mut state: LogDiagnosticsState, path: DiagnosticPath) -> bool {
+    state.filtering && state.filter.remove(path)
+}
+
+pub fn LogDiagnosticsState.clear_filter(mut state: LogDiagnosticsState) { state.filter.clear() }
+
+pub fn LogDiagnosticsState.enable_filtering(mut state: LogDiagnosticsState) {
+    state.filter.clear()
+    state.filtering = true
+}
+
+pub fn LogDiagnosticsState.disable_filtering(mut state: LogDiagnosticsState) {
+    state.filter.clear()
+    state.filtering = false
+}
+
+priv fn selected(state: LogDiagnosticsState, d: Diagnostic) -> bool {
+    d.is_enabled && (!state.filtering || state.filter.contains(d.path()))
+}
+
+/// Lend diagnostics to the caller's log sink. Debug sinks can inspect the
+/// complete history and receive empty diagnostics as well.
+pub fn LogDiagnosticsState.tick(
+    mut state: LogDiagnosticsState, elapsed: bevy.time.Duration, store: DiagnosticsStore, emit: (Diagnostic,u64) -> ()
+) {
+    state.timer.tick(elapsed)
+    if !state.timer.just_finished() { return }
+    let width = 0u64
+    for d in store.iter() {
+        if selected(state,d) && d.path().as_str().len() > width { width = d.path().as_str().len() }
+    }
+    for d in store.iter() {
+        if selected(state,d) && (state.debug || d.history_len() > 0) { emit(d,width) }
+    }
+}
+
+priv fn six_places(value: f64) -> str {
+    if value.is_nan() { return "NaN" }
+    if !value.is_finite() { return if value < 0.0 { "-inf" } else { "inf" } }
+    bevy.utils.rounded_decimal(value, 6, false)
+}
+
+pub fn Diagnostic.log_line(d: Diagnostic, width: u64) -> str from {} {
+    let .Some(value) = d.smoothed() else { return "" }
+    let path = d.path().as_str()
+    let line = ""
+    line.push(path)
+    let count = 0u64
+    for _ in path.chars() { count += 1 }
+    while count < width { line.push(" "); count += 1 }
+    line.push(": ")
+    let number = six_places(value)
+    if d.get_max_history_length() > 1 {
+        let pad = number.len()
+        while pad < 11 { line.push(" "); pad += 1 }
+        line.push(number)
+        line.push(d.suffix)
+        let chars = 0u64
+        for _ in d.suffix.chars() { chars += 1 }
+        while chars < 2 { line.push(" "); chars += 1 }
+        line.push(" (avg ")
+        line.push(six_places(d.average() ?? 0.0))
+        line.push(d.suffix)
+        line.push(")")
+    } else {
+        line.push(number)
+        line.push(d.suffix)
+    }
+    move line
+}

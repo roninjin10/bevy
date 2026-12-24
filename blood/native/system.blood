@@ -1,0 +1,197 @@
+namespace bevy_native
+
+// All output buffers are caller-owned. Mach send rights live only for one sample.
+pub shareable extern service DarwinMetrics {
+    @target(os: "macos")
+    priv fn sysctl(@ptr key: [u8], @ptr mut data: [u8], @ptr mut size: [u64], write: u64, length: u64) -> i32 = "sysctlbyname"
+    @target(os: "macos")
+    priv fn host() -> u32 = "mach_host_self"
+    @target(os: "macos")
+    priv fn task() -> u32 = "task_self_trap"
+    @target(os: "macos")
+    priv fn release(task: u32, port: u32) -> i32 = "mach_port_deallocate"
+    @target(os: "macos")
+    priv fn cpu(port: u32, flavor: i32, @ptr mut ticks: [u32], @ptr mut count: [u32]) -> i32 = "host_statistics"
+    @target(os: "macos")
+    priv fn vm(port: u32, flavor: i32, @ptr mut counters: [u64], @ptr mut count: [u32]) -> i32 = "host_statistics64"
+    @target(os: "macos")
+    priv fn pid() -> i32 = "getpid"
+    @target(os: "macos")
+    priv fn process(pid: i32, flavor: i32, arg: u64, @ptr mut data: [u64], size: i32) -> i32 = "proc_pidinfo"
+    @target(os: "macos")
+    priv fn clock(id: i32) -> u64 = "clock_gettime_nsec_np"
+}
+
+@derive(Copy, Eq)
+pub enum HostMetricError { CpuTicks, MemoryPages, ProcessInfo, PageSize, MemorySize, CoreCount, InvalidSample(bevy.diagnostic.SampleError) }
+
+priv fn read_setting(key: str) -> Option<Vec<u8>> from {} needs { DarwinMetrics } {
+    let name = std.bytes.of_str(key)
+    name.push(0)
+    let bytes = Vec.zeroed_u8(512)
+    let size = [bytes.len()]
+    if DarwinMetrics.sysctl(name, mut bytes, mut size, 0, 0) != 0 || size[0] > bytes.len() { return .None }
+    bytes.truncate(size[0])
+    .Some(move bytes)
+}
+
+priv fn setting_number(key: str) -> Option<u64> needs { DarwinMetrics } {
+    let bytes = read_setting(key)?
+    match bytes.len() {
+        4 => .Some(std.bytes.load_u32_le(bytes, 0).to_u64()),
+        8 => .Some(std.bytes.load_u64_le(bytes, 0)),
+        _ => .None,
+    }
+}
+
+priv fn setting_text(key: str) -> Option<str> from {} needs { DarwinMetrics } {
+    let bytes = read_setting(key)?
+    let end = bytes.len()
+    while end > 0 && (bytes[end-1] == 0 || bytes[end-1] == 32) { end -= 1 }
+    let start = 0u64
+    while start < end && bytes[start] == 32 { start += 1 }
+    if end == start { return .None }
+    let .Ok(value) = try std.text.from_utf8_slice(bytes[start..end]) else { return .None }
+    .Some(value.clone())
+}
+
+pub fn mac_system_info() -> bevy.diagnostic.SystemInfo needs { DarwinMetrics } {
+    let info = bevy.diagnostic.SystemInfo {}
+    if setting_text("kern.osproductversion") is .Some(version) { info.os = "macOS $version" }
+    info.kernel = setting_text("kern.osrelease") ?? "not available"
+    info.cpu = setting_text("machdep.cpu.brand_string") ?? "not available"
+    if setting_number("hw.physicalcpu") is .Some(count) { info.core_count = std.text.show(count) }
+    if setting_number("hw.memsize") is .Some(bytes) {
+        let gib = bevy.utils.rounded_decimal(bytes.to_f64() / 1073741824.0, 1, false)
+        info.memory = "$gib GiB"
+    }
+    move info
+}
+
+priv fn mac_counters() -> bevy.diagnostic.SystemCounters needs { DarwinMetrics } fails { HostMetricError } {
+    let .Some(cores) = setting_number("hw.logicalcpu") else { fail .CoreCount }
+    let .Some(bytes) = setting_number("hw.memsize") else { fail .MemorySize }
+    let .Some(page) = setting_number("hw.pagesize") else { fail .PageSize }
+    let task = DarwinMetrics.task()
+    defer { let _ = DarwinMetrics.release(task, task) }
+    let host = DarwinMetrics.host()
+    defer { let _ = DarwinMetrics.release(task, host) }
+    let ticks = [0u32;4]
+    let count = [4u32]
+    if DarwinMetrics.cpu(host, 3, mut ticks, mut count) != 0 || count[0] != 4 { fail .CpuTicks }
+    // HOST_VM_INFO64 counts 32-bit words. Use aligned storage and read
+    // wire, purgeable, compressed and internal page counts at words 3,22,32,35.
+    let vm = [0u64;20]
+    count[0] = 40
+    if DarwinMetrics.vm(host, 4, mut vm, mut count) != 0 || count[0] < 36 { fail .MemoryPages }
+    let wired = vm[1] >> 32
+    let purgeable = vm[11] & 0xffffffff
+    let compressed = vm[16] & 0xffffffff
+    let internal = vm[17] >> 32
+    let used = (internal.saturating_sub(purgeable) + wired + compressed) * page
+    // PROC_PIDTASKINFO has a 96-byte record. The second field is resident size.
+    let process = [0u64;12]
+    if DarwinMetrics.process(DarwinMetrics.pid(), 4, 0, mut process, 96) != 96 { fail .ProcessInfo }
+    bevy.diagnostic.SystemCounters {
+        cpu_ticks: ticks, logical_cores: cores.to_u32(), process_ns: DarwinMetrics.clock(12),
+        total_memory: bytes, used_memory: used, resident_memory: process[1]
+    }
+}
+
+pub fn mac_sample(mut sampler: bevy.diagnostic.SystemSampler, now: bevy.time.Duration) -> bool
+    needs { DarwinMetrics } fails { HostMetricError } {
+    if !sampler.due(now) { return false }
+    let counters = mac_counters()?
+    if (try sampler.submit(now,counters)) is .Err(e) { fail .InvalidSample(e) }
+    true
+}
+
+/// One worker per running app. A busy worker needs only one wake-up,
+/// and a slow reader needs only the most recent measurement.
+pub linear struct MacDiagnosticTask {
+    priv wakes: std.sync.Channel<()>
+    priv results: std.sync.Channel<Result<bevy.diagnostic.SystemUsage,HostMetricError>>
+}
+
+pub fn MacDiagnosticTask.new() -> MacDiagnosticTask {
+    MacDiagnosticTask {
+        wakes: std.sync.Channel.new<()>(1),
+        results: std.sync.Channel.new<Result<bevy.diagnostic.SystemUsage,HostMetricError>>(1)
+    }
+}
+
+pub fn MacDiagnosticTask.setup(_: MacDiagnosticTask, mut store: bevy.diagnostic.DiagnosticsStore) {
+    bevy.diagnostic.SystemSampler.new().setup(mut store)
+}
+
+pub fn MacDiagnosticTask.wake(task: MacDiagnosticTask) -> bool {
+    task.wakes.try_send(()) is .Ok(_)
+}
+
+pub fn MacDiagnosticTask.with_worker<R>(
+    task: MacDiagnosticTask, body: () -> R from {}
+) -> R from {} needs { std.tasks.Tasks, std.sys.Clock, DarwinMetrics } {
+    let wakes = task.wake_channel()
+    let results = task.result_channel()
+    scope {
+        let job = fork { run_worker(wakes,results) }
+        let output = body()
+        task.close()
+        std.tasks.Task.join_ok(move job)
+        move output
+    }
+}
+
+priv fn MacDiagnosticTask.wake_channel(task: MacDiagnosticTask) -> view std.sync.Channel<()> from { task } { task.wakes }
+
+priv fn MacDiagnosticTask.result_channel(task: MacDiagnosticTask)
+    -> view std.sync.Channel<Result<bevy.diagnostic.SystemUsage,HostMetricError>> from { task } { task.results }
+
+priv fn run_worker(
+    wakes: std.sync.Channel<()>, results: std.sync.Channel<Result<bevy.diagnostic.SystemUsage,HostMetricError>>
+) needs { std.sys.Clock, DarwinMetrics } {
+    let sampler = bevy.diagnostic.SystemSampler.new()
+    while (try wakes.recv()) is .Ok(_) {
+        let now = bevy.time.Duration.from_nanos(std.sys.Clock.now())
+        let result: Result<bevy.diagnostic.SystemUsage,HostMetricError> = match (try mac_sample(mut sampler,now)) {
+            .Err(e) => .Err(e),
+            .Ok(false) => continue,
+            .Ok(true) => {
+                let .Some(latest) = sampler.take_latest() else { continue }
+                .Ok(latest)
+            },
+        }
+        let _ = results.try_recv()
+        let _ = results.try_send(move result)
+    }
+}
+
+pub fn MacDiagnosticTask.read(
+    task: MacDiagnosticTask, mut queue: bevy.diagnostic.Diagnostics, store: bevy.diagnostic.DiagnosticsStore,
+    now: bevy.time.Duration
+) fails { HostMetricError } {
+    let .Ok(result) = task.results.try_recv() else { return }
+    match move result {
+        .Ok(usage) => usage.publish(mut queue,store,now),
+        .Err(err) => fail err,
+    }
+}
+
+pub fn MacDiagnosticTask.close(task: MacDiagnosticTask) { task.wakes.close() }
+
+pub fn MacDiagnosticTask.release(move task: MacDiagnosticTask) {
+    let MacDiagnosticTask { wakes, results } = move task
+    wakes.release()
+    results.release()
+}
+
+pub fn MacDiagnosticTask.dispatch(
+    task: MacDiagnosticTask, step: bevy.diagnostic.SystemStep, mut queue: bevy.diagnostic.Diagnostics,
+    mut store: bevy.diagnostic.DiagnosticsStore, now: bevy.time.Duration
+) fails { HostMetricError } {
+    match step {
+        .Setup => task.setup(mut store),
+        .Wake => { let _ = task.wake() },
+        .Read => task.read(mut queue,store,now)?,
+    }
+}

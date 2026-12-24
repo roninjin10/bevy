@@ -1,0 +1,81 @@
+namespace parity
+
+priv fn diagnostic_float(data: [u8], at: u64, got: f64) -> bool {
+    let want = std.f64.from_bits(std.bytes.load_u64_le(data, at))
+    want.to_bits() == got.to_bits() || (want.is_nan() && got.is_nan())
+}
+
+priv fn diagnostic_trace(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError
+} {
+    if data.len() != 401408 { fail .DiagnosticMismatch }
+    let at = 0u64
+    for limit in [0u64,1,2,7,120,256] {
+        let .Ok(path) = try bevy.diagnostic.DiagnosticPath.new("sample/μs") else { fail .DiagnosticMismatch }
+        let d = bevy.diagnostic.Diagnostic.new(move path).with_max_history_length(limit)
+        let ns = 0u64
+        for i in 0..1024 {
+            if i % 257 == 0 { d.clear_history() }
+            ns += (i * 1717171) % 105000000
+            let value = if i % 71 == 0 { std.f64.NAN } else { ((i * 701) % 1999).to_f64() / 8.0 - 121.0 }
+            d.add_measurement(bevy.diagnostic.DiagnosticMeasurement { time: bevy.time.Duration.from_nanos(ns), value })
+            let duration = if d.duration() is .Some(t) { t.low_nanos() } else { std.u64.MAX }
+            if d.history_len() != std.bytes.load_u64_le(data,at) || duration != std.bytes.load_u64_le(data,at+8) ||
+                !diagnostic_float(data,at+16,d.average() ?? std.f64.NAN) ||
+                !diagnostic_float(data,at+24,d.smoothed() ?? std.f64.NAN) ||
+                !diagnostic_float(data,at+32,d.values()[0]) ||
+                !diagnostic_float(data,at+40,d.value() ?? std.f64.NAN) {
+                std.sys.Stdio.write_out("Diagnostic history mismatch at sample $i, length limit $limit, byte $at\n")?
+                fail .DiagnosticMismatch
+            }
+            at += 48
+        }
+    }
+    let app = bevy.app.App.new<u8>()
+    let store = bevy.diagnostic.DiagnosticsStore.new()
+    if (try bevy.diagnostic.FrameCountPlugin.build(mut app, 3u8)) is .Err(_) { fail .DiagnosticMismatch }
+    if (try bevy.diagnostic.FrameTimeDiagnosticsPlugin.new(7).build(mut app, mut store, 1u8)) is .Err(_) { fail .DiagnosticMismatch }
+    if (try bevy.diagnostic.EntityCountDiagnosticsPlugin.new(7).build(mut app, mut store, 2u8)) is .Err(_) { fail .DiagnosticMismatch }
+    let queue = bevy.diagnostic.Diagnostics.new()
+    let frame = bevy.diagnostic.FrameCount { value: std.u32.MAX - 5 }
+    let time = bevy.time.Time.new(bevy.time.Real.new())
+    let w = bevy.ecs.World.new<u8>()?
+    // Use the reference App's initial archetype population as input. The
+    // plugins count resource entities in addition to the spawned entities.
+    let initial = std.bytes.load_u32_le(data,at).to_u64()
+    if initial > 1024 || initial < w.entity_count() { fail .DiagnosticMismatch }
+    while w.entity_count() < initial { let _ = w.spawn_empty()? }
+    let entities: Vec<bevy.ecs.Entity> = []
+    for i in 0..1024 {
+        let delta = if i % 17 == 0 { 0u64 } else { (i * 313371) % 40000000 }
+        if (try time.advance_by(bevy.time.Duration.from_nanos(delta))) is .Err(_) { fail .DiagnosticMismatch }
+        if i % 3 == 0 { entities.push(w.spawn_empty()?) }
+        if i % 5 == 0 && entities.try_pop() is .Some(id) {
+            if !w.despawn(id) { fail .DiagnosticMismatch }
+        }
+        let result: Option<()> = try app.update(.Duration(bevy.time.Duration.from_nanos(delta)), { system, _ =>
+            match system {
+                1 => bevy.diagnostic.FrameTimeDiagnosticsPlugin.diagnostic_system(mut queue, store, time, frame),
+                2 => bevy.diagnostic.EntityCountDiagnosticsPlugin.diagnostic_system(mut queue, store, time.elapsed, w),
+                3 => frame.update(),
+                _ => return .Err(.SystemFailed),
+            }
+            .Ok(())
+        })
+        if result.is_none() || w.entity_count() != std.bytes.load_u32_le(data,at).to_u64() ||
+            frame.value != std.bytes.load_u32_le(data,at+4) { fail .DiagnosticMismatch }
+        queue.apply(mut store)
+        at += 8
+        for name in ["frame_count", "frame_time", "fps", "entity_count"] {
+            let .Ok(path) = try bevy.diagnostic.DiagnosticPath.new(name) else { fail .DiagnosticMismatch }
+            let .Some(d) = store.get(path) else { fail .DiagnosticMismatch }
+            if !diagnostic_float(data,at,d.value() ?? std.f64.NAN) ||
+                !diagnostic_float(data,at+8,d.average() ?? std.f64.NAN) ||
+                std.bytes.load_u64_le(data,at+16) != d.history_len() {
+                std.sys.Stdio.write_out("Diagnostic $name mismatch on frame $i at byte $at\n")?
+                fail .DiagnosticMismatch
+            }
+            at += 24
+        }
+    }
+}

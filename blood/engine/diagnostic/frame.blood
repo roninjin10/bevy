@@ -1,0 +1,81 @@
+namespace bevy.diagnostic
+
+// FNV-1a fingerprints keep the paths ready for lookup without recomputing
+// their hashes on every update. Tests compare each with DiagnosticPath.new.
+pub const FRAME_TIME: DiagnosticPath = DiagnosticPath { text: "frame_time", fingerprint: 0x7b8cf95f7b457f52 }
+pub const FRAME_COUNT: DiagnosticPath = DiagnosticPath { text: "frame_count", fingerprint: 0xeac5adbba59a8a8a }
+pub const FPS: DiagnosticPath = DiagnosticPath { text: "fps", fingerprint: 0xdc868918feb4bc88 }
+pub const ENTITY_COUNT: DiagnosticPath = DiagnosticPath { text: "entity_count", fingerprint: 0xbd279e33937d1d86 }
+
+@derive(Copy, Eq, Ord, bevy.reflect.TypePath)
+pub struct FrameCount { pub value: u32 = 0 }
+
+pub fn FrameCount.update(mut frame: FrameCount) { frame.value = frame.value.wrapping_add(1) }
+
+@derive(Copy)
+pub struct FrameCountPlugin {}
+
+pub fn FrameCountPlugin.build<S>(mut app: bevy.app.App<S>, move system: S) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.diagnostic.FrameCountPlugin", move system, { mut a, move task =>
+        a.add_system(.Last, move task)
+        .Ok(())
+    })?
+}
+
+@derive(Copy)
+pub struct FrameTimeDiagnosticsPlugin { pub max_history_length: u64, pub smoothing_factor: f64 }
+
+pub fn FrameTimeDiagnosticsPlugin.new(limit: u64) -> FrameTimeDiagnosticsPlugin {
+    FrameTimeDiagnosticsPlugin { max_history_length: limit, smoothing_factor: 2.0 / (limit.to_f64() + 1.0) }
+}
+
+pub fn FrameTimeDiagnosticsPlugin.default() -> FrameTimeDiagnosticsPlugin {
+    FrameTimeDiagnosticsPlugin.new(DEFAULT_MAX_HISTORY_LENGTH)
+}
+
+pub fn FrameTimeDiagnosticsPlugin.build<S>(
+    plugin: FrameTimeDiagnosticsPlugin, mut app: bevy.app.App<S>, mut store: DiagnosticsStore, move system: S
+) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.diagnostic.FrameTimeDiagnosticsPlugin", move system, { mut a, move task =>
+        a.add_system(.Update, move task)
+        .Ok(())
+    })?
+    store.add(Diagnostic.new(FRAME_TIME.clone()).with_suffix("ms").with_max_history_length(plugin.max_history_length)
+        .with_smoothing_factor(plugin.smoothing_factor))
+    store.add(Diagnostic.new(FPS.clone()).with_max_history_length(plugin.max_history_length)
+        .with_smoothing_factor(plugin.smoothing_factor))
+    store.add(Diagnostic.new(FRAME_COUNT.clone()).with_max_history_length(0).with_smoothing_factor(0.0))
+}
+
+pub fn FrameTimeDiagnosticsPlugin.diagnostic_system(
+    mut queue: Diagnostics, store: DiagnosticsStore, real: bevy.time.Time<bevy.time.Real>, frame: FrameCount
+) {
+    queue.add_measurement(store, FRAME_COUNT, real.elapsed, { => frame.value.to_f64() })
+    let seconds = real.delta.seconds_f64()
+    if seconds == 0.0 { return }
+    queue.add_measurement(store, FRAME_TIME, real.elapsed, { => seconds * 1000.0 })
+    queue.add_measurement(store, FPS, real.elapsed, { => 1.0 / seconds })
+}
+
+@derive(Copy)
+pub struct EntityCountDiagnosticsPlugin { pub max_history_length: u64 = DEFAULT_MAX_HISTORY_LENGTH }
+
+pub fn EntityCountDiagnosticsPlugin.new(limit: u64) -> EntityCountDiagnosticsPlugin {
+    EntityCountDiagnosticsPlugin { max_history_length: limit }
+}
+
+pub fn EntityCountDiagnosticsPlugin.build<S>(
+    plugin: EntityCountDiagnosticsPlugin, mut app: bevy.app.App<S>, mut store: DiagnosticsStore, move system: S
+) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.diagnostic.EntityCountDiagnosticsPlugin", move system, { mut a, move task =>
+        a.add_system(.Update, move task)
+        .Ok(())
+    })?
+    store.add(Diagnostic.new(ENTITY_COUNT.clone()).with_max_history_length(plugin.max_history_length))
+}
+
+pub fn EntityCountDiagnosticsPlugin.diagnostic_system<B>(
+    mut queue: Diagnostics, store: DiagnosticsStore, now: bevy.time.Duration, world: bevy.ecs.World<B>
+) {
+    queue.add_measurement(store, ENTITY_COUNT, now, { => world.entity_count().to_f64() })
+}

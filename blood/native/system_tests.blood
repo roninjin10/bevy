@@ -1,0 +1,92 @@
+namespace bevy_native
+
+@target(os: "macos")
+test "Mac diagnostics sample real process memory and CPU clocks without a second refresh inside the interval" {
+    provide { std.sys.Host, DarwinMetrics } {
+        let info = mac_system_info()
+        assert info.os.starts_with("macOS ") && info.kernel != "not available"
+        assert info.cpu != "not available" && !info.cpu.is_empty()
+        assert info.core_count != "not available" && info.memory.ends_with(" GiB")
+        let sampler = bevy.diagnostic.SystemSampler.new()
+        let store = bevy.diagnostic.DiagnosticsStore.new()
+        let buffer = bevy.diagnostic.Diagnostics.new()
+        sampler.setup(mut store)
+        let now = bevy.time.Duration.from_nanos(std.sys.Clock.now())
+        assert mac_sample(mut sampler, now)?
+        assert !mac_sample(mut sampler, now)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 220000000 })
+        let later = bevy.time.Duration.from_nanos(std.sys.Clock.now())
+        assert mac_sample(mut sampler, later)?
+        sampler.read(mut buffer,store,later)
+        buffer.apply(mut store)
+        let cpu = store.get_measurement(bevy.diagnostic.SYSTEM_CPU_USAGE).get()?.value
+        let ram = store.get_measurement(bevy.diagnostic.SYSTEM_MEM_USAGE).get()?.value
+        let app = store.get_measurement(bevy.diagnostic.PROCESS_CPU_USAGE).get()?.value
+        let resident = store.get_measurement(bevy.diagnostic.PROCESS_MEM_USAGE).get()?.value
+        assert cpu >= 0.0 && cpu <= 100.0 && ram > 0.0 && ram <= 100.0
+        assert app >= 0.0 && app.is_finite() && resident > 0.0 && resident.is_finite()
+    }
+}
+
+
+@target(os: "macos")
+test "Mac diagnostics worker wakes in First and publishes asynchronously with a bounded inbox" {
+    provide { std.tasks.PoolTasks, std.sys.Host, DarwinMetrics } {
+        let worker = MacDiagnosticTask.new()
+        let store = bevy.diagnostic.DiagnosticsStore.new()
+        let queue = bevy.diagnostic.Diagnostics.new()
+        worker.setup(mut store)
+        assert store.iter().len() == 4
+        assert worker.wake()
+        assert !worker.wake()
+        worker.with_worker { =>
+            let start = std.sys.Clock.now()
+            while queue.is_empty() && std.sys.Clock.now() - start < 2000000000 {
+                let now = bevy.time.Duration.from_nanos(std.sys.Clock.now())
+                if (try worker.read(mut queue,store,now)) is .Err(_) { break }
+                if queue.is_empty() { std.sys.Clock.sleep(std.time.Duration { ns: 1000000 }) }
+            }
+        }
+        assert !worker.wake()
+        worker.release()
+        assert !queue.is_empty()
+        queue.apply(mut store)
+        assert store.get_measurement(bevy.diagnostic.PROCESS_MEM_USAGE).get()?.value > 0.0
+    }
+}
+
+@target(os: "macos")
+test "Mac diagnostics feed a running app across schedule boundaries" {
+    provide { std.tasks.PoolTasks, std.sys.Host, DarwinMetrics } {
+        let app = bevy.app.App.new<bevy.diagnostic.SystemStep>()
+        app.add_time()?
+        bevy.diagnostic.SystemInformationDiagnosticsPlugin.build(mut app, { step => step })?
+        let world = bevy.ecs.World.new<u8>()?
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        let store = bevy.diagnostic.DiagnosticsStore.new()
+        let queue = bevy.diagnostic.Diagnostics.new()
+        let worker = MacDiagnosticTask.new()
+        let succeeded = worker.with_worker { =>
+            let start = std.sys.Clock.now()
+            let ok = true
+            while ok && std.sys.Clock.now() - start < 2000000000 {
+                let step = bevy.time.Duration.from_nanos(1000000)
+                let frame: Option<()> = try game.update(.Duration(step), { _,_ => .Ok(true) }, { call,mut _,mut _ =>
+                    if (try worker.dispatch(call.system,mut queue,mut store,call.real.elapsed)) is .Err(_) {
+                        return .Err(.DispatchFailed(call.node))
+                    }
+                    .Ok(())
+                })
+                ok = frame.is_some()
+                queue.apply(mut store)
+                if store.get_measurement(bevy.diagnostic.PROCESS_MEM_USAGE).is_some() { break }
+                std.sys.Clock.sleep(std.time.Duration { ns: 1000000 })
+            }
+            ok
+        }
+        worker.release()
+        assert succeeded
+        assert store.iter().len() == 4
+        for d in store.iter() { assert d.history_len() == 1 }
+    }
+}

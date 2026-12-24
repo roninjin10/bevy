@@ -1,0 +1,52 @@
+namespace bevy.diagnostic
+
+priv fn sample(ms: u64, value: f64) -> DiagnosticMeasurement {
+    DiagnosticMeasurement { time: bevy.time.Duration.from_nanos(ms * 1000000), value }
+}
+
+test "Diagnostic history preserves order across wrap, smooths over elapsed time and resets" {
+    let d = Diagnostic.new(DiagnosticPath.new("render/cpu")?)
+    assert d.is_enabled && d.get_max_history_length() == 120 && d.suffix == ""
+    assert d.value().is_none() && d.average().is_none() && d.smoothed().is_none() && d.duration().is_none()
+    d = d.with_suffix("ms").with_max_history_length(3).with_smoothing_factor(0.5)
+    assert d.suffix == "ms" && d.path().as_str() == "render/cpu"
+    for _ in 0..3 {
+        d.add_measurement(sample(0, 10.0))
+        assert d.duration().is_none() && d.smoothed() == .Some(10.0)
+        d.add_measurement(sample(250, 20.0))
+        assert d.smoothed() == .Some(15.0)
+        d.add_measurement(sample(375, 35.0))
+        assert d.smoothed() == .Some(20.0)
+        d.add_measurement(sample(1000, 50.0))
+        assert d.history_len() == 3 && d.average() == .Some(35.0) && d.smoothed() == .Some(50.0)
+        assert d.values() == [20.0f64,35.0,50.0]
+        assert d.duration() == .Some(bevy.time.Duration.from_nanos(750000000))
+        assert d.measurement() == .Some(sample(1000,50.0))
+        assert d.measurements()[0] == sample(250,20.0)
+        d.clear_history()
+        assert d.history_len() == 0 && d.average().is_none() && d.smoothed().is_none()
+    }
+}
+
+test "Diagnostic history counts NaNs in the window but omits them from sums and smoothing" {
+    let d = Diagnostic.new(DiagnosticPath.new("nan")?).with_max_history_length(2).with_smoothing_factor(1.0)
+    d.add_measurement(sample(0, std.f64.NAN))
+    assert d.value().get()?.is_nan() && d.smoothed() == .Some(0.0) && d.average() == .Some(0.0)
+    d.add_measurement(sample(500, 10.0))
+    assert d.average() == .Some(5.0) && d.smoothed() == .Some(5.0)
+    d.add_measurement(sample(750, 17.0))
+    assert d.average() == .Some(13.5) && d.smoothed() == .Some(8.0)
+    d.add_measurement(sample(700, 3.0))
+    assert d.duration() == .Some(bevy.time.Duration {}) && d.smoothed() == .Some(8.0)
+}
+
+test "Diagnostic history zero and one keep only the latest value" {
+    for limit in [0u64,1] {
+        let d = Diagnostic.new(DiagnosticPath.new("single")?).with_max_history_length(limit)
+        d.add_measurement(sample(0, 10.0))
+        d.add_measurement(sample(500, 15.0))
+        assert d.average() == .Some(15.0) && d.history_len() == 1 && d.duration().is_none()
+        d.add_measurement(sample(1000, std.f64.NAN))
+        assert d.average() == .Some(0.0) && d.smoothed() == .Some(15.0)
+    }
+}

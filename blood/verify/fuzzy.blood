@@ -1,0 +1,73 @@
+namespace parity
+
+priv fn fuzzy_word(data: [u8], mut at: u64) -> u64 fails { VerificationError } {
+    if data.len() < at+2 { fail .FuzzyMismatch }
+    let value = std.bytes.load_u16_le(data,at)
+    at += 2
+    value.to_u64()
+}
+
+priv fn fuzzy_text(data: [u8], mut at: u64) -> str from {} fails { VerificationError } {
+    let n = fuzzy_word(data,mut at)?
+    if data.len() < at+n { fail .FuzzyMismatch }
+    let .Ok(text) = try std.text.from_utf8_slice(data[at..at+n]) else { fail .FuzzyMismatch }
+    at += n
+    text.clone()
+}
+
+priv fn fuzzy_trace(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    let at = 0u64
+    for round in 0..256 {
+        let query = fuzzy_text(data,mut at)?
+        let keys = Vec.with_capacity<str>(96)
+        for _ in 0..96 { keys.push(fuzzy_text(data,mut at)?) }
+        let pattern = bevy.fuzzy.FuzzyPattern.new(query)
+        let ranked = pattern.rank(keys,{ s => s })
+        if ranked.len() != fuzzy_word(data,mut at)? {
+            std.sys.Stdio.write_out("Fuzzy match count differs for query $round\n")?
+            fail .FuzzyMismatch
+        }
+        let seen = [false;96]
+        for row in ranked {
+            let index = fuzzy_word(data,mut at)?
+            if row.index != index || seen[index] || data.len() < at+4 {
+                std.sys.Stdio.write_out("Fuzzy rank differs for query $round at byte $at\n")?
+                fail .FuzzyMismatch
+            }
+            seen[index] = true
+            let score = std.bytes.load_u32_le(data,at)
+            at += 4
+            if row.matched.score.to_bits() != score || pattern.score(keys[index]) != .Some(row.matched.score) ||
+                row.matched.indices.len() != fuzzy_word(data,mut at)? {
+                std.sys.Stdio.write_out("Fuzzy score or length differs for query $round item $index\n")?
+                fail .FuzzyMismatch
+            }
+            for pos in row.matched.indices {
+                if pos != fuzzy_word(data,mut at)? { fail .FuzzyMismatch }
+            }
+            let parts = bevy.fuzzy.segments(keys[index],row.matched.indices)
+            while parts.next() is .Some((s,hit)) {
+                let bits = s.len()*2 + (if hit { 1 } else { 0 })
+                if bits != fuzzy_word(data,mut at)? { fail .FuzzyMismatch }
+            }
+            if fuzzy_word(data,mut at)? != 0 { fail .FuzzyMismatch }
+        }
+        for i in 0..keys.len() {
+            if !seen[i] && pattern.score(keys[i]).is_some() { fail .FuzzyMismatch }
+        }
+    }
+    if data.len() != at + 4448256 { fail .FuzzyMismatch }
+    for i in 0..0x110000 {
+        if i >= 0xd800 && i < 0xe000 { continue }
+        let s = bevy.text.scalar_info(i.to_u32())
+        let bits = s.lowercase * 32 + (if s.lower { 1 } else { 0 }) + (if s.upper { 2 } else { 0 }) +
+            (if s.alphabetic { 4 } else { 0 }) + (if s.numeric { 8 } else { 0 }) + (if s.whitespace { 16 } else { 0 })
+        let expected = std.bytes.load_u32_le(data,at)
+        if bits != expected {
+            std.sys.Stdio.write_out("Search properties differ for scalar $i at byte $at, got $bits expected $expected\n")?
+            fail .FuzzyMismatch
+        }
+        at += 4
+    }
+    if at != data.len() { fail .FuzzyMismatch }
+}

@@ -1,0 +1,113 @@
+namespace bevy.diagnostic
+
+pub const DEFAULT_MAX_HISTORY_LENGTH: u64 = 120
+
+/// Timestamps are measured from a shared monotonic origin.
+@derive(Copy, Eq)
+pub struct DiagnosticMeasurement { pub time: bevy.time.Duration, pub value: f64 }
+
+pub struct Diagnostic {
+    priv name: DiagnosticPath
+    pub suffix: str = ""
+    pub is_enabled: bool = true
+    priv history: Vec<DiagnosticMeasurement> = []
+    priv head: u64 = 0
+    priv limit: u64 = DEFAULT_MAX_HISTORY_LENGTH
+    priv sum: f64 = 0.0
+    priv ema: f64 = 0.0
+    priv smoothing: f64
+}
+
+pub fn Diagnostic.new(move path: DiagnosticPath) -> Diagnostic { Diagnostic { name: move path, smoothing: 2.0 / 21.0 } }
+
+pub fn Diagnostic.with_max_history_length(move d: Diagnostic, limit: u64) -> Diagnostic {
+    if d.head != 0 {
+        let ordered = d.measurements()
+        d.history = move ordered
+        d.head = 0
+    }
+    d.limit = limit
+    move d
+}
+
+pub fn Diagnostic.with_suffix(move d: Diagnostic, move suffix: str) -> Diagnostic {
+    d.suffix = move suffix
+    move d
+}
+
+pub fn Diagnostic.with_smoothing_factor(move d: Diagnostic, seconds: f64) -> Diagnostic {
+    d.smoothing = seconds
+    move d
+}
+
+pub fn Diagnostic.path(d: Diagnostic) -> view DiagnosticPath from { d } { d.name }
+
+pub fn Diagnostic.history_len(d: Diagnostic) -> u64 { d.history.len() }
+
+pub fn Diagnostic.get_max_history_length(d: Diagnostic) -> u64 { d.limit }
+
+pub fn Diagnostic.measurement(d: Diagnostic) -> Option<DiagnosticMeasurement> {
+    if d.history.is_empty() { return .None }
+    .Some(d.history[if d.head == 0 { d.history.len() - 1 } else { d.head - 1 }])
+}
+
+pub fn Diagnostic.value(d: Diagnostic) -> Option<f64> { .Some(d.measurement()?.value) }
+
+pub fn Diagnostic.average(d: Diagnostic) -> Option<f64> {
+    if d.history.is_empty() { .None } else { .Some(d.sum / d.history.len().to_f64()) }
+}
+
+pub fn Diagnostic.smoothed(d: Diagnostic) -> Option<f64> {
+    if d.history.is_empty() { .None } else { .Some(d.ema) }
+}
+
+pub fn Diagnostic.duration(d: Diagnostic) -> Option<bevy.time.Duration> {
+    if d.history.len() < 2 { return .None }
+    .Some(d.measurement()?.time.minus(d.history[d.head].time))
+}
+
+pub fn Diagnostic.measurements(d: Diagnostic) -> Vec<DiagnosticMeasurement> from {} {
+    let result = Vec.with_capacity<DiagnosticMeasurement>(d.history.len())
+    for i in 0..d.history.len() { result.push(d.history[(d.head + i) % d.history.len()]) }
+    move result
+}
+
+pub fn Diagnostic.values(d: Diagnostic) -> Vec<f64> from {} {
+    let result = Vec.with_capacity<f64>(d.history.len())
+    for i in 0..d.history.len() { result.push(d.history[(d.head + i) % d.history.len()].value) }
+    move result
+}
+
+pub fn Diagnostic.clear_history(mut d: Diagnostic) {
+    d.head = 0
+    d.history.clear()
+    d.sum = 0.0
+    d.ema = 0.0
+}
+
+/// A circular buffer keeps insertion and expiration constant time. Bevy
+/// retains NaNs in the sample count but excludes them from the running sum.
+pub fn Diagnostic.add_measurement(mut d: Diagnostic, entry: DiagnosticMeasurement) {
+    let value = entry.value
+    if !value.is_nan() {
+        if d.measurement() is .Some(previous) {
+            let t = entry.time.minus(previous.time).seconds_f64() / d.smoothing
+            let alpha = if t > 1.0 { 1.0 } else if t < 0.0 { 0.0 } else { t }
+            d.ema += alpha * (value - d.ema)
+        } else { d.ema = value }
+    }
+    if d.limit <= 1 {
+        d.head = 0
+        d.history.clear()
+        d.sum = if value.is_nan() { 0.0 } else { value }
+        d.history.push(entry)
+        return
+    }
+    if d.history.len() >= d.limit {
+        let previous = d.history[d.head].value
+        if !previous.is_nan() { d.sum -= previous }
+        d.history[d.head] = entry
+        d.head = (d.head + 1) % d.history.len()
+    } else { d.history.push(entry) }
+    if value.is_finite() { d.sum += value }
+}

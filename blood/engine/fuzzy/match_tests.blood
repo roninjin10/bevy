@@ -1,0 +1,62 @@
+namespace bevy.fuzzy
+
+test "Fuzzy patterns split at Unicode whitespace and require every atom" {
+    for query in ["", "   ", "\t\n", "　"] {
+        let pattern = FuzzyPattern.new(query)
+        assert pattern.is_empty()
+        assert pattern.score("") == .Some(1.0)
+        assert pattern.match_str("anything").get()?.indices.is_empty()
+    }
+    let pattern = FuzzyPattern.new("  Point　light ")
+    assert !pattern.is_empty()
+    assert pattern.score("point_light") == .Some(1.0)
+    assert pattern.score("Light Point") == .Some(1.0)
+    assert pattern.score("Point").is_none()
+    assert pattern.match_str("PointLight").get()?.indices == [0u64,1,2,3,4,5,6,7,8,9]
+    assert FuzzyPattern.new("ab ab").match_str("ab").get()?.indices == [0u64,1]
+    assert FuzzyPattern.new("ba").score("ab").is_none()
+    assert FuzzyPattern.new("b").score("").is_none()
+}
+
+test "Fuzzy folding preserves scalar indices across Greek, German and Japanese text" {
+    for (query,key,expected) in [
+        ("GRÖ","größe",0u64), ("ΟΣ","ος",0), ("ς","σ",0), ("σ","ς",0), ("ß","ẞ",0),
+        ("i","İ",0), ("本","日本b",1), ("b","日本b",2), ("ße","Größe",3)
+    ] {
+        assert FuzzyPattern.new(query).match_str(key).get()?.indices[0] == expected
+    }
+    assert FuzzyPattern.new("öe").match_str("Größe").get()?.indices == [2u64,4]
+    assert FuzzyPattern.new("ss").score("Straße").is_none()
+    assert FuzzyPattern.new("ß").score("STRASSE").is_none()
+    assert FuzzyPattern.new("fi").score("ﬁ").is_none()
+}
+
+test "Fuzzy alignment rewards boundaries, acronym endings, runs and capped gaps" {
+    for (query,higher,lower) in [
+        ("pl","PointLight","Spline"), ("abc","xabcx","xaxbxcx"), ("p","XMLParser","Xp"),
+        ("3d","Camera3d","Camera3xd"), ("form","Transform","FooOrRandomMap"),
+        ("light","Highlight","LongItemGetHeightTotal")
+    ] {
+        let p = FuzzyPattern.new(query)
+        assert p.score(higher).get()? > p.score(lower).get()?
+        assert p.match_str(higher).get()?.score == p.score(higher).get()?
+    }
+    let cm = FuzzyPattern.new("cm")
+    assert cm.score("ClusterFarZeeMode") == cm.score("ClusterFarZMode")
+    assert FuzzyPattern.new("light").match_str("xlxightlight").get()?.indices == [7u64,8,9,10,11]
+    assert FuzzyPattern.new("zm").match_str("ClusterFarZMode").get()?.indices == [10u64,11]
+    assert FuzzyPattern.new("v3").match_str("vec_v3").get()?.indices == [4u64,5]
+    assert FuzzyPattern.new("plt").match_str("PointLight").get()?.indices == [0u64,5,9]
+    assert FuzzyPattern.new("m").score("XM") == FuzzyPattern.new("m").score("Xm")
+}
+
+test "Fuzzy matching is capped at 1024 scalars and traces the longest possible alignment" {
+    let key = ""
+    for _ in 0..1023 { key.push("é") }
+    key.push("z")
+    assert FuzzyPattern.new("z").match_str(key).get()?.indices == [1023u64]
+    assert FuzzyPattern.new(key).match_str(key).get()?.indices.len() == 1024
+    let longer = "a"
+    longer.push(key)
+    assert FuzzyPattern.new("z").score(longer).is_none()
+}

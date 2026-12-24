@@ -1,0 +1,51 @@
+namespace bevy.fuzzy
+
+test "Fuzzy ranking sorts by raw quality then scalar length then original order" {
+    let results = FuzzyPattern.new("pl").rank(["Sampler","PointLight","Transform"], { value => value })
+    assert results.len() == 2 && results[0].index == 1 && results[1].index == 0
+    assert results[0].matched.score > results[1].matched.score
+    let inputs = ["abc","xyz","abc","abx","abc","abé","ab","ab象"]
+    let ordered = FuzzyPattern.new("ab").rank(inputs,{ value => value })
+    assert ordered.len() == 7
+    let expected = [6u64,0,2,3,4,5,7]
+    for i in 0..expected.len() { assert ordered[i].index == expected[i] }
+    let calls = 0u64
+    let all_items = FuzzyPattern.new("").rank(inputs,{ value => calls += 1; value })
+    assert calls == 0 && all_items.len() == inputs.len()
+    for i in 0..inputs.len() { assert all_items[i].index == i && all_items[i].matched.score == 1.0 }
+}
+
+priv struct Item { name: str }
+
+test "Fuzzy ranking borrows typed keys and compares the length beyond the alignment cap" {
+    let key = ""
+    for _ in 0..MAX_HAYSTACK_CHARS { key.push("A") }
+    let short = key.clone()
+    key.push("B")
+    let items = [Item { name: move key },Item { name: move short }]
+    let ranked = FuzzyPattern.new("a").rank(items,{ item => item.name })
+    assert ranked[0].index == 1 && ranked[1].index == 0
+}
+
+test "Fuzzy segments are alternating nonempty views into the original UTF8 text" {
+    let it = segments("Größe",[3u64,4])
+    let .Some((first,one)) = it.next() else { assert false; return }
+    assert first == "Grö" && !one
+    let .Some((last,two)) = it.next() else { assert false; return }
+    assert last == "ße" && two
+    assert it.next().is_none()
+    for (query,key) in [("本b","日本語bc"),("pl","PointLight"),("","empty"),("",""),("gö","Größe"),("a","😀a😀")] {
+        let hit = FuzzyPattern.new(query).match_str(key).get()?
+        let parts = segments(key,hit.indices)
+        let joined = ""
+        let previous: Option<bool> = .None
+        let count = 0u64
+        while parts.next() is .Some((s,highlight)) {
+            assert previous != .Some(highlight) && !s.is_empty()
+            previous = .Some(highlight)
+            joined.push(s)
+            if highlight { for _ in s.chars() { count += 1 } }
+        }
+        assert joined == key && count == hit.indices.len()
+    }
+}

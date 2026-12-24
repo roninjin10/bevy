@@ -1,0 +1,111 @@
+namespace bevy.diagnostic
+
+pub const SYSTEM_CPU_USAGE: DiagnosticPath = DiagnosticPath { text: "system/cpu_usage", fingerprint: 0xf2486bc0e867ba81 }
+pub const SYSTEM_MEM_USAGE: DiagnosticPath = DiagnosticPath { text: "system/mem_usage", fingerprint: 0x3c0bb0cfd55da3b6 }
+pub const PROCESS_CPU_USAGE: DiagnosticPath = DiagnosticPath { text: "process/cpu_usage", fingerprint: 0x741e79760ba491b3 }
+pub const PROCESS_MEM_USAGE: DiagnosticPath = DiagnosticPath { text: "process/mem_usage", fingerprint: 0xacebb19f9d19b92c }
+
+pub struct SystemInfo {
+    pub os: str = "not available"
+    pub kernel: str = "not available"
+    pub cpu: str = "not available"
+    pub core_count: str = "not available"
+    pub memory: str = "not available"
+}
+
+@derive(Copy)
+pub struct SystemCounters {
+    /// Cumulative ticks in user, system, idle and nice states.
+    pub cpu_ticks: [u32;4]
+    pub logical_cores: u32
+    pub process_ns: u64
+    pub total_memory: u64
+    pub used_memory: u64
+    pub resident_memory: u64
+}
+
+@derive(Copy)
+pub struct SystemUsage { cpu: f64, process: f64, memory: f64, resident: f64 }
+
+@derive(Copy, Eq)
+pub enum SampleError { MissingCpu, MissingMemory, StaleTime }
+
+/// Host sampling is separate from the deferred write to the ECS. If a
+/// frame receives several samples, only the latest value per path survives.
+pub struct SystemSampler {
+    pub minimum_interval: bevy.time.Duration = bevy.time.Duration { nanos: 200000000 }
+    priv previous: Option<(bevy.time.Duration,SystemCounters)> = .None
+    priv pending: Option<SystemUsage> = .None
+}
+
+pub fn SystemSampler.new() -> SystemSampler { SystemSampler {} }
+
+pub fn SystemSampler.setup(_: SystemSampler, mut store: DiagnosticsStore) {
+    store.add(Diagnostic.new(SYSTEM_CPU_USAGE.clone()).with_suffix("%"))
+    store.add(Diagnostic.new(SYSTEM_MEM_USAGE.clone()).with_suffix("%"))
+    store.add(Diagnostic.new(PROCESS_CPU_USAGE.clone()).with_suffix("%"))
+    store.add(Diagnostic.new(PROCESS_MEM_USAGE.clone()).with_suffix("GiB"))
+}
+
+pub fn SystemSampler.due(task: SystemSampler, now: bevy.time.Duration) -> bool {
+    let .Some((last,_)) = task.previous else { return true }
+    now.minus(last) > task.minimum_interval
+}
+
+pub fn SystemSampler.submit(mut task: SystemSampler, now: bevy.time.Duration, current: SystemCounters) fails { SampleError } {
+    if current.logical_cores == 0 { fail .MissingCpu }
+    if current.total_memory == 0 { fail .MissingMemory }
+    let usage = SystemUsage {
+        cpu: 0.0, process: 0.0, memory: current.used_memory.to_f64() / current.total_memory.to_f64() * 100.0,
+        resident: current.resident_memory.to_f64() / 1073741824.0
+    }
+    if task.previous is .Some((last,old)) {
+        if now <= last { fail .StaleTime }
+        let total = 0u64
+        let busy = 0u64
+        for i in 0..4 {
+            let ticks = current.cpu_ticks[i].wrapping_sub(old.cpu_ticks[i]).to_u64()
+            total += ticks
+            if i != 2 { busy += ticks }
+        }
+        if total > 0 { usage.cpu = busy.to_f64() / total.to_f64() * 100.0 }
+        let process = current.process_ns.saturating_sub(old.process_ns)
+        usage.process = process.to_f64() / (now.minus(last).seconds_f64() * 1000000000.0) * 100.0 / current.logical_cores.to_f64()
+    }
+    task.previous = .Some((now,current))
+    task.pending = .Some(usage)
+}
+
+pub fn SystemSampler.read(
+    mut task: SystemSampler, mut queue: Diagnostics, store: DiagnosticsStore, now: bevy.time.Duration
+) {
+    if task.take_latest() is .Some(usage) { usage.publish(mut queue,store,now) }
+}
+
+pub fn SystemSampler.take_latest(mut task: SystemSampler) -> Option<SystemUsage> { task.pending.take() }
+
+pub fn SystemUsage.publish(
+    usage: SystemUsage, mut queue: Diagnostics, store: DiagnosticsStore, now: bevy.time.Duration
+) {
+    queue.add_measurement(store, SYSTEM_CPU_USAGE, now, { => usage.cpu })
+    queue.add_measurement(store, SYSTEM_MEM_USAGE, now, { => usage.memory })
+    queue.add_measurement(store, PROCESS_CPU_USAGE, now, { => usage.process })
+    queue.add_measurement(store, PROCESS_MEM_USAGE, now, { => usage.resident })
+}
+
+@derive(Copy, Eq)
+pub enum SystemStep { Setup, Wake, Read }
+
+@derive(Copy)
+pub struct SystemInformationDiagnosticsPlugin {}
+
+pub fn SystemInformationDiagnosticsPlugin.build<S>(
+    mut app: bevy.app.App<S>, system: (SystemStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.diagnostic.SystemInformationDiagnosticsPlugin", { mut a =>
+        a.add_system(.Startup, system(.Setup))
+        a.add_system(.First, system(.Wake))
+        a.add_system(.Update, system(.Read))
+        .Ok(())
+    })?
+}

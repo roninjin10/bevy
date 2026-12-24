@@ -1,0 +1,64 @@
+namespace bevy.diagnostic
+
+pub struct DiagnosticsStore {
+    priv index: Map<DiagnosticPath, u64> = Map.new()
+    priv items: Vec<Diagnostic> = []
+}
+
+pub fn DiagnosticsStore.new() -> DiagnosticsStore { DiagnosticsStore {} }
+
+pub fn DiagnosticsStore.add(mut store: DiagnosticsStore, move d: Diagnostic) {
+    if store.index.lookup(d.path()) is .Some(index) {
+        store.items[index] = move d
+        return
+    }
+    store.index.insert(d.path().to_owned(), store.items.len())
+    store.items.push(move d)
+}
+
+pub fn DiagnosticsStore.get(store: DiagnosticsStore, path: DiagnosticPath) -> Option<view Diagnostic> from { store } {
+    store.items.get_view(store.index.lookup(path)?)
+}
+
+pub fn DiagnosticsStore.modify(mut store: DiagnosticsStore, path: DiagnosticPath, update: (mut Diagnostic) -> ()) -> bool {
+    let .Some(index) = store.index.lookup(path) else { return false }
+    update(mut store.items[index])
+    true
+}
+
+pub fn DiagnosticsStore.get_measurement(store: DiagnosticsStore, path: DiagnosticPath) -> Option<DiagnosticMeasurement> {
+    let d = store.get(path)?
+    if d.is_enabled { d.measurement() } else { .None }
+}
+
+pub fn DiagnosticsStore.iter(store: DiagnosticsStore) -> [Diagnostic] from { store } { store.items[..] }
+
+pub fn DiagnosticsStore.for_each_mut(mut store: DiagnosticsStore, update: (mut Diagnostic) -> ()) {
+    for item in mut store.items { update(mut item) }
+}
+
+/// Each system owns its own deferred buffer. Only the last measurement for
+/// each path in the system survives until the next apply point.
+pub struct Diagnostics { priv pending: Map<DiagnosticPath, DiagnosticMeasurement> = Map.new() }
+
+pub fn Diagnostics.new() -> Diagnostics { Diagnostics {} }
+
+pub fn Diagnostics.is_empty(queue: Diagnostics) -> bool { queue.pending.len() == 0 }
+
+pub fn Diagnostics.add_measurement(
+    mut queue: Diagnostics, store: DiagnosticsStore, path: DiagnosticPath,
+    time: bevy.time.Duration, value: () -> f64
+) {
+    let .Some(d) = store.get(path) else { return }
+    if !d.is_enabled { return }
+    queue.pending.insert(path.clone(), DiagnosticMeasurement { time, value: value() })
+}
+
+pub fn Diagnostics.apply(mut queue: Diagnostics, mut store: DiagnosticsStore) {
+    let paths = queue.pending.keys_view()
+    let samples = queue.pending.values_view()
+    for i in 0..paths.len() {
+        let _ = store.modify(paths[i], { mut d => d.add_measurement(samples[i]) })
+    }
+    queue.pending.clear()
+}

@@ -1,0 +1,167 @@
+namespace bevy.fuzzy
+
+pub const MAX_HAYSTACK_CHARS: u64 = 1024
+
+pub struct FuzzyPattern {
+    priv atoms: Vec<Vec<u32>> = []
+    priv maximum: u32 = 0
+}
+
+@derive(Eq)
+pub struct FuzzyMatch {
+    pub score: f32
+    pub indices: Vec<u64>
+}
+
+priv fn fold(s: bevy.text.ScalarInfo) -> u32 {
+    if s.lowercase == 0x3c2 { 0x3c3 } else { s.lowercase }
+}
+
+pub fn FuzzyPattern.new(query: str) -> FuzzyPattern from {} {
+    let p = FuzzyPattern {}
+    let atom: Vec<u32> = []
+    for code in query.chars() {
+        let s = bevy.text.scalar_info(code)
+        if s.whitespace {
+            if !atom.is_empty() { p.atoms.push(std.mem.replace(mut atom,[])) }
+        } else {
+            p.maximum = p.maximum.saturating_add(if atom.is_empty() { 32 } else { 24 })
+            atom.push(fold(s))
+        }
+    }
+    if !atom.is_empty() { p.atoms.push(move atom) }
+    move p
+}
+
+pub fn FuzzyPattern.is_empty(p: FuzzyPattern) -> bool { p.atoms.is_empty() }
+
+@derive(Copy)
+priv struct Letter {
+    code: u32
+    info: bevy.text.ScalarInfo
+    separator: bool
+    bonus: i32 = 0
+}
+
+priv fn boundary(letters: [Letter], i: u64) -> i32 {
+    if i == 0 { return 8 }
+    if letters[i].separator { return 0 }
+    if letters[i-1].separator { return 8 }
+    let prev = letters[i-1].info
+    let here = letters[i].info
+    if (prev.lower && here.upper) ||
+        (prev.upper && here.upper && i+1 < letters.len() && letters[i+1].info.lower) ||
+        (prev.alphabetic && here.numeric) || (prev.numeric && here.alphabetic) { return 7 }
+    0
+}
+
+priv fn prepare(key: str) -> Vec<Letter> from {} {
+    let letters = Vec.with_capacity<Letter>(if key.len() < MAX_HAYSTACK_CHARS { key.len() } else { MAX_HAYSTACK_CHARS })
+    for c in key.chars() {
+        if letters.len() == MAX_HAYSTACK_CHARS { break }
+        let info = bevy.text.scalar_info(c)
+        let separator = info.whitespace || c == 95 || c == 45 || c == 46 || c == 47 || c == 58
+        letters.push(Letter { code: fold(info), info, separator })
+    }
+    for i in 0..letters.len() {
+        let value = boundary(letters,i)
+        letters[i].bonus = value
+    }
+    move letters
+}
+
+priv const UNREACHABLE: i32 = -1073741824
+
+@derive(Copy)
+priv struct Cell { score: i32 = UNREACHABLE, run: i32 = 0 }
+
+@derive(Copy)
+priv struct Gap { score: i32 = UNREACHABLE, source: u16 = 0 }
+
+/// The previous two cells survive locally as we overwrite the row in
+/// place. Track both the extending gap and the best capped gap. Equal
+/// scores keep the original predecessor, including on the final row.
+priv fn align(letters: [Letter], atom: [u32], mut marked: Vec<u8>) -> Option<u32> {
+    let n = letters.len()
+    if atom.len() > n { return .None }
+    let prefix = 0u64
+    for letter in letters {
+        if letter.code == atom[prefix] { prefix += 1 }
+        if prefix == atom.len() { break }
+    }
+    if prefix < atom.len() { return .None }
+
+    let tracing = !marked.is_empty()
+    let trace = Vec.with_capacity<u16>(if tracing { n * atom.len() } else { 0 })
+    let row = Vec.with_capacity<Cell>(n)
+    for _ in 0..n { row.push(Cell {}) }
+    for i in 0..atom.len() {
+        let gap = Gap {}
+        let capped = Gap {}
+        let left = Cell {}
+        let older = Cell {}
+        for j in 0..n {
+            if j >= 2 {
+                if gap.score > UNREACHABLE { gap.score -= 2 }
+                if older.score - 6 > gap.score { gap = Gap { score: older.score - 6, source: (j-2).to_u16() } }
+                if older.score - 14 > capped.score { capped = Gap { score: older.score - 14, source: (j-2).to_u16() } }
+            }
+            let best = Cell {}
+            let source = 0u16
+            if letters[j].code == atom[i] {
+                let bonus = letters[j].bonus
+                if i == 0 {
+                    best = Cell { score: 16 + 2*bonus, run: bonus }
+                } else {
+                    if left.score > UNREACHABLE {
+                        let run = if left.run > bonus { left.run } else { bonus }
+                        best = Cell { score: left.score + 16 + (if run > 6 { run } else { 6 }), run }
+                        source = (j-1).to_u16()
+                    }
+                    let jump = if capped.score > gap.score { capped } else { gap }
+                    if jump.score > UNREACHABLE && jump.score + 16 + bonus > best.score {
+                        best = Cell { score: jump.score + 16 + bonus, run: bonus }
+                        source = jump.source
+                    }
+                }
+            }
+            older = left
+            left = row[j]
+            row[j] = best
+            if tracing { trace.push(source) }
+        }
+    }
+    let end = 0u64
+    for j in 1..n { if row[j].score > row[end].score { end = j } }
+    let score = row[end].score.to_u32()
+    if tracing {
+        let i = atom.len()
+        while i > 0 {
+            i -= 1
+            marked[end] = 1
+            end = trace[i*n + end].to_u64()
+        }
+    }
+    .Some(score)
+}
+
+priv fn run(p: FuzzyPattern, key: str, tracing: bool) -> Option<(u32,FuzzyMatch)> from {} {
+    if p.is_empty() { return .Some((0u32,FuzzyMatch { score: 1.0, indices: [] })) }
+    let letters = prepare(key)
+    let marked = Vec.zeroed_u8(if tracing { letters.len() } else { 0 })
+    let total = 0u32
+    for atom in p.atoms { total = total.saturating_add(align(letters,atom,mut marked)?) }
+    let indices: Vec<u64> = []
+    for j in 0..marked.len() { if marked[j] != 0 { indices.push(j) } }
+    .Some((total,FuzzyMatch { score: total.to_f32() / p.maximum.to_f32(), indices: move indices }))
+}
+
+pub fn FuzzyPattern.match_str(p: FuzzyPattern, key: str) -> Option<FuzzyMatch> from {} {
+    let (_,matched) = run(p,key,true)?
+    .Some(move matched)
+}
+
+pub fn FuzzyPattern.score(p: FuzzyPattern, key: str) -> Option<f32> {
+    let (_,matched) = run(p,key,false)?
+    .Some(matched.score)
+}

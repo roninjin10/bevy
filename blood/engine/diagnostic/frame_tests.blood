@@ -1,0 +1,51 @@
+namespace bevy.diagnostic
+
+test "Frame diagnostics run at Update using real time and wrap FrameCount at Last" {
+    let app = bevy.app.App.new<u8>()
+    app.add_time()?
+    let store = DiagnosticsStore {}
+    FrameCountPlugin.build(mut app, 3u8)?
+    FrameTimeDiagnosticsPlugin.new(7).build(mut app, mut store, 1u8)?
+    EntityCountDiagnosticsPlugin.new(7).build(mut app, mut store, 2u8)?
+    assert store.iter().len() == 4
+    assert FRAME_COUNT == DiagnosticPath.new("frame_count")? && FPS == DiagnosticPath.new("fps")?
+    assert FRAME_TIME == DiagnosticPath.new("frame_time")? && ENTITY_COUNT == DiagnosticPath.new("entity_count")?
+    let .Some(timing) = store.get(FRAME_TIME) else { assert false; return }
+    assert timing.suffix == "ms" && timing.get_max_history_length() == 7
+    let .Some(frames) = store.get(FRAME_COUNT) else { assert false; return }
+    assert frames.get_max_history_length() == 0
+    let count = FrameCount { value: std.u32.MAX }
+    let world = bevy.ecs.World.new<u8>()?
+    let game = bevy.app.RunningApp.new(move app,move world)?
+    let pending = Diagnostics {}
+    for frame in 0..3 {
+        let _ = game.world.spawn_empty()?
+        let delta = bevy.time.Duration.from_nanos(500000000)
+        game.update(.Duration(delta), { _,_ => .Ok(true) }, { call,mut w,mut _ =>
+            match call.system {
+                1 => {
+                    assert call.stage == .Update
+                    if frame > 0 { assert call.real.delta == delta && call.time.delta != delta }
+                    FrameTimeDiagnosticsPlugin.diagnostic_system(mut pending, store, call.real, count)
+                },
+                2 => {
+                    assert call.stage == .Update
+                    EntityCountDiagnosticsPlugin.diagnostic_system(mut pending, store, call.real.elapsed, w)
+                },
+                3 => { assert call.stage == .Last; count.update() },
+                _ => assert false,
+            }
+            .Ok(())
+        })?
+        pending.apply(mut store)
+        assert count.value == frame.to_u32()
+        assert store.get_measurement(FRAME_COUNT).get()?.value == count.value.wrapping_sub(1).to_f64()
+        if frame == 0 {
+            assert store.get_measurement(FPS).is_none() && store.get_measurement(FRAME_TIME).is_none()
+        } else {
+            assert store.get_measurement(FPS).get()?.value == 2.0
+            assert store.get_measurement(FRAME_TIME).get()?.value == 500.0
+        }
+        assert store.get_measurement(ENTITY_COUNT).get()?.value == game.world.entity_count().to_f64()
+    }
+}

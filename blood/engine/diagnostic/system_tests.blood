@@ -1,0 +1,64 @@
+namespace bevy.diagnostic
+
+test "System diagnostics convert memory and CPU counters, throttle refreshes and publish the latest sample" {
+    let store = DiagnosticsStore {}
+    let queue = Diagnostics {}
+    let task = SystemSampler {}
+    task.setup(mut store)
+    assert SYSTEM_CPU_USAGE == DiagnosticPath.new("system/cpu_usage")?
+    assert SYSTEM_MEM_USAGE == DiagnosticPath.new("system/mem_usage")?
+    assert PROCESS_CPU_USAGE == DiagnosticPath.new("process/cpu_usage")?
+    assert PROCESS_MEM_USAGE == DiagnosticPath.new("process/mem_usage")?
+    let metrics = SystemCounters {
+        cpu_ticks: [std.u32.MAX-4,30,50,20], logical_cores: 8, process_ns: 100000000,
+        total_memory: 8589934592, used_memory: 2147483648, resident_memory: 536870912
+    }
+    assert task.due(sample(0,0.0).time)
+    task.submit(sample(0,0.0).time, metrics)?
+    assert !task.due(sample(200,0.0).time) && task.due(sample(201,0.0).time)
+    metrics.cpu_ticks = [5,40,110,40]
+    metrics.process_ns += 500000000
+    task.submit(sample(250,0.0).time, metrics)?
+    task.read(mut queue,store,sample(251,0.0).time)
+    queue.apply(mut store)
+    assert store.get_measurement(SYSTEM_CPU_USAGE).get()? == sample(251,40.0)
+    assert store.get_measurement(PROCESS_CPU_USAGE).get()? == sample(251,25.0)
+    assert store.get_measurement(SYSTEM_MEM_USAGE).get()? == sample(251,25.0)
+    assert store.get_measurement(PROCESS_MEM_USAGE).get()? == sample(251,0.5)
+    let .Some(d) = store.get(PROCESS_MEM_USAGE) else { assert false; return }
+    assert d.suffix == "GiB" && d.history_len() == 1
+    task.read(mut queue,store,sample(350,0.0).time)
+    assert queue.is_empty()
+    metrics.total_memory = 0
+    assert (try task.submit(sample(500,0.0).time,metrics)) is .Err(.MissingMemory)
+    assert task.due(sample(500,0.0).time)
+    metrics.total_memory = 1
+    metrics.logical_cores = 0
+    assert (try task.submit(sample(500,0.0).time,metrics)) is .Err(.MissingCpu)
+}
+
+
+test "System diagnostics schedule setup once before wake and read on each frame" {
+    let app = bevy.app.App.new<SystemStep>()
+    SystemInformationDiagnosticsPlugin.build(mut app, { step => step })?
+    assert (try SystemInformationDiagnosticsPlugin.build(mut app, { step => step })) is .Err(.DuplicatePlugin)
+    let world = bevy.ecs.World.new<u8>()?
+    let game = bevy.app.RunningApp.new(move app,move world)?
+    let stages: Vec<SystemStep> = []
+    for frame in 0..3 {
+        game.update(.Duration(bevy.time.Duration.from_nanos(1000000)), { _,_ => .Ok(true) }, { call,mut _,mut _ =>
+            match call.system {
+                .Setup => assert call.stage == .Startup,
+                .Wake => assert call.stage == .First,
+                .Read => assert call.stage == .Update,
+            }
+            stages.push(call.system)
+            .Ok(())
+        })?
+        assert stages.len() == 3 + frame * 2
+    }
+    assert stages[0] == .Setup
+    for frame in 0..3 {
+        assert stages[1+frame*2] == .Wake && stages[2+frame*2] == .Read
+    }
+}
