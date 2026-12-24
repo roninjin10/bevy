@@ -1,0 +1,185 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum NumericFormat { F32, F64, I32, I64 }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum NumericValue { F32(f32), F64(f64), I32(i32), I64(i64) }
+
+@derive(Copy, Eq)
+pub enum NumericError { InvalidNumber(NumericFormat) }
+
+pub fn NumericValue.default() -> NumericValue { .F32(0.0) }
+
+pub fn NumericValue.format(n: NumericValue) -> NumericFormat {
+    match n { .F32(_) => .F32, .F64(_) => .F64, .I32(_) => .I32, .I64(_) => .I64 }
+}
+
+// Only needed when an intermediate f64 is exactly halfway between
+// adjacent f32 values. Every such midpoint has at most 150 fractional
+// digits, including the transition from zero to the first subnormal.
+priv fn significant(text: str) -> Vec<u8> from {} {
+    let result: Vec<u8> = []
+    for i in 0..text.len() {
+        let ch = text.byte(i)
+        if ch == 69 || ch == 101 { break }
+        if ch < 48 || ch > 57 || (ch == 48 && result.is_empty()) { continue }
+        result.push(ch)
+    }
+    move result
+}
+
+priv fn parse_single(text: str, value: f64) -> f32 {
+    let magnitude = value.abs()
+    let rounded = magnitude.to_f32()
+    if !value.is_finite() || rounded.to_f64() == magnitude { return value.to_f32() }
+    let lower = if rounded.to_f64() < magnitude { rounded.to_bits() } else { rounded.to_bits() - 1 }
+    let lo = std.f32.from_bits(lower)
+    let hi = std.f32.from_bits(lower + 1)
+    let upper = if hi.is_finite() { hi.to_f64() } else { std.f64.from_bits(0x47f0000000000000) }
+    if (lo.to_f64() + upper) * 0.5 != magnitude { return value.to_f32() }
+    // A binary32 midpoint cannot be a power of ten, so the decimal
+    // exponents agree when both magnitudes round to this same f64.
+    let digits = significant(text)
+    let midpoint = significant(rounded_decimal(magnitude, 150, false))
+    let positive = rounded
+    let count = if digits.len() > midpoint.len() { digits.len() } else { midpoint.len() }
+    for i in 0..count {
+        let actual = digits.get_cloned(i) ?? 48
+        let expected = midpoint.get_cloned(i) ?? 48
+        if actual != expected { positive = if actual < expected { lo } else { hi }; break }
+    }
+    if value < 0.0 { -positive } else { positive }
+}
+
+priv fn matches_name(text: str, lowercase: str) -> bool {
+    if text.len() != lowercase.len() { return false }
+    for i in 0..text.len() {
+        if std.text.ascii_lower(text.byte(i)) != lowercase.byte(i) { return false }
+    }
+    true
+}
+
+priv fn parse_real(text: str) -> Option<f64> {
+    let negative = text.starts_with("-")
+    let start = if negative || text.starts_with("+") { 1u64 } else { 0u64 }
+    let body = text[start..text.len()]
+    if body.is_empty() { return .None }
+    let value: f64 = if matches_name(body, "inf") || matches_name(body, "infinity") {
+        std.f64.INFINITY
+    } else if matches_name(body, "nan") {
+        std.f64.NAN
+    } else {
+        if body.starts_with("+") || body.starts_with("-") { return .None }
+        for i in 0..body.len() {
+            let ch = body.byte(i)
+            if !(ch >= 48 && ch <= 57) && ch != 46 && ch != 101 && ch != 69 && ch != 43 && ch != 45 { return .None }
+        }
+        let .Ok(parsed) = try std.num.parse_f64(body) else { return .None }
+        parsed
+    }
+    .Some(if negative { -value } else { value })
+}
+
+pub fn NumericValue.parse_from(text: str, fmt: NumericFormat) -> NumericValue fails { NumericError } {
+    if fmt == .F32 || fmt == .F64 {
+        let .Some(v) = parse_real(text) else { fail .InvalidNumber(fmt) }
+        return if fmt == .F32 { .F32(parse_single(text, v)) } else { .F64(v) }
+    }
+    let start = if text.starts_with("+") { 1u64 } else { 0u64 }
+    if start == 1 && text.len() > 1 && (text.byte(1) == 45 || text.byte(1) == 43) { fail .InvalidNumber(fmt) }
+    let result: Option<i64> = try std.num.parse_i64(text[start..text.len()])
+    let .Some(value) = result else { fail .InvalidNumber(fmt) }
+    if fmt == .I64 { return .I64(value) }
+    if value < -2147483648 || value > 2147483647 { fail .InvalidNumber(fmt) }
+    .I32(value.to_i32())
+}
+
+priv fn integral(value: f64, minimum: i64, maximum: i64) -> i64 {
+    if value.is_nan() { return 0 }
+    let rounded = value.round()
+    if rounded >= maximum.to_f64() { return maximum }
+    if rounded <= minimum.to_f64() { return minimum }
+    rounded.to_i64()
+}
+
+pub fn NumericValue.from_f64(v: f64, fmt: NumericFormat) -> NumericValue {
+    match fmt {
+        .F32 => .F32(v.to_f32()), .F64 => .F64(v),
+        .I32 => .I32(integral(v, -2147483648, 2147483647).to_i32()),
+        .I64 => .I64(integral(v, std.i64.MIN, std.i64.MAX))
+    }
+}
+
+pub fn NumericValue.as_f64(n: NumericValue) -> f64 {
+    match n { .F32(v) => v.to_f64(), .F64(v) => v, .I32(v) => v.to_f64(), .I64(v) => v.to_f64() }
+}
+
+pub fn NumericValue.scale_by(n: NumericValue, scale: f64) -> NumericValue {
+    NumericValue.from_f64(n.as_f64() * scale, n.format())
+}
+
+pub fn NumericValue.offset_by(n: NumericValue, delta: f64) -> NumericValue {
+    match n {
+        .F32(v) => .F32(v + delta.to_f32()),
+        .F64(v) => .F64(v + delta),
+        .I32(v) => .I32(v.saturating_add(integral(delta, -2147483648, 2147483647).to_i32())),
+        .I64(v) => .I64(v.saturating_add(integral(delta, std.i64.MIN, std.i64.MAX)))
+    }
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum NumericRange { F32(f32, f32), F64(f64, f64), I32(i32, i32), I64(i64, i64) }
+
+pub fn NumericRange.default() -> NumericRange { .F32(0.0, 0.0) }
+
+pub fn NumericRange.clamp(r: NumericRange, value: NumericValue) -> NumericValue {
+    match (r, value) {
+        (.F32(a,b), .F32(v)) => .F32(v.clamp(a,b)),
+        (.F64(a,b), .F64(v)) => .F64(v.clamp(a,b)),
+        (.I32(a,b), .I32(v)) => .I32(if v < a { a } else if v > b { b } else { v }),
+        (.I64(a,b), .I64(v)) => .I64(if v < a { a } else if v > b { b } else { v }),
+        _ => value
+    }
+}
+
+// Map the signed interval onto unsigned offsets before subtracting.
+// Even MIN..MAX then fits exactly without converting endpoints to f64.
+priv fn rank(v: i64) -> u64 {
+    if v < 0 { (v - std.i64.MIN).to_u64() } else { 0x8000000000000000u64 + v.to_u64() }
+}
+
+priv fn wrap_integer(a: i64, b: i64, v: i64) -> i64 {
+    if b <= a { return a }
+    let start = rank(a)
+    let span = rank(b) - start
+    let offset = if v >= a { (rank(v) - start) % span } else { (span - (start - rank(v)) % span) % span }
+    let result = start + offset
+    if result < 0x8000000000000000 { std.i64.MIN + result.to_i64() } else { (result - 0x8000000000000000).to_i64() }
+}
+
+priv fn integer_position(a: i64, b: i64, v: i64) -> f32 {
+    if b <= a { return 0.5 }
+    let n = if v < a { -(rank(a) - rank(v)).to_f32() } else { (rank(v) - rank(a)).to_f32() }
+    n / (rank(b) - rank(a)).to_f32()
+}
+
+pub fn NumericRange.wrap(r: NumericRange, value: NumericValue) -> NumericValue {
+    match (r, value) {
+        (.F32(a,b), .F32(v)) => .F32(a + (v-a).rem_euclid(b-a)),
+        (.F64(a,b), .F64(v)) => .F64(a + (v-a).rem_euclid(b-a)),
+        (.I32(a,b), .I32(v)) => .I32(wrap_integer(a.to_i64(), b.to_i64(), v.to_i64()).to_i32()),
+        (.I64(a,b), .I64(v)) => .I64(wrap_integer(a, b, v)),
+        _ => value
+    }
+}
+
+pub fn NumericRange.thumb_position(r: NumericRange, value: NumericValue) -> f32 {
+    match (r, value) {
+        (.F32(a,b), .F32(v)) => if b > a { (v-a)/(b-a) } else { 0.5 },
+        (.F64(a,b), .F64(v)) => if b > a { ((v-a)/(b-a)).to_f32() } else { 0.5 },
+        (.I32(a,b), .I32(v)) => integer_position(a.to_i64(), b.to_i64(), v.to_i64()),
+        (.I64(a,b), .I64(v)) => integer_position(a, b, v),
+        _ => 0.5
+    }
+}

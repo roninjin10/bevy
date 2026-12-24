@@ -1,0 +1,87 @@
+namespace bevy.ui_widgets
+
+test "Numeric value parsing is format specific and keeps precision through decimal text" {
+    assert NumericValue.default() == .F32(0.0)
+    assert NumericValue.parse_from("-.5", .F32)? == .F32(-0.5)
+    assert NumericValue.parse_from("+2.5e-2", .F64)? == .F64(0.025)
+    assert NumericValue.parse_from("+00002", .I32)? == .I32(2)
+    assert NumericValue.parse_from("-9223372036854775808", .I64)? == .I64(std.i64.MIN)
+    assert NumericValue.parse_from("9223372036854775807", .I64)? == .I64(std.i64.MAX)
+    assert (try NumericValue.parse_from("2147483648", .I32)) is .Err(.InvalidNumber(.I32))
+    assert (try NumericValue.parse_from("9_000", .I64)) is .Err(.InvalidNumber(.I64))
+    assert (try NumericValue.parse_from(" 2.5", .F32)) is .Err(.InvalidNumber(.F32))
+    assert (try NumericValue.parse_from("2.5", .I32)) is .Err(.InvalidNumber(.I32))
+    assert NumericValue.F32(3718609.25).display() == "3718609.3"
+    assert NumericValue.F64(0.000000125).display() == "0.000000125"
+    assert NumericValue.I64(std.i64.MIN).display() == "-9223372036854775808"
+    assert NumericValue.F64(-0.0).display() == "-0"
+    assert NumericValue.I32(-3).format() == .I32
+}
+
+test "Numeric value casts saturate, round ties away from zero and preserve floating point arithmetic" {
+    assert NumericValue.from_f64(-2.5, .I32) == .I32(-3)
+    assert NumericValue.from_f64(2.5, .I64) == .I64(3)
+    assert NumericValue.from_f64(std.f64.INFINITY, .I32) == .I32(std.i32.MAX)
+    assert NumericValue.from_f64(-std.f64.INFINITY, .I64) == .I64(std.i64.MIN)
+    assert NumericValue.from_f64(std.f64.from_bits(0x7ff8000000000000), .I64) == .I64(0)
+    assert NumericValue.I32(std.i32.MAX).offset_by(1.0) == .I32(std.i32.MAX)
+    assert NumericValue.I64(std.i64.MIN).offset_by(-1.0) == .I64(std.i64.MIN)
+    assert NumericValue.I64(std.i64.MAX).offset_by(-1.0) == .I64(std.i64.MAX - 1)
+    assert NumericValue.I32(-3).offset_by(0.5) == .I32(-2)
+    assert NumericValue.I32(-3).scale_by(0.5) == .I32(-2)
+    assert NumericValue.I64(std.i64.MAX).scale_by(-2.0) == .I64(std.i64.MIN)
+    assert NumericValue.F32(1.5).scale_by(1.5).as_f64() == 2.25
+    assert NumericValue.F64(1.5).offset_by(0.5) == .F64(2.0)
+}
+
+test "Numeric ranges wrap the upper endpoint and leave mismatched formats unmodified" {
+    let r = NumericRange.I32(-2, 3)
+    assert r.wrap(.I32(3)) == .I32(-2)
+    assert r.wrap(.I32(-3)) == .I32(2)
+    assert r.clamp(.I32(30)) == .I32(3)
+    assert r.thumb_position(.I32(8)) == 2.0
+    assert r.wrap(.I64(-3)) == .I64(-3)
+    assert r.clamp(.F32(-20.0)) == .F32(-20.0)
+    assert r.thumb_position(.I64(0)) == 0.5
+    assert NumericRange.default().thumb_position(.F32(2.0)) == 0.5
+    assert NumericRange.F64(-5.0, 5.0).wrap(.F64(-6.25)) == .F64(3.75)
+    assert NumericRange.F32(0.0, 2.0).wrap(.F32(-0.25)) == .F32(1.75)
+    let narrow = NumericRange.I64(std.i64.MAX - 4, std.i64.MAX)
+    assert narrow.thumb_position(.I64(std.i64.MAX - 1)) == 0.75
+}
+
+test "Numeric ranges keep full integer spans and high precision adjacent endpoints" {
+    let full = NumericRange.I64(std.i64.MIN, std.i64.MAX)
+    assert full.wrap(.I64(std.i64.MAX)) == .I64(std.i64.MIN)
+    assert full.wrap(.I64(-1)) == .I64(-1)
+    assert full.thumb_position(.I64(0)) == 0.5
+    assert NumericRange.I64(std.i64.MAX - 5, std.i64.MAX).wrap(.I64(std.i64.MIN)) == .I64(std.i64.MAX - 5)
+    assert NumericRange.I32(0, 4).wrap(.I32(std.i32.MIN)) == .I32(0)
+    assert NumericRange.I32(std.i32.MIN, std.i32.MAX).thumb_position(.I32(0)) == 0.5
+}
+
+test "Numeric parsing rounds decimals directly to f32 across a halfway boundary" {
+    let lower = NumericValue.parse_from("1.000000059604644775390624999999", .F32)?
+    let exact = NumericValue.parse_from("1.000000059604644775390625", .F32)?
+    let upper = NumericValue.parse_from("1.000000059604644775390625000001", .F32)?
+    assert lower == .F32(1.0) && exact == lower
+    assert upper == .F32(std.f32.from_bits(0x3f800001))
+    assert NumericValue.parse_from("-1000000059604644775390625000001e-30", .F32)? == .F32(std.f32.from_bits(0xbf800001))
+    assert NumericValue.parse_from("1.00000017881393432617187499", .F32)? == upper
+    assert NumericValue.parse_from("1.000000178813934326171875", .F32)? == .F32(std.f32.from_bits(0x3f800002))
+}
+
+test "Numeric parsing handles signs special values and malformed input like FromStr" {
+    assert NumericValue.parse_from("-INFINITY", .F64)? == .F64(std.f64.NEG_INFINITY)
+    assert NumericValue.parse_from("+InF", .F32)? == .F32(std.f32.INFINITY)
+    assert NumericValue.parse_from("nAn", .F64)?.as_f64().is_nan()
+    assert NumericValue.parse_from("1.e+2", .F32)? == .F32(100.0)
+    assert NumericValue.parse_from("-0.", .F64)?.as_f64().to_bits() == 0x8000000000000000
+    assert NumericValue.parse_from("1e400", .F64)? == .F64(std.f64.INFINITY)
+    assert NumericValue.parse_from("-1e-999", .F32)?.as_f64().to_bits() == 0x8000000000000000
+    let malformed = ["", " ", "+", "-", "0x1", "+-1", "++1", "-+1", "1e", "1e+", ".e2", "1_2", "2 ", "1.1.1", "NAN(1)"]
+    for invalid in malformed {
+        assert (try NumericValue.parse_from(invalid, .F64)).is_err()
+        assert (try NumericValue.parse_from(invalid, .I32)).is_err()
+    }
+}

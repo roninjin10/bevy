@@ -1,0 +1,117 @@
+namespace bevy.ui_widgets
+
+priv struct SplitFixture {
+    world: bevy.ecs.World<bevy.ui.UiNode>
+    widgets: UiWidgets
+    split: bevy.ecs.Entity
+    handle: bevy.ecs.Entity
+    panes: Vec<bevy.ecs.Entity>
+    focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
+    visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    capture: bevy.picking.PointerCaptureMap = bevy.picking.PointerCaptureMap.new()
+}
+
+priv fn split_fixture(vertical: bool) -> SplitFixture fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError } {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut w)?
+    let split = w.spawn(bevy.ui.UiNode {
+        split_pane: .Some(SplitPane { orientation: if vertical { .Vertical } else { .Horizontal } }),
+        layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(300.0) }, height: bevy.ui.AxisStyle { preferred: .Px(300.0) }
+        })
+    })?
+    let handle = w.spawn(bevy.ui.UiNode { split_handle: .Some(SplitPaneHandle {}) })?
+    let panes: Vec<bevy.ecs.Entity> = []
+    for i in 0..4 {
+        if i == 1 { w.add_child(split, handle)? }
+        let pane = Pane { size: if i == 1 { 8.0 } else { 1.0 }, min_size: if i == 2 { 40.0 } else { 20.0 } }
+        let id = w.spawn(bevy.ui.UiNode {
+            pane: .Some(pane), layout_style: .Some(bevy.ui.NodeStyle { display: if i == 1 { .None } else { .Flex } })
+        })?
+        w.add_child(split, id)?
+        panes.push(id)
+    }
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.splat(600.0), scale_factor: 2.0 }
+    let _ = bevy.ui.compute_ui_layout(mut w, ctx, { _, mut _ => 0.0 })
+    let _ = bevy.ui.update_computed_nodes(mut w, ctx, { _, mut _ => 0.0 })
+    SplitFixture { world: move w, widgets, split, handle, panes: move panes }
+}
+
+priv fn split_event(mut f: SplitFixture, kind: bevy.picking.PointerEventKind) -> WidgetResponse from {} {
+    let event = slider_pointer(f.handle, kind)
+    f.widgets.pointer(mut f.world, event, mut f.capture, mut f.focus, mut f.visible, 2.0)
+}
+
+test "UI split pane commits a scaled horizontal drag and skips hidden neighbors without dropping their weights" {
+    let f = split_fixture(false)?
+    let hit = bevy.picking.HitData { camera: f.split, depth: 0.0 }
+    assert f.world.get(f.panes[0])?.computed.size == bevy.math.Vec2.new(200.0, 600.0)
+    assert split_event(mut f, .DragStart { button: .Secondary, hit }) == .Propagate
+    assert split_event(mut f, .DragStart { button: .Primary, hit }) == .Consume
+    assert f.capture.is_captured(.Mouse)
+    let delta = bevy.math.Vec2.new(50.0, 0.0)
+    let move_event = split_event(mut f, .Drag { button: .Primary, distance: delta, delta })
+    let .Split(change) = move_event else { assert false; return }
+    assert change.source == f.split && !change.is_final
+    assert change.value.len() == 4 && change.value[0] == 1.25 && change.value[1] == 8.0
+    assert change.value[2] == 0.75 && change.value[3] == 1.0
+    assert f.world.get(f.panes[0])?.pane is .Some(pane) && pane.size == 1.0
+    move_event.self_update(mut f.world)
+    assert f.world.get(f.panes[0])?.pane is .Some(updated) && updated.size == 1.25
+    assert f.world.get(f.panes[0])?.layout_style is .Some(style) && style.grow == 1.25 && style.width.min == .Px(20.0)
+    let observer = f.world.observe(bevy.reflect.TypeId.of<ValueChange<Vec<f32>>>(), [f.split])?
+    let drop = split_event(mut f, .DragEnd { button: .Primary, distance: bevy.math.Vec2.new(400.0, -80.0) })
+    let seen = false
+    drop.emit(f.world, { mut on, event =>
+        assert on.observer() == observer
+        assert event is .Split(e) && e.is_final && e.value[0] == 1.6 && (e.value[2] - 0.4).abs() < 0.00001
+        seen = true
+    })
+    assert seen && !f.capture.is_captured(.Mouse)
+    assert split_event(mut f, .Cancel(hit)) == .Propagate
+}
+
+test "UI split pane uses vertical distances and cancels or reverts a disabled drag" {
+    let f = split_fixture(true)?
+    let hit = bevy.picking.HitData { camera: f.split, depth: 0.0 }
+    assert f.world.get(f.panes[0])?.computed.size == bevy.math.Vec2.new(600.0, 200.0)
+    assert f.world.get(f.panes[2])?.layout_style is .Some(style) && style.height.min == .Px(40.0)
+    let distance = bevy.math.Vec2.new(400.0, -500.0)
+    for i in 0..2 {
+        assert split_event(mut f, .DragStart { button: .Primary, hit }) == .Consume
+        let drag = split_event(mut f, .Drag { button: .Primary, distance, delta: distance })
+        assert drag is .Split(e) && e.value[0] == 0.2 && e.value[2] == 1.8
+        drag.self_update(mut f.world)
+        if i == 1 {
+            assert f.world.modify(f.split, { mut n, _ => n.split_pane = .Some(SplitPane { disabled: true }) })
+            assert split_event(mut f, .Drag { button: .Primary, distance, delta: distance }) == .Propagate
+        }
+        let restore = split_event(mut f, if i == 0 { .Cancel(hit) } else { .DragEnd { button: .Primary, distance } })
+        assert restore is .Split(r) && r.is_final && r.value[0] == 1.0 && r.value[2] == 1.0
+        restore.self_update(mut f.world)
+        assert !f.capture.is_captured(.Mouse)
+    }
+    assert split_event(mut f, .DragStart { button: .Primary, hit }) == .Propagate
+}
+
+test "UI split pane ignores a disabled or unpaired handle and applies a partial resize without dirtying other panes" {
+    let f = split_fixture(false)?
+    let hit = bevy.picking.HitData { camera: f.split, depth: 0.0 }
+    assert f.world.bundle_changed(f.split)
+    f.world.clear_trackers()
+    update_split_pane_layout(mut f.world)
+    assert !f.world.bundle_changed(f.split)
+    for child in f.panes { assert !f.world.bundle_changed(child) }
+    let values = ValueChange<Vec<f32>> { source: f.split, value: [-2.0], is_final: false }
+    split_pane_self_update(mut f.world, values)
+    assert f.world.bundle_changed(f.panes[0])
+    assert f.world.get(f.panes[0])?.pane is .Some(changed) && changed.size == -2.0
+    assert f.world.get(f.panes[0])?.layout_style is .Some(style) && style.grow == 0.0
+    for i in 1..4 { assert !f.world.bundle_changed(f.panes[i]) }
+    assert f.world.modify(f.handle, { mut h, _ => h.split_handle = .Some(SplitPaneHandle { disabled: true }) })
+    assert split_event(mut f, .DragStart { button: .Primary, hit }) == .Propagate
+    assert f.world.modify(f.handle, { mut h, _ => h.split_handle = .Some(SplitPaneHandle {}) })
+    assert f.world.detach_child(f.split, f.panes[0])
+    assert split_event(mut f, .DragStart { button: .Primary, hit }) == .Propagate
+    assert !f.capture.is_captured(.Mouse)
+}

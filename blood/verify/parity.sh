@@ -147,6 +147,15 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     echo '}'
 } > .blood/reference/feathers.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin feathers > .blood/reference/feathers.bin
+sed -e '/^use bevy_/d' -e '/^#\[component/d' -e 's/Component, //g' -e 's/, Reflect//g' -e 's/(range, value) => {/(_, _) => {/' -e '/warn_once!/d' ../crates/bevy_ui_widgets/src/numeric.rs > .blood/reference/numeric.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin numeric > .blood/reference/numeric.bin
+split_src=../crates/bevy_ui_widgets/src/split_pane.rs
+{
+    sed -n '/^pub struct SplitPaneDragState {/,/^}/p' "$split_src"
+    echo 'impl SplitPaneDragState {'
+    sed -n '/^    fn proposed_sizes(/,/^}/p' "$split_src"
+} > .blood/reference/split.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin split > .blood/reference/split.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

@@ -1,0 +1,152 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum ControlOrientation { Horizontal, Vertical }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct SplitPane {
+    pub orientation: ControlOrientation = .Horizontal
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Pane { pub size: f32 = 1.0, pub min_size: f32 = 0.0 }
+
+pub struct SplitPaneHandle {
+    pub disabled: bool = false
+    pub drag: Option<SplitPaneDragState> = .None
+}
+
+pub struct SplitPaneDragState {
+    pub start_sizes: Vec<f32>
+    pub before: u64
+    pub after: u64
+    pub before_px: f32
+    pub pair_px: f32
+    pub min_delta: f32
+    pub max_delta: f32
+}
+
+priv fn axis(o: ControlOrientation, v: bevy.math.Vec2) -> f32 { if o == .Horizontal { v.x } else { v.y } }
+
+priv fn begin_split(
+    w: bevy.ecs.World<bevy.ui.UiNode>, parent: bevy.ecs.Entity, handle: bevy.ecs.Entity, o: ControlOrientation
+) -> Option<SplitPaneDragState> from {} {
+    let sizes: Vec<f32> = []
+    let before: Option<(u64, f32, f32)> = .None
+    let after: Option<(u64, f32, f32)> = .None
+    let past = false
+    let children = w.children_view(parent)?
+    for i in 0..children.len() {
+        let id = children[i]
+        if id == handle { past = true; continue }
+        if !w.matches_default_filters(id) { continue }
+        let .Ok(node) = try w.get(id) else { continue }
+        let .Some(pane) = node.pane else { continue }
+        let index = sizes.len()
+        sizes.push(pane.size)
+        if node.display_none() { continue }
+        let extent = axis(o, node.computed.size) * node.computed.inverse_scale_factor
+        if !past { before = .Some((index, extent, pane.min_size)) }
+        else if after.is_none() { after = .Some((index, extent, pane.min_size)) }
+    }
+    let (a, left, low) = before?
+    let (b, right, high) = after?
+    .Some(SplitPaneDragState {
+        start_sizes: move sizes, before: a, after: b, before_px: left, pair_px: left + right,
+        min_delta: low - left, max_delta: right - high
+    })
+}
+
+/// Keep the combined weight of the two visible neighbors. Hidden panes
+/// still own a slot in the value delivered to the application.
+pub fn SplitPaneDragState.proposed_sizes(s: SplitPaneDragState, distance: f32) -> Vec<f32> from {} {
+    let sizes = s.start_sizes.clone()
+    if s.pair_px > 0.0 {
+        let delta = distance.max(s.min_delta).min(s.max_delta)
+        let weight = sizes[s.before] + sizes[s.after]
+        sizes[s.before] = weight * (s.before_px + delta) / s.pair_px
+        sizes[s.after] = weight - sizes[s.before]
+    }
+    move sizes
+}
+
+priv fn split_pointer(
+    w: bevy.ecs.World<bevy.ui.UiNode>, event: bevy.picking.PointerEvent, handle: SplitPaneHandle,
+    mut captures: bevy.picking.PointerCaptureMap, ui_scale: f32, mut start: Option<SplitPaneDragState>
+) -> WidgetResponse from {} {
+    let .Some(parent) = w.parent(event.entity) else { return .Propagate }
+    let .Ok(node) = try w.get(parent) else { return .Propagate }
+    let split = node.split_pane
+    if event.kind is .DragStart { button: .Primary, hit } {
+        let .Some(p) = split else { return .Propagate }
+        if p.disabled || handle.disabled { return .Propagate }
+        start = begin_split(w, parent, event.entity, p.orientation)
+        if start.is_none() { return .Propagate }
+        captures.capture(event.pointer_id, event.entity, hit)
+        return .Consume
+    }
+    let .Some(drag) = handle.drag else { return .Propagate }
+    let end = event.kind is .DragEnd { button: .Primary, .. } || event.kind is .Cancel(_)
+    if end { let _ = captures.release(event.pointer_id) }
+    let sizes = if event.kind is .Cancel(_) { drag.start_sizes.clone() } else {
+        let .Some(p) = split else { return if end { .Consume } else { .Propagate } }
+        if p.disabled && !end { return .Propagate }
+        let distance = match event.kind {
+            .Drag { button: .Primary, distance, .. } | .DragEnd { button: .Primary, distance } => distance,
+            _ => return .Propagate
+        }
+        if p.disabled { drag.start_sizes.clone() } else { drag.proposed_sizes(axis(p.orientation, distance) / ui_scale) }
+    }
+    .Split(ValueChange { source: parent, value: move sizes, is_final: end })
+}
+
+priv fn apply_pane(mut style: bevy.ui.NodeStyle, pane: Pane, axis_kind: ControlOrientation) {
+    style.grow = pane.size.max(0.0)
+    style.basis = .Px(0.0)
+    if axis_kind == .Horizontal { style.width.min = .Px(pane.min_size) }
+    else { style.height.min = .Px(pane.min_size) }
+}
+
+priv fn sync_split(mut w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, sizes: [f32]) {
+    let .Ok(node) = try w.get(id) else { return }
+    let .Some(split) = node.split_pane else { return }
+    let direction: bevy.ui.FlexDirection = if split.orientation == .Horizontal { .Row } else { .Column }
+    if node.layout_style is .Some(style) && style.direction != direction {
+        let _ = w.modify(id, { mut n, _ =>
+            if move n.layout_style.take() is .Some(s) { s.direction = direction; n.layout_style = .Some(move s) }
+        })
+    }
+    let children = w.children(id)
+    let slot = 0u64
+    for child in children {
+        if !w.matches_default_filters(child) { continue }
+        let .Ok(item) = try w.get(child) else { continue }
+        let .Some(pane) = item.pane else { continue }
+        let update = pane
+        if slot < sizes.len() { update.size = sizes[slot] }
+        slot += 1
+        if update == pane {
+            let .Some(s) = item.layout_style else { continue }
+            let minimum = if split.orientation == .Horizontal { s.width.min } else { s.height.min }
+            if s.grow == pane.size.max(0.0) && s.basis == .Px(0.0) && minimum == .Px(pane.min_size) { continue }
+        }
+        let _ = w.modify(child, { mut n, _ =>
+            n.pane = .Some(update)
+            if move n.layout_style.take() is .Some(s) {
+                apply_pane(mut s, update, split.orientation)
+                n.layout_style = .Some(move s)
+            }
+        })
+    }
+}
+
+pub fn update_split_pane_layout(mut w: bevy.ecs.World<bevy.ui.UiNode>) {
+    let splits: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default, { move id, node => if node.split_pane.is_some() { splits.push(id) } })
+    for id in splits { sync_split(mut w, id, []) }
+}
+
+pub fn split_pane_self_update(mut w: bevy.ecs.World<bevy.ui.UiNode>, change: ValueChange<Vec<f32>>) {
+    sync_split(mut w, change.source, change.value)
+}
