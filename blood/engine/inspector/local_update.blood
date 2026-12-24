@@ -1,0 +1,108 @@
+namespace bevy.inspector
+
+pub fn LocalInspector.visit_fields(
+    mut local: LocalInspector,theme: bevy.feathers.ThemeProps,
+    visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()
+) {
+    if local.hierarchy_sync.was_visible { visit(mut local.entities.search,theme) }
+    if local.resource_sync.was_visible { visit(mut local.resources.search,theme) }
+    if local.observer_sync.was_visible { visit(mut local.observers.search,theme) }
+    if local.query_sync.was_visible { visit(mut local.query.search,theme) }
+    if local.speed_visible { visit(mut local.toolbar.time.speed.text,theme) }
+    if local.details_visible { local.details.visit_fields(theme,visit) }
+}
+
+priv fn respond_local<B>(
+    mut local: LocalInspector,mut ui: bevy.ecs.World<bevy.ui.UiNode>,mut world: bevy.ecs.World<B>,
+    event: bevy.ui_widgets.WidgetResponse
+) {
+    if shown(ui,local.entities.id) {
+        if local.entities.toggle_eye(mut world,event) { return }
+        if local.entities.respond(mut local.tree,event) is .Some(target) { local.selection = .Some(target) }
+    }
+    if shown(ui,local.resources.id) && local.resources.respond(event) is .Some(target) { local.selection = target }
+    if shown(ui,local.query.id) && local.query.respond(event) is .Some(target) { local.selection = target }
+    if shown(ui,local.observers.id) && local.observers.respond(mut ui,mut local.observer_list,event) is .Some(target) {
+        local.selection = target
+    }
+}
+
+priv fn sync_local<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut local: LocalInspector,mut ui: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps,world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    store: bevy.diagnostic.DiagnosticsStore,delta: bevy.time.Duration,interacted: bool
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let selected: Option<InspectableEntity> = .None
+    let changed = local.selection != local.previous
+    if local.selection is .Some(id) {
+        selected = .Some(InspectableEntity { entity: id })
+        if changed { let _ = local.tree.reveal(world,[],id) }
+    }
+    let refresh = interacted || changed
+    local.previous = local.selection
+    let entities = shown(ui,local.entities.id)
+    if local.hierarchy_sync.tick(entities,delta) || (entities && (refresh || local.entities.search.changed)) {
+        local.tree.sync(world,reg.types,local.priorities,[],local.entities.search.field.input.value(),local.selection)
+        local.entities.sync(mut ui,local.tree,local.selection,mut input.focus)?
+    }
+    if entities { local.entities.refresh(mut ui,input,theme)? }
+    let resources = shown(ui,local.resources.id)
+    if local.resource_sync.tick(resources,delta) || (resources && (refresh || local.resources.search.changed)) {
+        local.resource_list.sync(world,reg,local.resources.search.field.input.value(),true)
+        local.resources.sync(mut ui,local.resource_list,local.selection,mut input.focus)?
+    }
+    if resources { local.resources.refresh(mut ui,input,theme)? }
+    let observers = shown(ui,local.observers.id)
+    if local.observer_sync.tick(observers,delta) || (observers && (refresh || local.observers.search.changed)) {
+        local.observer_list.query = local.observers.search.field.input.value()
+        local.observer_list.sync(world,reg.types,local.priorities,[],local.sources,selected)
+        local.observers.sync(mut ui,local.observer_list,local.selection,mut input.focus)?
+    }
+    if observers { local.observers.refresh(mut ui,input,theme)? }
+    let query = shown(ui,local.query.id)
+    if local.query_sync.tick(query,delta) || (query && (refresh || local.query.search.changed)) {
+        local.query_list.sync(world,reg.types,local.priorities,[],local.query.search.field.input.value(),local.sources,selected)
+        local.query.sync(mut ui,local.query_list,local.selection,mut input.focus)?
+    }
+    if query { local.query.refresh(mut ui,input,theme)? }
+    let diagnostics = shown(ui,local.diagnostics.id)
+    if local.diagnostic_sync.tick(diagnostics,delta) {
+        local.diagnostic_list.sync(store,local.sources,selected)
+        local.diagnostics.sync(mut ui,local.diagnostic_list,mut input.focus)?
+    }
+    if diagnostics { local.diagnostics.refresh(mut ui,input,theme)? }
+    local.details_visible = shown(ui,local.details.id)
+    local.speed_visible = shown(ui,local.toolbar.time.id)
+    if local.details_visible {
+        local.details.refresh(mut ui,world,reg,selected,local.clock,mut input.focus)?
+    }
+}
+
+pub fn LocalInspector.update<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable,S>(
+    mut local: LocalInspector,mut ui: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps,scale: f32,events: [bevy.ui_widgets.WidgetResponse],
+    mut world: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,mut app: bevy.app.App<S>,
+    store: bevy.diagnostic.DiagnosticsStore,mut clipboard: bevy.clipboard.Clipboard
+) needs { bevy.color.ColorMath } fails {
+    bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError,bevy.ui_widgets.DockError,
+    bevy.time.TimeError,bevy.clipboard.ClipboardError,bevy.ecs.ReflectComponentError
+} {
+    overlay_keys(local,mut ui,input,mut app)
+    local.clock.elapsed = app.real.elapsed
+    local.clock.log.record(world.read_change_tick(),local.clock.elapsed)
+    if shown(ui,local.overlay.id) {
+        let _ = local.overlay.sync(mut ui,local.panels,mut input,theme,scale,events)?
+        local.toolbar.update(mut app,mut ui,mut input,theme,scale,events)?
+        let details = shown(ui,local.details.id)
+        for event in events {
+            respond_local(mut local,mut ui,mut world,event)
+            if details { let _ = local.details.copy_component(reg.types,event,mut clipboard)? }
+        }
+        if details {
+            for edit in local.details.input(mut ui,mut input,theme,scale,events)? {
+                let _ = local.details.index.apply_edit(mut world,reg,local.sources,edit)?
+            }
+        }
+    }
+    sync_local(mut local,mut ui,mut input,theme,world,reg,store,app.real.delta,!events.is_empty())?
+}

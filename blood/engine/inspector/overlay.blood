@@ -1,0 +1,198 @@
+namespace bevy.inspector
+
+@derive(Eq)
+pub enum InspectorPanelPlacement {
+    Edge(bevy.ui_widgets.DockEdge)
+    Within(str)
+    Beside(str,bevy.ui_widgets.DockEdge)
+}
+
+/// Store user-defined panel descriptors by value. Dispatch on Custom(T)
+/// when creating the body's entities, just as App dispatches systems.
+@derive(Copy)
+pub enum PanelContent<T> { Entities,Resources,Details,Observers,Query,Diagnostics,Custom(T) }
+
+pub struct InspectorPanel<T> {
+    pub key: str
+    pub title: str
+    pub placement: InspectorPanelPlacement
+    pub content: PanelContent<T>
+    pub revision: u64
+}
+
+pub struct InspectorPanels<T> {
+    priv entries: Vec<InspectorPanel<T>> = []
+    priv next_revision: u64 = 0
+}
+
+pub fn InspectorPanels.empty<T>() -> InspectorPanels<T> { InspectorPanels {} }
+
+pub fn InspectorPanels.defaults<T>() -> InspectorPanels<T> {
+    let panels = InspectorPanels.empty<T>()
+    panels.register("inspector.entities","Entities",.Edge(.Left),.Entities)
+    panels.register("inspector.resources","Resources",.Within("inspector.entities"),.Resources)
+    panels.register("inspector.details","Details",.Edge(.Right),.Details)
+    move panels
+}
+
+pub fn InspectorPanels.register<T>(
+    mut panels: InspectorPanels<T>,key: str,title: str,move placement: InspectorPanelPlacement,move content: PanelContent<T>
+) {
+    if key == "inspector.app" { return }
+    let panel = InspectorPanel {
+        key: key.clone(),title: title.clone(),placement: move placement,content: move content,revision: panels.next_revision
+    }
+    panels.next_revision += 1
+    for i in 0..panels.entries.len() {
+        if panels.entries[i].key == key { panels.entries[i] = move panel; return }
+    }
+    panels.entries.push(move panel)
+}
+
+pub fn InspectorPanels.get<T>(panels: InspectorPanels<T>,key: str) -> Option<view InspectorPanel<T>> from { panels } {
+    for i in 0..panels.entries.len() {
+        if panels.entries[i].key == key { return panels.entries.get_view(i) }
+    }
+    .None
+}
+
+pub fn InspectorPanels.iter<T>(panels: InspectorPanels<T>) -> [InspectorPanel<T>] from { panels } { panels.entries }
+
+pub struct InspectorDock {
+    pub tree: bevy.ui_widgets.DockTree
+    pub center: bevy.ui_widgets.DockNodeId
+    priv edges: Map<str,bevy.ui_widgets.DockEdge>
+}
+
+pub fn InspectorDock.new<T>(panels: InspectorPanels<T>) -> InspectorDock from {} fails { bevy.ui_widgets.DockError } {
+    let tree = bevy.ui_widgets.DockTree.new()
+    let center = tree.root()
+    tree.set_persistent(center,true)?
+    let dock = InspectorDock { center,tree: move tree,edges: Map.new() }
+    dock.add_missing(panels)?
+    move dock
+}
+
+priv fn contains_group(
+    tree: bevy.ui_widgets.DockTree,ancestor: bevy.ui_widgets.DockNodeId,child: bevy.ui_widgets.DockNodeId
+) -> bool {
+    let cursor: Option<bevy.ui_widgets.DockNodeId> = .Some(child)
+    while cursor is .Some(node) {
+        if node == ancestor { return true }
+        cursor = tree.parent_of(node)
+    }
+    false
+}
+
+priv fn edge_group(dock: InspectorDock,edge: bevy.ui_widgets.DockEdge) -> Option<bevy.ui_widgets.DockNodeId> {
+    for id in dock.tree.leaves() {
+        let .Some(leaf) = dock.tree.leaf(id) else { continue }
+        for tab in leaf.tabs { if dock.edges.lookup_str(tab.panel) == .Some(edge) { return .Some(id) } }
+    }
+    .None
+}
+
+priv fn middle_column(dock: InspectorDock) -> bevy.ui_widgets.DockNodeId {
+    let sides: Vec<bevy.ui_widgets.DockNodeId> = []
+    for id in dock.tree.leaves() {
+        let .Some(leaf) = dock.tree.leaf(id) else { continue }
+        for tab in leaf.tabs {
+            let side = dock.edges.lookup_str(tab.panel)
+            if side == .Some(.Left) || side == .Some(.Right) { sides.push(id); break }
+        }
+    }
+    let column = dock.center
+    while dock.tree.parent_of(column) is .Some(parent) {
+        for side in sides {
+            if contains_group(dock.tree,parent,side) { return column }
+        }
+        column = parent
+    }
+    column
+}
+
+priv fn size_group(
+    mut dock: InspectorDock,group: bevy.ui_widgets.DockNodeId,edge: bevy.ui_widgets.DockEdge,split_center: bool
+) fails { bevy.ui_widgets.DockError } {
+    let .Some(split) = dock.tree.parent_of(group) else { return }
+    let .Some(.Split(node)) = dock.tree.node(split) else { return }
+    let center_size = 0.0f32
+    for child in node.children {
+        if contains_group(dock.tree,child.node,dock.center) || (split_center && child.node == group) {
+            center_size += child.size
+        }
+    }
+    if center_size <= 0.0 { return }
+    let share = if edge == .Right { 1.3f32/3.0 } else { 1.0f32/3.0 }
+    let sizes: Vec<f32> = []
+    for child in node.children {
+        if child.node == group { sizes.push(center_size*share) }
+        else if split_center && child.node == dock.center { sizes.push(center_size) }
+        else { sizes.push(child.size) }
+    }
+    dock.tree.set_sizes(split,sizes)?
+}
+
+priv fn inactive_tab(mut tree: bevy.ui_widgets.DockTree,id: bevy.ui_widgets.DockNodeId,key: str)
+    fails { bevy.ui_widgets.DockError } {
+    let .Some(leaf) = tree.leaf(id) else { fail .NotALeaf(id) }
+    let active = leaf.active
+    let _ = tree.add_tab(id,key)?
+    if active is .Some(tab) { tree.set_active(id,tab)? }
+}
+
+priv fn add_panel(mut dock: InspectorDock,key: str,placement: InspectorPanelPlacement)
+    fails { bevy.ui_widgets.DockError } {
+    let side: bevy.ui_widgets.DockEdge = .Bottom
+    match placement {
+        .Within(target) => {
+            if dock.tree.find_panel(target) is .Some((group,_)) { inactive_tab(mut dock.tree,group,key)?; return }
+        },
+        .Beside(target,edge) => {
+            let center = target == "inspector.app"
+            let reference: Option<bevy.ui_widgets.DockNodeId> = if center { .Some(dock.center) }
+                else if dock.tree.find_panel(target) is .Some((group,_)) { .Some(group) } else { .None }
+            if reference is .Some(group) {
+                let (added,_) = dock.tree.split(group,edge,key)?
+                if center { size_group(mut dock,added,edge,true)? }
+                return
+            }
+            side = edge
+        },
+        .Edge(edge) => { side = edge },
+    }
+    dock.edges.insert(key.clone(),side)
+    if edge_group(dock,side) is .Some(group) { inactive_tab(mut dock.tree,group,key)?; return }
+    let target = if side == .Left || side == .Right { dock.tree.root() } else { middle_column(dock) }
+    let (added,_) = dock.tree.split(target,side,key)?
+    size_group(mut dock,added,side,false)?
+}
+
+/// Resolve forward references before falling back to an edge. Break
+/// cycles in registration order without moving a panel already in the dock.
+pub fn InspectorDock.add_missing<T>(mut dock: InspectorDock,panels: InspectorPanels<T>)
+    fails { bevy.ui_widgets.DockError } {
+    let pending: Vec<u64> = []
+    let keys = Set.new<str>()
+    for i in 0..panels.entries.len() {
+        let key = panels.entries[i].key
+        if dock.tree.find_panel(key).is_some() { continue }
+        pending.push(i)
+        let _ = keys.insert(key.clone())
+    }
+    while !pending.is_empty() {
+        let next = 0u64
+        for i in 0..pending.len() {
+            let waits = match panels.entries[pending[i]].placement {
+                .Within(target) => keys.contains(target),
+                .Beside(target,_) => keys.contains(target),
+                .Edge(_) => false,
+            }
+            if !waits { next = i; break }
+        }
+        let .Ok(index) = try pending.remove(next) else { assert false; return }
+        let panel = panels.entries[index]
+        let _ = keys.remove(panel.key)
+        add_panel(mut dock,panel.key,panel.placement)?
+    }
+}

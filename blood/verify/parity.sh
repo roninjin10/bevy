@@ -33,6 +33,13 @@ RS
     sed -n '/^fn display_names(/,/^}$/p' "$query" | sed '1d'
 } > .blood/reference/entity_query.rs
 cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin entity_query > .blood/reference/entity_query.bin
+# Compile Bevy's numeric formatting and history reduction functions verbatim.
+diagnostic=../crates/bevy_inspector/src/diagnostic_list.rs
+{
+    sed -n '/^const GRAPH_BARS:/p' "$diagnostic"
+    sed -n '/^fn bucket_means(/,/^fn write_rows(/p' "$diagnostic" | sed '$d'
+} > .blood/reference/diagnostic_list.rs
+cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin diagnostic_list > .blood/reference/diagnostic_list.bin
 # Extract the pinned Tick and TickLog algorithms without the surrounding ECS systems.
 change=../crates/bevy_ecs/src/change_detection
 {

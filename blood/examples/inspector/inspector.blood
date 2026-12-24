@@ -1,6 +1,6 @@
 namespace inspector
 
-priv const WIDTH: u32 = 1200
+priv const WIDTH: u32 = 3456
 priv const HEIGHT: u32 = 1440
 priv const SCALE: f32 = 2.0
 
@@ -29,22 +29,31 @@ priv struct Pose { position: Coordinates,aim: Coordinates }
 @derive(bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
 priv enum Component { Lamp(Lamp),Pose(Pose) }
 
+@derive(Eq)
+priv struct Caption {
+    text: str
+    color: bevy.color.LinearRgba
+    sections: Vec<bevy.text.SectionStart>
+}
+
+@derive(Copy)
+priv enum SampleSystem { Frame,Entities,Count }
+
 priv struct Inspector {
     world: bevy.ecs.World<Component>
     registry: bevy.ecs.ComponentRegistry<Component>
     id: bevy.ecs.Entity
     fill: bevy.ecs.Entity
-    tree: bevy.inspector.EntityTree
-    browser: Option<bevy.inspector.EntityTreePanel> = .None
-    priorities: bevy.dev_tools.LabelResolutionRegistry
+    rig: bevy.ecs.Entity
     theme: bevy.feathers.ThemeProps
-    sources: bevy.inspector.InspectorSources
-    panel: Option<bevy.inspector.DetailsPanel> = .None
-    clock: bevy.inspector.InspectionClock = bevy.inspector.InspectionClock {}
-    labels: Map<bevy.ecs.Entity,str>
+    app: bevy.app.App<SampleSystem>
+    frame: bevy.diagnostic.FrameCount = bevy.diagnostic.FrameCount {}
+    store: bevy.diagnostic.DiagnosticsStore
+    local: Option<bevy.inspector.LocalInspector> = .None
+    labels: Map<bevy.ecs.Entity,Caption>
 }
 
-priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.app.AppError, bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
     let world = bevy.ecs.World.new<Component>()?
     let id = world.spawn_typed([
         .Lamp(Lamp { tint: bevy.color.Srgba.rgba_u8(255,191,102,255) }),
@@ -67,13 +76,15 @@ priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.ecs.Enti
     world.insert_input(rim,[.Name("Rim light")])?
     world.add_child(rig,rim)?
     for light in [rig,id,fill,rim] { world.insert_spatial(light,[.Visibility(.Inherited)])? }
-    let tree = bevy.inspector.EntityTree.new()
-    tree.set_expanded(rig,true)
-    let priorities = bevy.dev_tools.LabelResolutionRegistry.defaults()
-    priorities.register(bevy.reflect.TypeId.of<Lamp>(),bevy.dev_tools.USER)
+    let app = bevy.app.App.new<SampleSystem>()
+    app.add_time()?
+    let store = bevy.diagnostic.DiagnosticsStore.new()
+    bevy.diagnostic.FrameTimeDiagnosticsPlugin.default().build(mut app,mut store,.Frame)?
+    bevy.diagnostic.EntityCountDiagnosticsPlugin.new(120).build(mut app,mut store,.Entities)?
+    bevy.diagnostic.FrameCountPlugin.build(mut app,.Count)?
     Inspector {
-        world: move world,id,fill,tree: move tree,priorities: move priorities,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
-        theme: bevy.feathers.create_dark_theme(),sources: bevy.inspector.InspectorSources.local(),labels: Map.new()
+        world: move world,id,fill,rig,app: move app,store: move store,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
+        theme: bevy.feathers.create_dark_theme(),labels: Map.new()
     }
 }
 
@@ -83,6 +94,8 @@ impl ui_example.Scene for Example {
             title: "Inspector",path: ".blood/inspector.png",interactive: true,width: WIDTH,height: HEIGHT,scale: SCALE,
             icons: [ui_example.SvgDocument {
                 id: bevy.asset.AssetId.default_id<bevy.image.Svg>(),path: "../crates/bevy_feathers/src/assets/icons/chevron-right.svg"
+            },ui_example.SvgDocument {
+                id: bevy.inspector.GRIP_VERTICAL,path: "../crates/bevy_feathers/src/assets/icons/grip-vertical.svg"
             },ui_example.SvgDocument {
                 id: bevy.inspector.FILTER_ICON,path: "../crates/bevy_inspector/src/assets/icons/filter.svg"
             },ui_example.SvgDocument {
@@ -98,58 +111,65 @@ impl ui_example.Scene for Example {
 }
 
 priv fn labels(mut state: Inspector,w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings) {
-    let current = Map.new<bevy.ecs.Entity,str>()
+    let current = Map.new<bevy.ecs.Entity,Caption>()
     w.inspect(.Default,{ move id,node =>
         if node.text_spans.len() != 1 || !node.label { return }
         let text = node.text_spans[0]
-        current.insert(id,text.clone())
-        if state.labels.get_view(id) is .Some(previous) && previous == text { return }
         let width: Option<f32> = .None
         if node.layout_style is .Some(style) && style.width.preferred is .Px(px) && style.width.min == .Px(px) {
             width = .Some(px)
         }
         let color = node.theme_text ?? bevy.color.LinearRgba { red: 0.85,green: 0.85,blue: 0.85 }
-        bindings.labels.push(ui_example.Label { id,text: text.clone(),width,size: 12.0,color: .LinearRgba(color) })
+        let caption = Caption { text: text.clone(),color,sections: node.section_starts.clone() }
+        let changed = !(state.labels.get_view(id) is .Some(old) && old == caption)
+        current.insert(id,move caption)
+        if !changed { return }
+        let accent: Option<bevy.color.Color> = if node.section_starts.is_empty() { .None }
+            else { .Some(state.theme.color(bevy.feathers.tokens.TEXT_ACCENT)) }
+        bindings.labels.push(ui_example.Label { id,text: text.clone(),width,size: 12.0,color: .LinearRgba(color),accent })
     })
     state.labels = move current
+}
+
+priv fn advance(
+    mut app: bevy.app.App<SampleSystem>,world: bevy.ecs.World<Component>,mut store: bevy.diagnostic.DiagnosticsStore,
+    mut frame: bevy.diagnostic.FrameCount,elapsed: bevy.time.Duration
+) fails { bevy.ecs.ComponentError } {
+    let queue = bevy.diagnostic.Diagnostics.new()
+    let real = app.real
+    if (try real.update_at(elapsed)) is .Err(_) { fail .MissingComponent }
+    let advanced: Option<()> = try app.update(.Instant(elapsed),{ system,_ =>
+        match system {
+            .Frame => bevy.diagnostic.FrameTimeDiagnosticsPlugin.diagnostic_system(mut queue,store,real,frame),
+            .Entities => bevy.diagnostic.EntityCountDiagnosticsPlugin.diagnostic_system(mut queue,store,real.elapsed,world),
+            .Count => frame.update(),
+        }
+        .Ok(())
+    })
+    if advanced.is_none() { fail .MissingComponent }
+    queue.apply(mut store)
 }
 
 priv fn update(
     mut state: Inspector,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
     mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse]
-) needs { bevy.color.ColorMath } fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
-    let fresh = state.panel.is_none()
+) needs { bevy.color.ColorMath } fails { bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+    let fresh = state.local.is_none()
     if fresh {
-        let root = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
-            width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },height: bevy.ui.AxisStyle { preferred: .Percent(100.0) }
-        }) })?
-        w.insert_spatial(root,[.Visibility(.Inherited)])?
-        state.browser = .Some(bevy.inspector.EntityTreePanel.spawn(mut w,root,mut input.focus)?)
-        state.panel = .Some(bevy.inspector.DetailsPanel.spawn(mut w,root,bevy.asset.AssetId.default_id<bevy.image.Svg>())?)
+        let created: Option<bevy.inspector.LocalInspector> = try bevy.inspector.LocalInspector.spawn(mut w,mut input,state.theme,SCALE,
+            bevy.asset.AssetId.default_id<bevy.image.Svg>())
+        let .Some(local) = move created else { fail .MissingComponent }
+        local.selection = .Some(state.id)
+        local.tree.set_expanded(state.rig,true)
+        local.priorities.register(bevy.reflect.TypeId.of<Lamp>(),bevy.dev_tools.USER)
+        state.local = .Some(move local)
     }
-    let .Some(panel) = move state.panel.take() else { fail .MissingComponent }
-    defer { state.panel = .Some(move panel) }
-    state.clock.elapsed = bindings.elapsed
-    state.clock.log.record(state.world.read_change_tick(),state.clock.elapsed)
-    for event in events {
-        if (try panel.copy_component(state.registry.types,event,mut bindings.clipboard)) is .Err(_) { fail .MissingComponent }
-    }
-    let edits = panel.input(mut w,mut input,state.theme,SCALE,events)?
-    for edit in edits {
-        if (try panel.index.apply_edit(mut state.world,state.registry,state.sources,edit)) is .Err(_) { fail .MissingComponent }
-    }
-    if move state.browser.take() is .Some(browser) {
-        for event in events {
-            if browser.toggle_eye(mut state.world,event) { continue }
-            if browser.respond(mut state.tree,event) is .Some(target) { state.id = target }
-        }
-        state.tree.sync(state.world,state.registry.types,state.priorities,[],browser.search.field.input.value(),.Some(state.id))
-        browser.sync(mut w,state.tree,.Some(state.id),mut input.focus)?
-        browser.refresh(mut w,input,state.theme)?
-        state.browser = .Some(move browser)
-    }
-    let selected = bevy.inspector.InspectableEntity { entity: state.id }
-    panel.refresh(mut w,state.world,state.registry,.Some(selected),state.clock,mut input.focus)?
+    let .Some(local) = move state.local.take() else { fail .MissingComponent }
+    defer { state.local = .Some(move local) }
+    advance(mut state.app,state.world,mut state.store,mut state.frame,bindings.elapsed)?
+    let updated: Option<()> = try local.update(mut w,mut input,state.theme,SCALE,events,mut state.world,state.registry,
+        mut state.app,state.store,mut bindings.clipboard)
+    if updated.is_none() { fail .MissingComponent }
     if fresh {
         let context = bevy.ui.ValContext {
             physical_size: bevy.math.Vec2.new(WIDTH.to_f32(),HEIGHT.to_f32()),scale_factor: SCALE
@@ -157,7 +177,7 @@ priv fn update(
         let _ = bevy.ui.compute_ui_layout(mut w,context,{ _,mut _ => 0.0 })
         let _ = bevy.ui.update_computed_nodes(mut w,context,{ _,mut _ => 0.0 })
     }
-    panel.layout(mut w)?
+    local.details.layout(mut w)?
     let _ = state.theme.update(mut w)
     let _ = state.theme.update_focus(mut w,input.focus,input.visible)
     labels(mut state,w,mut bindings)
@@ -166,13 +186,9 @@ priv fn update(
 
 impl ui_example.FrameSystem for Inspector {
     fn visit_fields(mut state: Self,visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()) {
-        if move state.browser.take() is .Some(browser) {
-            visit(mut browser.search,state.theme)
-            state.browser = .Some(move browser)
-        }
-        if move state.panel.take() is .Some(panel) {
-            panel.visit_fields(state.theme,visit)
-            state.panel = .Some(move panel)
+        if move state.local.take() is .Some(local) {
+            local.visit_fields(state.theme,visit)
+            state.local = .Some(move local)
         }
     }
     fn on_widgets(mut state: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,

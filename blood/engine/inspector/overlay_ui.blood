@@ -1,0 +1,140 @@
+namespace bevy.inspector
+
+pub struct PanelMount {
+    pub key: str
+    pub content: bevy.ecs.Entity
+}
+
+pub struct InspectorOverlay {
+    pub id: bevy.ecs.Entity
+    pub layout: InspectorDock
+    pub ui: bevy.ui_widgets.DockUi
+    pub visuals: bevy.feathers.FeathersDock
+    priv revision: Option<u64> = .None
+    priv built: Map<bevy.ecs.Entity,u64> = Map.new()
+    priv dirty: bool = true
+}
+
+pub fn InspectorOverlay.spawn<T>(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,panels: InspectorPanels<T>,mut focus: bevy.input_focus.InputFocus
+) -> InspectorOverlay from {} fails {
+    bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError,bevy.ui_widgets.DockError
+} {
+    let layout = InspectorDock.new(panels)?
+    let id = w.spawn(bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle {
+            position_type: .Absolute,width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+            height: bevy.ui.AxisStyle { preferred: .Percent(100.0) }
+        }),global_z_index: .Some(40),drag_overlay_root: true
+    })?
+    errdefer { let _ = w.despawn(id) }
+    w.insert_spatial(id,[.Visibility(.Inherited)])?
+    w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])?
+    w.insert_input(id,[.Name("Inspector")])?
+    w.insert_focus(id,[.TabGroup(bevy.input_focus.TabGroup.new(0))],mut focus)?
+    let dock = bevy.feathers.child(mut w,id,bevy.ui.NodeStyle {
+        grow: 1.0,width: bevy.ui.AxisStyle { min: .Px(0.0) },height: bevy.ui.AxisStyle { min: .Px(0.0) }
+    },.Px(0.0))?
+    w.insert_picking(dock,[.Pickable(bevy.picking.IGNORE)])?
+    let _ = w.modify(dock,{ mut n,_ => n.theme.inherited_text = .Some(bevy.feathers.tokens.TEXT_MAIN.clone()) })
+    let visuals = bevy.feathers.FeathersDock.new(dock)
+    visuals.group_backgrounds = false
+    InspectorOverlay { id,layout: move layout,ui: bevy.ui_widgets.DockUi.new(dock),visuals: move visuals }
+}
+
+pub fn InspectorOverlay.invalidate(mut overlay: InspectorOverlay) { overlay.dirty = true }
+
+priv fn pointer_pass(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,pass: bool)
+    fails { bevy.ecs.ComponentError } {
+    if pass {
+        if w.pickable(id) != .Some(bevy.picking.IGNORE) { w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])? }
+    } else if w.pickable(id).is_some() { let _ = w.remove_picking(id,bevy.ecs.PICKABLE) }
+}
+
+priv fn overlay_group(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,group: bevy.ui_widgets.DockGroup,empty: bool
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    for id in [group.entity,group.area,group.hidden] { pointer_pass(mut w,id,empty)? }
+    bevy.feathers.show_flex(mut w,group.strip,!empty)?
+    if empty {
+        let _ = w.modify(group.entity,{ mut n,_ =>
+            n.theme.background = .None
+            n.paint.background_color = bevy.color.LinearRgba { red: 0.0,green: 0.0,blue: 0.0,alpha: 0.0 }
+        })
+    } else {
+        let _ = w.modify(group.entity,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.PANE_BODY_BG.clone()) })
+    }
+}
+
+priv fn mount_panels<T>(
+    mut overlay: InspectorOverlay,mut w: bevy.ecs.World<bevy.ui.UiNode>,panels: InspectorPanels<T>
+) -> Vec<PanelMount> from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let next = Map.new<bevy.ecs.Entity,u64>()
+    let created: Vec<PanelMount> = []
+    for (id,_) in overlay.layout.tree.iter_dfs() {
+        let .Some(leaf) = overlay.layout.tree.leaf(id) else {
+            if overlay.ui.entity(id) is .Some(split) { pointer_pass(mut w,split,true)? }
+            continue
+        }
+        let .Some(group) = overlay.ui.group(id) else { fail .MissingComponent }
+        overlay_group(mut w,group,leaf.tabs.is_empty())?
+        for tab in leaf.tabs {
+            let .Some(entry) = overlay.ui.tab(tab.id) else { fail .MissingComponent }
+            let .Some(panel) = panels.get(tab.panel) else { continue }
+            let content = entry.content
+            next.insert(content,panel.revision)
+            let previous = overlay.built.lookup(content)
+            if previous == .Some(panel.revision) { continue }
+            if previous.is_some() {
+                for child in move w.children(content) { let _ = w.despawn(child) }
+            }
+            let _ = w.modify(content,{ mut n,_ => n.dock_panel_title = .Some(panel.title.clone()) })
+            let _ = w.modify(entry.header,{ mut n,_ => n.accessible_label = .Some(panel.title.clone()) })
+            caption_node(mut w,entry.title,panel.title)
+            created.push(PanelMount { key: tab.panel.clone(),content })
+        }
+    }
+    overlay.built = move next
+    overlay.ui.sync_titles(mut w)
+    move created
+}
+
+pub fn InspectorOverlay.sync<T>(
+    mut overlay: InspectorOverlay,mut w: bevy.ecs.World<bevy.ui.UiNode>,panels: InspectorPanels<T>,
+    mut input: bevy.ui_widgets.UiInput,theme: bevy.feathers.ThemeProps,scale: f32,events: [bevy.ui_widgets.WidgetResponse]
+) -> Vec<PanelMount> from {} needs { bevy.color.ColorMath } fails {
+    bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError,bevy.ui_widgets.DockError
+} {
+    if overlay.revision != .Some(panels.next_revision) {
+        overlay.layout.add_missing(panels)?
+        overlay.dirty = true
+    }
+    for event in events {
+        if event is .TabDrag(drag) && drag.phase == .Started && overlay.visuals.tab(drag.tab) is .Some(tab) {
+            let _ = tab.spawn_drag_proxy(mut w,mut input,theme,scale)?
+        }
+        if overlay.ui.respond(mut w,overlay.layout.tree,event,input.picking.pointers)? is .Some(change) {
+            change.edit.apply(mut overlay.layout.tree)?
+            overlay.dirty = true
+        }
+    }
+    let fresh: Vec<PanelMount> = []
+    if overlay.dirty {
+        let _ = overlay.ui.sync(mut w,overlay.layout.tree,mut input.focus)?
+        fresh = mount_panels(mut overlay,mut w,panels)?
+        overlay.revision = .Some(panels.next_revision)
+        overlay.dirty = false
+    }
+    overlay.ui.update_targets(mut w,input.picking.pointers)
+    overlay.visuals.refresh(mut w,mut input,theme)?
+    move fresh
+}
+
+pub fn InspectorOverlay.toggle(
+    overlay: InspectorOverlay,mut ui: bevy.ecs.World<bevy.ui.UiNode>,
+    keys: bevy.input.ButtonInput<bevy.input.KeyCode>,toggle_key: bevy.input.KeyCode
+) {
+    if !keys.just_pressed(toggle_key) { return }
+    let visible = ui.visibility(overlay.id) != .Some(.Hidden)
+    let _ = ui.update_visibility(overlay.id,if visible { .Hidden } else { .Inherited })
+}

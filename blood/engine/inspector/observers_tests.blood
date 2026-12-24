@@ -1,0 +1,51 @@
+namespace bevy.inspector
+
+test "Inspector observer records label targets, cap live listings and exclude observers attached to inspector UI" {
+    let w = bevy.ecs.World.new<u32>()?
+    let types = bevy.reflect.TypeRegistry.empty()
+    let labels = bevy.dev_tools.LabelResolutionRegistry.defaults()
+    let targets: Vec<bevy.ecs.Entity> = []
+    for _ in 0..14 { targets.push(w.spawn_empty()?) }
+    w.insert_input(targets[1],[.Name("Player")])?
+    let event = bevy.reflect.TypeId.of<Hero>()
+    let id = w.observe(event,targets)?
+    assert w.set_observer_system(id,"game::spawn::{{closure}}::{{closure}}")
+    assert w.despawn(targets[0])
+    let panel = w.spawn_empty()?
+    let child = w.spawn_empty()?
+    w.add_child(panel,child)?
+    let _ = w.observe(event,[child])?
+    let hidden = w.add_observer(event)?
+    w.add_child(panel,hidden)?
+    let mixed = w.observe(event,[child,targets[13]])?
+    let disabled = w.add_observer(event)?
+    assert w.set_disabled(disabled,true)
+    assert !w.set_observer_system(child,"no")
+    let records = observer_records(w,types,labels,[panel],{ origin => origin != .Inspector })
+    assert records.len() == 2
+    for record in records {
+        if record.entity == mixed { assert record.live_targets == .Some(2); continue }
+        assert record.entity == id && record.live_targets == .Some(13) && record.listed_targets.len() == 10
+        assert record.listed_targets[0] == (targets[1],"Player")
+        assert record.listed_targets[1].1 == "Entity ${targets[2].display()}"
+        assert record.events == ["Hero"] && record.system == .Some("spawn::{{closure}}::{{closure}}")
+    }
+    assert w.despawn(targets[13])
+    assert observer_records(w,types,labels,[panel],{ origin => origin == .Inspector }).len() == 3
+}
+
+test "Inspector observer records group lifecycle components and classify engine systems precisely" {
+    let w = bevy.ecs.World.new<u32>()?
+    let hp = w.register_component("game.Health",.Table)?
+    let id = w.observe_lifecycle(.Add,[],[hp,bevy.ecs.NAME,hp])?
+    assert w.set_observer_system(id,"bevy_ecs::world::sync")
+    let types = bevy.reflect.TypeRegistry.empty()
+    let labels = bevy.dev_tools.LabelResolutionRegistry.defaults()
+    let records = observer_records(w,types,labels,[],{ origin => origin == .Engine })
+    assert records.len() == 1 && records[0].system == .Some("sync")
+    assert records[0].components == ["Health","Name"] && records[0].events == ["Add"]
+    assert records[0].live_targets == .None
+    assert engine_system("<bevy_ui::Foo as game::Trait>::run")
+    assert engine_system("bevy.ecs.sync") && !engine_system("bevy_thirdparty::run")
+    assert !engine_system("bevy_ecs::observer::Observer::with_dynamic_runner::dispatch")
+}

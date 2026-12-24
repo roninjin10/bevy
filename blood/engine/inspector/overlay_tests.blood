@@ -1,0 +1,85 @@
+namespace bevy.inspector
+
+test "Inspector panel registration keeps order and revisions and reserves the app view" {
+    let registry = InspectorPanels.defaults<u32>()
+    registry.register("inspector.app","App",.Edge(.Right),.Custom(10))
+    assert registry.get("inspector.app").is_none() && registry.iter().len() == 3
+    registry.register("stats","Stats",.Within("inspector.details"),.Custom(4))
+    registry.register("logs","Logs",.Edge(.Bottom),.Custom(12))
+    assert registry.get("stats") is .Some(s) && s.revision == 3
+    registry.register("stats","Metrics",.Beside("logs",.Left),.Custom(9))
+    let list = registry.iter()
+    assert list.len() == 5 && list[0].key == "inspector.entities" && list[1].key == "inspector.resources"
+    assert list[2].key == "inspector.details"
+    assert list[3].key == "stats" && list[3].title == "Metrics" && list[3].revision == 5
+    assert list[3].content is .Custom(9) && list[4].key == "logs"
+    assert list[3].placement == .Beside("logs",.Left)
+}
+
+test "Inspector panel groups share edges, keep initial active tabs and leave the center persistent" {
+    let panels = InspectorPanels.defaults<u8>()
+    panels.register("log","Log",.Edge(.Bottom),.Custom(1))
+    panels.register("console","Console",.Edge(.Bottom),.Custom(2))
+    panels.register("stats","Stats",.Within("inspector.details"),.Custom(3))
+    let dock = InspectorDock.new(panels)?
+    let tree = dock.tree
+    assert tree.leaves().len() == 4
+    assert tree.leaf(dock.center) is .Some(leaf) && leaf.tabs.is_empty() && leaf.persistent
+    let .Some((log,first)) = tree.find_panel("log") else { assert false; return }
+    let .Some((second,_)) = tree.find_panel("console") else { assert false; return }
+    assert log == second && tree.leaf(log) is .Some(body) && body.active == .Some(first)
+    let .Some((details,_)) = tree.find_panel("stats") else { assert false; return }
+    assert tree.leaf(details) is .Some(group) && group.active_tab() is .Some(tab) && tab.panel == "inspector.details"
+    let .Some(.Split(root)) = tree.node(tree.root()) else { assert false; return }
+    assert root.children.len() == 3 && root.children[2].node == details
+    let .Some(.Split(mid)) = tree.node(root.children[1].node) else { assert false; return }
+    assert mid.children.len() == 2 && mid.children[0].node == dock.center && mid.children[1].node == log
+    assert (mid.children[0].size/mid.children[1].size-3.0).abs() < 0.0001
+    assert (root.children[2].size/root.children[1].size-1.3/3.0).abs() < 0.0001
+}
+
+test "Inspector panel forward references, cycles and late targets preserve existing tab positions" {
+    let panels = InspectorPanels.empty<u32>()
+    panels.register("within","Within",.Within("parent"),.Custom(1))
+    panels.register("cycle","Cycle",.Within("self"),.Custom(2))
+    panels.register("self","Self",.Within("cycle"),.Custom(3))
+    panels.register("fallback","Fallback",.Beside("later",.Bottom),.Custom(4))
+    panels.register("parent","Parent",.Edge(.Left),.Custom(5))
+    panels.register("another","Another",.Within("inspector.app"),.Custom(6))
+    let dock = InspectorDock.new(panels)?
+    let .Some((left,_)) = dock.tree.find_panel("within") else { assert false; return }
+    assert dock.tree.leaf(left) is .Some(leaf) && leaf.tabs[0].panel == "parent" && leaf.tabs[1].panel == "within"
+    let .Some((bottom,old)) = dock.tree.find_panel("fallback") else { assert false; return }
+    let .Some(group) = dock.tree.leaf(bottom) else { assert false; return }
+    assert group.tabs.len() == 4 && group.tabs[1].panel == "another"
+    assert group.tabs[2].panel == "cycle" && group.tabs[3].panel == "self"
+    panels.register("later","Right",.Edge(.Right),.Custom(7))
+    panels.register("fallback","New",.Within("parent"),.Custom(8))
+    panels.register("console","Console",.Edge(.Bottom),.Custom(9))
+    dock.add_missing(panels)?
+    assert dock.tree.find_panel("fallback") == .Some((bottom,old))
+    assert dock.tree.find_panel("console") is .Some((log,_)) && log == bottom
+    assert dock.tree.leaves().len() == 4
+}
+
+test "Inspector panel beside the app splits only the middle and preserves the remaining shares" {
+    let panels = InspectorPanels.defaults<u32>()
+    panels.register("edge","Edge",.Edge(.Bottom),.Custom(1))
+    panels.register("inner","Inner",.Beside("inspector.app",.Bottom),.Custom(2))
+    let dock = InspectorDock.new(panels)?
+    let .Some(parent) = dock.tree.parent_of(dock.center) else { assert false; return }
+    let .Some(.Split(column)) = dock.tree.node(parent) else { assert false; return }
+    assert column.children.len() == 3 && column.children[0].node == dock.center
+    assert dock.tree.find_panel("inner") is .Some((id,_)) && column.children[1].node == id
+    assert (column.children[0].size/column.children[1].size-3.0).abs() < 0.0001
+    assert (column.children[0].size/column.children[2].size-3.0).abs() < 0.0001
+}
+
+
+test "Inspector panel registration keeps noncopy custom data alive across unrelated revisions" {
+    let panels = InspectorPanels.defaults<Vec<str>>()
+    panels.register("notes","Notes",.Edge(.Bottom),.Custom(["abc","def"]))
+    panels.register("log","Log",.Within("notes"),.Custom([]))
+    let .Some(panel) = panels.get("notes") else { assert false; return }
+    assert panel.content is .Custom(notes) && notes == ["abc","def"]
+}

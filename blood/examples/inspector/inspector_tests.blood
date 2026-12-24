@@ -2,6 +2,11 @@ namespace inspector
 
 priv struct Probe {
     state: Inspector
+    fill_colors: Vec<bevy.color.LinearRgba> = []
+    clipped: Vec<str> = []
+    query_tab: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    query_field: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    query_match: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
     eye_hover: bool = false
     eye_clicked: u64 = 0
     eye: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
@@ -18,19 +23,47 @@ impl ui_example.FrameSystem for Probe {
         mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
         fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
         probe.state.on_widgets(mut w,mut input,mut bindings,events)?
-        if probe.state.browser is .Some(browser) {
-            if browser.row(probe.state.fill) is .Some(item) { probe.fill = w.get(item.caption)?.global.affine.translation }
-            if browser.eye(probe.state.fill) is .Some(id) {
+        if probe.state.local is .Some(local) {
+            probe.clipped.clear()
+            for key in ["inspector.entities","inspector.query","inspector.observers","inspector.resources","inspector.details","inspector.diagnostics"] {
+                let .Some((_,tab)) = local.overlay.layout.tree.find_panel(key) else { fail .MissingComponent }
+                let .Some(entry) = local.overlay.ui.tab(tab) else { fail .MissingComponent }
+                let title = w.get(entry.title)?
+                if title.text is .Some(text) {
+                    for glyph in text.glyphs {
+                        let edge = glyph.position.x + glyph.rect.size().x*0.5
+                        if edge > title.computed.size.x+1.0 { probe.clipped.push(key.clone()); break }
+                    }
+                }
+            }
+            if local.overlay.layout.tree.find_panel("inspector.query") is .Some((_,tab)) && local.overlay.ui.tab(tab) is .Some(entry) {
+                probe.query_tab = w.get(entry.header)?.global.affine.translation
+            }
+            if bevy.inspector.shown(w,local.query.id) {
+                probe.query_field = w.get(local.query.search.id)?.global.affine.translation
+                if local.query.row(probe.state.fill) is .Some(row) {
+                    probe.query_match = w.get(row.caption)?.global.affine.translation
+                }
+            }
+            if local.entities.row(probe.state.fill) is .Some(item) {
+                let node = w.get(item.caption)?
+                probe.fill = node.global.affine.translation
+                probe.fill_colors.clear()
+                if node.text is .Some(text) {
+                    for glyph in text.glyphs { probe.fill_colors.push(glyph.color) }
+                }
+            }
+            if local.entities.eye(probe.state.fill) is .Some(id) {
                 probe.eye = w.get(id)?.global.affine.translation
                 if input.hovered(w,id) { probe.eye_hover = true }
                 for event in events {
                     if event is .Activate(click) && click.entity == id { probe.eye_clicked += 1 }
                 }
             }
-            probe.filter = w.get(browser.search.id)?.global.affine.translation
+            probe.filter = w.get(local.entities.search.id)?.global.affine.translation
         }
-        if probe.state.panel is .Some(panel) {
-            for card in panel.cards {
+        if probe.state.local is .Some(local) {
+            for card in local.details.cards {
                 if card.rows.widget("enabled") is .Some(id) { probe.check = w.get(id)?.global.affine.translation }
             }
         }
@@ -109,9 +142,14 @@ test "Inspector sample selects a different light from the hierarchy and filters 
             .Move(0.0,0.0),.Move(initial.fill.x.to_f64(),initial.fill.y.to_f64()),.Press,.Release,
             .Move(initial.filter.x.to_f64(),initial.filter.y.to_f64()),.Press,.Release,.Text("fill"),.Move(0.0,0.0)
         ])?
-        assert state.state.id == state.state.fill
-        assert state.state.panel is .Some(p) && p.index.selection is .Some(s) && s.entity == state.state.fill
-        assert state.state.tree.total == 1 && state.state.tree.visible_count == 2
+        let .Some(local) = state.state.local else { assert false; return }
+        assert local.selection == .Some(state.state.fill)
+        assert local.details.index.selection is .Some(s) && s.entity == state.state.fill
+        assert local.tree.total == 1 && local.tree.visible_count == 2
+        let accent = state.state.theme.color(bevy.feathers.tokens.TEXT_ACCENT).to_linear()
+        assert state.fill_colors.len() >= 7
+        assert state.fill_colors[0] == accent && state.fill_colors[1] == accent
+        assert state.fill_colors[state.fill_colors.len()-1] != accent
     }
 }
 
@@ -130,6 +168,41 @@ test "Inspector sample toggling the eye changes visibility without selecting the
         }
         assert state.eye_hover && state.eye_clicked == 1
         assert state.state.world.visibility(state.state.fill) == .Some(.Hidden)
-        assert state.state.id == initial.state.id && state.state.id != state.state.fill
+        assert state.state.local is .Some(local) && local.selection == .Some(initial.state.id) && initial.state.id != state.state.fill
+    }
+}
+
+
+test "Inspector sample docks a query and selects a result by pointer, then pauses with F9" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let steps: Vec<ui_example.InputStep> = [.Move(0.0,0.0),.Move(0.0,0.0)]
+        for i in 0..4 {
+            let probe = Probe { state: demo()? }
+            let _ = ui_example.capture_with(Example {},mut probe,.Headless,steps)?
+            if i == 3 {
+                let .Some(local) = probe.state.local else { assert false; return }
+                assert local.details.index.selection is .Some(s) && s.entity == probe.state.fill
+                assert probe.state.app.virtual_time.context.paused
+                return
+            }
+            let p = if i == 0 { probe.query_tab } else if i == 1 { probe.query_field } else { probe.query_match }
+            if p.x <= 0.0 || p.y <= 0.0 { std.sys.Stdio.write_out("Inspector query step $i has no hit target at ${p.x},${p.y}\n")? }
+            assert p.x > 0.0 && p.y > 0.0
+            steps.push(.Move(p.x.to_f64(),p.y.to_f64()))
+            steps.push(.Press)
+            steps.push(.Release)
+            if i == 1 { steps.push(.Text("Lamp")) }
+            if i == 2 { steps.push(.Key(.F9,.F9)) }
+            steps.push(.Move(0.0,0.0))
+        }
+    }
+}
+
+test "Inspector tab titles fit the sample window at its initial scale" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let probe = Probe { state: demo()? }
+        let _ = ui_example.capture_with(Example {},mut probe,.Headless,[.Move(0.0,0.0),.Move(0.0,0.0)])?
+        for key in probe.clipped { std.sys.Stdio.write_out("Clipped tab $key\n")? }
+        assert probe.clipped.is_empty() && probe.query_tab.x > 0.0
     }
 }

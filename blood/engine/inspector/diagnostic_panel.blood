@@ -1,0 +1,130 @@
+namespace bevy.inspector
+
+pub struct DiagnosticWidgets {
+    pub item: bevy.feathers.FeathersTreeItem
+    pub value: bevy.ecs.Entity
+    pub smoothed: bevy.ecs.Entity
+    pub bars: [bevy.ecs.Entity;24] = [bevy.ecs.PLACEHOLDER;24]
+}
+
+pub struct DiagnosticPanel {
+    pub id: bevy.ecs.Entity
+    pub status: bevy.ecs.Entity
+    pub note: bevy.ecs.Entity
+    pub tree: bevy.feathers.FeathersTreeView
+    priv rows: Map<bevy.diagnostic.DiagnosticPath,DiagnosticWidgets>
+}
+
+pub fn DiagnosticPanel.spawn(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity
+) -> DiagnosticPanel from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = subpane(mut ui,parent,"Diagnostics",340.0)?
+    errdefer { let _ = ui.despawn(id) }
+    let body = list_body(mut ui,id)?
+    let status = status_line(mut ui,body)?
+    let note = status_line(mut ui,body)?
+    let tree = scrolling_tree(mut ui,body)?
+    DiagnosticPanel { id,status,note,tree,rows: Map.new() }
+}
+
+pub fn DiagnosticPanel.row(panel: DiagnosticPanel,path: bevy.diagnostic.DiagnosticPath) -> Option<view DiagnosticWidgets> from { panel } {
+    panel.rows.get_view(path)
+}
+
+priv fn spawn_metric(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,name: str,mut focus: bevy.input_focus.InputFocus
+) -> DiagnosticWidgets fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let item = bevy.feathers.FeathersTreeItem.spawn(mut ui,parent,bevy.ui_widgets.TreeItem {},mut focus)?
+    errdefer { let _ = ui.despawn(item.id) }
+    let column = bevy.feathers.child(mut ui,item.header,bevy.ui.NodeStyle {
+        direction: .Column,basis: .Px(0.0),grow: 1.0,width: bevy.ui.AxisStyle { min: .Px(0.0) }
+    },.Px(0.0))?
+    ui.add_child(column,item.caption)?
+    caption_node(mut ui,item.caption,name)
+    let _ = ui.modify(item.id,{ mut n,_ => n.accessible_label = .Some(name.clone()) })
+    let line = bevy.feathers.child(mut ui,column,bevy.ui.NodeStyle {
+        align_items: .Center,gap: bevy.ui.Val2.px(8.0,0.0)
+    },.Px(0.0))?
+    let _ = ui.modify(line,{ mut n,_ => n.style.overflow.x = .Clip })
+    let value = row_label(mut ui,line,"")?
+    let smoothed = row_label(mut ui,line,"")?
+    let _ = ui.modify(smoothed,{ mut n,_ => n.theme.inherited_text = .Some(bevy.feathers.tokens.LISTROW_TEXT_DISABLED.clone()) })
+    let graph = bevy.feathers.child(mut ui,line,bevy.ui.NodeStyle {
+        width: bevy.ui.AxisStyle { min: .Px(0.0) },height: bevy.ui.AxisStyle { preferred: .Px(14.0) },
+        align_items: .FlexEnd,gap: bevy.ui.Val2.px(1.0,0.0),grow: 1.0
+    },.Px(0.0))?
+    let _ = ui.modify(graph,{ mut n,_ =>
+        n.style.overflow.x = .Clip
+        n.theme.background = .Some(bevy.feathers.tokens.SLIDER_BG.clone())
+    })
+    let widgets = DiagnosticWidgets { item,value,smoothed }
+    for i in 0..24 {
+        let bar = bevy.feathers.child(mut ui,graph,bevy.ui.NodeStyle {
+            grow: 1.0,basis: .Px(0.0),height: bevy.ui.AxisStyle { preferred: .Percent(0.0) }
+        },.Px(0.0))?
+        let _ = ui.modify(bar,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.SLIDER_BAR.clone()) })
+        widgets.bars[i] = bar
+    }
+    move widgets
+}
+
+priv fn write_metric(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,widgets: DiagnosticWidgets,row: DiagnosticRow
+) fails { bevy.ecs.EntityError } {
+    let token = if row.dim { bevy.feathers.tokens.LISTROW_TEXT_DISABLED } else { bevy.feathers.tokens.LISTROW_TEXT }
+    for id in [widgets.item.caption,widgets.value] {
+        if ui.get(id)?.theme.inherited_text is .Some(old) && old == token { continue }
+        let _ = ui.modify(id,{ mut node,_ => node.theme.inherited_text = .Some(token.clone()) })
+    }
+    update_caption(mut ui,widgets.value,row.value)?
+    update_caption(mut ui,widgets.smoothed,row.smoothed)?
+    for i in 0..24 {
+        let bar = widgets.bars[i]
+        let at = i + row.heights.len()
+        let height = bevy.ui.Val.Percent(if at < 24 { 0.0f32 } else { row.heights[at-24].to_f32() })
+        if ui.get(bar)?.layout_style is .Some(style) && style.height.preferred == height { continue }
+        let _ = ui.modify(bar,{ mut n,_ =>
+            if move n.layout_style.take() is .Some(style) { style.height.preferred = height; n.layout_style = .Some(move style) }
+        })
+    }
+}
+
+pub fn DiagnosticPanel.sync(
+    mut panel: DiagnosticPanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,list: InspectorDiagnosticList,
+    mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    show_line(mut ui,panel.status,list.count)?
+    show_line(mut ui,panel.note,list.note)?
+    let kept = Set.new<bevy.diagnostic.DiagnosticPath>()
+    let parent = panel.tree.inner
+    for i in 0..list.rows.len() {
+        let row = list.rows[i]
+        if !panel.rows.contains(row.path) {
+            let added = spawn_metric(mut ui,parent,row.path.as_str().to_owned(),mut focus)?
+            panel.rows.insert(row.path.clone(),move added)
+        }
+        let .Some(widgets) = panel.row(row.path) else { fail .MissingComponent }
+        let _ = kept.insert(row.path.clone())
+        write_metric(mut ui,widgets,row)?
+        if !(ui.children_view(parent) is .Some(children) && i < children.len() && children[i] == widgets.item.id) {
+            ui.insert_child(parent,i,widgets.item.id)?
+        }
+    }
+    for path in panel.rows.keys() {
+        if kept.contains(path) { continue }
+        let .Some(old) = panel.rows.remove(path) else { continue }
+        if focus.is_focused(old.item.id) { focus.clear() }
+        let _ = ui.despawn(old.item.id)
+    }
+    bevy.ui_widgets.update_tree_views(mut ui,mut focus)?
+}
+
+pub fn DiagnosticPanel.refresh(
+    panel: DiagnosticPanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    panel.tree.bar.refresh(mut ui,input.hovered(ui,panel.tree.bar.thumb))?
+    for widgets in panel.rows.values_view() {
+        widgets.item.refresh(mut ui,input.hovered(ui,widgets.item.header),theme,input.focus,input.visible)?
+    }
+}

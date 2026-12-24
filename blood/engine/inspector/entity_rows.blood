@@ -1,0 +1,87 @@
+namespace bevy.inspector
+
+priv struct EntityRows {
+    priv rows: Map<bevy.ecs.Entity,bevy.feathers.FeathersTreeItem>
+    priv targets: Map<bevy.ecs.Entity,bevy.ecs.Entity>
+}
+
+priv fn empty_rows() -> EntityRows {
+    EntityRows { rows: Map.new(),targets: Map.new() }
+}
+
+priv trait EntityListEntry {
+    fn target(item: Self) -> bevy.ecs.Entity
+    fn caption(item: Self) -> view str from { item }
+    fn muted(item: Self) -> bool
+    fn matches(item: Self) -> Option<[u64]> from { item }
+}
+
+impl EntityListEntry for InspectorResourceRow {
+    fn target(item: Self) -> bevy.ecs.Entity { item.entity }
+    fn caption(item: Self) -> view str { item.label }
+    fn muted(item: Self) -> bool { !item.reflected }
+    fn matches(item: Self) -> Option<[u64]> { .Some(item.matched) }
+}
+
+impl EntityListEntry for InspectorQueryRow {
+    fn target(item: Self) -> bevy.ecs.Entity { item.entity }
+    fn caption(item: Self) -> view str { item.label }
+    fn muted(_item: Self) -> bool { false }
+    fn matches(_item: Self) -> Option<[u64]> { .None }
+}
+
+priv fn reconcile_rows<T: EntityListEntry>(
+    mut panel: EntityRows,mut ui: bevy.ecs.World<bevy.ui.UiNode>,tree: bevy.feathers.FeathersTreeView,
+    selection: Option<bevy.ecs.Entity>,mut focus: bevy.input_focus.InputFocus,entries: [T]
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let kept = Set.new<bevy.ecs.Entity>()
+    let selected: Option<bevy.ecs.Entity> = .None
+    for index in 0..entries.len() {
+        let id = entries[index].target()
+        let row = match panel.rows.lookup(id) {
+            .Some(existing) => existing,
+            .None => {
+                let added = bevy.feathers.FeathersTreeItem.spawn(mut ui,tree.inner,bevy.ui_widgets.TreeItem {},mut focus)?
+                panel.rows.insert(id,added)
+                panel.targets.insert(added.id,id)
+                added
+            },
+        }
+        let _ = kept.insert(id)
+        if selection == .Some(id) { selected = .Some(row.id) }
+        if !(ui.get(row.id)?.accessible_label is .Some(old) && old == entries[index].caption()) {
+            let text = entries[index].caption().to_owned()
+            let _ = ui.modify(row.id,{ mut n,_ => n.accessible_label = .Some(text.clone()) })
+            caption_node(mut ui,row.caption,text)
+        }
+        if entries[index].matches() is .Some(indices) { highlight(mut ui,row.caption,entries[index].caption(),indices)? }
+        let color = if !entries[index].muted() { bevy.feathers.tokens.LISTROW_TEXT } else { bevy.feathers.tokens.LISTROW_TEXT_DISABLED }
+        if !(ui.get(row.caption)?.theme.inherited_text is .Some(old) && old == color) {
+            let _ = ui.modify(row.caption,{ mut n,_ => n.theme.inherited_text = .Some(color.clone()) })
+        }
+        if !(ui.children_view(tree.inner) is .Some(children) && index < children.len() && children[index] == row.id) {
+            ui.insert_child(tree.inner,index,row.id)?
+        }
+    }
+    for id in panel.rows.keys() {
+        if kept.contains(id) { continue }
+        let .Some(old) = panel.rows.remove(id) else { continue }
+        let _ = panel.targets.remove(old.id)
+        if focus.is_focused(old.id) { focus.clear() }
+        let _ = ui.despawn(old.id)
+    }
+    bevy.ui_widgets.tree_view_self_update(mut ui,bevy.ui_widgets.ValueChange {
+        source: tree.id,value: selected,is_final: true
+    })
+    bevy.ui_widgets.update_tree_views(mut ui,mut focus)?
+}
+
+priv fn refresh_rows(
+    panel: EntityRows,tree: bevy.feathers.FeathersTreeView,mut ui: bevy.ecs.World<bevy.ui.UiNode>,input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    tree.bar.refresh(mut ui,input.hovered(ui,tree.bar.thumb))?
+    for row in panel.rows.values_view() {
+        row.refresh(mut ui,input.hovered(ui,row.header),theme,input.focus,input.visible)?
+    }
+}

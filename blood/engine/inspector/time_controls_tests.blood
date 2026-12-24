@@ -1,0 +1,58 @@
+namespace bevy.inspector
+
+test "Inspector time step runs exactly one scaled frame through App and restores pause on dispatch failure" {
+    let app = bevy.app.App.new<u8>()
+    app.add_time()?
+    app.add_system(.Update,1)
+    let frame = bevy.app.Step.Duration(bevy.time.Duration.from_nanos(8000000))
+    app.update(frame,{ _,_ => .Ok(()) })?
+    app.virtual_time.context.set_speed(2.0)?
+    control_time(mut app,.Pause)
+    assert app.virtual_time.context.paused
+    app.update(frame,{ _,clock => assert clock.delta.is_zero(); .Ok(()) })?
+    control_time(mut app,.Step)
+    control_time(mut app,.Step)
+    let failed: Option<()> = try app.update(frame,{ _,clock =>
+        assert clock.delta.low_nanos() == 16000000
+        .Err(.SystemFailed)
+    })
+    assert failed.is_none()
+    assert app.virtual_time.context.paused && !app.frame_step.running()
+    app.update(frame,{ _,clock => assert clock.delta.is_zero(); .Ok(()) })?
+    assert app.virtual_time.elapsed.low_nanos() == 16000000
+    control_time(mut app,.Play)
+    control_time(mut app,.Step)
+    app.update(frame,{ _,clock => assert clock.delta.low_nanos() == 16000000; .Ok(()) })?
+    assert !app.virtual_time.context.paused
+}
+
+test "Inspector time controls restore zero speed, preserve intervening speed changes and cancel restoration on play" {
+    let app = bevy.app.App.new<u8>()
+    app.add_time()?
+    app.virtual_time.context.set_speed(0.0)?
+    control_time(mut app,.Step)
+    app.frame_step.begin(mut app.virtual_time.context)
+    assert app.frame_step.running() && app.virtual_time.context.speed() == 1.0
+    assert controls_state(app) is .Some(state) && state.paused && state.speed == 0.0
+    app.frame_step.end(mut app.virtual_time.context)
+    assert app.virtual_time.context.speed() == 0.0 && !app.virtual_time.context.paused
+    control_time(mut app,.Step)
+    app.frame_step.begin(mut app.virtual_time.context)
+    control_speed(mut app,5.5)?
+    app.frame_step.end(mut app.virtual_time.context)
+    assert app.virtual_time.context.speed() == 5.5
+    control_time(mut app,.Pause)
+    control_time(mut app,.Step)
+    app.frame_step.begin(mut app.virtual_time.context)
+    control_time(mut app,.Play)
+    app.frame_step.end(mut app.virtual_time.context)
+    assert !app.virtual_time.context.paused && !app.frame_step.running()
+    control_speed(mut app,-2.0)?
+    assert app.virtual_time.context.speed().to_f32() == 0.05f32
+    control_speed(mut app,std.f32.INFINITY)?
+    control_speed(mut app,std.f32.NAN)?
+    assert app.virtual_time.context.speed() == 100.0
+    let empty = bevy.app.App.new<u8>()
+    control_time(mut empty,.Pause)
+    assert controls_state(empty).is_none() && !empty.virtual_time.context.paused
+}

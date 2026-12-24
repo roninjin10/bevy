@@ -1,5 +1,10 @@
 namespace bevy.text
 
+/// A paint change at a UTF-8 byte offset. The first byte of a shaped
+/// cluster determines its section so a color boundary never splits a ligature.
+@derive(Copy,Eq)
+pub struct SectionStart { pub byte: u64,pub index: u32 }
+
 @derive(Eq)
 pub struct SimpleText {
     pub font: FontAtlasKey
@@ -9,6 +14,8 @@ pub struct SimpleText {
     pub line_height: LineHeight = .RelativeToFont(1.2)
     pub letter_spacing: f32 = 0.0
     pub section_index: u32 = 0
+    /// Ordered by byte offset. Later entries at the same offset take precedence.
+    pub sections: Vec<SectionStart> = []
 }
 
 @derive(Copy)
@@ -208,6 +215,8 @@ pub fn FontFace.layout_with_fallbacks(
     }
     let width = if limit.is_finite() { limit } else { measured }
     let y = 0.0f64
+    let next_section = 0u64
+    let section = settings.section_index
     for index in 0..rows.len() {
         let top = y.round().to_f32()
         let baseline = top + above
@@ -225,12 +234,22 @@ pub fn FontFace.layout_with_fallbacks(
         block.lines.push(move line)
         if !glyphs.is_empty() {
             let bottom = (baseline + below).round()
-            if !fonts.is_empty() {
+            if !fonts.is_empty() || !settings.sections.is_empty() {
                 let first = 0u64
                 while first < glyphs.len() {
-                    let secondary = nominal[row.start+first].fallback
+                    let initial = nominal[row.start+first]
+                    while next_section < settings.sections.len() && settings.sections[next_section].byte <= initial.byte {
+                        section = settings.sections[next_section].index
+                        next_section += 1
+                    }
+                    let secondary = initial.fallback
                     let last = first + 1
-                    while last < glyphs.len() && nominal[row.start+last].fallback == secondary { last += 1 }
+                    while last < glyphs.len() {
+                        let g = nominal[row.start+last]
+                        if g.fallback != secondary ||
+                            (next_section < settings.sections.len() && settings.sections[next_section].byte <= g.byte) { break }
+                        last += 1
+                    }
                     let x = glyphs[first].position.x
                     let limit_x = if last == glyphs.len() { right } else { glyphs[last].position.x }
                     let font = primary
@@ -238,8 +257,8 @@ pub fn FontFace.layout_with_fallbacks(
                         font.id = fonts[secondary-1].id
                         let fallback: view FontFace = fonts[secondary-1].face
                         font.variations_hash = fallback.variation_key()
-                        run_metrics(fallback,settings.section_index,px/fallback.units_per_em.to_f32(),x,limit_x,top,baseline,bottom)
-                    } else { run_metrics(face,settings.section_index,scale,x,limit_x,top,baseline,bottom) }
+                        run_metrics(fallback,section,px/fallback.units_per_em.to_f32(),x,limit_x,top,baseline,bottom)
+                    } else { run_metrics(face,section,scale,x,limit_x,top,baseline,bottom) }
                     let segment = Vec.with_capacity<RunGlyph>(last-first)
                     for item in glyphs[first..last] { segment.push(item) }
                     block.runs.push(GlyphRun { font, line_index: index.to_u32(), geometry, glyphs: move segment })

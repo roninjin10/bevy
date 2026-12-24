@@ -1,0 +1,50 @@
+namespace bevy.inspector
+
+test "Inspector diagnostic graph scales signed ranges, nonfinite samples and whole-history buckets" {
+    let max = std.f64.from_bits(0x7fefffffffffffff)
+    assert diagnostic_graph([max,-max]).heights == [100,0]
+    assert diagnostic_graph([-3.0f64,-3.0]).heights == [100,100]
+    assert diagnostic_graph([-5.0f64,0.0,5.0]).heights == [0,50,100]
+    let gap = diagnostic_graph([std.f64.NAN,std.f64.INFINITY,0.0])
+    assert gap.measured && gap.heights == [0,0,0]
+    assert !diagnostic_graph([std.f64.NAN]).measured
+    let long: Vec<f64> = []
+    for i in 0..48 { long.push(i.to_f64()+0.5) }
+    let bars = diagnostic_graph(long)
+    assert bars.heights.len() == 24 && bars.heights[0] == 2 && bars.heights[23] == 100
+}
+
+priv fn track_metric(mut store: bevy.diagnostic.DiagnosticsStore,name: str,suffix: str,values: [f64])
+    fails { bevy.diagnostic.PathError } {
+    let path = bevy.diagnostic.DiagnosticPath.new(name)?
+    let d = bevy.diagnostic.Diagnostic.new(move path).with_suffix(suffix.clone()).with_smoothing_factor(1.0)
+    for i in 0..values.len() {
+        d.add_measurement(bevy.diagnostic.DiagnosticMeasurement {
+            time: bevy.time.Duration.from_nanos(i*500000000),value: values[i]
+        })
+    }
+    store.add(move d)
+}
+
+test "Inspector diagnostic list sorts paths before capping, counts disabled rows and dims stale measurements" {
+    let store = bevy.diagnostic.DiagnosticsStore.new()
+    let list = InspectorDiagnosticList { max_rows: 2 }
+    let sources = InspectorSources.local()
+    list.sync(store,sources,.None)
+    assert list.count == .Some("0 diagnostics")
+    track_metric(mut store,"frame_time","ms",[16.0f64,17.5])?
+    track_metric(mut store,"fps","",[60.0f64,40.0])?
+    track_metric(mut store,"memory","MB",[2.0f64])?
+    list.sync(store,sources,.None)
+    assert list.count == .Some("2 diagnostics, 1 more") && list.note.is_none()
+    assert list.rows[0].path.as_str() == "fps" && list.rows[0].value == "40" && list.rows[0].smoothed == "smoothed 50"
+    assert list.rows[0].heights == [100,67] && list.rows[1].heights == [91,100]
+    assert list.rows[1].value == "17.50 ms" && list.rows[1].smoothed == "smoothed 16.75 ms"
+    assert store.modify(bevy.diagnostic.DiagnosticPath.new("fps")?,{ mut d => d.is_enabled = false })
+    list.sync(store,sources,.None)
+    assert list.count == .Some("2 diagnostics, 1 more, 1 disabled")
+    assert list.rows[0].dim && list.rows[0].value == "-" && list.rows[0].smoothed == "smoothed -"
+    assert list.rows[0].heights.is_empty()
+    list.sync(store,InspectorSources.remote_main("localhost",15702),.None)
+    assert list.rows.is_empty() && list.count.is_none() && list.note == .Some("Diagnostics are listed for the local world only")
+}

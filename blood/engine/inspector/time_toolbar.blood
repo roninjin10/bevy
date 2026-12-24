@@ -1,0 +1,97 @@
+namespace bevy.inspector
+
+@derive(Copy)
+pub struct TimeControlKeys {
+    pub pause: Option<bevy.input.KeyCode> = .Some(.F9)
+    pub step: Option<bevy.input.KeyCode> = .Some(.F10)
+}
+
+pub fn TimeControlKeys.apply<S>(
+    keys: TimeControlKeys,mut app: bevy.app.App<S>,input: bevy.input.ButtonInput<bevy.input.KeyCode>,visible: bool
+) {
+    if !visible { return }
+    let .Some(state) = controls_state(app) else { return }
+    if keys.pause is .Some(key) && input.just_pressed(key) {
+        control_time(mut app,if state.paused { .Play } else { .Pause })
+    } else if keys.step is .Some(key) && input.just_pressed(key) {
+        control_time(mut app,.Step)
+    }
+}
+
+pub struct TimeToolbar {
+    pub id: bevy.ecs.Entity
+    pub play: bevy.feathers.FeathersButton
+    pub pause: bevy.feathers.FeathersButton
+    pub step: bevy.feathers.FeathersButton
+    pub speed: bevy.feathers.FeathersNumberInput
+}
+
+priv fn toolbar_button(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,text: str,corners: bevy.feathers.RoundedCorners,
+    mut focus: bevy.input_focus.InputFocus
+) -> bevy.feathers.FeathersButton fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let button = bevy.feathers.FeathersButton.spawn(mut ui,parent,bevy.feathers.FeathersButtonProps { corners },mut focus)?
+    caption_node(mut ui,button.caption,text)
+    let _ = ui.modify(button.id,{ mut n,_ => n.accessible_label = .Some(text.clone()) })
+    button
+}
+
+priv fn disable_step(mut ui: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,disabled: bool)
+    fails { bevy.ecs.EntityError } {
+    let .Some(control) = ui.get(id)?.control else { return }
+    if control.disabled == disabled { return }
+    control.disabled = disabled
+    let _ = ui.modify(id,{ mut n,_ => n.control = .Some(control) })
+}
+
+pub fn TimeToolbar.spawn(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) -> TimeToolbar from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = bevy.feathers.child(mut ui,parent,bevy.ui.NodeStyle {
+        align_items: .Center,wrap: .Wrap,gap: bevy.ui.Val2.px(6.0,3.0)
+    },.Px(0.0))?
+    errdefer { let _ = ui.despawn(id) }
+    let group = bevy.feathers.child(mut ui,id,bevy.ui.NodeStyle { gap: bevy.ui.Val2.px(1.0,0.0) },.Px(0.0))?
+    let play = toolbar_button(mut ui,group,"Play",.Left,mut focus)?
+    play.variant = .Primary
+    let pause = toolbar_button(mut ui,group,"Pause",.None,mut focus)?
+    let step = toolbar_button(mut ui,group,"Step",.Right,mut focus)?
+    disable_step(mut ui,step.id,true)?
+    let editor = bevy.feathers.NumberEditor.new(.F32(1.0),bevy.feathers.StandardUnits {},bevy.feathers.NumberInputOptions {
+        precision: .Some(2),step: .Some(bevy.feathers.NumberInputStep { value: 0.25 }),soft: .Some(.F32(0.05,4.0))
+    })
+    let speed = bevy.feathers.FeathersNumberInput.spawn_with(mut ui,id,move editor,
+        bevy.feathers.FeathersNumberInputProps { interior_label_text: .Some("Speed") },mut focus)?
+    let _ = ui.modify(speed.id,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(style) {
+            style.width.preferred = .Px(104.0)
+            n.layout_style = .Some(move style)
+        }
+    })
+    TimeToolbar { id,play,pause,step,speed: move speed }
+}
+
+pub fn TimeToolbar.update<S>(
+    mut bar: TimeToolbar,mut app: bevy.app.App<S>,mut ui: bevy.ecs.World<bevy.ui.UiNode>,
+    mut input: bevy.ui_widgets.UiInput,theme: bevy.feathers.ThemeProps,scale: f32,events: [bevy.ui_widgets.WidgetResponse]
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.time.TimeError } {
+    bevy.feathers.show_flex(mut ui,bar.id,app.has_time())?
+    if !app.has_time() { return }
+    for event in events {
+        if event is .Activate(click) {
+            if click.entity == bar.play.id { control_time(mut app,.Play) }
+            if click.entity == bar.pause.id { control_time(mut app,.Pause) }
+            if click.entity == bar.step.id { control_time(mut app,.Step) }
+        }
+    }
+    let changes = bar.speed.update(mut ui,mut input,theme,scale)?
+    for change in changes {
+        if change.value is .F32(value) { control_speed(mut app,value)? }
+    }
+    let .Some(state) = controls_state(app) else { return }
+    if bar.speed.editor.value != .F32(state.speed) { bar.speed.set_value(.F32(state.speed)) }
+    bar.play.variant = bevy.feathers.ButtonVariant.selected(!state.paused)
+    bar.pause.variant = bevy.feathers.ButtonVariant.selected(state.paused)
+    disable_step(mut ui,bar.step.id,!state.paused)?
+    for button in [bar.play,bar.pause,bar.step] { button.refresh(mut ui,input.hovered(ui,button.id))? }
+}

@@ -1,0 +1,91 @@
+namespace bevy.inspector
+
+pub struct InspectorObserverRow {
+    pub entity: bevy.ecs.Entity
+    pub system: str
+    pub detail: str
+    pub matched: Vec<u64> = []
+    pub detail_matched: Vec<u64> = []
+}
+
+pub struct InspectorObserverList {
+    pub max_rows: u64 = 500
+    pub query: str = ""
+    pub hide_engine: bool = true
+    pub rows: Vec<InspectorObserverRow> = []
+    pub status: str = ""
+    pub note: Option<str> = .None
+}
+
+priv fn target_text(record: ObserverRecord) -> str from {} {
+    let .Some(live) = record.live_targets else { return "global" }
+    if live == 0 { return "no live entity" }
+    if live == 1 && record.listed_targets.len() == 1 { return record.listed_targets[0].1.clone() }
+    "$live entities"
+}
+
+priv fn observer_row(record: ObserverRecord,pattern: bevy.fuzzy.FuzzyPattern) -> Option<InspectorObserverRow> from {} {
+    let system = match record.system {
+        .Some(name) => name.clone(),
+        .None => "Observer ${record.entity.display()}",
+    }
+    let events = std.text.join(record.events,", ")
+    if !record.components.is_empty() {
+        let types = std.text.join(record.components,", ")
+        events = "$events ($types)"
+    }
+    let detail = "$events -> ${target_text(record)}"
+    let content = "$system $detail"
+    for (_,label) in record.listed_targets { content = "$content $label" }
+    let .Some(hit) = pattern.match_str(content) else { return .None }
+    let start = std.text.char_count(system)+1
+    let end = start + std.text.char_count(detail)
+    let row = InspectorObserverRow { entity: record.entity,system: move system,detail: move detail }
+    for i in hit.indices {
+        if i+1 < start { row.matched.push(i) }
+        if i >= start && i < end { row.detail_matched.push(i-start) }
+    }
+    .Some(move row)
+}
+
+priv fn observer_count(listed: u64,more: u64,filtered: u64,engine: u64) -> str {
+    let line = if listed == 1 { "1 observer" } else { "$listed observers" }
+    if more > 0 { line = "$line, $more more" }
+    if filtered > 0 { line = "$line, $filtered filtered" }
+    if engine > 0 { line = "$line, $engine engine hidden" }
+    move line
+}
+
+pub fn InspectorObserverList.sync<B>(
+    mut list: InspectorObserverList,w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,
+    labels: bevy.dev_tools.LabelResolutionRegistry,roots: [bevy.ecs.Entity],
+    sources: InspectorSources,selection: Option<InspectableEntity>
+) {
+    let local = sources.sources.contains(.Local)
+    let remote = !local || (selection is .Some(selected) && selected.source != .Local)
+    list.note = if remote { .Some("Observers are listed for the local world only") } else { .None }
+    list.rows.clear()
+    if !local { list.status = "0 observers"; return }
+    let engine = 0u64
+    let hide = list.hide_engine
+    let records = observer_records(w,types,labels,roots,{ origin =>
+        if hide && origin == .Engine { engine += 1; return false }
+        origin != .Inspector
+    })
+    records.sort_by({ a,b =>
+        if a.system is .Some(left) {
+            let .Some(right) = b.system else { return .Greater }
+            if left != right { return left.cmp(right) }
+        } else if b.system.is_some() { return .Less }
+        a.entity.index_u32().cmp(b.entity.index_u32())
+    })
+    let pattern = bevy.fuzzy.FuzzyPattern.new(list.query)
+    let more = 0u64
+    let filtered = 0u64
+    for record in records {
+        let .Some(row) = move observer_row(record,pattern) else { filtered += 1; continue }
+        if list.rows.len() == list.max_rows { more += 1; continue }
+        list.rows.push(move row)
+    }
+    list.status = observer_count(list.rows.len(),more,filtered,engine)
+}

@@ -1,0 +1,87 @@
+namespace bevy.inspector
+
+pub struct DiagnosticGraph { pub heights: Vec<u8> = [],pub measured: bool = false }
+
+@derive(Copy)
+priv struct Bucket { count: u64 = 0,mean: f64 = 0.0 }
+
+pub fn diagnostic_graph(values: [f64]) -> DiagnosticGraph from {} {
+    let n = if values.len() < 24 { values.len() } else { 24u64 }
+    let buckets: [Bucket;24] = [Bucket {};24]
+    for i in 0..values.len() {
+        if !values[i].is_finite() { continue }
+        let at = i*n/values.len()
+        buckets[at].count += 1
+        buckets[at].mean += (values[i]-buckets[at].mean)/buckets[at].count.to_f64()
+    }
+    let low = 0.0f64
+    let high = -std.f64.INFINITY
+    for bucket in buckets[0..n] {
+        if bucket.count == 0 || !bucket.mean.is_finite() { continue }
+        low = low.min(bucket.mean)
+        high = high.max(bucket.mean)
+    }
+    // Halve before subtracting, even for opposite finite extremes.
+    let range = high/2.0-low/2.0
+    let result = DiagnosticGraph { measured: high.is_finite() }
+    for bucket in buckets[0..n] {
+        let scaled = if bucket.count == 0 || !bucket.mean.is_finite() { 0.0f64 }
+            else if range > 0.0 { (bucket.mean/2.0-low/2.0)/range }
+            else if bucket.mean != 0.0 { 1.0f64 } else { 0.0f64 }
+        result.heights.push((scaled.max(0.0).min(1.0)*100.0).round().to_u8())
+    }
+    move result
+}
+
+@derive(Eq)
+pub struct DiagnosticRow {
+    pub path: bevy.diagnostic.DiagnosticPath
+    pub dim: bool
+    pub value: str
+    pub smoothed: str
+    pub heights: Vec<u8>
+}
+
+pub struct InspectorDiagnosticList {
+    pub max_rows: u64 = 40
+    pub rows: Vec<DiagnosticRow> = []
+    pub count: Option<str> = .None
+    pub note: Option<str> = .None
+}
+
+priv fn diagnostic_row(d: bevy.diagnostic.Diagnostic) -> DiagnosticRow from {} {
+    let graph = if d.is_enabled { diagnostic_graph(d.values()) } else { DiagnosticGraph {} }
+    let latest = diagnostic_value(if d.is_enabled { d.value() } else { .None },d.suffix)
+    let smoothed = diagnostic_value(if graph.measured { d.smoothed() } else { .None },d.suffix)
+    DiagnosticRow {
+        path: d.path().to_owned(),dim: !d.is_enabled,value: move latest,
+        smoothed: "smoothed $smoothed",heights: move graph.heights
+    }
+}
+
+pub fn InspectorDiagnosticList.sync(
+    mut list: InspectorDiagnosticList,store: bevy.diagnostic.DiagnosticsStore,sources: InspectorSources,
+    selection: Option<InspectableEntity>
+) {
+    let local = sources.sources.contains(.Local)
+    let remote = !local || (selection is .Some(selected) && selected.source != .Local)
+    list.note = if remote { .Some("Diagnostics are listed for the local world only") } else { .None }
+    list.rows.clear()
+    if !local { list.count = .None; return }
+    let items = store.iter()
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by({ a,b => items[a].path().as_str().cmp(items[b].path().as_str()) })
+    let disabled = 0u64
+    for i in order {
+        if list.rows.len() >= list.max_rows { break }
+        if !items[i].is_enabled { disabled += 1 }
+        list.rows.push(diagnostic_row(items[i]))
+    }
+    let listed = list.rows.len()
+    let more = items.len()-listed
+    let count = if listed == 1 { "1 diagnostic" } else { "$listed diagnostics" }
+    if more > 0 { count = "$count, $more more" }
+    if disabled > 0 { count = "$count, $disabled disabled" }
+    list.count = .Some(move count)
+}
