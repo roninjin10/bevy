@@ -1,0 +1,114 @@
+namespace bevy.remote
+
+priv enum ScheduleSlot { Available(bevy.ecs.ScheduleData),Unavailable,Empty }
+
+pub struct BrpSchedules { priv entries: Map<str,ScheduleSlot> = Map.new() }
+
+pub fn BrpSchedules.insert(mut schedules: BrpSchedules,move data: bevy.ecs.ScheduleData) {
+    let name = data.name.clone()
+    schedules.entries.insert(move name,.Available(move data))
+}
+
+pub fn BrpSchedules.unavailable(mut schedules: BrpSchedules,label: str) { schedules.entries.insert_str_view(label,.Unavailable) }
+
+pub fn BrpSchedules.empty(mut schedules: BrpSchedules,label: str) { schedules.entries.insert_str_view(label,.Empty) }
+
+@derive(std.Json)
+priv struct ScheduleList {
+    schedule_labels: Vec<str> = []
+    unavailable_schedule_labels: Vec<str> = []
+    empty_schedule_labels: Vec<str> = []
+}
+
+priv fn list_schedules(schedules: BrpSchedules) -> BrpPayload from {} {
+    let labels = ScheduleList {}
+    let keys = schedules.entries.keys_view()
+    let values = schedules.entries.values_view()
+    for i in 0..keys.len() {
+        match values[i] {
+            .Available(_) => labels.schedule_labels.push(keys[i].clone()),
+            .Unavailable => labels.unavailable_schedule_labels.push(keys[i].clone()),
+            .Empty => labels.empty_schedule_labels.push(keys[i].clone()),
+        }
+    }
+    let out = std.json.Writer.new()
+    out.value(labels)
+    json_result(out.finish())
+}
+
+priv fn write_index(mut out: std.json.Writer,index: bevy.ecs.ScheduleIndex) {
+    out.begin_object()
+    match index {
+        .System(i) => out.field_u64("System",i),
+        .SystemSet(i) => out.field_u64("SystemSet",i),
+    }
+    out.end_object()
+}
+
+priv fn write_schedule(mut out: std.json.Writer,data: bevy.ecs.ScheduleData) {
+    out.begin_object()
+    out.field_str("name",data.name)
+    out.key("systems")
+    out.value(data.systems)
+    out.key("system_sets")
+    out.value(data.system_sets)
+    out.key("hierarchy")
+    out.begin_array()
+    for pair in data.hierarchy {
+        let (parent,child) = pair
+        out.begin_array()
+        out.u64(parent)
+        write_index(mut out,child)
+        out.end_array()
+    }
+    out.end_array()
+    out.key("dependency")
+    out.begin_array()
+    for edge in data.dependency {
+        out.begin_array()
+        write_index(mut out,edge.source)
+        write_index(mut out,edge.target)
+        out.begin_object()
+        out.field_str("kind",bevy.reflect.VariantName.variant_name(edge.kind))
+        out.end_object()
+        out.end_array()
+    }
+    out.end_array()
+    out.key("components")
+    out.value(data.components)
+    out.key("conflicts")
+    out.begin_array()
+    for conflict in data.conflicts {
+        out.begin_object()
+        out.field_u64("system_1",conflict.system_1)
+        out.field_u64("system_2",conflict.system_2)
+        out.key("conflicting_access")
+        match conflict.conflicting_access {
+            .World => out.str("World"),
+            .Components(ids) => {
+                out.begin_object()
+                out.key("Components")
+                out.value(ids)
+                out.end_object()
+            },
+        }
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+}
+
+priv fn schedule_graph(schedules: BrpSchedules,request: BrpRequest) -> BrpPayload from {} {
+    let .Some(params) = request.params else { return invalid_params() }
+    let .Some(raw) = params.get_view("schedule_label") else { return invalid_params() }
+    let .Some(label) = raw.as_str() else { return invalid_params() }
+    let .Some(.Available(data)) = schedules.entries.get_view_str(label) else {
+        return .Error(BrpError { code: -23501,message: "Schedule with label=$label not found. This may be because this schedule is currently running" })
+    }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("schedule_data")
+    write_schedule(mut out,data)
+    out.end_object()
+    json_result(out.finish())
+}

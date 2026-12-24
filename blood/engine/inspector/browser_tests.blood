@@ -1,0 +1,60 @@
+namespace bevy.inspector
+
+test "Inspector browser switches from local resources to live TCP entities and drops stale selections on return" {
+    provide { std.sys.Host,bevy.color.PortableMath } {
+        let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let parent = split_root(mut ui)?
+        let input = bevy.ui_widgets.UiInput.new(mut ui,bevy.window.WindowMessages.new())?
+        let theme = bevy.feathers.create_dark_theme()
+        let scene = bevy.ecs.World.new<ResourceFixture>()?
+        let reg = bevy.ecs.ComponentRegistry.new<ResourceFixture>()?
+        let lives = scene.insert_typed_resource(.Lives(5))?
+        let other = bevy.ecs.World.new<ResourceFixture>()?
+        let id = other.spawn_empty()?
+        other.insert_input(id,[.Name("Remote player")])?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+        let server = bevy.remote.BrpServer { app_name: "Client" }
+        let pair = RemoteConnections.new()
+        defer { pair.close() }
+        let browser = InspectorBrowser.spawn<ResourceFixture>(mut ui,parent,mut input.focus)?
+        let tabs = browser.tabs.list.id
+        let tab = bevy.ui_widgets.ValueChange<Option<bevy.ecs.Entity>> { source: tabs,value: .Some(browser.tabs.resources_tab.id),is_final: true }
+        browser.update(mut ui,mut input,theme,mut pair,mut scene,reg,at_ms(0),[.Tab(tab)])?
+        assert browser.tabs.resources.row(lives).is_some()
+        browser.connection.main.field.input = bevy.text.EditableText.new("$port")
+        assert browser.connection.address().main == "$port"
+        let main = bevy.ui_widgets.Activate { entity: browser.connection.main_only.id }
+        browser.update(mut ui,mut input,theme,mut pair,mut scene,reg,at_ms(0),[.Activate(main)])?
+        assert browser.tabs.resources.row(lives).is_none() && browser.sources.remote_for(.Main).is_some()
+        tab.value = .Some(browser.tabs.entities_tab.id)
+        let deadline = std.sys.Clock.now()+5000000000
+        for i in 0..2 {
+            while !(pair.main.sent() && (i == 0 || pair.stepping.sent())) && std.sys.Clock.now() < deadline {
+                browser.update(mut ui,mut input,theme,mut pair,mut scene,reg,at_ms(0),[.Tab(tab)])?
+            }
+            assert pair.main.sent()
+            if i == 1 { assert pair.stepping.sent() }
+            for _ in 0..(1+i) {
+                let peer = std.sys.Net.accept(listener)?
+                defer { std.sys.Net.close_quiet(move peer) }
+                server.serve_one(peer,other,reg)?
+            }
+            while pair.main.sent() && std.sys.Clock.now() < deadline {
+                browser.update(mut ui,mut input,theme,mut pair,mut scene,reg,at_ms(0),[.Tab(tab)])?
+                if i == 0 && pair.main.connection.state is .Connected(_) { break }
+            }
+        }
+        let target = InspectableEntity { entity: id,source: .Remote(RemoteSource { host: "127.0.0.1",port }) }
+        let .Some(row) = browser.tabs.entities.row_for(target) else { assert false; return }
+        assert ui.get(row.id)?.accessible_label == .Some("Remote player")
+        let pick = bevy.ui_widgets.TreeResponse { tree: browser.tabs.entities.tree.id,selection: .Some(row.id),activation: .None }
+        browser.update(mut ui,mut input,theme,mut pair,mut scene,reg,at_ms(0),[.Tree(pick)])?
+        assert browser.selection == .Some(target.clone())
+        let local = bevy.ui_widgets.Activate { entity: browser.connection.local.id }
+        browser.update(mut ui,mut input,theme,mut pair,mut scene,reg,at_ms(0),[.Activate(local),.Tree(pick)])?
+        assert browser.selection.is_none() && pair.main.connection.source().is_none()
+        assert !ui.contains(row.id) && browser.tabs.entities.header_for(.Local).is_some()
+    }
+}

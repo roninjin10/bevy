@@ -1,0 +1,30 @@
+namespace bevy.remote
+
+test "BRP diagnostics sort paths, keep requested order and duplicates, and serialize empty histories" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let server = BrpServer {}
+    let all = BrpRequest { method: "diagnostics.get" }
+    let .Result(empty) = dispatch(server,w,reg,all) else { assert false; return }
+    assert empty.get("diagnostics")?.len() == 0
+    let fps = bevy.diagnostic.Diagnostic.new(bevy.diagnostic.DiagnosticPath.new("fps")?).with_suffix(" Hz")
+    fps.add_measurement(bevy.diagnostic.DiagnosticMeasurement { time: bevy.time.Duration {},value: 40.0 })
+    fps.add_measurement(bevy.diagnostic.DiagnosticMeasurement { time: bevy.time.Duration.from_nanos(1000000000),value: 60.0 })
+    server.diagnostics.add(move fps)
+    server.diagnostics.add(bevy.diagnostic.Diagnostic.new(bevy.diagnostic.DiagnosticPath.new("cpu/time")?))
+    let .Result(list) = dispatch(server,w,reg,BrpRequest { method: "diagnostics.list" }) else { assert false; return }
+    assert list.get("diagnostics")?.encode() == "[\"cpu/time\",\"fps\"]"
+    let .Result(result) = dispatch(server,w,reg,all) else { assert false; return }
+    let first = result.get("diagnostics")?.at(0)?
+    assert first.get("value")?.is_null() && first.get("average")?.is_null() && first.get("smoothed")?.is_null()
+    all.params = .Some(std.json.Value.parse("{\"paths\":[\"fps\",\"absent\",\"cpu/time\",\"fps\"]}")?)
+    let .Result(filtered) = dispatch(server,w,reg,all) else { assert false; return }
+    let records = filtered.get("diagnostics")?
+    assert records.len() == 3 && records.at(2)?.encode() == records.at(0)?.encode()
+    let record = records.at(0)?
+    assert record.get("value")?.as_f64() == .Some(60.0) && record.get("average")?.as_f64() == .Some(50.0)
+    assert record.get("smoothed")?.as_f64() == .Some(60.0) && record.get("suffix")?.as_str() == .Some(" Hz")
+    assert record.get("history_len")?.as_u64() == .Some(2)
+    all.params = .Some(std.json.Value.parse("{\"paths\":[42]}")?)
+    assert dispatch(server,w,reg,all) is .Error(e) && e.code == -32602
+}

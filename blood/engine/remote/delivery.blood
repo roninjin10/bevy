@@ -1,0 +1,58 @@
+namespace bevy.remote
+
+/// Bind the destination type at compile time. A request may only reach a
+/// queue or observer explicitly exposed by the application.
+priv fn decode_delivery<T: bevy.reflect.TypePath + bevy.reflect.FromReflect + std.Storable>(
+    request: BrpRequest,reg: bevy.reflect.TypeRegistry,method: str,kind: str
+) -> Result<T,BrpPayload> from {} {
+    if request.method != method { return .Err(.Error(BrpError { code: -32601,message: "Method not found" })) }
+    let .Some(params) = request.params else { return .Err(invalid_params()) }
+    let .Some(raw) = params.get_view(kind) else { return .Err(invalid_params()) }
+    let .Some(name) = raw.as_str() else { return .Err(invalid_params()) }
+    let id = bevy.reflect.TypeId.of<T>()
+    if name != bevy.reflect.TypePath.type_path<T>() || reg.get(id).is_none() {
+        return .Err(resource_error("Unknown $kind type: `$name`"))
+    }
+    let value = if params.get_view("value") is .Some(payload) && !payload.is_null() {
+        let .Ok(data) = try reg.read_json(id,payload) else { return .Err(resource_error("$name is invalid")) }
+        move data
+    } else { bevy.reflect.DynamicValue.structure() }
+    let .Some(item) = bevy.reflect.from_reflect<T>(value) else { return .Err(resource_error("$name could not be constructed")) }
+    .Ok(move item)
+}
+
+pub fn BrpRequest.write_message<T: bevy.reflect.TypePath + bevy.reflect.FromReflect + std.Storable>(
+    request: BrpRequest,reg: bevy.reflect.TypeRegistry,mut queue: bevy.ecs.Messages<T>
+) -> BrpPayload from {} {
+    match decode_delivery<T>(request,reg,"world.write_message","message") {
+        .Err(reply) => move reply,
+        .Ok(item) => {
+            let _ = queue.write(move item)
+            .Result(.Null)
+        },
+    }
+}
+
+pub fn BrpRequest.trigger_event<B,T: bevy.reflect.TypePath + bevy.reflect.FromReflect + std.Storable>(
+    request: BrpRequest,w: bevy.ecs.World<B>,reg: bevy.reflect.TypeRegistry,notify: (move bevy.ecs.Entity,mut T) -> () from {}
+) -> BrpPayload from {} {
+    match decode_delivery<T>(request,reg,"world.trigger_event","event") {
+        .Err(reply) => move reply,
+        .Ok(item) => {
+            w.trigger(mut item,notify)
+            .Result(.Null)
+        },
+    }
+}
+
+pub fn BrpRequest.trigger_entity_event<B,T: bevy.ecs.EntityEvent + bevy.reflect.TypePath + bevy.reflect.FromReflect + std.Storable>(
+    request: BrpRequest,w: bevy.ecs.World<B>,reg: bevy.reflect.TypeRegistry,notify: (mut bevy.ecs.On,mut T) -> () from {}
+) -> BrpPayload from {} {
+    match decode_delivery<T>(request,reg,"world.trigger_event","event") {
+        .Err(reply) => move reply,
+        .Ok(item) => {
+            w.trigger_entity(mut item,notify)
+            .Result(.Null)
+        },
+    }
+}

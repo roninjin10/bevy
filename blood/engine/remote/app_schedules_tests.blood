@@ -1,0 +1,35 @@
+namespace bevy.remote
+
+@derive(Copy,bevy.reflect.VariantName)
+priv enum GameSystem { Spawn,Input,Move,Draw }
+
+test "BRP schedule snapshots follow app compilation, executor replacement and custom labels" {
+    let app = bevy.app.App.new<GameSystem>()
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    app.add_system(.Startup,.Spawn)
+    app.add_system_in_set(.Update,"Player",.Move)?
+    app.add_system_in_set(.Update,"Controls",.Input)?
+    app.order_sets(.Update,"Controls","Player")?
+    let server = BrpServer {}
+    server.schedules = BrpSchedules.from_app(mut app,w)?
+    let rpc = encode_request("schedule.graph",.Some(.Null),GraphParams { schedule_label: "Update" })
+    let snapshot = server.handle(w,reg,rpc)
+    let .Result(value) = BrpResponse.decode(snapshot)?.payload else { assert false; return }
+    assert value.get("schedule_data")?.get("systems")?.at(0)?.get("name")?.as_str() == .Some("Input")
+    let game = bevy.app.RunningApp.new(move app,move w)?
+    server.schedules = BrpSchedules.from_game(game)
+    assert server.handle(game.world,reg,rpc) == snapshot
+    let draw = bevy.ecs.Schedule.new<GameSystem>()
+    let _ = draw.add_system(.Draw)
+    game.set_schedule(.Custom(7),move draw)?
+    game.set_schedule(.Update,bevy.ecs.Schedule.new<GameSystem>())?
+    server.schedules = BrpSchedules.from_game(game)
+    let .Result(rebuilt) = BrpResponse.decode(server.handle(game.world,reg,rpc))?.payload else { assert false; return }
+    assert rebuilt.get("schedule_data")?.get("systems")?.len() == 0
+    let other = encode_request("schedule.graph",.Some(.Null),GraphParams { schedule_label: "Custom(7)" })
+    assert std.text.contains(server.handle(game.world,reg,other),"Draw")
+}
+
+@derive(std.Json)
+priv struct GraphParams { schedule_label: str }

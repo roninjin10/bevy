@@ -1,0 +1,72 @@
+namespace bevy.remote
+
+priv fn read_entity(value: std.json.Value) -> Option<bevy.ecs.Entity> {
+    entity_bits(value.get_view("entity")?)
+}
+
+priv fn entity_missing(id: bevy.ecs.Entity) -> BrpPayload {
+    .Error(BrpError { code: -23401,message: "Entity ${id.display()} not found" })
+}
+
+priv fn bad_component(move message: str) -> BrpPayload from {} {
+    .Error(BrpError { code: -23402,message: move message })
+}
+
+priv fn write_components<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,params: std.json.Value,target: Option<bevy.ecs.Entity>
+) -> BrpPayload from {} {
+    let .Some(.Object { keys,values }) = params.get_view("components") else { return invalid_params() }
+    let bundle = Vec.with_capacity<B>(keys.len())
+    for i in 0..keys.len() {
+        let path = keys[i]
+        let .Some(component) = reg.by_path(path) else { return bad_component("Unknown component type: `$path`") }
+        let .Ok(dynamic) = try reg.types.read_json(component.id,values[i]) else { return bad_component("$path is invalid") }
+        let .Ok(item) = try component.build_value(dynamic) else { return bad_component("$path could not be constructed") }
+        bundle.push(move item)
+    }
+    if target is .Some(id) {
+        if !w.contains(id) { return entity_missing(id) }
+        if (try w.insert_bundle(id,move bundle)) is .Err(_) { return bad_component("Component insertion failed") }
+        return .Result(.Null)
+    }
+    let entity: Option<bevy.ecs.Entity> = try w.spawn_typed(move bundle)
+    let .Some(id) = entity else { return bad_component("Entity creation failed") }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_u64("entity",id.to_bits())
+    out.end_object()
+    json_result(out.finish())
+}
+
+priv fn write_dispatch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    server: BrpServer,mut w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
+) -> BrpPayload from {} {
+    if request.method == "rpc.discover" { return discover(server,.Write) }
+    let .Some(method) = std.FromName.from_name<WriteMethod>(request.method) else { return dispatch(server,w,reg,request) }
+    match method {
+        .Spawn | .Insert => {
+            let .Some(params) = request.params else { return invalid_params() }
+            let entity = read_entity(params)
+            if method == .Spawn { entity = .None }
+            else if entity.is_none() { return invalid_params() }
+            write_components(mut w,reg,params,entity)
+        },
+        .Remove | .Despawn => {
+            let .Some(params) = request.params else { return invalid_params() }
+            let .Some(id) = read_entity(params) else { return invalid_params() }
+            if method == .Remove { return remove_components(mut w,reg,params,id) }
+            if !w.despawn(id) { return entity_missing(id) }
+            .Result(.Null)
+        },
+        .Reparent => reparent(mut w,request),
+        .InsertResource | .RemoveResource => write_resource(mut w,reg,request),
+        .Mutate | .MutateResource => mutate_field(mut w,reg,request),
+    }
+}
+
+/// Explicitly opt in to world mutation. The default handler stays read-only.
+pub fn BrpServer.handle_mut<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    server: BrpServer,mut w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,text: str
+) -> str from {} {
+    handle_batch(text,{ request => write_dispatch(server,mut w,reg,request) })
+}

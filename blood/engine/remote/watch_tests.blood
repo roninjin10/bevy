@@ -1,0 +1,51 @@
+namespace bevy.remote
+
+test "BRP watch emits additions and removals once per cursor and suppresses unrelated and unchanged frames" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let id = w.spawn_typed([.Flag(false)])?
+    let other = w.spawn_typed([.Flag(false)])?
+    let key = bevy.reflect.TypeId.of<bool>()
+    let watch = ComponentWatch.list(id)
+    let .Some(.Result(first)) = watch.poll(w,r) else { assert false; return }
+    assert first.get("added")?.at(0)?.as_str() == .Some("bool")
+    assert first.get("removed")?.len() == 0
+    w.clear_trackers()
+    assert watch.poll(w,r).is_none()
+    assert !w.insert_typed(id,.Flag(true))?
+    assert w.take_typed(other,key).is_some()
+    assert watch.poll(w,r).is_none()
+    assert w.take_typed(id,key).is_some()
+    w.clear_trackers()
+    let .Some(.Result(next)) = watch.poll(w,r) else { assert false; return }
+    assert next.get("added")?.len() == 0 && next.get("removed")?.at(0)?.as_str() == .Some("bool")
+    assert watch.poll(w,r).is_none()
+    assert w.despawn(id)
+    assert watch.poll(w,r) is .Some(.Error(e)) && e.code == -23401
+}
+
+test "BRP watch on requested components reports changed values, strict failures and per client removal cursors" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let id = w.spawn_typed([.Flag(false)])?
+    let get = ComponentWatch.get(id,["bool","unknown"],false)
+    let strict = ComponentWatch.get(id,["bool"],true)
+    let bad = ComponentWatch.get(id,["unregistered"],true)
+    assert bad.poll(w,r) is .Some(.Error(e)) && e.code == -23402
+    let .Some(.Result(added)) = get.poll(w,r) else { assert false; return }
+    assert added.get("components")?.get("bool")?.as_bool() == .Some(false)
+    assert added.get("errors")?.get("unknown")?.get("code")?.as_i64() == .Some(-23402)
+    w.clear_trackers()
+    assert get.poll(w,r).is_none() && strict.poll(w,r).is_none()
+    let _ = w.insert_typed(id,.Flag(true))?
+    let .Some(.Result(changed)) = strict.poll(w,r) else { assert false; return }
+    assert changed.get("components")?.get("bool")?.as_bool() == .Some(true)
+    assert changed.get_view("errors").is_none() && changed.get("removed")?.len() == 0
+    let _ = w.take_typed(id,bevy.reflect.TypeId.of<bool>())
+    let .Some(.Result(removed)) = strict.poll(w,r) else { assert false; return }
+    assert removed.get("components")?.len() == 0 && removed.get("removed")?.at(0)?.as_str() == .Some("bool")
+    assert strict.poll(w,r).is_none()
+    let .Some(.Result(other)) = get.poll(w,r) else { assert false; return }
+    assert other.get("removed")?.at(0)?.as_str() == .Some("bool")
+    assert get.poll(w,r).is_none()
+}

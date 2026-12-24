@@ -1,0 +1,75 @@
+namespace bevy.ecs
+
+@derive(std.Json)
+pub struct ComponentData { pub name: str,pub required: Vec<u64> = [] }
+
+@derive(std.Json)
+pub struct AccessData {
+    pub reads: Vec<u64> = []
+    pub writes: Vec<u64> = []
+    pub reads_inverted: bool = false
+    pub writes_inverted: bool = false
+    pub archetypal: Vec<u64> = []
+}
+
+@derive(std.Json)
+pub struct AccessFiltersData { pub with: Vec<u64> = [],pub without: Vec<u64> = [] }
+
+@derive(std.Json)
+pub struct FilteredAccessData { pub access: AccessData,pub filter_sets: Vec<AccessFiltersData> }
+
+pub enum AccessConflict { World,Components(Vec<u64>) }
+
+pub struct SystemConflict { pub system_1: u64,pub system_2: u64,pub conflicting_access: AccessConflict }
+
+priv fn component_path<B>(w: World<B>,key: ComponentId) -> str from {} {
+    if key == IS_RESOURCE { return "bevy.ecs.IsResource" }
+    if w.component_type_id(key) is .Some(ty) { return ty.debug_path().to_owned() }
+    w.untyped_layout(key).path
+}
+
+priv fn direct_requirements<B>(w: World<B>,key: ComponentId) -> Vec<ComponentId> {
+    if key == TRANSFORM { return [GLOBAL_TRANSFORM] }
+    if key == VISIBILITY { return [INHERITED_VISIBILITY,VIEW_VISIBILITY] }
+    if key == TAB_INDEX { return [FOCUSABLE] }
+    if key == WINDOW { return [CURSOR_OPTIONS,DISPLAY_TARGET] }
+    if key == GAMEPAD { return [GAMEPAD_SETTINGS] }
+    if key == SPRITE { return [TRANSFORM,VISIBILITY,VISIBILITY_CLASS,ANCHOR] }
+    if key == IRRADIANCE_VOLUME { return [LIGHT_PROBE] }
+    if key == LIGHT_PROBE || key == CLUSTERED_DECAL || key == MESH_2D || key == MESH_3D {
+        return [TRANSFORM,VISIBILITY,VISIBILITY_CLASS]
+    }
+    if key != IS_RESOURCE && key.index < w.storage.registry.len() && w.storage.registry[key.index].resource { return [IS_RESOURCE] }
+    []
+}
+
+priv struct ComponentTrace {
+    seen: Map<ComponentId,u64> = Map.new()
+    entries: Vec<ComponentData> = []
+}
+
+priv fn trace_ids<B>(mut components_seen: ComponentTrace,w: World<B>,keys: [ComponentId]) -> Vec<u64> from {} {
+    let result: Vec<u64> = []
+    for key in keys {
+        if components_seen.seen.lookup(key) is .Some(i) { result.push(i); continue }
+        let required = trace_ids(mut components_seen,w,direct_requirements(w,key))
+        let index = components_seen.entries.len()
+        components_seen.seen.insert(key,index)
+        components_seen.entries.push(ComponentData { name: component_path(w,key),required: move required })
+        result.push(index)
+    }
+    move result
+}
+
+priv fn trace_accesses<B>(mut components_seen: ComponentTrace,w: World<B>,exclusive: bool,queries: [Access]) -> Vec<FilteredAccessData> from {} {
+    let result: Vec<FilteredAccessData> = []
+    if exclusive {
+        result.push(FilteredAccessData { access: AccessData { reads_inverted: true,writes_inverted: true },filter_sets: [AccessFiltersData {}] })
+    }
+    for query in queries {
+        let access = AccessData { reads: trace_ids(mut components_seen,w,query.reads),writes: trace_ids(mut components_seen,w,query.writes) }
+        let filters = AccessFiltersData { with: trace_ids(mut components_seen,w,query.with),without: trace_ids(mut components_seen,w,query.without) }
+        result.push(FilteredAccessData { access: move access,filter_sets: [move filters] })
+    }
+    move result
+}

@@ -2,25 +2,39 @@ namespace bevy.remote
 
 /// Read-only methods. The caller owns the listener, accepted stream and
 /// world, and decides when a snapshot can be read.
-pub struct BrpServer { pub app_name: str = "bevy",pub render: bool = false }
+pub struct BrpServer {
+    pub app_name: str = "bevy"
+    pub render: bool = false
+    pub address: Option<str> = .None
+    pub schedules: BrpSchedules = BrpSchedules {}
+    pub diagnostics: bevy.diagnostic.DiagnosticsStore = bevy.diagnostic.DiagnosticsStore.new()
+}
 
 priv fn dispatch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
     server: BrpServer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
 ) -> BrpPayload from {} {
-    match request.method {
-        "app.info" => {
+    let .Some(method) = std.FromName.from_name<ReadMethod>(request.method) else {
+        return .Error(BrpError { code: -32601,message: "Method `${request.method}` not found" })
+    }
+    match method {
+        .ListDiagnostics | .GetDiagnostics => diagnostics_response(server.diagnostics,request,method == .ListDiagnostics),
+        .ListSchedules => list_schedules(server.schedules),
+        .ScheduleGraph => schedule_graph(server.schedules,request),
+        .Discover => discover(server,.Read),
+        .Schema => schema_response(w,reg,request),
+        .Info => {
             let out = std.json.Writer.new()
             out.begin_object()
             out.field_str("app_name",server.app_name)
-            out.field_str("bevy_version","0.20.0-dev")
+            out.field_str("bevy_version",VERSION)
             out.field_str("sub_app",if server.render { "render" } else { "main" })
             out.end_object()
             json_result(out.finish())
         },
-        "world.list_resources" => list_resources(reg),
-        "world.get_resources" => get_resource(w,reg,request),
-        "world.get_components" | "world.list_components" => component_request(w,reg,request),
-        "world.query" => {
+        .ListResources => list_resources(reg),
+        .GetResources => get_resource(w,reg,request),
+        .GetComponents | .ListComponents => component_request(w,reg,request),
+        .Query => {
             let query = BrpQueryParams {}
             if request.params is .Some(params) {
                 let .Ok(parsed) = try BrpQueryParams.decode(params) else {
@@ -30,7 +44,6 @@ priv fn dispatch<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
             }
             query.run(w,reg)
         },
-        _ => .Error(BrpError { code: -32601,message: "Method `${request.method}` not found" }),
     }
 }
 

@@ -1,0 +1,147 @@
+namespace bevy.reflect
+
+/// Reuse the same checked scalar narrowing as the scene reader. JSON numbers
+/// retain their integer spelling, including every bit of a packed entity ID.
+priv fn read_json_scalar(ty: TypeId,value: std.json.Value) -> Scalar from {} fails { DeserializeError } {
+    if ty.canonical == "bevy.ecs.Entity" {
+        let .Some(bits) = value.as_u64() else { fail .TypeMismatch(ty.canonical.clone()) }
+        let .Ok(id) = try bevy.ecs.Entity.from_bits(bits) else { fail .InvalidEntity("$bits") }
+        return .Entity(id)
+    }
+    if value.as_bool() is .Some(b) && ty.canonical == "bool" { return .Bool(b) }
+    if value.as_str() is .Some(s) && ty.canonical == "str" { return .Text(move s) }
+    if value.as_u64() is .Some(n) { return decode_scalar(ty,.Unsigned(n))? }
+    if value.as_i64() is .Some(n) { return decode_scalar(ty,.Signed(n))? }
+    if value.as_f64() is .Some(n) { return decode_scalar(ty,.Float(n))? }
+    fail .TypeMismatch(ty.canonical.clone())
+}
+
+priv fn read_members(
+    reg: TypeRegistry,fields: Fields,value: std.json.Value,depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    let .Object { keys,values } = value else { fail .TypeMismatch("struct") }
+    let dest = DynamicValue.structure()
+    for i in 0..keys.len() {
+        let .Some(field) = fields.field(keys[i]) else { fail .UnknownField(keys[i].clone()) }
+        dest.insert_field(keys[i].clone(),read_typed(reg,field.ty.id,values[i],depth+1)?)
+    }
+    move dest
+}
+
+priv fn read_positions(
+    reg: TypeRegistry,fields: Fields,value: std.json.Value,depth: u64,newtype: bool
+) -> Vec<DynamicValue> from {} fails { DeserializeError } {
+    if newtype && fields.len() == 1 && fields.field_at(0) is .Some(field) {
+        return [read_typed(reg,field.ty.id,value,depth+1)?]
+    }
+    let .List { items } = value else { fail .TypeMismatch("tuple") }
+    if fields.len() != items.len() { fail .TypeMismatch("tuple") }
+    let parts = Vec.with_capacity<DynamicValue>(items.len())
+    for i in 0..items.len() {
+        let .Some(field) = fields.field_at(i) else { fail .TypeMismatch("tuple") }
+        parts.push(read_typed(reg,field.ty.id,items[i],depth+1)?)
+    }
+    move parts
+}
+
+priv fn named_variant(
+    reg: TypeRegistry,variants: Variants,name: str,payload: std.json.Value,unit: bool,depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    let .Some(i) = variants.index_of(name) else { fail .UnknownVariant(name.clone()) }
+    let .Some(v) = variants.variant_at(i) else { fail .UnknownVariant(name.clone()) }
+    if unit != (v.kind == .Unit) { fail .TypeMismatch(name.clone()) }
+    match v.kind {
+        .Unit => DynamicValue.unit_variant(name.clone(),i),
+        .Tuple => DynamicValue.tuple_variant(name.clone(),i,read_positions(reg,v.fields,payload,depth,true)?),
+        .Struct => DynamicValue.struct_variant(name.clone(),i,read_members(reg,v.fields,payload,depth)?),
+    }
+}
+
+priv fn read_variant(
+    reg: TypeRegistry,id: TypeId,variants: Variants,value: std.json.Value,depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    if id.canonical.starts_with("std.Option<") {
+        return named_variant(reg,variants,if value.is_null() { "None" } else { "Some" },value,value.is_null(),depth)?
+    }
+    if value.as_str() is .Some(name) { return named_variant(reg,variants,name,value,true,depth)? }
+    if value is .Object { keys,values } && keys.len() == 1 {
+        return named_variant(reg,variants,keys[0],values[0],false,depth)?
+    }
+    fail .TypeMismatch(id.canonical.clone())
+}
+
+priv fn read_map_key(index: KeyIndex,ty: TypeId,raw: str) -> Key from {} fails { DeserializeError } {
+    if ty.canonical == "str" { return .Text(raw.clone()) }
+    if ty.canonical == "bool" {
+        if raw == "true" || raw == "false" { return .Bool(raw == "true") }
+        fail .TypeMismatch("bool")
+    }
+    let first = if raw.starts_with("-") { 1u64 } else { 0u64 }
+    if raw.len() == first || (raw.len() > first+1 && raw.byte(first) == 48)
+        || std.text.skip_bytes(raw,first,{ c => c >= 48 && c <= 57 }) != raw.len() {
+        fail .TypeMismatch(ty.canonical.clone())
+    }
+    if ty.canonical == "bevy.ecs.Entity" {
+        let parsed: Option<u64> = try std.num.parse_u64(raw)
+        let .Some(bits) = parsed else { fail .InvalidEntity(raw.clone()) }
+        let .Ok(id) = try bevy.ecs.Entity.from_bits(bits) else { fail .InvalidEntity(raw.clone()) }
+        return .Entity(id)
+    }
+    let .Ok(key) = try parse_key(index,raw) else { fail .OutOfRange(ty.canonical.clone()) }
+    move key
+}
+
+priv fn read_map(
+    reg: TypeRegistry,key: Type,item: Type,value: std.json.Value,depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    let .Object { keys,values } = value else { fail .TypeMismatch("map") }
+    let index = KeyIndex { kind: key_kind(key.id),indices: Map.new() }
+    let children = Vec.with_capacity<DynamicValue>(keys.len())
+    for i in 0..keys.len() {
+        let k = read_map_key(index,key.id,keys[i])?
+        let child = read_typed(reg,item.id,values[i],depth+1)?
+        put_decoded(mut index,mut children,move k,move child)
+    }
+    DynamicValue { shape: .Map(move index),children: move children }
+}
+
+priv fn read_set(ty: Type,value: std.json.Value) -> DynamicValue from {} fails { DeserializeError } {
+    let .List { items } = value else { fail .TypeMismatch("set") }
+    let index = KeyIndex { kind: key_kind(ty.id),indices: Map.new() }
+    let children: Vec<DynamicValue> = []
+    for i in 0..items.len() {
+        let key = decode_key(read_json_scalar(ty.id,items[i])?)?
+        include_decoded(mut index,mut children,move key)
+    }
+    DynamicValue { shape: .Set(move index),children: move children }
+}
+
+priv fn read_typed(
+    reg: TypeRegistry,id: TypeId,value: std.json.Value,depth: u64
+) -> DynamicValue from {} fails { DeserializeError } {
+    if depth >= 128 { fail .DepthLimit }
+    let .Some(entry) = reg.get(id) else { fail .Unregistered(id.canonical.clone()) }
+    let dest = match entry.info {
+        .Opaque => { return DynamicValue.scalar(read_json_scalar(id,value)?) },
+        .Struct(fields) => read_members(reg,fields,value,depth)?,
+        .TupleStruct(fields) => DynamicValue.tuple_struct(read_positions(reg,fields,value,depth,true)?),
+        .Tuple(fields) => DynamicValue.tuple(read_positions(reg,fields,value,depth,false)?),
+        .Enum(variants) => read_variant(reg,id,variants,value,depth)?,
+        .List(ty) => {
+            let .List { items } = value else { fail .TypeMismatch(id.canonical.clone()) }
+            let parts = Vec.with_capacity<DynamicValue>(items.len())
+            for i in 0..items.len() { parts.push(read_typed(reg,ty.id,items[i],depth+1)?) }
+            DynamicValue.list(move parts)
+        },
+        .Map { key,value: item } => read_map(reg,key,item,value,depth)?,
+        .Set(ty) => read_set(ty,value)?,
+    }
+    dest.represented = .Some(Type { id: id.clone(),paths: entry.paths.clone() })
+    move dest
+}
+
+pub fn TypeRegistry.read_json(
+    reg: TypeRegistry,id: TypeId,value: std.json.Value
+) -> DynamicValue from {} fails { DeserializeError } {
+    read_typed(reg,id,value,0)?
+}

@@ -1,0 +1,32 @@
+namespace bevy.remote
+
+test "BRP discovery exposes exactly the methods of the active handler with the correct server URL" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let server = BrpServer {}
+    let query = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"rpc.discover\"}"
+    let result = BrpResponse.decode(server.handle(w,r,query))?
+    let .Result(doc) = result.payload else { assert false; return }
+    assert doc.get("openrpc")?.as_str() == .Some("1.3.2")
+    assert doc.get("info")?.get("title")?.as_str() == .Some("Bevy Remote Protocol")
+    assert doc.get("servers")?.is_null()
+    assert doc.get("methods")?.len() == 12
+    assert !std.text.contains(doc.encode(),"world.spawn_entity") && !std.text.contains(doc.encode(),"stepping.enable")
+    server.address = .Some("127.0.0.1:15702")
+    let step = bevy.ecs.Stepping.new()
+    let controlled = server.handle_with_stepping(w,r,mut step,{ _,_ => "" },query)
+    assert std.text.contains(controlled,"stepping.enable") && !std.text.contains(controlled,"world.despawn_entity")
+    let .Result(full) = BrpResponse.decode(server.handle_mut(mut w,r,query))?.payload else { assert false; return }
+    assert full.get("servers")?.at(0)?.get("url")?.as_str() == .Some("127.0.0.1:15702")
+    let methods = full.get("methods")?
+    assert methods.len() == 21
+    let seen = Set.new<str>()
+    for i in 0..methods.len() {
+        let method = methods.at(i)?
+        let .Some(name) = method.get("name")?.as_str() else { assert false; return }
+        assert method.get("params")?.len() == 0 && seen.insert(name.clone())
+        let reply = write_dispatch(server,mut w,r,BrpRequest { method: move name })
+        assert !(reply is .Error(e) && e.code == -32601)
+    }
+    assert seen.contains("world.spawn_entity") && seen.contains("world.query")
+}

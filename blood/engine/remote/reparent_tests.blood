@@ -1,0 +1,30 @@
+namespace bevy.remote
+
+test "BRP reparent links and detaches ordered children and refuses invalid entity encodings and cycles" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let p = w.spawn_empty()?
+    let s = BrpServer {}
+    let method = "world.reparent_entities"
+    let siblings = "[${b.to_bits()},${a.to_bits()}]"
+    let attach = read_method(method,"{\"entities\":$siblings,\"parent\":${p.to_bits()}}")?
+    assert write_dispatch(s,mut w,r,attach) is .Result(.Null)
+    assert w.children(p) == [b,a] && w.parent(a) == .Some(p)
+    let cycle = read_method(method,"{\"entities\":[${p.to_bits()}],\"parent\":${a.to_bits()}}")?
+    assert write_dispatch(s,mut w,r,cycle) is .Error(_) && w.parent(p).is_none()
+    let same = read_method(method,"{\"entities\":[${p.to_bits()}],\"parent\":${p.to_bits()}}")?
+    assert write_dispatch(s,mut w,r,same) is .Error(e) && e.code == -23404
+    for invalid in ["{}","{\"entities\":[0]}","{\"entities\":[],\"parent\":false}","{\"entities\":12}"] {
+        assert write_dispatch(s,mut w,r,read_method(method,invalid)?) is .Error(e) && e.code == -32602
+    }
+    assert w.children(p) == [b,a]
+    for params in ["{\"entities\":$siblings,\"parent\":null}","{\"entities\":$siblings}"] {
+        assert write_dispatch(s,mut w,r,read_method(method,params)?) is .Result(.Null)
+        assert w.children(p).is_empty() && w.parent(b).is_none()
+        assert write_dispatch(s,mut w,r,attach) is .Result(.Null)
+    }
+    assert w.despawn(p)
+    assert write_dispatch(s,mut w,r,attach) is .Error(e) && e.code == -23401
+}

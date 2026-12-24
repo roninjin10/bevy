@@ -1,0 +1,40 @@
+namespace bevy.inspector
+
+test "Inspector source tree keeps rows and selection separate across equal main and render IDs" {
+    let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let parent = split_root(mut ui)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let panel = EntityTreePanel.spawn(mut ui,parent,mut focus)?
+    let sources = InspectorSources.remote("localhost",3201,3200)
+    let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+    let labels = bevy.dev_tools.LabelResolutionRegistry.new()
+    let worlds = RemoteWorlds.new<Data>()?
+    let id = bevy.ecs.Entity.new(4,0)?
+    assert worlds.main.spawn(id)? && worlds.render.spawn(id)?
+    assert worlds.main.write(reg,id,TreeComponents { name: .Some("Scene") })?
+    assert worlds.render.write(reg,id,TreeComponents { name: .Some("GPU") })?
+    let main = InspectorSource.Remote(RemoteSource { host: "localhost",port: 3201 })
+    let render = InspectorSource.Remote(RemoteSource { host: "localhost",port: 3200,subapp: .Render })
+    let scene = InspectableEntity { entity: id,source: move main }
+    let gpu = InspectableEntity { entity: id,source: render.clone() }
+    panel.sync_remote(mut ui,sources,worlds,reg.types,labels,.Some(gpu.clone()),mut focus)?
+    let .Some(a) = panel.row_for(scene) else { assert false; return }
+    let .Some(b) = panel.row_for(gpu) else { assert false; return }
+    assert a.id != b.id && panel.row(id).is_none() && panel.eye(id).is_none()
+    assert ui.get(a.id)?.accessible_label == .Some("Scene") && ui.get(b.id)?.accessible_label == .Some("GPU")
+    assert ui.get(b.id)?.tree_item is .Some(item) && item.selected
+    assert ui.get(a.id)?.tree_item is .Some(item) && !item.selected
+    let .Some(first) = panel.header_for(render) else { assert false; return }
+    assert ui.get(first.id)?.accessible_label == .Some("localhost:3200 (Render)")
+    assert ui.get(panel.tree.id)?.tree_view is .Some(view) && view.visible_rows[0] == first.id
+    let pick = bevy.ui_widgets.TreeResponse { tree: panel.tree.id,selection: .Some(b.id),activation: .None }
+    assert panel.respond_remote(.Tree(pick)) == .Some(gpu.clone())
+    focus.set(b.id,.Pressed)
+    panel.sync_remote(mut ui,InspectorSources.remote_main("localhost",3201),worlds,reg.types,labels,.None,mut focus)?
+    assert panel.row_for(scene) == .Some(a) && panel.row_for(gpu).is_none()
+    assert !ui.contains(b.id) && !ui.contains(first.id) && focus.get().is_none()
+    assert panel.respond_remote(.Tree(pick)).is_none()
+    let local = EntityTree.new()
+    panel.sync(mut ui,local,.None,mut focus)?
+    assert !ui.contains(a.id) && panel.header_for(.Local).is_some()
+}

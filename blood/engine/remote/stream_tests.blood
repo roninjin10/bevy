@@ -1,0 +1,40 @@
+namespace bevy.remote
+
+test "BRP event stream sends updates and errors with the original request id over one HTTP connection" {
+    provide { std.sys.Host } {
+        let w = bevy.ecs.World.new<Sample>()?
+        let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+        let id = w.spawn_typed([.Flag(false)])?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let client = BrpClient.localhost(std.sys.Net.local_port(listener)?)
+        let request = read_method("world.get_components+watch","{\"entity\":${id.to_bits()},\"components\":[\"bool\"],\"strict\":true}")?
+        request.id = .Some(std.json.Value.parse("\"watch-青\"")?)
+        let fd = client.send(request.encode())?
+        defer { std.sys.Net.close_quiet(move fd) }
+        {
+            let peer = std.sys.Net.accept(listener)?
+            defer { std.sys.Net.close_quiet(move peer) }
+            let post = read_post(peer)?
+            let stream = BrpStream.open(peer,BrpRequest.decode(post.body)?)?
+            assert stream.send_update(peer,w,r)?
+            w.clear_trackers()
+            assert !stream.send_update(peer,w,r)?
+            assert w.despawn(id)
+            assert stream.send_update(peer,w,r)?
+        }
+        let bytes = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(fd,mut bytes,4096)? != 0 { assert bytes.len() < 4096 }
+        let text = std.text.from_utf8_slice(bytes.view_of())?
+        let parts = std.text.split(text,"\n\n")
+        assert parts.len() == 3 && parts[2].is_empty()
+        assert parts[0].starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ")
+        for i in 0..2 {
+            let pos = std.text.find(parts[i],"data: ")?+6
+            let reply = BrpResponse.decode(parts[i][pos..parts[i].len()])?
+            assert reply.id is .Some(key) && key.as_str() == .Some("watch-青")
+            if i == 0 { assert reply.payload is .Result(v) && v.get("components")?.get("bool")?.as_bool() == .Some(false) }
+            else { assert reply.payload is .Error(e) && e.code == -23401 }
+        }
+    }
+}

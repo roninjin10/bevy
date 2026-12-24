@@ -1,0 +1,49 @@
+namespace bevy.remote
+
+pub linear struct EventWatch<T> {
+    pub observer: bevy.ecs.Entity
+    priv events: Vec<str> = []
+    pub serialization_errors: u64 = 0
+}
+
+pub fn EventWatch.open<B,T: bevy.reflect.TypePath>(
+    mut w: bevy.ecs.World<B>,reg: bevy.reflect.TypeRegistry,request: BrpRequest
+) -> EventWatch<T> from {} fails { ProtocolError,bevy.ecs.EntityError } {
+    if request.method != "world.observe+watch" { fail .InvalidEnvelope }
+    let .Some(params) = request.params else { fail .MissingField }
+    let .Some(raw) = params.get_view("event") else { fail .MissingField }
+    let ty = bevy.reflect.TypeId.of<T>()
+    if raw.as_str() != .Some(bevy.reflect.TypePath.type_path<T>()) || reg.get(ty).is_none() { fail .InvalidField }
+    let targets: Vec<bevy.ecs.Entity> = []
+    if params.get_view("entity") is .Some(value) && !value.is_null() {
+        let .Some(id) = entity_bits(value) else { fail .InvalidField }
+        targets.push(id)
+    }
+    EventWatch<T> { observer: w.observe(ty,targets)? }
+}
+
+pub fn EventWatch.capture<T: bevy.reflect.TypePath + bevy.reflect.GetTypeRegistration>(
+    mut watch: EventWatch<T>,observer: bevy.ecs.Entity,event: T,reg: bevy.reflect.TypeRegistry
+) {
+    if observer != watch.observer { return }
+    if (try bevy.reflect.to_dynamic(event)) is .Ok(value) {
+        if (try value.typed_json(reg)) is .Ok(text) {
+            watch.events.push(move text)
+            return
+        }
+    }
+    watch.serialization_errors += 1
+    watch.events.push("null")
+}
+
+pub fn EventWatch.poll<T>(mut watch: EventWatch<T>) -> Option<BrpPayload> from {} {
+    if watch.events.is_empty() { return .None }
+    let json = "[${std.text.join(watch.events,",")}]"
+    watch.events.clear()
+    .Some(json_result(json))
+}
+
+pub fn EventWatch.close<T,B>(move watch: EventWatch<T>,mut w: bevy.ecs.World<B>) {
+    let EventWatch { observer,.. } = move watch
+    let _ = w.despawn(observer)
+}

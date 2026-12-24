@@ -1,0 +1,30 @@
+namespace bevy.remote
+
+test "BRP write dispatch spawns typed components, replaces them and refuses malformed bundles before allocation" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let s = BrpServer {}
+    let method = "world.spawn_entity"
+    let spawn = read_method(method,"{\"components\":{\"game.Health\":{\"current\":8,\"max\":9},\"bool\":true}}")?
+    assert dispatch(s,w,r,spawn) is .Error(e) && e.code == -32601
+    let .Result(created) = write_dispatch(s,mut w,r,spawn) else { assert false; return }
+    let .Some(bits) = created.get("entity")?.as_u64() else { assert false; return }
+    let id = bevy.ecs.Entity.from_bits(bits)?
+    assert w.get_typed(id,bevy.reflect.TypeId.of<Health>()) is .Some(.Health(h)) && h.current == 8 && h.max == 9
+    assert w.get_typed(id,bevy.reflect.TypeId.of<bool>()) is .Some(.Flag(true))
+    for bad in ["{\"bool\":false,\"missing\":3}","{\"bool\":false,\"game.Health\":{\"current\":1,\"max\":true}}"] {
+        let request = read_method(method,"{\"components\":$bad}")?
+        assert write_dispatch(s,mut w,r,request) is .Error(e) && e.code == -23402
+        let insert = read_method("world.insert_components","{\"entity\":$bits,\"components\":$bad}")?
+        assert write_dispatch(s,mut w,r,insert) is .Error(e) && e.code == -23402
+        assert w.get_typed(id,bevy.reflect.TypeId.of<bool>()) is .Some(.Flag(true))
+    }
+    let next = w.spawn_empty()?
+    assert next.index_u32() == id.index_u32()+1
+    let insert = read_method("world.insert_components","{\"entity\":$bits,\"components\":{\"bool\":false,\"i64\":-9}}")?
+    assert write_dispatch(s,mut w,r,insert) is .Result(.Null)
+    assert w.get_typed(id,bevy.reflect.TypeId.of<bool>()) is .Some(.Flag(false))
+    assert w.get_typed(id,bevy.reflect.TypeId.of<i64>()) is .Some(.Unused(-9))
+    assert w.despawn(id)
+    assert write_dispatch(s,mut w,r,insert) is .Error(e) && e.code == -23401
+}

@@ -1,0 +1,135 @@
+namespace bevy.inspector
+
+/// The host owns the sockets separately, so hiding or rebuilding the UI
+/// does not implicitly close the connection to a running game.
+pub struct InspectorBrowser<B> {
+    pub id: bevy.ecs.Entity
+    pub connection: ConnectionPanel
+    pub controls: SteppingControls
+    pub tabs: WorldTabs
+    pub sources: InspectorSources
+    pub selection: Option<InspectableEntity> = .None
+    pub priorities: bevy.dev_tools.LabelResolutionRegistry = bevy.dev_tools.LabelResolutionRegistry.defaults()
+    pub worlds: RemoteWorlds<B>
+    priv local: EntityTree = EntityTree.new()
+    priv resources: InspectorResourceList = InspectorResourceList {}
+    priv switched: bool = false
+    priv changed: bool = false
+    priv previous: bevy.time.Duration = bevy.time.Duration {}
+    priv hierarchy_sync: PanelSync = PanelSync.new()
+    priv resource_sync: PanelSync = PanelSync.new()
+}
+
+pub fn InspectorBrowser.spawn<B>(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) -> InspectorBrowser<B> from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = bevy.feathers.child(mut ui,parent,bevy.ui.NodeStyle { direction: .Column,grow: 1.0,align_items: .Stretch,gap: bevy.ui.Val2.px(0.0,8.0),width: bevy.ui.AxisStyle { min: .Px(0.0) } },.Px(0.0))?
+    errdefer { let _ = ui.despawn(id) }
+    let sources = InspectorSources.local()
+    let connection = ConnectionPanel.spawn(mut ui,id,sources,mut focus)?
+    let controls = SteppingControls.spawn(mut ui,id,mut focus)?
+    let tabs = WorldTabs.spawn(mut ui,id,mut focus)?
+    InspectorBrowser<B> {
+        id,connection: move connection,controls: move controls,tabs: move tabs,sources: move sources,worlds: RemoteWorlds.new<B>()?
+    }
+}
+
+pub fn InspectorBrowser.visit_fields<B>(
+    mut browser: InspectorBrowser<B>,theme: bevy.feathers.ThemeProps,
+    visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()
+) {
+    browser.connection.visit_fields(theme,visit)
+    if browser.tabs.page == .Entities { visit(mut browser.tabs.entities.search,theme) }
+    else { visit(mut browser.tabs.resources.search,theme) }
+}
+
+priv fn browser_event<B>(
+    mut browser: InspectorBrowser<B>,mut scene: bevy.ecs.World<B>,pair: RemoteConnections,event: bevy.ui_widgets.WidgetResponse
+) {
+    let local = browser.sources.sources.contains(.Local)
+    if browser.tabs.page == .Resources {
+        if local && browser.tabs.resources.respond(event) is .Some(target) {
+            browser.selection = .None
+            if target is .Some(entity) { browser.selection = .Some(InspectableEntity { entity }) }
+        }
+        return
+    }
+    if local {
+        if browser.tabs.entities.toggle_eye(mut scene,event) { return }
+        if browser.tabs.entities.respond(mut browser.local,event) is .Some(entity) {
+            browser.selection = .Some(InspectableEntity { entity })
+        }
+    } else if browser.tabs.entities.respond_remote(event) is .Some(target) {
+        let .Remote(address) = target.source else { return }
+        if browser.worlds.resolve(pair,address.subapp,target.entity) is .Some(active) && active == target {
+            browser.selection = .Some(move active)
+        }
+    }
+}
+
+pub fn InspectorBrowser.update<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut browser: InspectorBrowser<B>,mut ui: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps,mut pair: RemoteConnections,mut scene: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    now: bevy.time.Duration,events: [bevy.ui_widgets.WidgetResponse]
+) needs { std.sys.Net,std.sys.Poll,std.sys.Dns,bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    browser.queue_connections(events)
+    browser.poll(mut pair,reg,now)?
+    browser.present(mut ui,mut input,theme,mut pair,mut scene,reg,now,events)?
+}
+
+pub fn InspectorBrowser.queue_connections<B>(mut browser: InspectorBrowser<B>,events: [bevy.ui_widgets.WidgetResponse]) {
+    for event in events {
+        if browser.connection.respond(mut browser.sources,event) == .Changed { browser.switched = true }
+    }
+}
+
+pub fn InspectorBrowser.poll<B: bevy.ecs.ComponentSet>(
+    mut browser: InspectorBrowser<B>,mut pair: RemoteConnections,reg: bevy.ecs.ComponentRegistry<B>,now: bevy.time.Duration
+) needs { std.sys.Net,std.sys.Poll,std.sys.Dns }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    if pair.bind(browser.sources,mut browser.selection) { browser.switched = true }
+    pair.tick(reg,browser.priorities,now)
+    let changes = browser.worlds.sync(mut pair,reg,mut browser.selection)?
+    if changes.main.tree || changes.render.tree { browser.changed = true }
+}
+
+pub fn InspectorBrowser.present<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut browser: InspectorBrowser<B>,mut ui: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps,mut pair: RemoteConnections,mut scene: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    now: bevy.time.Duration,events: [bevy.ui_widgets.WidgetResponse]
+) needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let delta = now.minus(browser.previous)
+    browser.previous = now
+    let switched = std.mem.replace(mut browser.switched,false)
+    let changed = std.mem.replace(mut browser.changed,false)
+    browser.connection.refresh(mut ui,input,browser.sources,pair)?
+    if switched { browser.controls.update(mut ui,input,mut pair.stepping,[])? }
+    else { browser.controls.update(mut ui,input,mut pair.stepping,events)? }
+    browser.tabs.update(mut ui,mut input,events)?
+    let local = browser.sources.sources.contains(.Local)
+    if !switched {
+        for event in events { browser_event(mut browser,mut scene,pair,event) }
+    }
+    let target: Option<bevy.ecs.Entity> = .None
+    if browser.selection is .Some(item) && item.source == .Local { target = .Some(item.entity) }
+    let entities = browser.tabs.page == .Entities
+    if local && (!browser.hierarchy_sync.was_visible || switched) {
+        if target is .Some(id) { let _ = browser.local.reveal(scene,[],id) }
+    }
+    if browser.hierarchy_sync.tick(entities,delta) || switched || (entities && (changed || !events.is_empty() || browser.tabs.entities.search.changed)) {
+        if local {
+            browser.local.sync(scene,reg.types,browser.priorities,[],browser.tabs.entities.search.field.input.value(),target)
+            browser.tabs.entities.sync(mut ui,browser.local,target,mut input.focus)?
+        } else {
+            browser.tabs.entities.sync_remote(mut ui,browser.sources,browser.worlds,reg.types,browser.priorities,browser.selection,mut input.focus)?
+        }
+    }
+    if browser.resource_sync.tick(!entities,delta) || switched || (!entities && (!events.is_empty() || browser.tabs.resources.search.changed)) {
+        browser.resources.sync(scene,reg,browser.tabs.resources.search.field.input.value(),local)
+        browser.tabs.resources.sync(mut ui,browser.resources,target,mut input.focus)?
+    }
+    if entities { browser.tabs.entities.refresh(mut ui,input,theme)? }
+    else { browser.tabs.resources.refresh(mut ui,input,theme)? }
+}

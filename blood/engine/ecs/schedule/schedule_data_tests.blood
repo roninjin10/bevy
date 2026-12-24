@@ -1,0 +1,52 @@
+namespace bevy.ecs
+
+test "Schedule data maps mixed node IDs to distinct system and set indices in execution order" {
+    let w = World.new<u32>()?
+    let s = Schedule.new<u32>()
+    let end = s.add_system(3)
+    let outer = s.named_set("Gameplay")
+    let first = s.add_system(1)
+    let inner = s.named_set("Movement")
+    let second = s.add_exclusive_system(2)
+    s.in_set(inner,outer)?
+    s.in_set(first,inner)?
+    s.run_if(outer,4)?
+    s.before(inner,second)?
+    s.before_weak(second,end)?
+    let graph = s.data(w,"Update",{ id => "fn$id" })?
+    assert graph.name == "Update" && graph.systems.len() == 3 && graph.system_sets.len() == 2
+    assert graph.systems[0].name == "fn1" && graph.systems[1].name == "fn2" && graph.systems[2].name == "fn3"
+    assert graph.systems[1].exclusive && !graph.systems[0].exclusive
+    assert graph.system_sets[0].name == "Gameplay" && graph.system_sets[0].conditions[0].name == "fn4"
+    assert graph.system_sets[1].name == "Movement"
+    assert graph.hierarchy == [(0u64,ScheduleIndex.SystemSet(1)),(1u64,ScheduleIndex.System(0))]
+    assert graph.dependency.len() == 2
+    assert graph.dependency[0] == DependencyData { source: .SystemSet(1),target: .System(1),kind: .Strict }
+    assert graph.dependency[1] == DependencyData { source: .System(1),target: .System(2),kind: .Weak }
+    s.before(end,first)?
+    assert (try s.data(w,"Update",{ id => "fn$id" })) is .Err(.CrossDependency(_,_))
+    assert s.remove_dependency(end,first)
+    s.before(end,inner)?
+    assert (try s.data(w,"Update",{ id => "fn$id" })) is .Err(.DependencyCycle(_,_))
+}
+
+test "Schedule data distinguishes shared automatic sync edges from the original dependencies" {
+    let w = World.new<u32>()?
+    let s = Schedule.new<u32>()
+    let a = s.add_deferred_system(0)
+    let b = s.add_system(1)
+    let c = s.add_system(2)
+    s.before(a,b)?
+    s.before(a,c)?
+    let data = s.data(w,"Update",{ id => "fn$id" })?
+    assert data.systems.len() == 4 && data.systems[0].deferred
+    assert data.systems[1].apply_deferred && data.systems[1].exclusive && !data.systems[1].deferred
+    assert data.dependency.len() == 5
+    assert data.dependency[2] == DependencyData { source: .System(0),target: .System(1),kind: .BuildPass }
+    for i in 3..5 {
+        assert data.dependency[i].source == .System(1) && data.dependency[i].kind == .BuildPass
+    }
+    s.set_auto_insert_apply_deferred(false)
+    let rebuilt = s.data(w,"Update",{ id => "fn$id" })?
+    assert rebuilt.systems.len() == 3 && rebuilt.dependency.len() == 2
+}

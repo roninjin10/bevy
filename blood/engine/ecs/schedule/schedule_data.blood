@@ -1,0 +1,101 @@
+namespace bevy.ecs
+
+@derive(Copy,Eq)
+pub enum ScheduleIndex { System(u64),SystemSet(u64) }
+
+@derive(Copy,Eq,bevy.reflect.VariantName)
+pub enum DependencyKind { Strict,Weak,BuildPass }
+
+@derive(Copy,Eq)
+pub struct DependencyData { pub source: ScheduleIndex,pub target: ScheduleIndex,pub kind: DependencyKind }
+
+@derive(std.Json)
+pub struct ConditionData { pub name: str }
+
+@derive(std.Json)
+pub struct SystemSetData { pub name: str,pub conditions: Vec<ConditionData> = [] }
+
+@derive(std.Json)
+pub struct SystemData {
+    pub name: str
+    pub apply_deferred: bool = false
+    pub exclusive: bool = false
+    pub deferred: bool = false
+    pub filtered_accesses: Vec<FilteredAccessData>
+}
+
+pub struct ScheduleData {
+    pub name: str
+    pub systems: Vec<SystemData> = []
+    pub system_sets: Vec<SystemSetData> = []
+    pub hierarchy: Vec<(u64,ScheduleIndex)> = []
+    pub components: Vec<ComponentData> = []
+    pub conflicts: Vec<SystemConflict> = []
+    pub dependency: Vec<DependencyData> = []
+}
+
+priv fn Schedule.set_names<S>(s: Schedule<S>) -> Map<u64,str> from {} {
+    let names = Map.new<u64,str>()
+    let keys = s.labels.keys_view()
+    let values = s.labels.values_view()
+    for i in 0..keys.len() { names.insert(values[i].index,keys[i].clone()) }
+    move names
+}
+
+priv fn extract_plan<S,B>(s: Schedule<S>,plan: Plan,w: World<B>,label: str,describe: (S) -> str from {}) -> ScheduleData from {} {
+    let graph = ScheduleData { name: label.clone() }
+    let components_seen = ComponentTrace {}
+    let names = s.set_names()
+    let indices: Vec<ScheduleIndex> = []
+    for _ in plan.order { indices.push(.System(0)) }
+    for i in plan.order {
+        if i < s.nodes.len() && s.nodes[i].task is .Set { continue }
+        indices[i] = .System(graph.systems.len())
+        if i < s.nodes.len() && s.nodes[i].task is .System(system) {
+            graph.systems.push(SystemData { name: describe(system),exclusive: s.nodes[i].exclusive,deferred: s.nodes[i].deferred,
+                filtered_accesses: trace_accesses(mut components_seen,w,s.nodes[i].exclusive,s.nodes[i].accesses) })
+        } else {
+            graph.systems.push(SystemData { name: "apply_deferred",apply_deferred: true,exclusive: true,filtered_accesses: trace_accesses(mut components_seen,w,true,[]) })
+        }
+    }
+    for i in 0..s.nodes.len() {
+        if !(s.nodes[i].task is .Set) { continue }
+        indices[i] = .SystemSet(graph.system_sets.len())
+        let group = SystemSetData { name: names.lookup(i) ?? "Set($i)" }
+        for condition in s.nodes[i].conditions { group.conditions.push(ConditionData { name: describe(condition) }) }
+        graph.system_sets.push(move group)
+    }
+    for i in 0..s.nodes.len() {
+        if indices[i] is .SystemSet(parent) {
+            for edge in s.hierarchy.outgoing[i] { graph.hierarchy.push((parent,indices[edge.target])) }
+        }
+        for edge in s.dependencies.outgoing[i] {
+            graph.dependency.push(DependencyData {
+                source: indices[i],target: indices[edge.target],kind: if edge.weak { .Weak } else { .Strict }
+            })
+        }
+    }
+    for pair in plan.added {
+        let (source,target) = pair
+        graph.dependency.push(DependencyData { source: indices[source],target: indices[target],kind: .BuildPass })
+    }
+    for issue in plan.issues {
+        let .System(a) = indices[issue.first.index] else { assert false; continue }
+        let .System(b) = indices[issue.second.index] else { assert false; continue }
+        let conflict: AccessConflict = if issue.components.is_empty() { .World } else { .Components(trace_ids(mut components_seen,w,issue.components)) }
+        graph.conflicts.push(SystemConflict { system_1: a,system_2: b,conflicting_access: move conflict })
+    }
+    graph.components = std.mem.take(mut components_seen.entries)
+    move graph
+}
+
+pub fn Schedule.data<S,B>(mut s: Schedule<S>,w: World<B>,label: str,describe: (S) -> str from {}) -> ScheduleData from {} fails { ScheduleError } {
+    s.initialize()?
+    let .Some(plan) = s.plan else { fail .ApplyFailed }
+    extract_plan(s,plan,w,label,describe)
+}
+
+pub fn Executor.data<S,B>(executor: Executor<S,B>,w: World<B>,label: str,describe: (S) -> str from {}) -> ScheduleData from {} {
+    let .Some(plan) = executor.schedule.plan else { assert false; return ScheduleData { name: label.clone() } }
+    extract_plan(executor.schedule,plan,w,label,describe)
+}

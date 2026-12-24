@@ -1,0 +1,47 @@
+namespace bevy.inspector
+
+pub fn InspectorSources.remote_for(sources: InspectorSources,kind: WorldKind) -> Option<view RemoteSource> from { sources } {
+    let items = sources.sources.items_view()
+    for i in 0..items.len() {
+        if items[i] is .Remote(remote) && remote.subapp == kind { return .Some(remote) }
+    }
+    .None
+}
+
+pub linear struct RemoteConnections {
+    pub main: RemoteSession = RemoteSession.new()
+    pub render: RemoteSession = RemoteSession.new()
+    pub stepping: RemoteStepping = RemoteStepping.new()
+}
+
+pub fn RemoteConnections.new() -> RemoteConnections { RemoteConnections {} }
+
+pub fn RemoteConnections.close(move pair: RemoteConnections) needs { std.sys.Net } {
+    let RemoteConnections { main,render,stepping } = move pair
+    main.close()
+    render.close()
+    stepping.close()
+}
+
+priv fn endpoint(sources: InspectorSources,kind: WorldKind) -> Option<RemoteSource> from {} {
+    let remote = sources.remote_for(kind)?
+    .Some(remote.to_owned())
+}
+
+pub fn RemoteConnections.bind(
+    mut pair: RemoteConnections,sources: InspectorSources,mut selection: Option<InspectableEntity>
+) -> bool needs { std.sys.Net } {
+    if selection is .Some(item) && !sources.sources.contains(item.source) { selection = .None }
+    let changed = pair.main.bind(endpoint(sources,.Main))
+    if changed { std.mem.replace(mut pair.stepping,RemoteStepping.new()).close() }
+    let render_changed = pair.render.bind(endpoint(sources,.Render))
+    changed || render_changed
+}
+
+pub fn RemoteConnections.tick<B: bevy.ecs.ComponentSet>(
+    mut pair: RemoteConnections,registry: bevy.ecs.ComponentRegistry<B>,labels: bevy.dev_tools.LabelResolutionRegistry,now: bevy.time.Duration
+) needs { std.sys.Net,std.sys.Poll,std.sys.Dns } {
+    pair.main.tick(registry,labels,now)
+    pair.render.tick(registry,labels,now)
+    pair.stepping.tick(pair.main.connection,now)
+}

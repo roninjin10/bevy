@@ -1,0 +1,133 @@
+namespace inspector
+
+@derive(Copy)
+priv struct BrowserScene {}
+
+impl ui_example.Scene for BrowserScene {
+    fn view(_: Self) -> ui_example.View {
+        let view = ui_example.Scene.view(Example {})
+        view.width = 2880
+        view.height = 1440
+        view.title = "World browser"
+        view.path = ".blood/inspector-browser.png"
+        move view
+    }
+
+    fn setup(_: Self,mut _w: bevy.ecs.World<bevy.ui.UiNode>,mut _bindings: ui_example.Bindings)
+        fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {}
+}
+
+priv linear struct BrowserWindow {
+    sample: Inspector
+    browser: Option<bevy.inspector.InspectorBrowser<Component>> = .None
+    details: Option<bevy.inspector.DetailsPanel> = .None
+    pair: bevy.inspector.RemoteConnections = bevy.inspector.RemoteConnections.new()
+    clock: bevy.inspector.InspectionClock = bevy.inspector.InspectionClock {}
+}
+
+priv fn close_browser(move window: BrowserWindow) needs { std.sys.Net } {
+    let BrowserWindow { pair,.. } = move window
+    pair.close()
+}
+
+priv fn mount(
+    mut state: BrowserWindow,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let root = w.spawn(bevy.ui.UiNode {
+        theme: bevy.feathers.ThemeBinding { background: .Some(bevy.feathers.tokens.WINDOW_BG.clone()) },
+        layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },height: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+            padding: bevy.ui.UiRect.all(.Px(12.0)),gap: bevy.ui.Val2.px(12.0,12.0),align_items: .Stretch
+        })
+    })?
+    w.insert_spatial(root,[.Visibility(.Inherited)])?
+    let browser = bevy.inspector.InspectorBrowser.spawn<Component>(mut w,root,mut input.focus)?
+    browser.selection = .Some(bevy.inspector.InspectableEntity { entity: state.sample.id })
+    browser.priorities.register(bevy.reflect.TypeId.of<Lamp>(),bevy.dev_tools.USER)
+    let details = bevy.inspector.DetailsPanel.spawn(mut w,root,bevy.asset.AssetId.default_id<bevy.image.Svg>())?
+    let _ = w.modify(details.id,{ mut node,_ =>
+        if move node.layout_style.take() is .Some(style) {
+            style.width.preferred = .Px(390.0)
+            style.shrink = 0.0
+            node.layout_style = .Some(move style)
+        }
+    })
+    state.browser = .Some(move browser)
+    state.details = .Some(move details)
+}
+
+priv fn browse(
+    mut state: BrowserWindow,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse]
+) needs { bevy.color.ColorMath }
+    fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+    if state.browser.is_none() { mount(mut state,mut w,mut input)? }
+    let .Some(browser) = move state.browser.take() else { fail .MissingComponent }
+    defer { state.browser = .Some(move browser) }
+    let .Some(details) = move state.details.take() else { fail .MissingComponent }
+    defer { state.details = .Some(move details) }
+    browser.queue_connections(events)
+    browser.present(mut w,mut input,state.sample.theme,mut state.pair,mut state.sample.world,state.sample.registry,bindings.elapsed,events)?
+    state.clock.elapsed = bindings.elapsed
+    state.clock.log.record(state.sample.world.read_change_tick(),bindings.elapsed)
+    for event in events {
+        if (try details.copy_component(state.sample.registry.types,event,mut bindings.clipboard)) is .Err(_) { fail .MissingComponent }
+    }
+    for edit in details.input(mut w,mut input,state.sample.theme,SCALE,events)? {
+        if (try details.index.apply_edit(mut state.sample.world,state.sample.registry,browser.sources,edit)) is .Err(_) {
+            fail .MissingComponent
+        }
+    }
+    if browser.selection is .Some(item) && item.source is .Remote(source) {
+        if source.subapp == .Main {
+            details.refresh(mut w,browser.worlds.main.world(),state.sample.registry,browser.selection,state.clock,mut input.focus)?
+        } else {
+            details.refresh(mut w,browser.worlds.render.world(),state.sample.registry,browser.selection,state.clock,mut input.focus)?
+        }
+    } else {
+        details.refresh(mut w,state.sample.world,state.sample.registry,browser.selection,state.clock,mut input.focus)?
+    }
+    details.layout(mut w)?
+    let _ = state.sample.theme.update(mut w)
+    let _ = state.sample.theme.update_focus(mut w,input.focus,input.visible)
+    labels(mut state.sample,w,mut bindings)
+    state.sample.world.clear_trackers()
+}
+
+impl ui_example.FrameSystem for BrowserWindow {
+    fn visit_fields(mut state: Self,visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()) {
+        if move state.browser.take() is .Some(browser) {
+            browser.visit_fields(state.sample.theme,visit)
+            state.browser = .Some(move browser)
+        }
+        if move state.details.take() is .Some(details) {
+            details.visit_fields(state.sample.theme,visit)
+            state.details = .Some(move details)
+        }
+    }
+
+    fn on_widgets(mut state: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        provide { bevy.color.PortableMath } { browse(mut state,mut w,mut input,mut bindings,events)? }
+    }
+}
+
+priv fn run_browser(mut window: BrowserWindow,args: [str]) -> u8
+    needs { std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Dns,bevy_metal.AppKit,bevy_metal.Metal,bevy.color.ColorMath } {
+    let .Some(mode) = bevy_example.Mode.parse(args) else { return 64 }
+    let example = BrowserScene {}
+    let created: Option<ui_example.UiCapture> = try ui_example.UiCapture.begin(example,mode)
+    let .Some(host) = move created else { return 1 }
+    defer { host.release() }
+    loop {
+        if move window.browser.take() is .Some(browser) {
+            let result: Option<()> = try browser.poll(mut window.pair,window.sample.registry,window.clock.elapsed)
+            window.browser = .Some(move browser)
+            if result.is_none() { return 2 }
+        }
+        let drawn: Option<Option<Vec<u8>>> = try host.draw(mut window,[])
+        let .Some(frame) = move drawn else { return 3 }
+        if move frame is .Some(pixels) { return ui_example.save(example,mode,move pixels) }
+    }
+}

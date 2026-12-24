@@ -162,7 +162,7 @@ pub fn UiFrames.begin<T: Scene>(
 }
 
 /// Pump one frame and resolve UI layout. Return false on a clean AppExit.
-pub fn UiFrames.advance<U: FrameSystem + std.Storable,V: ?Discard>(
+pub fn UiFrames.advance<U: ?Discard + FrameSystem + std.Storable,V: ?Discard>(
     mut f: UiFrames,mut desktop: bevy_metal.Desktop,mut game: bevy.app.RunningApp<bevy_metal.DesktopSystem<u8>,bevy.app.AppExit>,
     d: bevy_metal.Device,mut system: U,mut images: bevy.asset.Assets<bevy.image.Image>,steps: [InputStep],
     context: V,before_widgets: (mut U,bevy.ecs.World<bevy.ui.UiNode>,bevy.ui_widgets.UiInput,V) -> bool from {}
@@ -244,11 +244,31 @@ pub fn UiFrames.finish(f: UiFrames,mut desktop: bevy_metal.Desktop,steps: [Input
     f.mode != .Window && f.frame >= steps.len()
 }
 
-pub fn capture_with<T: Scene, U: FrameSystem + std.Storable>(example: T, mut system: U, mode: bevy_example.Mode, steps: [InputStep]) -> Vec<u8> from {}
-    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
-    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
+/// Borrow the frame system for one frame at a time so a host can poll
+/// its own event sources without giving the layer that draws UI access.
+pub linear struct UiCapture {
+    priv desktop: bevy_metal.Desktop
+    priv device: bevy_metal.Device
+    priv scene: bevy_metal.Offscreen2d
+    priv frames: UiFrames
+    priv game: bevy.app.RunningApp<bevy_metal.DesktopSystem<u8>,bevy.app.AppExit>
+}
+
+pub fn UiCapture.world(host: UiCapture) -> view bevy.ecs.World<bevy.ui.UiNode> from { host } { host.frames.ui.world }
+
+pub fn UiCapture.release(move host: UiCapture) needs { bevy_metal.Metal,bevy_metal.AppKit } {
+    let UiCapture { frames,scene,device,desktop,.. } = move host
+    frames.release()
+    scene.release()
+    device.release()
+    desktop.release()
+}
+
+pub fn UiCapture.begin<T: Scene>(example: T,mode: bevy_example.Mode) -> UiCapture from {}
+    needs { std.sys.Fs, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
         std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError, bevy.image.SvgError,
-        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.sprite_render.SpriteMeshError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError,
         bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError } {
     let view = example.view()
     if mode == .Window { bevy_metal.launch_application()? }
@@ -256,28 +276,53 @@ pub fn capture_with<T: Scene, U: FrameSystem + std.Storable>(example: T, mut sys
     app.add_time()?
     let w = bevy.ecs.World.new<bevy.app.AppExit>()?
     let desktop = bevy_metal.Desktop.build(mut app, mut w, mode.plugin(view.title.clone(), view.width, view.height))?
-    defer { desktop.release() }
+    errdefer { desktop.release() }
     let window = w.primary_window()
     app.add_system(.Update, .User(0))
     let d = bevy_metal.Device.open()?
-    defer { d.release() }
+    errdefer { d.release() }
     let scene = d.offscreen_2d(mut app, view.width, view.height, bevy.image.ImagePlugin.default_linear())?
-    defer { scene.release() }
+    errdefer { scene.release() }
     if view.clear is .Some(color) { scene.view.global.color = color }
     let f = UiFrames.begin(example,move view,mode,d,desktop,window,mut scene.images,scene.loaders)?
-    defer { f.release() }
+    errdefer { f.release() }
     let game = bevy.app.RunningApp.new(move app, move w)?
-    while f.advance(mut desktop,mut game,d,mut system,mut scene.images,steps,(),{ mut _,_,_,_ => true })? {
-        if f.window is .Some(id) {
-            let _ = desktop.windows.sync_image_cursors(game.world, scene.images, scene.layouts)?
-            let _ = desktop.draw_2d_with_ui(d, mut scene, mut game.world, id, mut f.ui, { _, mut _ => 0.0 })?
-        } else {
-            let _ = scene.frame(d, mut game.world)?
-            let _ = scene.composite_ui(d, mut f.ui, { _, mut _ => 0.0 })?
-        }
-        if f.finish(mut desktop,steps)? { return scene.read()? }
+    UiCapture { desktop: move desktop,device: move d,scene: move scene,frames: move f,game: move game }
+}
+
+pub fn UiCapture.draw<U: ?Discard + FrameSystem + std.Storable>(
+    mut host: UiCapture,mut system: U,steps: [InputStep]
+) -> Option<Vec<u8>> from {}
+    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError,
+        std.sys.IoError,
+        bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.sprite_render.SpriteMeshError,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError } {
+    if !host.frames.advance(mut host.desktop,mut host.game,host.device,mut system,mut host.scene.images,steps,(),{ mut _,_,_,_ => true })? {
+        return .Some([])
     }
-    []
+    if host.frames.window is .Some(id) {
+        let _ = host.desktop.windows.sync_image_cursors(host.game.world,host.scene.images,host.scene.layouts)?
+        let _ = host.desktop.draw_2d_with_ui(host.device,mut host.scene,mut host.game.world,id,mut host.frames.ui,{ _,mut _ => 0.0 })?
+    } else {
+        let _ = host.scene.frame(host.device,mut host.game.world)?
+        let _ = host.scene.composite_ui(host.device,mut host.frames.ui,{ _,mut _ => 0.0 })?
+    }
+    if host.frames.finish(mut host.desktop,steps)? { return .Some(host.scene.read()?) }
+    .None
+}
+
+pub fn capture_with<T: Scene, U: ?Discard + FrameSystem + std.Storable>(example: T, mut system: U, mode: bevy_example.Mode, steps: [InputStep]) -> Vec<u8> from {}
+    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
+        std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError, bevy.image.SvgError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.sprite_render.SpriteMeshError,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError } {
+    let host = UiCapture.begin(example,mode)?
+    defer { host.release() }
+    loop {
+        if move host.draw(mut system,steps)? is .Some(frame) { return move frame }
+    }
 }
 
 pub fn run<T: Scene>(example: T, args: [str]) -> u8 needs {
@@ -287,7 +332,7 @@ pub fn run<T: Scene>(example: T, args: [str]) -> u8 needs {
     run_with(example,mut system,args)
 }
 
-pub fn run_with<T: Scene, U: FrameSystem + std.Storable>(example: T, mut system: U, args: [str]) -> u8 needs {
+pub fn run_with<T: Scene, U: ?Discard + FrameSystem + std.Storable>(example: T, mut system: U, args: [str]) -> u8 needs {
     std.sys.Clock, std.sys.Fs, std.sys.Stdio, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.ColorMath
 } {
     let .Some(mode) = bevy_example.Mode.parse(args) else { return 64 }

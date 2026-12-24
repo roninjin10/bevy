@@ -1,0 +1,51 @@
+namespace bevy.remote
+
+priv fn invalid_edit(resource: bool,move message: str) -> BrpPayload from {} {
+    if resource { resource_error(move message) } else { bad_component(move message) }
+}
+
+/// Resolve the path against the current value, so an enum change cannot
+/// leave a cached path pointing at a field of the previous variant.
+priv fn patch_field(
+    reg: bevy.reflect.TypeRegistry,mut root: bevy.reflect.DynamicValue,path: str,value: std.json.Value
+) -> bool {
+    let .Ok(parsed) = try bevy.reflect.ParsedPath.parse(path) else { return false }
+    let applied = false
+    let result = try parsed.modify(mut root,{ mut field =>
+        let .Some(ty) = field.represented else { return }
+        let .Ok(patch) = try reg.read_json(ty.id,value) else { return }
+        applied = (try field.try_apply(patch)) is .Ok(_)
+    })
+    result is .Ok(_) && applied
+}
+
+priv fn mutate_field<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
+) -> BrpPayload from {} {
+    let resource = request.method == "world.mutate_resources"
+    let .Some(params) = request.params else { return invalid_params() }
+    let .Some(raw) = params.get_view(if resource { "resource" } else { "component" }) else { return invalid_params() }
+    let .Some(name) = raw.as_str() else { return invalid_params() }
+    let .Some(field) = params.get_view("path") else { return invalid_params() }
+    let .Some(path) = field.as_str() else { return invalid_params() }
+    let .Some(value) = params.get_view("value") else { return invalid_params() }
+    let target = read_entity(params)
+    if !resource && target.is_none() { return invalid_params() }
+    let .Some(component) = reg.by_path(name) else { return invalid_edit(resource,"Unknown type: `$name`") }
+    if resource {
+        if !component.resource { return resource_error("Resource `$name` isn't reflectable") }
+        let .Some(key) = w.typed_id(component.id) else { return resource_error("Resource not registered: `$name`") }
+        target = w.resource_entity_by_id(key)
+    }
+    let .Some(id) = target else { return resource_error("Resource entity does not exist.") }
+    if !w.contains(id) { return entity_missing(id) }
+    let .Ok(.Some(data)) = try component.reflect(w,id) else {
+        if resource { return .Error(BrpError { code: -23502,message: "Resource `$name` not present in the world" }) }
+        return bad_component("Component `$name` is not on the entity")
+    }
+    if !patch_field(reg.types,mut data,path,value) { return invalid_edit(resource,"Invalid field or value for `$name` at `$path`") }
+    if component.immutable && !resource {
+        if (try component.insert(mut w,id,data)) is .Err(_) { return bad_component("Could not replace `$name`") }
+    } else if (try component.apply(mut w,id,data)) is .Err(_) { return invalid_edit(resource,"Could not apply `$name`") }
+    .Result(.Null)
+}

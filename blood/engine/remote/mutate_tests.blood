@@ -1,0 +1,45 @@
+namespace bevy.remote
+
+@derive(Copy,bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum Locked {
+    @bevy.ecs.ReflectComponents(immutable)
+    Stats(Health)
+}
+
+test "BRP mutate component paths change a single field and replace immutable components" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let locked = bevy.ecs.World.new<Locked>()?
+    let other = bevy.ecs.ComponentRegistry.new<Locked>()?
+    let server = BrpServer {}
+    let id = w.spawn_typed([.Health(Health { current: 2,max: 9 })])?
+    assert locked.spawn_typed([.Stats(Health { current: 3,max: 8 })])? == id
+    let key = bevy.reflect.TypeId.of<Health>()
+    let method = "world.mutate_components"
+    let target = "\"entity\":${id.to_bits()},\"component\":\"game.Health\""
+    let update = read_method(method,"{$target,\"path\":\"current\",\"value\":4}")?
+    assert write_dispatch(server,mut w,reg,update) is .Result(.Null)
+    assert write_dispatch(server,mut locked,other,update) is .Result(.Null)
+    assert locked.get_typed(id,key) is .Some(.Stats(h)) && h.current == 4 && h.max == 8
+    for fields in ["\"path\":\"unknown\",\"value\":2","\"path\":\"max\",\"value\":true","\"path\":\"max\",\"value\":2147483648"] {
+        assert write_dispatch(server,mut w,reg,read_method(method,"{$target,$fields}")?) is .Error(e) && e.code == -23402
+    }
+    assert w.get_typed(id,key) is .Some(.Health(h)) && h.current == 4 && h.max == 9
+    assert w.despawn(id)
+    assert write_dispatch(server,mut w,reg,update) is .Error(e) && e.code == -23401
+}
+
+test "BRP mutate resource paths report removal and leave sibling values alone" {
+    let w = bevy.ecs.World.new<Config>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Config>()?
+    let s = BrpServer {}
+    let method = "world.mutate_resources"
+    let update = read_method(method,"{\"resource\":\"game.Health\",\"path\":\".max\",\"value\":11}")?
+    assert write_dispatch(s,mut w,reg,update) is .Error(e) && e.code == -23501
+    let id = w.insert_typed_resource(.Stats(Health { current: 6,max: 7 }))?
+    let key = bevy.reflect.TypeId.of<Health>()
+    assert write_dispatch(s,mut w,reg,update) is .Result(.Null)
+    assert w.get_typed(id,key) is .Some(.Stats(h)) && h.current == 6 && h.max == 11
+    assert w.take_typed_resource(key).is_some()
+    assert write_dispatch(s,mut w,reg,update) is .Error(e) && e.code == -23502
+}

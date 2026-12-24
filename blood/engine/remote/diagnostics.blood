@@ -1,0 +1,41 @@
+namespace bevy.remote
+
+priv fn diagnostic_paths(store: bevy.diagnostic.DiagnosticsStore,request: BrpRequest,list: bool) -> Vec<str> from {} fails { ProtocolError } {
+    if !list && request.params is .Some(params) {
+        if !params.is_object() { fail .InvalidField }
+        if params.get_view("paths") is .Some(value) && !value.is_null() { return paths(params,"paths")? }
+    }
+    let names: Vec<str> = []
+    for d in store.iter() { names.push(d.path().as_str().to_owned()) }
+    names.sort()
+    move names
+}
+
+priv fn write_metric(mut out: std.json.Writer,name: str,value: Option<f64>) {
+    out.key(name)
+    if value is .Some(n) && n.is_finite() { out.f64(n) } else { out.null() }
+}
+
+priv fn diagnostics_response(store: bevy.diagnostic.DiagnosticsStore,request: BrpRequest,list: bool) -> BrpPayload from {} {
+    let .Ok(names) = try diagnostic_paths(store,request,list) else { return invalid_params() }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("diagnostics")
+    out.begin_array()
+    for name in names {
+        if list { out.str(name); continue }
+        let .Ok(path) = try bevy.diagnostic.DiagnosticPath.new(name) else { continue }
+        let .Some(d) = store.get(path) else { continue }
+        out.begin_object()
+        out.field_str("path",name)
+        write_metric(mut out,"value",d.value())
+        write_metric(mut out,"average",d.average())
+        write_metric(mut out,"smoothed",d.smoothed())
+        out.field_str("suffix",d.suffix)
+        out.field_u64("history_len",d.history_len())
+        out.end_object()
+    }
+    out.end_array()
+    out.end_object()
+    json_result(out.finish())
+}

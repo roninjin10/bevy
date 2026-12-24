@@ -1,0 +1,60 @@
+namespace bevy.reflect
+
+test "Reflected JSON reads unsigned bits, negative values and entity references without floating point conversion" {
+    let reg = TypeRegistry.new()
+    TypeRegistry.register<bevy.ecs.Entity>(mut reg)
+    let max = std.json.Value.parse("18446744073709551615")?
+    assert from_reflect<u64>(reg.read_json(TypeId.of<u64>(),max)?) == .Some(std.u64.MAX)
+    assert (try reg.read_json(TypeId.of<i64>(),max)) is .Err(.OutOfRange(_))
+    assert (try reg.read_json(TypeId.of<u8>(),std.json.Value.parse("256")?)) is .Err(.OutOfRange("u8"))
+    assert (try reg.read_json(TypeId.of<u8>(),std.json.Value.parse("1.5")?)) is .Err(_)
+    assert (try reg.read_json(TypeId.of<str>(),max)) is .Err(.TypeMismatch(_))
+    assert from_reflect<i64>(reg.read_json(TypeId.of<i64>(),std.json.Value.parse("-9223372036854775808")?)?) == .Some(std.i64.MIN)
+    assert from_reflect<f32>(reg.read_json(TypeId.of<f32>(),std.json.Value.parse("0.25")?)?) == .Some(0.25)
+    assert (try reg.read_json(TypeId.of<bevy.ecs.Entity>(),std.json.Value.parse("0")?)) is .Err(.InvalidEntity(_))
+    assert from_reflect<bevy.ecs.Entity>(reg.read_json(TypeId.of<bevy.ecs.Entity>(),max)?) == .Some(bevy.ecs.Entity.new(0,std.u32.MAX)?)
+    assert (try reg.read_json(TypeId.of<JsonSample>(),max)) is .Err(.Unregistered(_))
+}
+
+test "Reflected JSON round trips typed enum payloads, lists, optional fields and tuples" {
+    let reg = TypeRegistry.new()
+    TypeRegistry.register<JsonSample>(mut reg)
+    let id = TypeId.of<JsonSample>()
+    for text in [
+        "{\"owner\":8589934591,\"mode\":{\"Pair\":[-2,\"up\"]},\"active\":false,\"names\":[\"a\\\"\",\"青\"]}",
+        "{\"owner\":8589934591,\"mode\":{\"Position\":{\"x\":2,\"y\":3}},\"active\":null,\"names\":[]}",
+        "{\"owner\":8589934591,\"mode\":\"Wait\",\"active\":true,\"names\":[]}"
+    ] {
+        let value = reg.read_json(id,std.json.Value.parse(text)?)?
+        assert value.typed_json(reg)? == text
+    }
+    TypeRegistry.register<(u32,str)>(mut reg)
+    let pair = reg.read_json(TypeId.of<(u32,str)>(),std.json.Value.parse("[4,\"hey\"]")?)?
+    assert from_reflect<(u32,str)>(pair) == .Some((4,"hey"))
+    assert (try reg.read_json(id,std.json.Value.parse("{\"typo\":1}")?)) is .Err(.UnknownField("typo"))
+    let mode = TypeId.of<PatchVariant>()
+    assert (try reg.read_json(mode,std.json.Value.parse("\"typo\"")?)) is .Err(.UnknownVariant("typo"))
+    for bad in ["\"Pair\"","{\"Pair\":[0]}","{\"Wait\":null}","{\"Pair\":[1,\"ok\"],\"Wait\":null}"] {
+        assert (try reg.read_json(mode,std.json.Value.parse(bad)?)) is .Err(_)
+    }
+}
+
+test "Reflected JSON preserves map key types and deduplicates nested sets" {
+    let r = TypeRegistry.new()
+    TypeRegistry.register<Map<bevy.ecs.Entity,(Option<i32>,Set<str>)>>(mut r)
+    let ty = TypeId.of<Map<bevy.ecs.Entity,(Option<i32>,Set<str>)>>()
+    let input = std.json.Value.parse("{\"8589934591\":[-2,[\"青\",\"青\"]]}")?
+    let value = r.read_json(ty,input)?
+    assert value.typed_json(r)? == "{\"8589934591\":[-2,[\"青\"]]}"
+    let .Some(map) = from_reflect<Map<bevy.ecs.Entity,(Option<i32>,Set<str>)>>(value) else { assert false; return }
+    let .Some(item) = map.get_view(bevy.ecs.Entity.new(0,1)?) else { assert false; return }
+    assert item.0 == .Some(-2) && item.1.len() == 1 && item.1.contains("青")
+    TypeRegistry.register<Map<i8,u64>>(mut r)
+    let key = TypeId.of<Map<i8,u64>>()
+    let valid = r.read_json(key,std.json.Value.parse("{\"-128\":18446744073709551615}")?)?
+    assert valid.typed_json(r)? == "{\"-128\":18446744073709551615}"
+    for invalid in ["128","-129"," 1","+1","1.0","1e2","01","[]","true"] {
+        let bad = std.json.Value.parse("{\"$invalid\":0}")?
+        assert (try r.read_json(key,bad)) is .Err(_)
+    }
+}

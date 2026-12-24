@@ -1,0 +1,38 @@
+namespace bevy.remote
+
+pub struct BrpStream {
+    priv id: Option<std.json.Value>
+    priv watch: ComponentWatch
+}
+
+pub fn ComponentWatch.from_request(request: BrpRequest) -> ComponentWatch from {} fails { ProtocolError } {
+    let .Some(params) = request.params else { fail .MissingField }
+    let .Some(id) = read_entity(params) else { fail .InvalidField }
+    if request.method == "world.list_components+watch" { return ComponentWatch.list(id) }
+    if request.method != "world.get_components+watch" { fail .InvalidEnvelope }
+    if params.get_view("components").is_none() { fail .MissingField }
+    let strict = false
+    if params.get_view("strict") is .Some(raw) {
+        let .Some(flag) = raw.as_bool() else { fail .InvalidField }
+        strict = flag
+    }
+    ComponentWatch.get(id,paths(params,"components")?,strict)
+}
+
+/// Start an HTTP event stream on an accepted socket. The caller owns the
+/// connection and closes it after the last frame or a transport failure.
+pub fn BrpStream.open(peer: std.os.Fd,move request: BrpRequest) -> BrpStream from {}
+    needs { std.sys.Net } fails { std.sys.IoError,ProtocolError } {
+    let watch = ComponentWatch.from_request(request)?
+    std.sys.Net.send(peer,std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"))?
+    BrpStream { id: request.id.take(),watch: move watch }
+}
+
+pub fn BrpStream.send_update<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut stream: BrpStream,peer: std.os.Fd,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let .Some(payload) = stream.watch.poll(w,reg) else { return false }
+    let reply = BrpResponse { id: stream.id.clone(),payload: move payload }
+    std.sys.Net.send(peer,std.bytes.of_str("data: ${reply.encode()}\n\n"))?
+    true
+}

@@ -1,0 +1,98 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub enum ConnectionChange { Unchanged,Invalid,Changed }
+
+pub struct ConnectionPanel {
+    pub id: bevy.ecs.Entity
+    pub host: bevy.feathers.FeathersTextInput
+    pub main: bevy.feathers.FeathersTextInput
+    pub render: bevy.feathers.FeathersTextInput
+    pub both: bevy.feathers.FeathersButton
+    pub main_only: bevy.feathers.FeathersButton
+    pub local: bevy.feathers.FeathersButton
+    pub main_status: bevy.ecs.Entity
+    pub render_status: bevy.ecs.Entity
+}
+
+priv fn address_input(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,move value: str,label: str,columns: f32,
+    mut focus: bevy.input_focus.InputFocus
+) -> bevy.feathers.FeathersTextInput from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let entry = bevy.feathers.FeathersTextInput.spawn(mut ui,parent,move value,
+        bevy.feathers.FeathersTextInputProps { visible_width: .Some(columns) },mut focus)?
+    let _ = ui.modify(entry.container,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(style) {
+            style.grow = 0.0
+            style.shrink = 0.0
+            n.layout_style = .Some(move style)
+        }
+    })
+    let _ = ui.modify(entry.id,{ mut n,_ => n.accessible_label = .Some(label.clone()) })
+    move entry
+}
+
+pub fn ConnectionPanel.spawn(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,sources: InspectorSources,mut focus: bevy.input_focus.InputFocus
+) -> ConnectionPanel from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = bevy.feathers.child(mut ui,parent,bevy.ui.NodeStyle {
+        align_items: .Center,wrap: .Wrap,gap: bevy.ui.Val2.px(8.0,4.0),shrink: 0.0
+    },.Px(0.0))?
+    errdefer { let _ = ui.despawn(id) }
+    let ConnectionAddress { host,main,render } = ConnectionAddress.read(sources)
+    let host_field = address_input(mut ui,id,move host,"Host",18.0,mut focus)?
+    let main_field = address_input(mut ui,id,move main,"Main port",6.0,mut focus)?
+    let render_field = address_input(mut ui,id,move render,"Render port",6.0,mut focus)?
+    let both = toolbar_button(mut ui,id,"Connect",.All,mut focus)?
+    let main_only = toolbar_button(mut ui,id,"Connect (main only)",.All,mut focus)?
+    let local = toolbar_button(mut ui,id,"Local",.All,mut focus)?
+    let main_status = row_label(mut ui,id,"Local")?
+    let render_status = row_label(mut ui,id,"")?
+    ConnectionPanel { id,host: move host_field,main: move main_field,render: move render_field,both,main_only,local,main_status,render_status }
+}
+
+pub fn ConnectionPanel.visit_fields(
+    mut panel: ConnectionPanel,theme: bevy.feathers.ThemeProps,
+    visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()
+) {
+    visit(mut panel.host,theme)
+    visit(mut panel.main,theme)
+    visit(mut panel.render,theme)
+}
+
+pub fn ConnectionPanel.address(panel: ConnectionPanel) -> ConnectionAddress from {} {
+    ConnectionAddress { host: panel.host.field.input.value(),main: panel.main.field.input.value(),render: panel.render.field.input.value() }
+}
+
+pub fn ConnectionPanel.respond(
+    panel: ConnectionPanel,mut sources: InspectorSources,event: bevy.ui_widgets.WidgetResponse
+) -> ConnectionChange {
+    let .Activate(click) = event else { return .Unchanged }
+    let next = if click.entity == panel.local.id { InspectorSources.local() } else {
+        if click.entity != panel.both.id && click.entity != panel.main_only.id { return .Unchanged }
+        let .Some(parsed) = panel.address().parse(if click.entity == panel.both.id { .Both } else { .Main }) else { return .Invalid }
+        move parsed
+    }
+    if next.sources == sources.sources { return .Unchanged }
+    sources = move next
+    .Changed
+}
+
+priv fn connection_status(sources: InspectorSources,kind: WorldKind,c: RemoteConnection) -> str from {} {
+    let .Some(remote) = sources.remote_for(kind) else {
+        if kind == .Render { return "" }
+        if sources.sources.contains(.Local) { return "Local" }
+        return "No sources"
+    }
+    if c.source() is .Some(active) && active == remote { return remote.status_text(c.state) }
+    remote.status_text(.Disconnected)
+}
+
+pub fn ConnectionPanel.refresh(
+    panel: ConnectionPanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,input: bevy.ui_widgets.UiInput,
+    sources: InspectorSources,pair: RemoteConnections
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    for button in [panel.both,panel.main_only,panel.local] { button.refresh(mut ui,input.hovered(ui,button.id))? }
+    update_caption(mut ui,panel.main_status,connection_status(sources,.Main,pair.main.connection))?
+    update_caption(mut ui,panel.render_status,connection_status(sources,.Render,pair.render.connection))?
+}

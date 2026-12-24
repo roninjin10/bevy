@@ -1,0 +1,87 @@
+namespace bevy.remote
+
+/// Each subscription owns its removal cursors. A read by another client
+/// watching the same component must not consume this client's notifications.
+pub struct ComponentWatch {
+    pub entity: bevy.ecs.Entity
+    priv requested: Option<Vec<str>> = .None
+    priv strict: bool = false
+    priv cursors: Map<bevy.ecs.ComponentId,bevy.ecs.RemovalCursor> = Map.new()
+    pub missed: u64 = 0
+}
+
+pub fn ComponentWatch.list(entity: bevy.ecs.Entity) -> ComponentWatch { ComponentWatch { entity } }
+
+pub fn ComponentWatch.get(entity: bevy.ecs.Entity,move components: Vec<str>,strict: bool) -> ComponentWatch from {} {
+    ComponentWatch { entity,requested: .Some(move components),strict }
+}
+
+priv fn watch_key<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,path: str
+) -> Option<bevy.ecs.ComponentId> {
+    if path == NAME_PATH { return .Some(bevy.ecs.NAME) }
+    if path == RESOURCE_PATH { return .Some(bevy.ecs.IS_RESOURCE) }
+    let component = reg.by_path(path)?
+    w.typed_id(component.id)
+}
+
+priv fn removed_count<B>(
+    mut watch: ComponentWatch,w: bevy.ecs.World<B>,key: bevy.ecs.ComponentId,first_only: bool
+) -> u64 {
+    let cursor = watch.cursors.lookup(key) ?? w.removal_cursor(key)
+    let count = 0u64
+    watch.missed += cursor.missed(w)
+    while cursor.read_next(w) is .Some(id) {
+        if watch.entity != id { continue }
+        count += 1
+        if first_only { break }
+    }
+    watch.cursors.insert(key,cursor)
+    count
+}
+
+pub fn ComponentWatch.poll<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut watch: ComponentWatch,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) -> Option<BrpPayload> from {} {
+    if !w.contains(watch.entity) { return .Some(entity_missing(watch.entity)) }
+    if watch.requested.is_some() { return poll_changes(mut watch,w,reg) }
+    let added: Vec<str> = []
+    let removed: Vec<str> = []
+    for path in query_paths(BrpQueryParams { all: true },reg).items() {
+        let .Some(key) = watch_key(w,reg,path) else { continue }
+        if w.is_added(watch.entity,key) { added.push(path.clone()) }
+        for _ in 0..removed_count(mut watch,w,key,false) { removed.push(path.clone()) }
+    }
+    if added.is_empty() && removed.is_empty() { return .None }
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.key("added")
+    out.value(added)
+    out.key("removed")
+    out.value(removed)
+    out.end_object()
+    .Some(json_result(out.finish()))
+}
+
+priv fn poll_changes<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut watch: ComponentWatch,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>
+) -> Option<BrpPayload> from {} {
+    let .Some(requested) = watch.requested.take() else { return .None }
+    defer { watch.requested = .Some(move requested) }
+    let changed: Vec<str> = []
+    let removed: Vec<str> = []
+    let errors = Map.new<str,BrpError>()
+    for path in requested {
+        let .Some(key) = watch_key(w,reg,path) else {
+            let reason = if reg.by_path(path).is_some() { "Unknown component" } else { "Unknown component type" }
+            let failure = BrpError { code: -23402,message: "$reason: `$path`" }
+            if watch.strict { return .Some(.Error(move failure)) }
+            errors.insert(path.clone(),move failure)
+            continue
+        }
+        if w.is_changed(watch.entity,key) { changed.push(path.clone()) }
+        else if removed_count(mut watch,w,key,true) != 0 { removed.push(path.clone()) }
+    }
+    if changed.is_empty() && removed.is_empty() { return .None }
+    .Some(get_components(w,reg,watch.entity,changed,watch.strict,.Some(removed[..]),move errors))
+}

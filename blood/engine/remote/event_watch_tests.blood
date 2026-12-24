@@ -1,0 +1,31 @@
+namespace bevy.remote
+
+@derive(Copy,bevy.ecs.EntityEvent,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect)
+@bevy.reflect.TypePath(module: "game")
+priv struct Hit { entity: bevy.ecs.Entity,damage: u32 }
+
+test "BRP event watch buffers only matching entity events, drains in order and unregisters on close" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.reflect.TypeRegistry.empty()
+    bevy.reflect.TypeRegistry.register<Hit>(mut reg)
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let watch = read_method("world.observe+watch","{\"event\":\"game.Hit\",\"entity\":${a.to_bits()}}")?
+    let events = EventWatch.open<Sample,Hit>(mut w,reg,watch)?
+    let observer = events.observer
+    defer { events.close(mut w); assert !w.contains(observer) }
+    assert events.poll().is_none()
+    for (id,n) in [(b,1u32),(a,2),(b,3),(a,4)] {
+        let request = read_method("world.trigger_event","{\"event\":\"game.Hit\",\"value\":{\"entity\":${id.to_bits()},\"damage\":$n}}")?
+        let result = request.trigger_entity_event<Sample,Hit>(w,reg,{ mut on,mut hit =>
+            events.capture(on.observer(),hit,reg)
+        })
+        assert result is .Result(.Null)
+    }
+    let .Some(.Result(data)) = events.poll() else { assert false; return }
+    assert data.len() == 2
+    assert data.at(0)?.get("damage")?.as_u64() == .Some(2)
+    assert data.at(1)?.get("damage")?.as_u64() == .Some(4)
+    assert events.poll().is_none()
+    assert w.contains(observer)
+}

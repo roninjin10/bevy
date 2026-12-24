@@ -1,0 +1,42 @@
+namespace bevy.remote
+
+test "BRP schedule list and graph expose live topology, indexed accesses, unavailable and empty labels" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let reg = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let key = w.register_component("velocity",.Table)?
+    let server = BrpServer {}
+    let s = bevy.ecs.Schedule.new<u32>()
+    let a = s.add_deferred_system(1)
+    let b = s.add_system(2)
+    let c = s.add_system(3)
+    s.before(a,b)?
+    let group = s.named_set("Simulate")
+    s.in_set(a,group)?
+    s.access(a,bevy.ecs.Access { writes: [key] })?
+    s.access(c,bevy.ecs.Access { reads: [key] })?
+    server.schedules.insert(s.data(w,"Update",{ id => "move$id" })?)
+    server.schedules.unavailable("First")
+    server.schedules.empty("Unused")
+    let response = dispatch(server,w,reg,BrpRequest { method: "schedule.list" })
+    let .Result(labels) = response else { assert false; return }
+    assert labels.get("schedule_labels")?.encode() == "[\"Update\"]"
+    assert labels.get("unavailable_schedule_labels")?.encode() == "[\"First\"]"
+    assert labels.get("empty_schedule_labels")?.encode() == "[\"Unused\"]"
+    let request = BrpRequest { method: "schedule.graph" }
+    assert dispatch(server,w,reg,request) is .Error(e) && e.code == -32602
+    request.params = .Some(std.json.Value.parse("{\"schedule_label\":\"Update\"}")?)
+    let .Result(result) = dispatch(server,w,reg,request) else { assert false; return }
+    let graph = result.get("schedule_data")?
+    assert graph.get("systems")?.len() == 4 && graph.get("name")?.as_str() == .Some("Update")
+    assert graph.get("system_sets")?.at(0)?.get("name")?.as_str() == .Some("Simulate")
+    assert graph.get("hierarchy")?.encode() == "[[0,{\"System\":0}]]"
+    let edges = graph.get("dependency")?
+    assert edges.len() == 3
+    assert edges.at(0)?.at(2)?.get("kind")?.encode() == "\"Strict\""
+    assert edges.at(1)?.at(2)?.get("kind")?.as_str() == .Some("BuildPass")
+    assert graph.get("components")?.at(0)?.get("name")?.as_str() == .Some("velocity")
+    assert graph.get("conflicts")?.at(0)?.get("conflicting_access")?.encode() == "{\"Components\":[0]}"
+    assert graph.get("systems")?.at(0)?.get("filtered_accesses")?.at(0)?.get("access")?.get("writes")?.encode() == "[0]"
+    server.schedules.unavailable("Update")
+    assert dispatch(server,w,reg,request) is .Error(e) && e.code == -23501
+}

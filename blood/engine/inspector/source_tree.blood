@@ -1,0 +1,90 @@
+namespace bevy.inspector
+
+pub fn EntityTreePanel.header_for(panel: EntityTreePanel,source: InspectorSource) -> Option<bevy.feathers.FeathersTreeItem> {
+    .Some(panel.sections.get_view(source)?.header)
+}
+
+pub fn EntityTreePanel.row_for(panel: EntityTreePanel,target: InspectableEntity) -> Option<bevy.feathers.FeathersTreeItem> {
+    panel.sections.get_view(target.source)?.rows.lookup(target.entity)
+}
+
+priv fn prepare_sections(
+    mut panel: EntityTreePanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,sources: InspectorSources,
+    mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    for source in panel.sections.keys() {
+        if sources.sources.contains(source) { continue }
+        let _ = panel.remote_trees.remove(source)
+        let .Some(old) = panel.sections.remove(source) else { continue }
+        let _ = ui.despawn(old.header.id)
+        if focus.get() is .Some(id) && !ui.contains(id) { focus.clear() }
+    }
+    let ordered = sources.ordered()
+    for i in 0..ordered.len() {
+        let source = ordered[i]
+        if !panel.sections.contains(source) {
+            let section = spawn_section(mut ui,panel.tree,source,mut focus)?
+            panel.sections.insert(source.clone(),move section)
+            if source != .Local { panel.remote_trees.insert(source.clone(),EntityTree.new()) }
+        }
+        let .Some(header) = panel.header_for(source) else { fail .MissingComponent }
+        if !(ui.children_view(panel.tree.inner) is .Some(children) && i < children.len() && children[i] == header.id) {
+            ui.insert_child(panel.tree.inner,i,header.id)?
+        }
+    }
+}
+
+pub fn EntityTreePanel.respond_remote(
+    mut panel: EntityTreePanel,response: bevy.ui_widgets.WidgetResponse
+) -> Option<InspectableEntity> from {} {
+    let keys = panel.sections.keys_view()
+    let sections = panel.sections.values_view()
+    for i in 0..keys.len() {
+        let source = keys[i]
+        if source == .Local { continue }
+        match response {
+            .Tree(change) if change.tree == panel.tree.id => {
+                let row = change.selection?
+                if sections[i].targets.lookup(row) is .Some(entity) {
+                    return .Some(InspectableEntity { entity,source: source.clone() })
+                }
+            },
+            .TreeExpand(change) if change.tree == panel.tree.id => {
+                if sections[i].targets.lookup(change.item) is .Some(id) {
+                    let slot = panel.remote_trees.index_of_opt(source)?
+                    let models = panel.remote_trees.values_view_mut()
+                    models[slot].set_expanded(id,change.expanded)
+                    return .None
+                }
+            },
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+pub fn EntityTreePanel.sync_remote<B>(
+    mut panel: EntityTreePanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,sources: InspectorSources,
+    worlds: RemoteWorlds<B>,types: bevy.reflect.TypeRegistry,labels: bevy.dev_tools.LabelResolutionRegistry,
+    selection: Option<InspectableEntity>,mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    prepare_sections(mut panel,mut ui,sources,mut focus)?
+    let query = panel.search.field.input.value()
+    let selected: Option<bevy.ecs.Entity> = .None
+    let note: Option<str> = .None
+    for source in sources.sources.items_view() {
+        let .Remote(address) = source else { continue }
+        let .Some(slot) = panel.remote_trees.index_of_opt(source) else { fail .MissingComponent }
+        let .Some(index) = panel.sections.index_of_opt(source) else { fail .MissingComponent }
+        let models = panel.remote_trees.values_view_mut()
+        let sections = panel.sections.values_view_mut()
+        let target: Option<bevy.ecs.Entity> = if selection is .Some(item) && item.source == source { .Some(item.entity) } else { .None }
+        if address.subapp == .Main { models[slot].sync_remote(worlds.main,types,labels,query,target) }
+        else { models[slot].sync_remote(worlds.render,types,labels,query,target) }
+        if note.is_none() { note = models[slot].note() }
+        let chosen = sync_section(mut sections[index],mut ui,models[slot],target,mut focus,false)?
+        if chosen.is_some() { selected = chosen }
+    }
+    show_line(mut ui,panel.note,note)?
+    select_row(mut ui,panel.tree.id,selected,mut focus)?
+}

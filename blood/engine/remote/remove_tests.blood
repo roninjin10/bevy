@@ -1,0 +1,24 @@
+namespace bevy.remote
+
+test "BRP writes remove only registered components and despawn through an opt in JSON batch" {
+    let w = bevy.ecs.World.new<Sample>()?
+    let r = bevy.ecs.ComponentRegistry.new<Sample>()?
+    let id = w.spawn_typed([.Health(Health { current: 2,max: 3 }),.Flag(true)])?
+    let s = BrpServer {}
+    let key = bevy.reflect.TypeId.of<bool>()
+    let bits = id.to_bits()
+    let invalid = read_method("world.remove_components","{\"entity\":$bits,\"components\":[\"bool\",\"unknown\"]}")?
+    assert write_dispatch(s,mut w,r,invalid) is .Error(e) && e.code == -23402
+    assert w.get_typed(id,key).is_some()
+    let valid = read_method("world.remove_components","{\"entity\":$bits,\"components\":[\"bool\"]}")?
+    assert write_dispatch(s,mut w,r,valid) is .Result(.Null)
+    assert w.get_typed(id,key).is_none() && w.get_typed(id,bevy.reflect.TypeId.of<Health>()).is_some()
+    let read = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"world.list_components\",\"params\":{\"entity\":$bits}}"
+    let remove = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"world.despawn_entity\",\"params\":{\"entity\":$bits}}"
+    let _ = s.handle(w,r,remove)
+    assert w.contains(id)
+    let result = std.json.Value.parse(s.handle_mut(mut w,r,"[$read,$remove,$read]"))?
+    assert result.at(0)?.get("result")?.at(0)?.as_str() == .Some("game.Health")
+    assert result.at(1)?.get("result")?.is_null() && !w.contains(id)
+    assert result.at(2)?.get("error")?.get("code")?.as_i64() == .Some(-23401)
+}

@@ -1,0 +1,114 @@
+namespace bevy.remote
+
+priv fn scalar_schema(mut out: std.json.Writer,entry: bevy.reflect.TypeRegistration) {
+    out.field_str("kind","Value")
+    if entry.attributes.get<bevy.annotations.SerializedAs>() is .Some(wire) {
+        wire_schema(mut out,wire)
+        return
+    }
+    match entry.id.debug_path() {
+        "str" => out.field_str("type","string"),
+        "bool" => out.field_str("type","boolean"),
+        "i8" | "i16" | "i32" | "i64" => out.field_str("type","integer"),
+        "u8" | "u16" | "u32" | "u64" | "bevy.ecs.Entity" => {
+            out.field_str("type","integer")
+            out.field_u64("minimum",0)
+        },
+        "f32" | "f64" => out.field_str("type","number"),
+        _ => {},
+    }
+}
+
+priv fn struct_schema(mut out: std.json.Writer,fields: bevy.reflect.Fields,variant: bool) {
+    out.field_str("type","object")
+    out.field_bool("additionalProperties",false)
+    if fields.len() == 0 && !variant { return }
+    let required: Vec<str> = []
+    out.key("properties")
+    out.begin_object()
+    for i in 0..fields.len() {
+        let .Some(field) = fields.field_at(i) else { continue }
+        let .Some(name) = field.name else { continue }
+        out.key(name)
+        out.begin_object()
+        out.field_str("$$ref","#/${field.ty.paths.path}")
+        out.field_u64("fieldIndex",field.index)
+        schema_annotations(mut out,field.attributes,bevy.reflect.CustomAttributes.new())
+        out.end_object()
+        if !field.ty.id.debug_path().starts_with("std.Option<") { required.push(name.clone()) }
+    }
+    out.end_object()
+    if !required.is_empty() || variant {
+        out.key("required")
+        out.value(required)
+    }
+}
+
+priv fn component_schema<B: bevy.ecs.ComponentSet>(
+    mut out: std.json.Writer,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,id: bevy.reflect.TypeId
+) {
+    let .Some(component) = reg.get(id) else { return }
+    let .Some(key) = w.typed_id(id) else { return }
+    let .Some(kind) = w.storage_type(key) else { return }
+    out.key("componentInfo")
+    out.begin_object()
+    out.field_bool("mutable",!component.immutable)
+    out.field_str("storageType",if kind == .SparseSet { "SparseSet" } else { "Table" })
+    out.field_bool("isSendAndSync",true)
+    out.end_object()
+}
+
+priv fn reflect_names<B>(reg: bevy.ecs.ComponentRegistry<B>,id: bevy.reflect.TypeId) -> Vec<str> from {} {
+    let names: Vec<str> = []
+    if reg.get(id) is .Some(component) {
+        names.push("Component")
+        if component.resource { names.push("Resource") }
+    }
+    if reg.types.has_default(id) { names.push("Default") }
+    if reg.types.is_serializable(id) { names.push("Serialize"); names.push("Deserialize") }
+    move names
+}
+
+priv fn schema_response<B: bevy.ecs.ComponentSet>(
+    w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,request: BrpRequest
+) -> BrpPayload from {} {
+    let .Ok(filter) = try schema_filter(request) else { return invalid_params() }
+    let names: Vec<str> = []
+    for path in reg.types.paths() { names.push(path.clone()) }
+    names.sort()
+    let out = std.json.Writer.new()
+    out.begin_object()
+    out.field_str("$$id","urn:bevy-remote:registry")
+    for path in names {
+        let .Some(entry) = reg.types.get_with_type_path(path) else { continue }
+        let tags = reflect_names(reg,entry.id)
+        if !schema_match(filter,entry,tags) { continue }
+        out.key(path)
+        out.begin_object()
+        out.field_str("shortPath",entry.paths.short_path)
+        out.field_str("typePath",path)
+        if entry.paths.module_path is .Some(name) { out.field_str("modulePath",name) }
+        if entry.paths.crate_name is .Some(name) { out.field_str("crateName",name) }
+        if !tags.is_empty() { out.key("reflectTypes"); out.value(tags) }
+        component_schema(mut out,w,reg,entry.id)
+        type_annotations(mut out,entry)
+        if reg.types.make_default(entry.id) is .Some(value) && (try value.typed_json(reg.types)) is .Ok(text) {
+            let .Ok(_) = try out.field_raw("default",text) else {
+                return .Error(BrpError { code: -32603,message: "Invalid JSON default for ${path}" })
+            }
+        }
+        match entry.info {
+            .Opaque => scalar_schema(mut out,entry),
+            .Struct(fields) => { out.field_str("kind","Struct"); struct_schema(mut out,fields,false) },
+            .Tuple(fields) => { out.field_str("kind","Tuple"); tuple_schema(mut out,fields,false) },
+            .TupleStruct(fields) => { out.field_str("kind","TupleStruct"); tuple_schema(mut out,fields,true) },
+            .Map { key,value } => { out.field_str("kind","Map"); map_schema(mut out,key,value) },
+            .List(item) => item_schema(mut out,item,false),
+            .Set(item) => item_schema(mut out,item,true),
+            .Enum(variants) => enum_schema(mut out,entry,variants),
+        }
+        out.end_object()
+    }
+    out.end_object()
+    json_result(out.finish())
+}

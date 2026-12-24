@@ -1,0 +1,81 @@
+namespace bevy.inspector
+
+test "Inspector remote worlds isolate identical entity bits during simultaneous TCP polls and disconnects" {
+    provide { std.sys.Host } {
+        let game = bevy.ecs.World.new<Data>()?
+        let gpu = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let labels = bevy.dev_tools.LabelResolutionRegistry.new()
+        let id = game.spawn_empty()?
+        assert id == gpu.spawn_empty()?
+        game.insert_input(id,[.Name("Player")])?
+        gpu.insert_input(id,[.Name("Shadow map")])?
+        let a = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move a) }
+        let b = std.sys.Net.listen(std.sys.SocketAddr.localhost(0),std.sys.ListenOptions {})?
+        defer { std.sys.Net.close_quiet(move b) }
+        let port = std.sys.Net.local_port(a)?
+        let render_port = std.sys.Net.local_port(b)?
+        let sources = InspectorSources.remote("127.0.0.1",port,render_port)
+        let pair = RemoteConnections.new()
+        defer { pair.close() }
+        let worlds = RemoteWorlds.new<Data>()?
+        let selection: Option<InspectableEntity> = .None
+        assert pair.bind(sources,mut selection)
+        let deadline = std.sys.Clock.now()+3000000000
+        let now = at_ms(0)
+        for i in 0..2 {
+            while (!pair.main.sent() || !pair.render.sent() || (i == 1 && !pair.stepping.sent())) && std.sys.Clock.now() < deadline {
+                pair.tick(reg,labels,now)
+            }
+            assert pair.main.sent() && pair.render.sent()
+            if i == 1 { assert pair.stepping.sent() }
+            let renderer = bevy.remote.BrpServer { render: true }
+            let peer = std.sys.Net.accept(b)?
+            defer { std.sys.Net.close_quiet(move peer) }
+            renderer.serve_one(peer,gpu,reg)?
+            for _ in 0..(i+1) {
+                let app = std.sys.Net.accept(a)?
+                defer { std.sys.Net.close_quiet(move app) }
+                bevy.remote.BrpServer {}.serve_one(app,game,reg)?
+            }
+            if i == 0 {
+                while (!(pair.main.connection.state is .Connected(_)) || !(pair.render.connection.state is .Connected(_))) && std.sys.Clock.now() < deadline {
+                    pair.tick(reg,labels,now)
+                }
+            }
+        }
+        while (pair.main.connection.is_polling() || pair.render.connection.is_polling() || pair.stepping.busy()) && std.sys.Clock.now() < deadline {
+            pair.tick(reg,labels,now)
+        }
+        assert pair.stepping.status == .Unavailable
+        let changes = worlds.sync(mut pair,reg,mut selection)?
+        assert changes.main.tree && changes.render.tree
+        assert worlds.main.world().name(id) is .Some(name) && name == "Player"
+        assert worlds.render.world().name(id) is .Some(name) && name == "Shadow map"
+        selection = worlds.resolve(pair,.Render,id)
+        assert selection is .Some(item) && item.source is .Remote(src) && src.subapp == .Render
+        assert pair.bind(InspectorSources.remote_main("127.0.0.1",port),mut selection)
+        let removed = worlds.sync(mut pair,reg,mut selection)?
+        assert removed.render.reset && !removed.main.reset && selection.is_none()
+        assert worlds.resolve(pair,.Render,id).is_none() && worlds.resolve(pair,.Main,id).is_some()
+    }
+}
+
+test "Inspector remote worlds reject stale clicks between rebinding and applying a mirror reset" {
+    provide { std.sys.Host } {
+        let worlds = RemoteWorlds.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let pair = RemoteConnections.new()
+        defer { pair.close() }
+        let id = bevy.ecs.Entity.new(4,1)?
+        let selection: Option<InspectableEntity> = .None
+        let _ = pair.bind(InspectorSources.remote_main("localhost",3001),mut selection)
+        connect_demo(mut pair.main.connection,0)?
+        let _ = pair.main.connection.snapshot.set([PolledRow { entity: id,reflected: true }],true)
+        let _ = worlds.sync(mut pair,reg,mut selection)?
+        assert worlds.resolve(pair,.Main,id).is_some()
+        let _ = pair.bind(InspectorSources.remote_main("localhost",3002),mut selection)
+        assert worlds.resolve(pair,.Main,id).is_none()
+    }
+}
