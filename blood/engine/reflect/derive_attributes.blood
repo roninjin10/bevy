@@ -1,0 +1,130 @@
+namespace bevy.reflect
+
+pub fn CustomAttributes.empty() -> CustomAttributes { CustomAttributes {} }
+
+priv fn add_annotation<T: TypePath + GetTypeRegistration>(mut attrs: CustomAttributes,item: T) {
+    // Only called with built-in, cloneable annotations.
+    if (try attrs.insert(item)) is .Err(_) { assert false }
+}
+
+pub fn annotate(name: str,tooltip: str,read_only: bool,unit: str,serialized: str) -> CustomAttributes from {} {
+    let attrs = CustomAttributes {}
+    if !name.is_empty() { add_annotation(mut attrs,bevy.annotations.DisplayName { value: name.clone() }) }
+    if !tooltip.is_empty() { add_annotation(mut attrs,bevy.annotations.Tooltip { value: tooltip.clone() }) }
+    if !unit.is_empty() { add_annotation(mut attrs,bevy.annotations.Unit { value: unit.clone() }) }
+    if read_only { add_annotation(mut attrs,bevy.annotations.ReadOnly {}) }
+    match serialized {
+        "string" => add_annotation(mut attrs,bevy.annotations.STRING),
+        "positive_integer" => add_annotation(mut attrs,bevy.annotations.POSITIVE_INTEGER),
+        "non_zero_integer" => add_annotation(mut attrs,bevy.annotations.NON_ZERO_INTEGER),
+        _ => {},
+    }
+    move attrs
+}
+
+pub fn annotate_range(move attrs: CustomAttributes,low: u64,high: u64) -> CustomAttributes {
+    add_annotation(mut attrs,bevy.annotations.ValueRange { start: std.f64.from_bits(low),end: std.f64.from_bits(high) })
+    move attrs
+}
+
+pub fn annotate_step(move attrs: CustomAttributes,step: u64) -> CustomAttributes {
+    add_annotation(mut attrs,bevy.annotations.Step { value: std.f64.from_bits(step) })
+    move attrs
+}
+
+pub fn annotate_precision(move attrs: CustomAttributes,digits: u64) -> CustomAttributes {
+    add_annotation(mut attrs,bevy.annotations.Precision { value: (digits.to_i64()-2147483648).to_i32() })
+    move attrs
+}
+
+pub fn annotate_field(move field: FieldInfo,move attrs: CustomAttributes) -> FieldInfo {
+    field.attributes = move attrs
+    move field
+}
+
+pub fn annotate_variant(move variant: VariantInfo,move attrs: CustomAttributes) -> VariantInfo {
+    variant.attributes = move attrs
+    move variant
+}
+
+priv fn decimal_bits(key: str,text: str) -> u64 fails { std.meta.Refused } {
+    if text.is_empty() { return 0 }
+    let .Ok(x) = try std.num.parse_f64(text) else {
+        fail std.meta.Refused { field: key.clone(),reason: "expected a decimal number" }
+    }
+    x.to_bits()
+}
+
+priv fn check_schema(serialized: str) fails { std.meta.Refused } {
+    if !serialized.is_empty() && serialized != "string" && serialized != "positive_integer" && serialized != "non_zero_integer" {
+        fail std.meta.Refused { field: "serialized_as",reason: "expected string, positive_integer or non_zero_integer" }
+    }
+}
+
+priv fn check_range(low: str,high: str) fails { std.meta.Refused } {
+    if low.is_empty() != high.is_empty() {
+        fail std.meta.Refused { field: "minimum",reason: "supply both ends of an inclusive range" }
+    }
+}
+
+// The derive builder accepts unsigned literals. Bias the full i32 interval
+// so that zero precision remains distinct from an omitted annotation.
+priv fn check_precision(precision: i64) -> u64 fails { std.meta.Refused } {
+    if precision > 2147483647 || precision < -2147483648 {
+        fail std.meta.Refused { field: "precision",reason: "expected an i32" }
+    }
+    (precision+2147483648).to_u64()
+}
+
+priv fn derive_attributes(
+    mut b: std.meta.Builder,s: std.meta.Schema,args: Vec<std.meta.AttrArg>
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if args.is_empty() {
+        return std.meta.fn_call(mut b,std.meta.declared_use(s,"bevy.reflect.CustomAttributes.empty")?,[])
+    }
+    let name = std.meta.str_lit(mut b,std.meta.attr_str(args,"display_name","")?)
+    let tooltip = std.meta.str_lit(mut b,std.meta.attr_str(args,"tooltip","")?)
+    let locked = std.meta.bool_lit(mut b,std.meta.attr_bool(args,"read_only")?)
+    let unit = std.meta.str_lit(mut b,std.meta.attr_str(args,"unit","")?)
+    let serialized = std.meta.attr_str(args,"serialized_as","")?
+    check_schema(serialized)?
+    let schema = std.meta.str_lit(mut b,serialized)
+    let attrs = std.meta.fn_call(mut b,std.meta.declared_use(s,"bevy.reflect.annotate")?,[
+        std.meta.read_arg(name),std.meta.read_arg(tooltip),std.meta.read_arg(locked),std.meta.read_arg(unit),std.meta.read_arg(schema)
+    ])
+    let low = std.meta.attr_str(args,"minimum","")?
+    let high = std.meta.attr_str(args,"maximum","")?
+    check_range(low,high)?
+    let step = std.meta.attr_str(args,"step","")?
+    if !low.is_empty() {
+        let first = std.meta.u64_lit(mut b,decimal_bits("minimum",low)?)
+        let last = std.meta.u64_lit(mut b,decimal_bits("maximum",high)?)
+        attrs = std.meta.fn_call(mut b,std.meta.declared_use(s,"bevy.reflect.annotate_range")?,[
+            std.meta.CallArg { convention: .Move,value: attrs },std.meta.read_arg(first),std.meta.read_arg(last)
+        ])
+    }
+    if !step.is_empty() {
+        let delta = std.meta.u64_lit(mut b,decimal_bits("step",step)?)
+        attrs = std.meta.fn_call(mut b,std.meta.declared_use(s,"bevy.reflect.annotate_step")?,[
+            std.meta.CallArg { convention: .Move,value: attrs },std.meta.read_arg(delta)
+        ])
+    }
+    for arg in args {
+        if arg.key != "precision" { continue }
+        let digits = std.meta.u64_lit(mut b,check_precision(std.meta.attr_int(args,"precision",0)?)?)
+        attrs = std.meta.fn_call(mut b,std.meta.declared_use(s,"bevy.reflect.annotate_precision")?,[
+            std.meta.CallArg { convention: .Move,value: attrs },std.meta.read_arg(digits)
+        ])
+    }
+    attrs
+}
+
+priv fn attach_attributes(
+    mut b: std.meta.Builder,s: std.meta.Schema,args: Vec<std.meta.AttrArg>,item: std.meta.Expr,constructor: str
+) -> std.meta.Expr fails { std.meta.Refused } {
+    if args.is_empty() { return item }
+    let attrs = derive_attributes(mut b,s,args)?
+    std.meta.fn_call(mut b,std.meta.declared_use(s,constructor)?,[
+        std.meta.CallArg { convention: .Move,value: item },std.meta.CallArg { convention: .Move,value: attrs }
+    ])
+}

@@ -15,6 +15,16 @@ case "$batch_size" in
 esac
 
 mkdir -p .blood/reference
+# Exercise upstream number conversion without building the inspector's UI dependencies.
+writer=../crates/bevy_inspector/src/details_panel/edit.rs
+{
+    printf '%s\n' '#[derive(Clone, Copy)]'
+    sed -n '/^pub enum NumericValue {$/,/^}$/p' ../crates/bevy_ui_widgets/src/numeric.rs
+    sed -n '/^enum FieldWrite {$/,/^}$/p; /^fn assign</,/^}$/p; /^fn write_number_field(/,/^}$/p; /^fn assign_bits</,/^}$/p' "$writer" |
+        sed 's/dyn PartialReflect/dyn Any/g; s/try_downcast_mut/downcast_mut/g'
+} > .blood/reference/inspector_writer.rs
+rustc --edition 2024 verify/inspector_writer.rs -o .blood/reference/inspector_writer
+.blood/reference/inspector_writer > .blood/reference/inspector_writer.bin
 cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin controllers > .blood/reference/controllers.bin
 cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin orbit > .blood/reference/orbit.bin
 cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin transitions > .blood/reference/transitions.bin

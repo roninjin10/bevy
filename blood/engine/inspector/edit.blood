@@ -1,0 +1,73 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub enum FieldWrite { Written, Unchanged, Rejected }
+
+@derive(Copy,Eq)
+pub struct EditOutcome {
+    pub write: FieldWrite = .Rejected
+    pub refresh: bool = true
+}
+
+priv fn prepare(
+    field: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry,value: FieldValue
+) -> Option<bevy.reflect.DynamicValue> from {} needs { bevy.color.ColorMath } {
+    match value {
+        .Label(_) => .None,
+        .Bool(b) => {
+            if !field.represents<bool>() { return .None }
+            .Some(bevy.reflect.DynamicValue.scalar(.Bool(b)))
+        },
+        .Text(text) => {
+            if !field.represents<str>() { return .None }
+            .Some(bevy.reflect.DynamicValue.scalar(.Text(text.clone())))
+        },
+        .Number(n) => {
+            let .Some(s) = field.as_scalar() else { return .None }
+            let .Some(next) = numeric_patch(s,n) else { return .None }
+            .Some(bevy.reflect.DynamicValue.scalar(move next))
+        },
+        .Color(color) => color_patch(field,color),
+        .Variant { variants,selected } => {
+            if selected >= variants.len() { return .None }
+            field.default_variant(reg,variants[selected])
+        },
+    }
+}
+
+/// Validate a proposed edit against the current component, including
+/// inherited read-only flags. Only move the new leaf into a writable path
+/// after conversion succeeds. A clamped edit may need a widget refresh
+/// even when the stored value did not change.
+pub fn edit_field(
+    mut root: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry,path: str,shown: FieldValue
+) -> EditOutcome needs { bevy.color.ColorMath } {
+    let rows = walk_entries(root,reg,.Some(path.clone()))
+    let range: Option<bevy.annotations.ValueRange> = .None
+    for row in rows {
+        if row.path != path { continue }
+        if row.annotations.read_only { return EditOutcome { refresh: false } }
+        range = row.annotations.range
+        break
+    }
+    let field = root.reflect_path(path) catch {
+        bevy.reflect.ReflectPathError.InvalidAccess(_) | bevy.reflect.ReflectPathError.ParseError(_) |
+        bevy.reflect.ReflectPathError.InvalidDowncast => { return EditOutcome {} },
+    }
+    let value = clamp_to_range(shown,range)
+    if value is .Variant { variants,selected } && selected < variants.len() &&
+        field.variant() is .Some(current) && current.name == variants[selected] {
+        return EditOutcome { write: .Unchanged }
+    }
+    let .Some(next) = prepare(field,reg,value) else { return EditOutcome {} }
+    let refresh = true
+    if scalar_value(next) is .Some(after) {
+        refresh = !same_value(shown,after)
+        if scalar_value(field) is .Some(before) && same_value(after,before) {
+            return EditOutcome { write: .Unchanged,refresh }
+        }
+    }
+    let update = try root.modify_path(path,{ mut target => target = std.mem.replace(mut next,bevy.reflect.DynamicValue.tuple([])) })
+    if update is .Err(_) { return EditOutcome {} }
+    EditOutcome { write: .Written,refresh }
+}

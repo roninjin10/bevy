@@ -1,0 +1,86 @@
+namespace bevy.reflect
+
+/// Reflect once when registering and clone an owned prototype for each
+/// construction. A failed conversion leaves the registration unchanged.
+pub fn TypeRegistry.register_default<T: TypePath + GetTypeRegistration + std.Default>(
+    mut reg: TypeRegistry
+) fails { ReflectCloneError } {
+    let value = to_dynamic(std.Default.default<T>())?
+    TypeRegistry.register<T>(mut reg)
+    let .Some(i) = reg.entries.index_of_opt(TypeId.of<T>()) else { assert false; return }
+    let entries = reg.entries.values_view_mut()
+    entries[i].prototype = .Some(move value)
+}
+
+priv fn builtin_default(id: TypeId) -> Option<Scalar> {
+    match id.canonical {
+        "bool" => .Some(.Bool(false)),
+        "str" => .Some(.Text("")),
+        "u8" => .Some(.U8(0)),
+        "u16" => .Some(.U16(0)),
+        "u32" => .Some(.U32(0)),
+        "u64" => .Some(.U64(0)),
+        "i8" => .Some(.I8(0)),
+        "i16" => .Some(.I16(0)),
+        "i32" => .Some(.I32(0)),
+        "i64" => .Some(.I64(0)),
+        "f32" => .Some(.F32(0.0)),
+        "f64" => .Some(.F64(0.0)),
+        _ => .None,
+    }
+}
+
+pub fn TypeRegistry.has_default(reg: TypeRegistry,id: TypeId) -> bool {
+    let .Some(entry) = reg.get(id) else { return false }
+    entry.prototype.is_some() || id.canonical.starts_with("std.Option<") || builtin_default(id).is_some()
+}
+
+pub fn TypeRegistry.make_default(reg: TypeRegistry,id: TypeId) -> Option<DynamicValue> from {} {
+    let .Some(entry) = reg.get(id) else { return .None }
+    if entry.prototype is .Some(item) { return .Some(item.clone()) }
+    if id.canonical.starts_with("std.Option<") {
+        let none = DynamicValue.unit_variant("None",0)
+        none.represented = .Some(Type { id: id.clone(),paths: entry.paths.clone() })
+        return .Some(move none)
+    }
+    if builtin_default(id) is .Some(v) { return .Some(DynamicValue.scalar(move v)) }
+    .None
+}
+
+pub fn DynamicValue.type_info(v: DynamicValue,reg: TypeRegistry) -> Option<view TypeInfo> from { reg } {
+    let .Some(ty) = v.represented else { return .None }
+    reg.get_type_info(ty.id)
+}
+
+pub fn VariantInfo.has_defaults(v: VariantInfo,reg: TypeRegistry) -> bool {
+    for i in 0..v.fields.len() {
+        let .Some(field) = v.fields.field_at(i) else { return false }
+        if !reg.has_default(field.ty.id) { return false }
+    }
+    true
+}
+
+pub fn DynamicValue.default_variant(v: DynamicValue,reg: TypeRegistry,name: str) -> Option<DynamicValue> from {} {
+    if v.kind() != .Enum { return .None }
+    let .Some(.Enum(variants)) = v.type_info(reg) else { return .None }
+    let .Some(index) = variants.index_of(name) else { return .None }
+    let .Some(variant) = variants.variant_at(index) else { return .None }
+    let fields: Vec<DynamicValue> = []
+    let names: Vec<str> = []
+    for i in 0..variant.fields.len() {
+        let .Some(field) = variant.fields.field_at(i) else { return .None }
+        let .Some(item) = reg.make_default(field.ty.id) else { return .None }
+        fields.push(move item)
+        if field.name is .Some(key) { names.push(key.clone()) }
+    }
+    let result = match variant.kind {
+        .Unit => DynamicValue.unit_variant(name.clone(),index),
+        .Tuple => DynamicValue.tuple_variant(name.clone(),index,move fields),
+        .Struct => {
+            if names.len() != fields.len() { return .None }
+            DynamicValue.struct_variant(name.clone(),index,record_value(move names,move fields))
+        },
+    }
+    result.represented = v.represented.clone()
+    .Some(move result)
+}

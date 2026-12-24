@@ -1,0 +1,162 @@
+namespace bevy.gizmos
+
+pub const GIZMO_RENDER_LAYER: u64 = 15
+pub const SHAFT_RADIUS: f32 = 0.015
+pub const SHAFT_LENGTH: f32 = 0.6
+pub const CONE_RADIUS: f32 = 0.05
+pub const CONE_HEIGHT: f32 = 0.2
+pub const SCALE_CUBE_SIZE: f32 = 0.07
+pub const VIEW_CIRCLE_MINOR: f32 = 0.01
+pub const VIEW_RING_MINOR: f32 = 0.01
+pub const INACTIVE_ALPHA: f32 = 0.5
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TransformGizmoMeshMarker { pub axis: TransformGizmoAxis, pub mode: TransformGizmoMode }
+
+pub struct GizmoHandle {
+    pub marker: TransformGizmoMeshMarker
+    pub local: bevy.transform.Transform
+    pub world: bevy.transform.GlobalTransform = bevy.transform.GlobalTransform {}
+    pub visibility: bevy.camera.Visibility = .Hidden
+    pub mesh: u64
+    pub material: u64
+}
+
+/// Mesh indices refer to immutable geometry. Each mode owns one unlit
+/// material per axis, shared by that axis's shaft and tip.
+pub linear struct TransformGizmoOverlay {
+    pub meshes: Vec<bevy.mesh.Mesh>
+    pub materials: Vec<bevy.pbr.StandardMaterial>
+    pub handles: Vec<GizmoHandle>
+    pub layers: bevy.camera.RenderLayers
+    pub root: bevy.transform.Transform = bevy.transform.Transform {}
+    pub visibility: bevy.camera.Visibility = .Hidden
+    pub eye: bevy.transform.Transform = bevy.transform.Transform {}
+    pub camera: bevy.camera.Camera = bevy.camera.Camera { order: 1,clear_color: .None }
+}
+
+priv fn axis_tint(axis: TransformGizmoAxis,highlight: bool,inactive: bool) -> bevy.color.Color {
+    let c = match axis {
+        .X => bevy.color.Srgba { green: 0.0,blue: 0.49 },
+        .Y => bevy.color.Srgba { red: 0.0,blue: 0.49 },
+        .Z => bevy.color.Srgba { red: 0.0,green: 0.49 },
+        .View => bevy.color.Srgba {},
+    }
+    let factor = if highlight { 1.4f32 } else if inactive { INACTIVE_ALPHA } else { 1.0 }
+    .Srgba(bevy.color.Srgba {
+        red: (c.red*factor).min(1.0),green: (c.green*factor).min(1.0),blue: (c.blue*factor).min(1.0)
+    })
+}
+
+priv fn ring_mesh(minor: f32,major: f32) -> bevy.mesh.Mesh from {}
+needs { bevy.math.Trigonometry } fails { bevy.mesh.MeshAccessError } {
+    let builder = bevy.mesh.TorusMeshBuilder { torus: bevy.shape.Torus { minor_radius: minor,major_radius: major } }
+    builder.build()?
+}
+
+priv fn add_axis(
+    mut handles: Vec<GizmoHandle>,marker: TransformGizmoMeshMarker,material: u64
+) {
+    let axis = marker.axis
+    let mode = marker.mode
+    if axis == .View {
+        let index = match mode { .Translate => 4u64,.Rotate => 5,.Scale => 6 }
+        handles.push(GizmoHandle { marker,material,mesh: index,local: bevy.transform.Transform {} })
+        return
+    }
+    let quarter = std.f32.PI*0.5
+    let rotation = match axis {
+        .X => bevy.math.Quat.axis_angle(bevy.math.Z,if mode == .Rotate { quarter } else { -quarter }),
+        .Z => bevy.math.Quat.axis_angle(bevy.math.X,quarter),
+        _ => bevy.math.Quat {},
+    }
+    if mode == .Rotate {
+        handles.push(GizmoHandle { marker,material,mesh: 3,local: bevy.transform.Transform { rotation } })
+        return
+    }
+    let dir = match axis { .X => bevy.math.X,.Y => bevy.math.Y,_ => bevy.math.Z }
+    let shaft = bevy.transform.Transform { translation: dir.scale(AXIS_START_OFFSET+SHAFT_LENGTH*0.5),rotation }
+    let tip = bevy.transform.Transform {
+        translation: dir.scale(AXIS_START_OFFSET+SHAFT_LENGTH+CONE_HEIGHT*0.5),
+        rotation: if mode == .Scale { bevy.math.Quat {} } else { rotation }
+    }
+    handles.push(GizmoHandle { marker,material,mesh: 0,local: shaft })
+    handles.push(GizmoHandle { marker,material,mesh: if mode == .Scale { 2 } else { 1 },local: tip })
+}
+
+pub fn TransformGizmoOverlay.new() -> TransformGizmoOverlay
+needs { bevy.math.Trigonometry } fails { bevy.mesh.MeshAccessError } {
+    let cylinder = bevy.mesh.CylinderMeshBuilder { cylinder: bevy.shape.Cylinder.new(SHAFT_RADIUS,SHAFT_LENGTH) }
+    let cone = bevy.mesh.ConeMeshBuilder { cone: bevy.shape.Cone.new(CONE_RADIUS,CONE_HEIGHT) }
+    let s = SCALE_CUBE_SIZE
+    let big = s*1.5
+    let meshes: Vec<bevy.mesh.Mesh> = [cylinder.build()?,cone.build()?,bevy.mesh.Mesh.from_shape(bevy.shape.Cuboid.new(s,s,s))?,
+        ring_mesh(0.015,ROTATE_RING_RADIUS)?,ring_mesh(VIEW_CIRCLE_MINOR,VIEW_CIRCLE_MAJOR)?,
+        ring_mesh(VIEW_RING_MINOR,VIEW_RING_MAJOR)?,bevy.mesh.Mesh.from_shape(bevy.shape.Cuboid.new(big,big,big))?]
+    let materials = Vec.new_linear<bevy.pbr.StandardMaterial>()
+    let handles: Vec<GizmoHandle> = []
+    for mode in [TransformGizmoMode.Translate,.Rotate,.Scale] {
+        for axis in [TransformGizmoAxis.X,.Y,.Z,.View] {
+            add_axis(mut handles,TransformGizmoMeshMarker { mode,axis },materials.len_linear())
+            let mat = bevy.pbr.StandardMaterial.from_color(axis_tint(axis,false,false))
+            mat.properties.unlit = true
+            mat.properties.cull_mode = .None
+            materials.push_linear(move mat)
+        }
+    }
+    TransformGizmoOverlay { meshes: move meshes,materials: move materials,handles: move handles,
+        layers: bevy.camera.RenderLayers.layer(GIZMO_RENDER_LAYER) }
+}
+
+pub fn TransformGizmoOverlay.deinit(move overlay: TransformGizmoOverlay) {
+    let TransformGizmoOverlay { materials,.. } = move overlay
+    for mat in move materials { mat.release() }
+}
+
+pub fn TransformGizmoOverlay.visible_count(overlay: TransformGizmoOverlay) -> u64 {
+    if overlay.visibility == .Hidden { return 0 }
+    let n = 0u64
+    for handle in overlay.handles { if handle.visibility != .Hidden { n += 1 } }
+    n
+}
+
+pub fn TransformGizmoOverlay.update<B: bevy.ecs.ComponentSet + GizmoCameraSource>(
+    mut overlay: TransformGizmoOverlay,mut tool: TransformGizmoRuntime,w: bevy.ecs.World<B>
+) {
+    overlay.visibility = .Hidden
+    let .Some(focus) = w.typed_id(bevy.reflect.TypeId.of<TransformGizmoFocus>()) else { return }
+    let q = bevy.ecs.Query { filter: .All([.With(focus),.With(bevy.ecs.GLOBAL_TRANSFORM)]) }
+    let .Ok(id) = try w.single(q) else { return }
+    let .Some(global) = w.global_transform(id) else { return }
+    let .Some(camera) = resolve_camera(mut tool,w) else { return }
+    let .Some(component) = w.get_typed(camera,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return }
+    let .Some(main) = GizmoCameraSource.gizmo_camera<B>(component) else { return }
+    let .Some(eye) = w.global_transform(camera) else { return }
+    let .Some((scale,rotation,position)) = eye.to_scale_rotation_translation() else { return }
+    overlay.eye = bevy.transform.Transform { scale,rotation,translation: position }
+    overlay.camera.viewport = main.viewport
+    overlay.visibility = .Inherited
+    let factor = tool.settings.screen_scale_factor
+    let size = if factor > 0.0 { position.sub(global.translation).length()*factor } else { 1.0 }
+    overlay.root = bevy.transform.Transform {
+        translation: global.translation,rotation: gizmo_rotation(global,effective_space(tool.settings)),
+        scale: bevy.math.ONE.scale(size)
+    }
+    let root = overlay.root.compute_affine()
+    let axis = if tool.state.active { tool.state.axis } else { tool.state.hovered_axis }
+    for i in 0..overlay.handles.len() {
+        let marker = overlay.handles[i].marker
+        overlay.handles[i].world = root.mul_transform(overlay.handles[i].local)
+        if marker.mode != tool.settings.mode {
+            overlay.handles[i].visibility = .Hidden
+            continue
+        }
+        overlay.handles[i].visibility = .Inherited
+        let active = axis == .Some(marker.axis)
+        let color = axis_tint(marker.axis,active,tool.state.active && !active)
+        let slot = overlay.handles[i].material
+        if overlay.materials.view_linear()[slot].properties.base_color != color {
+            overlay.materials[slot].properties.base_color = color
+        }
+    }
+}

@@ -1,0 +1,84 @@
+namespace bevy.inspector
+
+@derive(bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "game")
+priv struct Hero {
+    @bevy.reflect.GetTypeRegistration(minimum: "1",maximum: "12")
+    level: u8
+    @bevy.reflect.GetTypeRegistration(read_only)
+    name: str
+    @bevy.reflect.GetTypeRegistration(ignore)
+    @bevy.reflect.FromReflect(ignore)
+    @bevy.reflect.Apply(ignore)
+    cache: u32
+}
+
+@derive(bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum Data {
+    Player(Hero)
+    @bevy.ecs.ReflectComponents(immutable)
+    Locked(bool)
+}
+
+test "Inspector world edits preserve ignored fields and stamp only changed components" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let sources = InspectorSources.local()
+        let index = DetailsIndex.new()
+        let id = w.spawn_empty()?
+        assert w.insert_typed(id,.Player(Hero { level: 2,name: "Mia",cache: 93 }))?
+        let .Some(key) = w.typed_id(bevy.reflect.TypeId.of<Hero>()) else { assert false; return }
+        w.clear_trackers()
+        let edit = FieldEdit { entity: id,component: "game.Hero",path: "level",value: .Number(.I32(2)) }
+        assert index.apply_edit(mut w,reg,sources,edit)?.write == .Unchanged
+        assert !w.is_changed(id,key) && index.inspector_writes.is_empty()
+        edit.value = .Number(.I32(300))
+        let outcome = index.apply_edit(mut w,reg,sources,edit)?
+        assert outcome.write == .Written && outcome.refresh
+        assert w.is_changed(id,key) && !w.is_added(id,key)
+        let .Some(ticks) = w.get_change_ticks_by_id(id,key) else { assert false; return }
+        assert ticks.changed != ticks.added && index.inspector_writes.lookup((id,"game.Hero")) == .Some(ticks.changed)
+        assert w.get_typed(id,bevy.reflect.TypeId.of<Hero>()) is .Some(.Player(p)) && p.cache == 93 && p.level == 12
+        w.clear_trackers()
+        edit.path = "name"
+        edit.value = .Text("other")
+        assert index.apply_edit(mut w,reg,sources,edit)?.write == .Rejected
+        assert !w.is_changed(id,key)
+        assert w.get_typed(id,bevy.reflect.TypeId.of<Hero>()) is .Some(.Player(hero)) && hero.name == "Mia"
+        assert w.despawn(id)
+        assert index.apply_edit(mut w,reg,sources,edit)?.write == .Rejected
+        assert w.get_change_ticks_by_id(id,key).is_none()
+    }
+}
+
+test "Inspector source checks reject remote, stale and immutable component edits" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let local = InspectorSources.local()
+        let remote = InspectorSources.remote("localhost",1000,1001)
+        let index = DetailsIndex.new()
+        let id = w.spawn_empty()?
+        assert w.insert_typed(id,.Locked(true))?
+        assert w.insert_typed(id,.Player(Hero { level: 3,name: "Kai",cache: 5 }))?
+        w.clear_trackers()
+        let edit = FieldEdit { entity: id,component: "bool",path: "",value: .Bool(false) }
+        assert index.apply_edit(mut w,reg,local,edit)?.write == .Rejected
+        edit.component = "game.Hero"
+        edit.path = "level"
+        edit.value = .Number(.I32(4))
+        assert index.apply_edit(mut w,reg,remote,edit)?.write == .Rejected
+        edit.source = .Remote(RemoteSource { host: "localhost",port: 1001,subapp: .Render })
+        assert remote.sources.len() == 2 && remote.sources.contains(edit.source)
+        assert !InspectorSources.remote_main("localhost",1000).sources.contains(edit.source)
+        assert index.apply_edit(mut w,reg,remote,edit)?.write == .Rejected
+        assert index.apply_edit(mut w,reg,local,edit)?.write == .Rejected
+        assert w.get_typed(id,bevy.reflect.TypeId.of<bool>()) is .Some(.Locked(true))
+        assert w.get_typed(id,bevy.reflect.TypeId.of<Hero>()) is .Some(.Player(p)) && p.level == 3
+        edit.source = .Local
+        edit.component = "Unknown"
+        assert index.apply_edit(mut w,reg,local,edit)?.write == .Rejected
+        assert index.inspector_writes.is_empty()
+    }
+}

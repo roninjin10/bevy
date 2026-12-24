@@ -1,0 +1,86 @@
+namespace bevy.inspector
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+@bevy.reflect.GetTypeRegistration(tuple_struct,unit: "rpm",display_name: "Speed")
+priv struct Speed {
+    @bevy.reflect.GetTypeRegistration(minimum: "0.1",maximum: "50.4",step: "0.2")
+    value: u8
+}
+
+@derive(bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+priv struct Motor {
+    @bevy.reflect.GetTypeRegistration(display_name: "Current",step: "2")
+    speed: Speed
+    @bevy.reflect.GetTypeRegistration(read_only)
+    state: Activity
+    @bevy.reflect.GetTypeRegistration(unit: "mm",minimum: "3",maximum: "230")
+    sizes: Vec<Option<u8>>
+}
+
+test "Inspector walk flattens newtypes and inherits only value constraints through lists and Option" {
+    provide { bevy.color.PortableMath } {
+        let registry = bevy.reflect.TypeRegistry.empty()
+        bevy.reflect.TypeRegistry.register<Motor>(mut registry)
+        let data = bevy.reflect.to_dynamic(Motor { speed: Speed { value: 18 },state: .Idle,sizes: [.None,.Some(14)] })?
+        let rows = field_entries(data,registry)
+        assert rows.len() == 6
+        assert rows[0].path == "speed.0" && rows[0].depth == 0 && rows[0].label == "Current"
+        assert rows[0].value == .Number(.I32(18)) && rows[0].limit == .Some(.I32(1,50))
+        assert rows[0].annotations.step == .Some(2.0) && rows[0].annotations.unit == .Some("rpm")
+        assert rows[1].path == "state" && rows[1].value == .Label("At rest") && rows[1].unit_enum
+        assert rows[2].path == "sizes" && rows[2].value == .Label("2 items")
+        assert rows[3].path == "sizes[0]" && rows[3].depth == 1
+        assert rows[3].value == .Variant { variants: ["None","Some"],selected: 0 }
+        assert rows[4].path == "sizes[1]" && rows[4].depth == 1
+        assert rows[5].path == "sizes[1].0" && rows[5].label == "0" && rows[5].depth == 2
+        assert rows[5].value == .Number(.I32(14)) && rows[5].limit == .Some(.I32(3,230))
+        assert rows[5].annotations.unit == .Some("mm")
+        let subset = walk_entries(data,registry,.Some("sizes[1].0"))
+        assert subset == [rows[2].clone(),rows[4].clone(),rows[5].clone()]
+        assert walk_entries(data,registry,.Some("sizesExtra")).is_empty()
+        let flat = field_entries(data.reflect_path("speed")?,registry)
+        assert flat.len() == 1 && flat[0].path == "0" && flat[0].label == "value"
+    }
+}
+
+test "Inspector walk limits collection breadth and nesting and preserves the full item count" {
+    provide { bevy.color.PortableMath } {
+        let reg = bevy.reflect.TypeRegistry.new()
+        let values: Vec<bevy.reflect.DynamicValue> = []
+        for i in 0..20 { values.push(bevy.reflect.DynamicValue.scalar(.U64(i))) }
+        let list = bevy.reflect.DynamicValue.array(move values)
+        let rows = field_entries(list,reg)
+        assert rows.len() == 17 && rows[0].value == .Label("20 items") && rows[16].path == "[15]"
+        assert rows[16].value == .Number(.I64(15)) && rows[16].depth == 0
+        let nested = bevy.reflect.DynamicValue.scalar(.I32(5))
+        for _ in 0..5 { nested = bevy.reflect.DynamicValue.tuple([move nested]) }
+        let tree = field_entries(nested,reg)
+        assert tree.len() == 5 && tree[0].value == .Label("") && tree[4].path == "0.0.0.0.0"
+        assert tree[4].value == .Label("...") && tree[4].depth == 4
+    }
+}
+
+test "Inspector map paths quote numeric and escaped keys, reject unsupported keys and protect set members" {
+    provide { bevy.color.PortableMath } {
+        let registry = bevy.reflect.TypeRegistry.new()
+        let keyed = bevy.reflect.DynamicValue.map(.Text)
+        keyed.insert_key("a\\\"b",bevy.reflect.DynamicValue.scalar(.Bool(true)))?
+        let rows = field_entries(keyed,registry)
+        assert rows[1].path == "[\"a\\\\\\\"b\"]" && rows[1].label == "\"a\\\\\\\"b\""
+        assert keyed.reflect_path(rows[1].path)?.as_scalar() is .Some(.Bool(true))
+        let numbers = bevy.reflect.DynamicValue.map(.I64)
+        numbers.insert_key("-12",bevy.reflect.DynamicValue.scalar(.Text("twelve")))?
+        let numeric = field_entries(numbers,registry)
+        assert numeric[1].path == "[\"-12\"]" && numeric[1].label == "-12" && numeric[1].value == .Text("twelve")
+        let flags = Map.new<bool,u32>()
+        flags.insert(false,42)
+        let hidden = field_entries(bevy.reflect.to_dynamic(flags)?,registry)
+        assert hidden[1].path == "[#0]" && hidden[1].label == "false" && hidden[1].annotations.read_only
+        assert hidden[1].value == .Label("42")
+        let tags = bevy.reflect.DynamicValue.set(.Text)
+        tags.insert_member("blue")?
+        let frozen = field_entries(tags,registry)
+        assert frozen[1].path == "[\"blue\"]" && frozen[1].label == "0" && frozen[1].value == .Label("blue")
+        assert frozen[1].annotations.read_only
+    }
+}

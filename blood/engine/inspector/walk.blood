@@ -1,0 +1,220 @@
+namespace bevy.inspector
+
+pub const MAX_DEPTH: u64 = 4
+pub const MAX_ITEMS: u64 = 16
+
+priv fn join(prefix: str,name: str) -> str from {} {
+    if prefix.is_empty() { name.clone() } else { "$prefix.$name" }
+}
+
+priv fn on_target(path: str,target: Option<str>) -> bool {
+    let .Some(t) = target else { return true }
+    if !t.starts_with(path) { return false }
+    t.len() == path.len() || t.byte(path.len()) == '.' || t.byte(path.len()) == '['
+}
+
+priv fn type_annotations(v: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry) -> FieldAnnotations from {} {
+    let .Some(t) = v.represented_type() else { return FieldAnnotations {} }
+    FieldAnnotations.of_field_type(reg,t.id)
+}
+
+priv fn annotations_at(fields: bevy.reflect.Fields,index: u64) -> FieldAnnotations from {} {
+    let .Some(info) = fields.field_at(index) else { return FieldAnnotations {} }
+    FieldAnnotations.from_attributes(info.attributes)
+}
+
+priv fn field_annotations(
+    v: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry,index: u64
+) -> FieldAnnotations from {} {
+    match v.type_info(reg) {
+        .Some(.Struct(fields)) | .Some(.TupleStruct(fields)) => annotations_at(fields,index),
+        .Some(.Enum(variants)) => {
+            if v.variant() is .Some(current) && variants.variant(current.name) is .Some(info) {
+                return annotations_at(info.fields,index)
+            }
+            FieldAnnotations {}
+        },
+        _ => FieldAnnotations {},
+    }
+}
+
+priv fn key_text(key: bevy.reflect.Key) -> Option<str> from {} {
+    match key {
+        .Bool(_) | .Entity(_) => .None,
+        .Text(s) => .Some(s.clone()),
+        .U8(x) => .Some("$x"),
+        .U16(x) => .Some("$x"),
+        .U32(x) => .Some("$x"),
+        .U64(x) => .Some("$x"),
+        .I8(x) => .Some("$x"),
+        .I16(x) => .Some("$x"),
+        .I32(x) => .Some("$x"),
+        .I64(x) => .Some("$x"),
+    }
+}
+
+priv fn key_label(key: bevy.reflect.Key) -> str from {} {
+    match key {
+        .Text(s) => {
+            let out = std.text.Builder.new()
+            out.push_str("\"")
+            let i = 0u64
+            while i < s.len() {
+                let c = std.text.scalar_at(s,i)
+                i += std.text.scalar_len(s.byte(i))
+                match c {
+                    0 => out.push_str("\\0"),
+                    9 => out.push_str("\\t"),
+                    10 => out.push_str("\\n"),
+                    13 => out.push_str("\\r"),
+                    34 | 92 => { out.push_str("\\"); let _ = out.push_scalar(c) },
+                    _ => {
+                        if c < 32 || (c >= 127 && c <= 160) {
+                            out.push_str("\\u{")
+                            out.push_str(std.text.fmt_hex_u64(c.to_u64(),1))
+                            out.push_str("}")
+                        } else { let _ = out.push_scalar(c) }
+                    },
+                }
+            }
+            out.push_str("\"")
+            out.finish()
+        },
+        .Bool(b) => if b { "true" } else { "false" },
+        .Entity(id) => id.display(),
+        _ => key_text(key) ?? "",
+    }
+}
+
+priv struct Location {
+    path: str = ""
+    label: str = "value"
+    depth: u64 = 0
+    root: bool = false
+    annotations: FieldAnnotations = FieldAnnotations {}
+}
+
+priv fn Location.entry(move loc: Location,move value: FieldValue) -> FieldEntry needs { bevy.color.ColorMath } {
+    let row = FieldEntry { path: move loc.path,label: move loc.label,depth: loc.depth,value: move value,annotations: move loc.annotations }
+    if row.annotations.read_only { return row.into_read_only() }
+    move row
+}
+
+priv fn collection_location(
+    v: bevy.reflect.DynamicValue,i: u64,prefix: str,depth: u64,parent: FieldAnnotations
+) -> Location from {} {
+    let loc = Location { label: "$i",depth,annotations: parent.value_constraints() }
+    loc.annotations.read_only = parent.read_only || v.kind() == .Set
+    if v.key_at(i) is .Some(key) {
+        if v.kind() == .Map { loc.label = key_label(key) }
+        if key_text(key) is .Some(text) {
+            let path = bevy.reflect.ParsedPath {}
+            path.push(.Key(move text))
+            loc.path = "$prefix${path.display()}"
+        } else {
+            loc.path = "$prefix[#$i]"
+            loc.annotations.read_only = true
+        }
+    } else { loc.path = "$prefix[$i]" }
+    move loc
+}
+
+priv fn visit_children(
+    v: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry,target: Option<str>,
+    parent: Location,mut rows: Vec<FieldEntry>
+) needs { bevy.color.ColorMath } {
+    let depth = if parent.root { 0u64 } else { parent.depth+1 }
+    let is_option = v.represented_type() is .Some(ty) && ty.paths.path.starts_with("std.Option<")
+    match v.kind() {
+        .List | .Array | .Set | .Map => {
+            for i in 0..std.num.min(v.len(),MAX_ITEMS) {
+                let .Some(child) = v.item_at(i) else { continue }
+                let loc = collection_location(v,i,parent.path,depth,parent.annotations)
+                if on_target(loc.path,target) { visit(child,reg,target,move loc,mut rows) }
+            }
+        },
+        .Struct | .TupleStruct | .Tuple | .Enum => {
+            for i in 0..v.len() {
+                let .Some(child) = v.field_at(i) else { continue }
+                let name: str = if v.name_at(i) is .Some(key) { key.to_owned() } else { "$i" }
+                let path = join(parent.path,name)
+                if !on_target(path,target) { continue }
+                let a = field_annotations(v,reg,i)
+                if is_option { a = a.with_fallback(parent.annotations.value_constraints()) }
+                if parent.annotations.read_only { a.read_only = true }
+                let loc = Location { path: move path,label: move name,depth,annotations: move a }
+                visit(child,reg,target,move loc,mut rows)
+            }
+        },
+        .Opaque => {},
+    }
+}
+
+priv fn summary(v: bevy.reflect.DynamicValue) -> str from {} {
+    match v.kind() {
+        .List | .Array | .Set | .Map => "${v.len()} items",
+        .Enum => {
+            if v.variant() is .Some(active) { return active.name.clone() }
+            ""
+        },
+        .Opaque => {
+            if v.represented_type() is .Some(ty) { return ty.paths.short_path.clone() }
+            v.reflect_type_path()
+        },
+        _ => "",
+    }
+}
+
+priv fn visit(
+    v: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry,target: Option<str>,
+    move loc: Location,mut rows: Vec<FieldEntry>
+) needs { bevy.color.ColorMath } {
+    loc.annotations = loc.annotations.with_fallback(type_annotations(v,reg))
+    if v.kind() == .TupleStruct && v.len() == 1 && v.field_at(0) is .Some(inner) {
+        loc.path = join(loc.path,"0")
+        loc.annotations = loc.annotations.with_fallback(field_annotations(v,reg,0))
+        visit(inner,reg,target,move loc,mut rows)
+        return
+    }
+    if loc.annotations.display_name is .Some(name) { loc.label = name.clone() }
+    if loc.depth >= MAX_DEPTH {
+        rows.push(loc.entry(.Label("...")))
+        return
+    }
+    if v.represented_type() is .Some(ty) && ty.paths.path.starts_with("bevy.asset.Handle<") {
+        rows.push(loc.entry(.Label(ty.paths.short_path.clone())))
+        return
+    }
+    if scalar_value(v) is .Some(value) {
+        let row = loc.entry(move value)
+        if row.value is .Number(n) && v.as_scalar() is .Some(s) {
+            row.limit = narrowed_limit(integer_limit(s),row.annotations.range,n)
+        }
+        rows.push(move row)
+        return
+    }
+    if variants_for(v,reg) is .Some(value) {
+        if loc.root && loc.annotations.display_name.is_none() { loc.label = "variant" }
+        let row = loc.clone().entry(move value)
+        row.unit_enum = is_unit_enum(v,reg)
+        rows.push(move row)
+    } else {
+        let label = summary(v)
+        if !loc.root || !label.is_empty() { rows.push(loc.clone().entry(.Label(move label))) }
+    }
+    visit_children(v,reg,target,loc,mut rows)
+}
+
+pub fn walk_entries(
+    value: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry,target: Option<str>
+) -> Vec<FieldEntry> from {} needs { bevy.color.ColorMath } {
+    let rows: Vec<FieldEntry> = []
+    visit(value,reg,target,Location { root: true },mut rows)
+    move rows
+}
+
+pub fn field_entries(
+    value: bevy.reflect.DynamicValue,reg: bevy.reflect.TypeRegistry
+) -> Vec<FieldEntry> from {} needs { bevy.color.ColorMath } {
+    walk_entries(value,reg,.None)
+}

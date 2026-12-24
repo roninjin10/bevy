@@ -1,0 +1,72 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq,Hash)
+pub enum WorldKind { Main, Render }
+
+@derive(Eq,Hash)
+pub struct RemoteSource {
+    pub host: str
+    pub port: u16
+    pub subapp: WorldKind = .Main
+}
+
+@derive(Eq,Hash)
+pub enum InspectorSource { Local, Remote(RemoteSource) }
+
+pub struct InspectorSources { pub sources: Set<InspectorSource> }
+
+pub fn InspectorSources.local() -> InspectorSources {
+    let sources = Set.new<InspectorSource>()
+    let _ = sources.insert(.Local)
+    InspectorSources { sources: move sources }
+}
+
+pub fn InspectorSources.remote_main(host: str,port: u16) -> InspectorSources from {} {
+    let sources = Set.new<InspectorSource>()
+    let _ = sources.insert(.Remote(RemoteSource { host: host.clone(),port }))
+    InspectorSources { sources: move sources }
+}
+
+pub fn InspectorSources.remote(host: str,main_port: u16,render_port: u16) -> InspectorSources from {} {
+    let result = InspectorSources.remote_main(host,main_port)
+    let _ = result.sources.insert(.Remote(RemoteSource { host: host.clone(),port: render_port,subapp: .Render }))
+    move result
+}
+
+@derive(Eq,Hash)
+pub struct InspectableEntity { pub entity: bevy.ecs.Entity,pub source: InspectorSource = .Local }
+
+pub struct FieldEdit {
+    pub entity: bevy.ecs.Entity
+    pub source: InspectorSource = .Local
+    pub component: str
+    pub path: str
+    pub value: FieldValue
+}
+
+pub struct DetailsIndex {
+    priv inspector_writes: Map<(bevy.ecs.Entity,str),bevy.ecs.Tick>
+}
+
+pub fn DetailsIndex.new() -> DetailsIndex {
+    DetailsIndex { inspector_writes: Map.new() }
+}
+
+pub fn DetailsIndex.apply_edit<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Storable>(
+    mut index: DetailsIndex,mut w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    sources: InspectorSources,edit: FieldEdit
+) -> EditOutcome needs { bevy.color.ColorMath } fails { bevy.ecs.ReflectComponentError } {
+    let ignored = EditOutcome { refresh: false }
+    if !sources.sources.contains(edit.source) || edit.source != .Local { return ignored }
+    let .Some(component) = reg.by_path(edit.component) else { return ignored }
+    if component.immutable || !w.contains(edit.entity) { return ignored }
+    let .Some(data) = component.reflect(w,edit.entity)? else { return EditOutcome {} }
+    let result = edit_field(mut data,reg.types,edit.path,edit.value)
+    if result.write == .Written {
+        component.apply(mut w,edit.entity,data)?
+        if w.typed_id(component.id) is .Some(key) && w.get_change_ticks_by_id(edit.entity,key) is .Some(ticks) {
+            index.inspector_writes.insert((edit.entity,edit.component.clone()),ticks.changed)
+        }
+    }
+    result
+}

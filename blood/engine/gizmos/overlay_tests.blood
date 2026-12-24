@@ -1,0 +1,77 @@
+namespace bevy.gizmos
+
+test "Transform overlay shares seven shapes and twelve materials across eighteen handles" {
+    provide { bevy.math.PortableTrig } {
+        let overlay = TransformGizmoOverlay.new()?
+        defer { overlay.deinit() }
+        assert overlay.meshes.len() == 7 && overlay.materials.len_linear() == 12
+        assert overlay.handles.len() == 18 && overlay.visibility == .Hidden
+        assert overlay.camera.order == 1 && overlay.camera.clear_color is .None
+        assert overlay.layers.intersects(bevy.camera.RenderLayers.layer(15))
+        assert !overlay.layers.intersects(bevy.camera.RenderLayers.default_layers())
+        let x = overlay.handles[0]
+        let tip = overlay.handles[1]
+        assert x.marker.axis == .X && x.marker.mode == .Translate && x.material == tip.material
+        assert x.mesh == overlay.handles[11].mesh && x.material != overlay.handles[11].material
+        assert x.local.translation == bevy.math.X.scale(0.5)
+        assert (tip.local.translation.x-0.9).abs() < 0.000001
+        assert x.local.rotation.apply(bevy.math.Y).sub(bevy.math.X).length() < 0.000001
+        assert overlay.handles[7].local.rotation.apply(bevy.math.Y).add(bevy.math.X).length() < 0.000001
+        assert overlay.handles[17].marker.axis == .View
+        for handle in overlay.handles { assert handle.visibility == .Hidden }
+        for mesh in overlay.meshes { assert mesh.count_vertices()? > 0 }
+        for material in overlay.materials.view_linear() {
+            assert material.properties.unlit && material.properties.cull_mode.is_none()
+        }
+    }
+}
+
+test "Transform overlay follows focus and camera, highlights hovered handles and dims inactive axes" {
+    provide { bevy.math.PortableTrig,bevy.color.PortableMath } {
+        let overlay = TransformGizmoOverlay.new()?
+        defer { overlay.deinit() }
+        let w = bevy.ecs.World.new<TransformGizmoComponent>()?
+        let tool = TransformGizmoRuntime {}
+        let view = bevy.camera.Viewport { physical_size: bevy.math.UVec2.new(320,200) }
+        let camera = w.spawn_typed([.Camera(bevy.camera.Camera { viewport: .Some(view) })])?
+        let eye = bevy.transform.GlobalTransform { translation: bevy.math.Vec3.new(2.0,0.0,20.0) }
+        w.insert_spatial(camera,[.GlobalTransform(eye)])?
+        overlay.update(mut tool,w)
+        assert overlay.visibility == .Hidden
+        let id = w.spawn_typed([.Focus(TransformGizmoFocus {})])?
+        let target = bevy.transform.Transform { translation: bevy.math.X.scale(2.0),
+            rotation: bevy.math.Quat.axis_angle(bevy.math.Z,1.0) }
+        w.insert_spatial(id,[.GlobalTransform(target.compute_affine())])?
+        tool.state.hovered_axis = .Some(.X)
+        overlay.update(mut tool,w)
+        assert overlay.visibility == .Inherited && overlay.visible_count() == 7
+        assert overlay.camera.viewport == .Some(view) && overlay.eye.translation == eye.translation
+        assert overlay.root.scale == bevy.math.ONE.scale(2.0) && overlay.root.rotation == bevy.math.Quat {}
+        assert overlay.handles[0].world.translation == bevy.math.X.scale(3.0)
+        let colors = overlay.materials.view_linear()
+        assert colors[0].properties.base_color.to_srgba().blue == 0.49f32*1.4
+        assert colors[1].properties.base_color.to_srgba().green == 1.0
+        tool.settings.mode = .Rotate
+        tool.settings.screen_scale_factor = 0.0
+        tool.state.active = true
+        tool.state.axis = .Some(.View)
+        overlay.update(mut tool,w)
+        assert overlay.visible_count() == 4 && overlay.root.scale == bevy.math.ONE
+        assert overlay.handles[0].visibility == .Hidden && overlay.handles[7].visibility == .Inherited
+        let dim = overlay.materials.view_linear()[4].properties.base_color.to_srgba()
+        assert dim.red == 0.5 && dim.alpha == 1.0
+        assert overlay.materials.view_linear()[7].properties.base_color.to_srgba().red == 1.0
+        tool.settings.mode = .Scale
+        overlay.update(mut tool,w)
+        assert overlay.visible_count() == 7
+        assert overlay.root.rotation.apply(bevy.math.X).sub(target.rotation.apply(bevy.math.X)).length() < 0.00001
+        let second = w.spawn_typed([.Camera(bevy.camera.Camera {})])?
+        w.insert_spatial(second,[.GlobalTransform(eye)])?
+        overlay.update(mut tool,w)
+        assert overlay.visible_count() == 0 && tool.camera_status == .Ambiguous
+        assert w.despawn(second)
+        assert w.despawn(id)
+        overlay.update(mut tool,w)
+        assert overlay.visible_count() == 0
+    }
+}

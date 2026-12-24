@@ -1,0 +1,58 @@
+namespace bevy.inspector
+
+test "Inspector edits clamp annotated paths and preserve data on failed and read-only writes" {
+    provide { bevy.color.PortableMath } {
+        let reg = bevy.reflect.TypeRegistry.empty()
+        bevy.reflect.TypeRegistry.register<Motor>(mut reg)
+        let root = bevy.reflect.to_dynamic(Motor { speed: Speed { value: 18 },state: .Idle,sizes: [.None,.Some(14)] })?
+        let reset = edit_field(mut root,reg,"speed.0",.Number(.I32(900)))
+        assert reset.write == .Written && reset.refresh
+        assert root.reflect_path("speed.0")?.as_scalar() is .Some(.U8(50))
+        let same = edit_field(mut root,reg,"speed.0",.Number(.I32(50)))
+        assert same.write == .Unchanged && !same.refresh
+        let changed = edit_field(mut root,reg,"sizes[1].0",.Number(.I32(60)))
+        assert changed.write == .Written && !changed.refresh
+        assert edit_field(mut root,reg,"sizes[1].0",.Number(.F32(4.25))).write == .Rejected
+        assert edit_field(mut root,reg,"sizes[1].0",.Text("12")).write == .Rejected
+        assert root.reflect_path("sizes[1].0")?.as_scalar() is .Some(.U8(60))
+        assert edit_field(mut root,reg,"sizes[7]",.Bool(true)).write == .Rejected
+        let moving = FieldValue.Variant { variants: ["Moving"],selected: 0 }
+        assert edit_field(mut root,reg,"state",moving).write == .Rejected
+        assert root.reflect_path("state")?.variant() is .Some(v) && v.name == "Idle"
+        let enable = FieldValue.Variant { variants: ["Some"],selected: 0 }
+        let added = edit_field(mut root,reg,"sizes[0]",enable)
+        assert added.write == .Written && added.refresh
+        assert root.reflect_path("sizes[0].0")?.as_scalar() is .Some(.U8(0))
+        assert edit_field(mut root,reg,"sizes[0]",enable).write == .Unchanged
+        assert edit_field(mut root,reg,"sizes[0]",moving).write == .Rejected
+        assert edit_field(mut root,reg,"sizes[0].0",.Number(.I32(-8))).write == .Written
+        assert root.reflect_path("sizes[0].0")?.as_scalar() is .Some(.U8(3))
+    }
+}
+
+test "Inspector edits handle scalar roots and escaped map entries and reject set mutations" {
+    provide { bevy.color.PortableMath } {
+        let reg = bevy.reflect.TypeRegistry.new()
+        let flag = bevy.reflect.DynamicValue.scalar(.Bool(true))
+        assert edit_field(mut flag,reg,"",.Bool(false)).write == .Written
+        assert flag.as_scalar() is .Some(.Bool(false))
+        let gain = bevy.reflect.DynamicValue.scalar(.F64(0.0))
+        assert edit_field(mut gain,reg,"",.Number(.F32(-0.0))).write == .Written
+        assert edit_field(mut gain,reg,"",.Number(.F64(-0.0))).write == .Unchanged
+        assert edit_field(mut gain,reg,"",.Number(.F64(std.f64.NAN))).write == .Rejected
+        let map = bevy.reflect.DynamicValue.map(.Text)
+        map.insert_key("a\"b",bevy.reflect.DynamicValue.scalar(.Text("old")))?
+        let path = "[\"a\\\"b\"]"
+        assert edit_field(mut map,reg,path,.Text("café")).write == .Written
+        assert map.reflect_path(path)?.as_scalar() is .Some(.Text(text)) && text == "café"
+        let set = bevy.reflect.DynamicValue.set(.Text)
+        set.insert_member("red")?
+        assert edit_field(mut set,reg,"[\"red\"]",.Text("blue")).write == .Rejected
+        let color = bevy.reflect.to_dynamic(bevy.color.Color.Hsla(bevy.color.Hsla { hue: 90.0,saturation: 0.5,lightness: 0.2,alpha: 1.0 }))?
+        let purple = bevy.color.Color.Srgba(bevy.color.Srgba.rgba_u8(90,48,255,255))
+        let tint = edit_field(mut color,reg,"",.Color(purple))
+        assert tint.write == .Written && !tint.refresh
+        assert scalar_value(color) == .Some(.Color(purple.convert(.Hsla)))
+        assert edit_field(mut color,reg,"",.Color(purple)).write == .Unchanged
+    }
+}

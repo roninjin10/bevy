@@ -1,0 +1,54 @@
+namespace bevy.inspector
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+priv struct Distance { value: f32 }
+impl std.Default for Distance { fn default() -> Self { Distance { value: 4.5 } } }
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+priv enum Travel {
+    Stationary
+    Unknown(Distance)
+    Move { steps: i32,speed: f32 }
+    Wait(Option<u8>)
+}
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+priv enum Only { One(Distance) }
+
+test "Inspector variants keep the current value and require registered defaults for every new field" {
+    let registry = bevy.reflect.TypeRegistry.empty()
+    bevy.reflect.TypeRegistry.register<Travel>(mut registry)
+    let current = bevy.reflect.to_dynamic(Travel.Move { steps: 7,speed: 0.7 })?
+    let listed = variants_for(current,registry)
+    assert listed == .Some(.Variant { variants: ["Stationary","Move","Wait"],selected: 1 })
+    assert !is_unit_enum(current,registry)
+    assert current.default_variant(registry,"Unknown").is_none()
+    assert current.default_variant(registry,"Missing").is_none()
+    let .Some(fields) = current.default_variant(registry,"Move") else { assert false; return }
+    assert fields.reflect_path("steps")?.as_scalar() is .Some(.I32(0))
+    assert fields.reflect_path("speed")?.as_scalar() is .Some(.F32(x)) && x == 0.0
+    let .Some(wait) = current.default_variant(registry,"Wait") else { assert false; return }
+    assert wait.reflect_path("0")?.represents<Option<u8>>()
+    let .Some(v) = wait.reflect_path("0")?.variant() else { assert false; return }
+    assert v.name == "None"
+    let payload = bevy.reflect.to_dynamic(Travel.Unknown(Distance { value: 8.0 }))?
+    assert variants_for(payload,registry) == .Some(.Variant { variants: ["Stationary","Unknown","Move","Wait"],selected: 1 })
+    bevy.reflect.TypeRegistry.register_default<Distance>(mut registry)?
+    let .Some(created) = current.default_variant(registry,"Unknown") else { assert false; return }
+    assert created.reflect_path("0.value")?.as_scalar() is .Some(.F32(y)) && y == 4.5
+    assert created.represents<Travel>()
+    assert variants_for(current,registry) == .Some(.Variant { variants: ["Stationary","Unknown","Move","Wait"],selected: 2 })
+}
+
+test "Inspector treats all-unit variants as selectors and suppresses lone data choices" {
+    let registry = bevy.reflect.TypeRegistry.new()
+    bevy.reflect.TypeRegistry.register<Only>(mut registry)
+    bevy.reflect.TypeRegistry.register<Activity>(mut registry)
+    let only = bevy.reflect.to_dynamic(Only.One(Distance { value: 1.0 }))?
+    assert variants_for(only,registry).is_none()
+    let chosen = bevy.reflect.to_dynamic(Activity.Idle)?
+    assert is_unit_enum(chosen,registry)
+    assert variants_for(chosen,registry) == .Some(.Variant { variants: ["Idle","Moving"],selected: 0 })
+    let bare = bevy.reflect.DynamicValue.unit_variant("Idle",0)
+    assert !is_unit_enum(bare,registry) && variants_for(bare,registry).is_none()
+}

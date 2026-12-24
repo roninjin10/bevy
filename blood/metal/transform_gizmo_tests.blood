@@ -1,0 +1,72 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "Metal transform overlay preserves scene color and draws only the chosen mode in its viewport" {
+    provide { Metal,bevy.math.PortableTrig,bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let plugin = bevy.image.ImagePlugin.default_nearest()
+        let target = d.create_image(bevy.image.Image.new_target_texture(320,256,.Rgba8Unorm,.None)?,plugin)?
+        defer { target.release() }
+        let depth = d.create_depth(320,256)?
+        defer { depth.release() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        images.insert(bevy.asset.AssetId.default_id<bevy.image.Image>(),bevy.image.Image.default())?
+        let events = images.drain_events()
+        let gpu_images = GpuImages.new()
+        defer { gpu_images.release() }
+        gpu_images.sync(d,plugin,mut images,events)?
+        let overlay = bevy.gizmos.TransformGizmoOverlay.new()?
+        defer { overlay.deinit() }
+        let prepared = d.prepare_transform_gizmo(overlay,.Rgba8Unorm)?
+        defer { prepared.release() }
+        let w = bevy.ecs.World.new<bevy.gizmos.TransformGizmoComponent>()?
+        let tool = bevy.gizmos.TransformGizmoRuntime {}
+        tool.settings.screen_scale_factor = 0.30
+        let viewport = bevy.camera.Viewport {
+            physical_position: bevy.math.UVec2.new(64,0),physical_size: bevy.math.UVec2.new(256,256)
+        }
+        let cam = w.spawn_typed([.Camera(bevy.camera.Camera { viewport: .Some(viewport) })])?
+        let eye = bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(4.0) }
+        w.insert_spatial(cam,[.GlobalTransform(eye)])?
+        overlay.update(mut tool,w)
+        assert d.draw_transform_gizmo(mut target,mut depth,prepared,overlay,gpu_images)? == 0
+        let id = w.spawn_typed([.Focus(bevy.gizmos.TransformGizmoFocus {})])?
+        w.insert_spatial(id,[.GlobalTransform(bevy.transform.GlobalTransform {})])?
+        let oblique = false
+        for mode in [bevy.gizmos.TransformGizmoMode.Translate,.Rotate,.Scale,.Scale] {
+            d.clear_texture(mut target,0,0,ClearColor { blue: 0.25 })?
+            tool.settings.mode = mode
+            overlay.update(mut tool,w)
+            let count = d.draw_transform_gizmo(mut target,mut depth,prepared,overlay,gpu_images)?
+            assert count == (if mode == .Rotate { 4 } else { 7 })
+            let bytes = target.read(0,0)?
+            let red = 0u64
+            let green = 0u64
+            let white = 0u64
+            for i in 0..(bytes.len()/4) {
+                let r = bytes[4*i]
+                let g = bytes[4*i+1]
+                let b = bytes[4*i+2]
+                if i%320 < 64 { assert r == 0 && g == 0 && b == 64 }
+                if r == 255 && g == 0 { red += 1 }
+                if g == 255 && r == 0 { green += 1 }
+                if r == 255 && g == 255 && b == 255 { white += 1 }
+            }
+            assert red > 10
+            assert green > 10
+            if mode == .Scale && !oblique {
+                // A head-on Z tip is closer than the center cube. Their shared
+                // depth buffer must preserve the blue tip even though white draws last.
+                let center = (128u64*320+192)*4
+                assert bytes[center..center+4] == [0u8,52,255,255]
+                assert white == 0
+                let rotated = bevy.transform.Transform { translation: bevy.math.Vec3.new(2.0,2.0,4.0) }
+                rotated.look_at(bevy.math.ZERO,bevy.math.Y)
+                w.insert_spatial(cam,[.GlobalTransform(rotated.compute_affine())])?
+                oblique = true
+            } else { assert white > 10 }
+        }
+    }
+}

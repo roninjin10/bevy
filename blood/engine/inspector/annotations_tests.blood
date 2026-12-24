@@ -1,0 +1,64 @@
+namespace bevy.inspector
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+@bevy.reflect.GetTypeRegistration(display_name: "Velocity",unit: "m/s",step: "0.5",precision: 2,read_only)
+priv struct Velocity { value: f64 }
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+priv struct Body {
+    @bevy.reflect.GetTypeRegistration(display_name: "Speed",step: "1",minimum: "1.2",maximum: "8.7")
+    speed: Velocity
+}
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration)
+@bevy.reflect.GetTypeRegistration(display_name: "State")
+priv enum Activity {
+    @bevy.reflect.GetTypeRegistration(display_name: "At rest")
+    Idle
+    Moving
+}
+
+test "Inspector field annotations override type hints and forward only constraints to collection items" {
+    let registry = bevy.reflect.TypeRegistry.empty()
+    bevy.reflect.TypeRegistry.register<Body>(mut registry)
+    bevy.reflect.TypeRegistry.register<Activity>(mut registry)
+    let ty = bevy.reflect.TypeId.of<Velocity>()
+    let all = FieldAnnotations.of_type(registry,ty)
+    assert all.display_name == .Some("Velocity") && all.read_only && all.step == .Some(0.5)
+    let .Some(.Struct(fields)) = registry.get_type_info(bevy.reflect.TypeId.of<Body>()) else { assert false; return }
+    let .Some(speed) = fields.field("speed") else { assert false; return }
+    let inherited = FieldAnnotations.of_field_type(registry,speed.ty.id)
+    assert inherited.display_name.is_none() && inherited.unit == .Some("m/s")
+    let merged = FieldAnnotations.from_attributes(speed.attributes).with_fallback(move inherited)
+    assert merged.step == .Some(1.0) && merged.unit == .Some("m/s") && merged.precision == .Some(2)
+    assert merged.read_only && merged.display_name == .Some("Speed")
+    let constraints = merged.value_constraints()
+    assert !constraints.read_only && constraints.display_name.is_none()
+    assert constraints.step == .Some(1.0) && constraints.range == merged.range && constraints.unit == merged.unit
+    let labels = FieldAnnotations.of_field_type(registry,bevy.reflect.TypeId.of<Activity>())
+    assert labels.display_name.is_none() && labels.variant_label("Idle") == "At rest"
+    assert labels.variant_label("Moving") == "Moving"
+    assert labels.value_constraints().variant_names.is_empty()
+}
+
+test "Inspector numeric ranges round inward, saturate and keep disjoint integer type limits" {
+    let r = bevy.annotations.ValueRange { start: -1.8,end: 256.7 }
+    let limit = bevy.ui_widgets.NumericRange.I32(0,255)
+    assert narrowed_limit(.Some(limit),.Some(r),.I32(2)) == .Some(limit)
+    assert narrowed_limit(.None,.Some(r),.I64(4)) == .Some(.I64(-1,256))
+    let narrow = bevy.annotations.ValueRange { start: 0.2,end: 0.9 }
+    assert narrowed_limit(.Some(limit),.Some(narrow),.I32(0)) == .Some(limit)
+    assert narrowed_limit(.None,.Some(narrow),.F64(0.0)) == .Some(.F64(0.2,0.9))
+    assert narrowed_limit(.None,.Some(narrow),.F32(0.0)) == .Some(.F32(0.2,0.9))
+    assert clamp_to_range(.Number(.I32(-8)),.Some(r)) == .Number(.I32(-1))
+    assert clamp_to_range(.Number(.I64(42)),.Some(narrow)) == .Number(.I64(42))
+    assert clamp_to_range(.Text("42"),.Some(r)) == .Text("42")
+    let absent = bevy.annotations.ValueRange { start: 300.0,end: 350.0 }
+    assert narrowed_limit(.Some(limit),.Some(absent),.I32(0)) == .Some(limit)
+    let infinite = bevy.annotations.ValueRange { start: -std.f64.INFINITY,end: std.f64.INFINITY }
+    assert narrowed_limit(.None,.Some(infinite),.I64(12)) == .Some(.I64(std.i64.MIN,std.i64.MAX))
+    let empty = bevy.annotations.ValueRange { start: std.f64.NAN,end: 1.0 }
+    assert narrowed_limit(.None,.Some(empty),.F32(2.0)).is_none()
+    let reverse = bevy.annotations.ValueRange { start: 4.0,end: 1.0 }
+    assert narrowed_limit(.None,.Some(reverse),.I64(8)).is_none()
+}

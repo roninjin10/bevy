@@ -1,0 +1,51 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq)
+priv enum OverlaySystem { Tool(TransformGizmoStep), Overlay(TransformGizmoRenderStep), Transform, Visibility, Camera, Check }
+
+test "Transform overlay startup needs settings and refreshes after camera and visibility on every frame" {
+    provide { bevy.math.PortableTrig } {
+        for installed in [false,true] {
+            let app = bevy.app.App.new<OverlaySystem>()
+            TransformGizmoRenderPlugin.build(mut app,{ step => .Overlay(step) })?
+            if installed { TransformGizmoPlugin.build(mut app,{ step => .Tool(step) })? }
+            app.add_system_in_set(.PostUpdate,bevy.transform.PROPAGATE,.Transform)?
+            app.add_system_in_set(.PostUpdate,bevy.camera.PROPAGATE,.Visibility)?
+            app.add_system_in_set(.PostUpdate,bevy.camera.UPDATE_CAMERAS,.Camera)?
+            app.add_system_in_set(.PostUpdate,bevy.camera.CHECK,.Check)?
+            let w = bevy.ecs.World.new<TransformGizmoComponent>()?
+            let cam = w.spawn_typed([.Camera(bevy.camera.Camera {})])?
+            let id = w.spawn_typed([.Focus(TransformGizmoFocus {})])?
+            w.insert_spatial(cam,[.GlobalTransform(bevy.transform.GlobalTransform { translation: bevy.math.Z.scale(5.0) })])?
+            w.insert_spatial(id,[.GlobalTransform(bevy.transform.GlobalTransform {})])?
+            let settings = app.is_plugin_added("bevy.gizmos.TransformGizmoPlugin")
+            let game = bevy.app.RunningApp.new(move app,move w)?
+            let runtime = TransformGizmoRenderRuntime {}
+            defer { runtime.deinit() }
+            let tool = TransformGizmoRuntime {}
+            let starts = 0u64
+            for mode in [TransformGizmoMode.Rotate,.Translate] {
+                tool.settings.mode = mode
+                let ready = 0u64
+                let refreshed = false
+                game.update(.Duration(bevy.time.Duration.from_nanos(16000000)),{ _,_ => .Ok(true) },{ call,mut world,mut _ =>
+                    match call.system {
+                        .Tool(_) => {},
+                        .Overlay(step) => {
+                            if step == .Spawn { starts += 1 }
+                            else { assert ready == 4; refreshed = true }
+                            if (try runtime.run_world(step,settings,mut tool,world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+                        },
+                        _ => { ready += 1 },
+                    }
+                    .Ok(())
+                })?
+                assert starts == 1 && refreshed
+                if installed {
+                    let .Some(value) = runtime.overlay else { assert false; return }
+                    assert value.visible_count() == (if mode == .Rotate { 4 } else { 7 })
+                } else { assert runtime.overlay is .None }
+            }
+        }
+    }
+}

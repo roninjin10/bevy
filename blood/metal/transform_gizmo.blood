@@ -1,0 +1,61 @@
+namespace bevy_metal
+
+/// The seven meshes are shared by every frame and mode. Colors and transforms
+/// stay on the overlay so hover and drag changes need no new uploads.
+pub linear struct GpuTransformGizmo {
+    priv meshes: Vec<GpuMesh>
+    priv pipeline: MeshPipeline
+}
+
+pub fn GpuTransformGizmo.release(move gpu: GpuTransformGizmo) needs { Metal } {
+    let GpuTransformGizmo { meshes,pipeline } = move gpu
+    for mesh in move meshes { mesh.release() }
+    pipeline.release()
+}
+
+pub fn Device.prepare_transform_gizmo(
+    d: Device,overlay: bevy.gizmos.TransformGizmoOverlay,format: bevy.image.TextureFormat
+) -> GpuTransformGizmo from {} needs { Metal } fails { MetalError } {
+    let gpu = GpuTransformGizmo { meshes: Vec.new_linear(),pipeline: d.standard_pipeline(format)? }
+    errdefer { gpu.release() }
+    let layouts = bevy.mesh.MeshVertexBufferLayouts.new()
+    for mesh in overlay.meshes {
+        let uploaded = d.upload_mesh(mesh,mut layouts)?
+        gpu.meshes.push_linear(move uploaded)
+    }
+    move gpu
+}
+
+/// One reverse-Z depth clear for all visible handles. The overlay camera
+/// loads the main color attachment and uses its own default perspective.
+pub fn Device.draw_transform_gizmo(
+    d: Device,mut target: GpuImage,mut depth: ViewDepthTexture,gpu: GpuTransformGizmo,
+    overlay: bevy.gizmos.TransformGizmoOverlay,images: GpuImages
+) -> u64 needs { Metal,bevy.color.ColorMath,bevy.math.Trigonometry } fails { MetalError } {
+    if overlay.visibility == .Hidden || !overlay.camera.is_active { return 0 }
+    let camera = overlay.camera.clone()
+    let projection = bevy.camera.PerspectiveProjection {}
+    camera.update_target(mut projection,bevy.camera.RenderTargetInfo { physical_size: depth.size },false)
+    let scene = PbrView { scene: View3d { camera: move camera,world_from_view: overlay.eye.compute_affine() } }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let ViewPass { commands,encoder,clip_from_world } = begin_view_3d(d,target,depth,scene.scene)?
+    let count = 0u64
+    {
+        errdefer { Metal.end(encoder) }
+        bind_empty_poses(encoder)
+        bind_view_lights(d,encoder,scene)?
+        let meshes = gpu.meshes.view_linear()
+        let materials = overlay.materials.view_linear()
+        for handle in overlay.handles {
+            if handle.visibility == .Hidden { continue }
+            if handle.mesh >= meshes.len() || handle.material >= materials.len() { fail .InvalidMesh }
+            let flags = bevy.pbr.MeshFlags.from_transform(handle.world,.None)
+            encode_standard(d,target,depth,gpu.pipeline,meshes[handle.mesh],handle.world,scene,
+                materials[handle.material],images,encoder,clip_from_world,flags,DeformDraw {})?
+            count += 1
+        }
+    }
+    submit(encoder,commands)?
+    count
+}
