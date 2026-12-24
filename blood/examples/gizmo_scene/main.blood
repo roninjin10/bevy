@@ -1,0 +1,79 @@
+namespace gizmo_scene
+
+priv fn run(mode: bevy_example.Mode) needs {
+    bevy_metal.Metal,bevy_metal.AppKit,bevy.math.Trigonometry,bevy.color.ColorMath,std.sys.Clock,std.sys.Fs,std.sys.Stdio
+} fails {
+    bevy_metal.MetalError,bevy.ecs.ComponentError,bevy.ecs.EntityError,bevy.app.AppError,bevy.time.TimeError,
+    bevy.image.TextureAccessError,bevy.image.PngEncodeError,std.sys.IoError
+} {
+    if mode == .Window { bevy_metal.launch_application()? }
+    let app = bevy.app.App.new<bevy_metal.DesktopSystem<u8>>()
+    app.add_time()?
+    let w = bevy.ecs.World.new<bevy.app.AppExit>()?
+    let size = bevy.math.UVec2.new(1080,660)
+    let desktop = bevy_metal.Desktop.build(mut app,mut w,mode.plugin("Bevy • Gizmos",size.x,size.y))?
+    defer { desktop.release() }
+    let window = w.primary_window()
+    app.add_system(.Update,.User(0))
+    let game = bevy.app.RunningApp.new(move app,move w)?
+    let device = bevy_metal.Device.open()?
+    defer { device.release() }
+    let scene = Scene.new(device)?
+    defer { scene.release() }
+    let image = target(device,size)?
+    defer { image.release() }
+    let rig = Rig.new()
+    let now = bevy.time.Duration {}
+    let dt = bevy.time.Duration {}
+    while true {
+        desktop.update(device,mut game,mode.step(16666667),{ status => status },{ _,_ => .Ok(true) },
+            { call,input,mut world,mut _ =>
+                now = call.real.elapsed
+                dt = call.real.delta
+                if input.keyboard.codes.just_pressed(.Escape) {
+                    let _ = world.write_message(bevy.app.APP_EXIT,bevy.app.AppExit.success())
+                }
+                .Ok(())
+            })?
+        if game.should_exit({ exit => exit }) is .Some(exit) {
+            if exit.is_error() { fail bevy.app.AppError.SystemFailed }
+            break
+        }
+        if window is .Some(id) {
+            let .Some(native) = desktop.windows.get(id) else { fail bevy_metal.MetalError.InvalidTarget }
+            let next = native.surface.size()
+            if next != size {
+                let resized = target(device,next)?
+                std.mem.replace(mut image,move resized).release()
+                size = next
+            }
+        }
+        let p: view bevy.input.PointerInput = desktop.input.pointer
+        let gesture = Gesture {
+            pressed: p.buttons.just_pressed(.Left),held: p.buttons.pressed(.Left),released: p.buttons.just_released(.Left),
+            delta: p.motion.delta,zoom: p.scroll.to_pixels(p.pixels_per_line).delta.y
+        }
+        let camera = rig.advance(size,now,dt,gesture)
+        scene.render(device,camera,mut image)?
+        if window is .Some(id) {
+            let .Some(native) = desktop.windows.get(id) else { fail bevy_metal.MetalError.InvalidTarget }
+            native.surface.present(device,image)?
+        }
+        if mode != .Window {
+            let frame = bevy.image.DynamicImage { size,format: .Rgba8,data: image.read(0,0)? }
+            std.sys.Fs.make_dir_all(".blood")?
+            std.sys.Fs.write(".blood/gizmo_scene.png",frame.encode_png()?)?
+            std.sys.Stdio.write_out(".blood/gizmo_scene.png\n")?
+            break
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.math.PortableTrig,bevy.color.PortableMath } {
+        let .Some(mode) = bevy_example.Mode.parse(std.os.args()) else { return 64 }
+        let result: Option<()> = try run(mode)
+        if result.is_none() { return 1 }
+        0
+    }
+}

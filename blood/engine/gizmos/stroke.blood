@@ -1,0 +1,152 @@
+namespace bevy.gizmos
+
+@derive(Copy)
+pub enum StrokeData {
+    Simplex
+    Custom { positions: [[i8;2]],strokes: [(u16,u16)],glyphs: [(i8,u16,u16)] }
+}
+
+pub struct StrokeFont {
+    pub line_height: f32
+    pub height: f32
+    pub cap_height: f32
+    pub advance: i8
+    pub data: StrokeData
+}
+
+pub fn StrokeFont.simplex() -> StrokeFont from {} {
+    StrokeFont { line_height: 1.3,height: 28.0,cap_height: 21.0,advance: 16,
+        data: .Simplex }
+}
+
+pub fn StrokeFont.get_glyph(font: StrokeFont,code: u32) -> Option<(i8,u16,u16)> {
+    if code < 32 || code > 126 { return .None }
+    let i = code.to_u64()-32
+    match font.data {
+        .Simplex => .Some(GLYPHS[i]),
+        .Custom { glyphs,.. } => if i < glyphs.len() { .Some(glyphs[i]) } else { .None },
+    }
+}
+
+pub fn StrokeFont.get_glyph_advance(font: StrokeFont,code: u32) -> Option<i8> {
+    let (advance,_,_) = font.get_glyph(code)?
+    .Some(advance)
+}
+
+@derive(Copy)
+pub struct StrokeTextLayout {
+    priv font: view StrokeFont
+    priv scale: f32
+    priv line_height: f32
+    priv margin_top: f32
+    priv space: f32
+}
+
+pub fn StrokeFont.layout(font: StrokeFont,size: f32) -> StrokeTextLayout from { font } {
+    // Bevy uses Simplex metrics for line and tab spacing, even for custom strokes.
+    let scale = size/21.0
+    let height = 28.0*scale
+    let line = 1.3*height
+    StrokeTextLayout { font,scale,line_height: line,margin_top: line-height,space: 16.0*scale }
+}
+
+priv fn next_tab(x: f32,space: f32) -> f32 {
+    let width = space*4.0
+    if width == 0.0 { return 0.0 }
+    ((x/width).floor()+1.0)*width
+}
+
+pub fn StrokeTextLayout.measure(layout: StrokeTextLayout,sections: [(str,bevy.color.Color)]) -> bevy.math.Vec2 {
+    let size = bevy.math.Vec2.new(0.0,layout.line_height)
+    let x = 0.0f32
+    for (text,_) in sections {
+        for code in text.chars() {
+            if code == 10 {
+                size.x = size.x.max(x)
+                x = 0.0
+                size.y += layout.line_height
+            } else if code == 9 {
+                x = next_tab(x,layout.space)
+            } else if layout.font.get_glyph_advance(code) is .Some(advance) {
+                x += advance.to_f32()*layout.scale
+            } else { x += layout.space }
+        }
+    }
+    size.x = size.x.max(x)
+    size
+}
+
+priv fn draw_stroke(
+    mut g: GizmoBuffer,positions: [[i8;2]],stroke: (u16,u16),origin: bevy.math.Vec2,
+    scale: f32,cap: f32,color: bevy.color.LinearRgba,place: (bevy.math.Vec2) -> bevy.math.Vec3 from {}
+) {
+    let start = stroke.0.to_u64()
+    let end = stroke.1.to_u64()
+    if end < start+2 || end > positions.len() { return }
+    let join = positions[start] == positions[end-1]
+    let count = end-start
+    for i in 0..(count+if join { 1 } else { 0 }) {
+        let index = if i == count { start+1 } else { start+i }
+        let p = positions[index]
+        let local = bevy.math.Vec2.new(origin.x+scale*p[0].to_f32(),origin.y-scale*(cap-p[1].to_f32()))
+        vertex(mut g,place(local),color)
+    }
+    end_strip(mut g)
+}
+
+pub fn StrokeTextLayout.render(
+    layout: StrokeTextLayout,mut g: GizmoBuffer,sections: [(str,bevy.color.Color)],anchor: bevy.math.Vec2,
+    place: (bevy.math.Vec2) -> bevy.math.Vec3 from {}
+) needs { bevy.color.ColorMath } {
+    if !g.enabled { return }
+    let offset = layout.measure(sections).mul(bevy.math.Vec2.new(-0.5,0.5).sub(anchor))
+    let pos = bevy.math.Vec2.new(0.0,-layout.margin_top)
+    for (text,color) in sections {
+        let linear = color.to_linear()
+        for code in text.chars() {
+            if code == 10 { pos.x = 0.0; pos.y -= layout.line_height; continue }
+            if code == 9 { pos.x = next_tab(pos.x,layout.space); continue }
+            let .Some((advance,first,last)) = layout.font.get_glyph(code) else {
+                pos.x += layout.space
+                continue
+            }
+            for i in first.to_u64()..last.to_u64() {
+                match layout.font.data {
+                    .Simplex => draw_stroke(mut g,POSITIONS,STROKES[i],pos,layout.scale,layout.font.cap_height,
+                        linear,{ p => place(offset.add(p)) }),
+                    .Custom { positions,strokes,.. } => {
+                        if i < strokes.len() {
+                            draw_stroke(mut g,positions,strokes[i],pos,layout.scale,layout.font.cap_height,
+                                linear,{ p => place(offset.add(p)) })
+                        }
+                    },
+                }
+            }
+            pos.x += advance.to_f32()*layout.scale
+        }
+    }
+}
+
+pub fn GizmoBuffer.text_sections(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry3d,sections: [(str,bevy.color.Color)],size: f32,anchor: bevy.math.Vec2
+) needs { bevy.color.ColorMath } {
+    StrokeFont.simplex().layout(size).render(mut g,sections,anchor,{ p => iso.transform_point(p.extend(0.0)) })
+}
+
+pub fn GizmoBuffer.text_sections_2d(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry2d,sections: [(str,bevy.color.Color)],size: f32,anchor: bevy.math.Vec2
+) needs { bevy.color.ColorMath } {
+    StrokeFont.simplex().layout(size).render(mut g,sections,anchor,{ p => iso.transform_point(p).extend(0.0) })
+}
+
+pub fn GizmoBuffer.text(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry3d,text: str,size: f32,anchor: bevy.math.Vec2,color: bevy.color.Color
+) needs { bevy.color.ColorMath } {
+    g.text_sections(iso,[(text.clone(),color)],size,anchor)
+}
+
+pub fn GizmoBuffer.text_2d(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry2d,text: str,size: f32,anchor: bevy.math.Vec2,color: bevy.color.Color
+) needs { bevy.color.ColorMath } {
+    g.text_sections_2d(iso,[(text.clone(),color)],size,anchor)
+}

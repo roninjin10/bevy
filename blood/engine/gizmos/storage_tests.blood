@@ -1,0 +1,80 @@
+namespace bevy.gizmos
+
+test "Gizmo storage reuses the group asset and defers recycling until retained copies drop" {
+    provide { bevy.color.PortableMath } {
+        let assets = bevy.asset.Assets.new<GizmoAsset>()
+        errdefer { assets.deinit() }
+        let group = bevy.reflect.TypeId.of<DefaultGizmoConfigGroup>()
+        let storage = GizmoStorage.new(group.clone())
+        errdefer { storage.deinit() }
+        assert storage.id().is_none()
+        storage.current.line(bevy.math.X,bevy.math.Y,GRAY)
+        storage.update_mesh(mut assets)
+        let id = storage.id().get()?
+        assert storage.current.list_positions.len() == 0
+        let mesh = assets.get(id).get()?
+        assert mesh.config_typeid() == group && mesh.buffer.list_positions.len() == 2
+        let retained = Gizmo.new(assets.strong_handle(id).get()?)
+        errdefer { retained.deinit() }
+        storage.current.linestrip([bevy.math.X,bevy.math.Y,bevy.math.Z],WHITE)
+        storage.update_mesh(mut assets)
+        assert storage.id() == .Some(id) && assets.len() == 1
+        assert assets.get(id).get()?.buffer.list_positions.len() == 0
+        assert assets.get(id).get()?.buffer.strip_positions.len() == 4
+        storage.update_mesh(mut assets)
+        assets.track()
+        assert storage.id().is_none() && assets.contains(id)
+        assert retained.line_config.width == 2.0 && retained.depth_bias == 0.0
+        retained.deinit()
+        assets.track()
+        assert assets.is_empty()
+        storage.deinit()
+        assets.deinit()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum GizmoSystem { Storage(GizmoStep), Early, Fixed, Late }
+
+test "Gizmo storage restores parent context and retains only the last fixed tick until another runs" {
+    provide { bevy.color.PortableMath } {
+        let app = bevy.app.App.new<GizmoSystem>()
+        app.add_time()?
+        GizmoPlugin.build(mut app,{ step => .Storage(step) })?
+        app.add_system(.PreUpdate,.Early)
+        app.add_system(.FixedUpdate,.Fixed)
+        app.add_system(.Update,.Late)
+        let assets = bevy.asset.Assets.new<GizmoAsset>()
+        errdefer { assets.deinit() }
+        let storage = GizmoStorage.new(bevy.reflect.TypeId.of<DefaultGizmoConfigGroup>())
+        errdefer { storage.deinit() }
+        let n = 0u64
+        for count in [2u32,2,0,1] {
+            app.update(.FixedTimesteps(count),{ system,_ =>
+                match system {
+                    .Early => storage.current.line(bevy.math.ZERO,bevy.math.X,GRAY),
+                    .Fixed => {
+                        n += 1
+                        storage.current.line(bevy.math.ZERO,bevy.math.Y.scale(n.to_f32()),WHITE)
+                    },
+                    .Late => storage.current.line(bevy.math.ZERO,bevy.math.Z,GRAY),
+                    .Storage(step) => storage.run(step,mut assets),
+                }
+                .Ok(())
+            })?
+            let mesh = assets.get(storage.id().get()?).get()?
+            assert mesh.buffer.list_positions[1] == bevy.math.X
+            assert mesh.buffer.list_positions[3] == bevy.math.Z
+            if n == 0 { assert mesh.buffer.list_positions.len() == 4 }
+            else {
+                assert mesh.buffer.list_positions.len() == 6
+                assert mesh.buffer.list_positions[5] == bevy.math.Y.scale(n.to_f32())
+            }
+        }
+        assert n == 3
+        storage.deinit()
+        assets.track()
+        assert assets.is_empty()
+        assets.deinit()
+    }
+}

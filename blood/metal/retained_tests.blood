@@ -1,0 +1,60 @@
+namespace bevy_metal
+
+@derive(bevy.ecs.ComponentSet)
+priv enum Drawing { Shape(bevy.gizmos.GizmoInstance) }
+
+impl bevy.gizmos.RetainedComponent for Drawing {
+    fn from_gizmo(move item: bevy.gizmos.GizmoInstance) -> Self { .Shape(move item) }
+    fn gizmo_instance(value: Self) -> Option<bevy.gizmos.GizmoInstance> {
+        match value { .Shape(v) => .Some(v.clone()) }
+    }
+}
+
+@target(os: "macos")
+test "Metal retained gizmos transform local vertices, filter camera layers and share one depth clear" {
+    provide { Metal,bevy.color.PortableMath } {
+        let device = Device.open()?
+        defer { device.release() }
+        let target = device.create_image(bevy.image.Image.new_target_texture(32,32,.Rgba8Unorm,.None)?,
+            bevy.image.ImagePlugin.default_nearest())?
+        defer { target.release() }
+        let depth = device.create_depth(32,32)?
+        defer { depth.release() }
+        let flat = device.gizmo_pipeline(.Rgba8Unorm)?
+        defer { flat.release() }
+        let spatial = device.gizmo_pipeline_3d(.Rgba8Unorm)?
+        defer { spatial.release() }
+        let w = bevy.ecs.World.new<Drawing>()?
+        let assets = bevy.asset.Assets.new<bevy.gizmos.GizmoAsset>()
+        defer { assets.deinit() }
+        let store = bevy.gizmos.RetainedGizmos.new()
+        defer { store.deinit() }
+        let red = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { green: 0.0,blue: 0.0 })
+        let blue = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 0.0,green: 0.0 })
+        for i in 0..3 {
+            let id = w.spawn_empty()?
+            let asset = bevy.gizmos.GizmoAsset.new()
+            asset.buffer.line(bevy.math.X.neg(),bevy.math.X,if i == 0 { red } else { blue })
+            store.insert(mut w,id,bevy.gizmos.Gizmo.new(assets.add(move asset)))?
+            let y = if i == 2 { -0.5f32 } else { 0.5f32 }
+            let z = if i == 0 { 0.75f32 } else { 0.25f32 }
+            w.insert_spatial(id,[.Transform(bevy.transform.Transform { translation: bevy.math.Vec3.new(0.0,y,z) })])?
+            if i == 2 { w.insert_spatial(id,[.RenderLayers(bevy.camera.RenderLayers.layer(6))])? }
+            assert w.set_view_visible(id)
+        }
+        w.propagate_transforms()
+        let batch = store.extract(w)
+        defer { batch.deinit() }
+        let view = GizmoView {}
+        device.clear_texture(mut target,0,0,ClearColor { alpha: 0.0 })?
+        assert device.draw_retained_3d(mut target,depth,.Clear(0.0),spatial,assets,batch,view)? == 2
+        let first = target.read(0,0)?
+        assert gizmo_pixel(first,10,7) == [255u8,0,0,255]
+        assert gizmo_pixel(first,10,15)[3] == 0 && gizmo_pixel(first,10,23)[3] == 0
+        view.layers = bevy.camera.RenderLayers.layer(6)
+        assert device.draw_retained(mut target,flat,assets,batch,view)? == 1
+        let second = target.read(0,0)?
+        assert gizmo_pixel(second,10,7) == [255u8,0,0,255]
+        assert gizmo_pixel(second,10,23) == [0u8,0,255,255]
+    }
+}

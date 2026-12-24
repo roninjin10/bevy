@@ -1,0 +1,118 @@
+namespace bevy.gizmos
+
+/// Component data. RetainedGizmos owns the corresponding strong handles.
+@derive(Eq, bevy.reflect.TypePath)
+pub struct GizmoInstance {
+    pub asset: bevy.asset.AssetId<GizmoAsset>
+    pub line_config: GizmoLineConfig
+    pub depth_bias: f32
+}
+
+pub trait RetainedComponent {
+    fn from_gizmo(move instance: GizmoInstance) -> Self from {}
+    fn gizmo_instance(value: Self) -> Option<GizmoInstance> from {}
+}
+
+priv linear struct Owner {
+    entity: bevy.ecs.Entity
+    handle: bevy.asset.Handle<GizmoAsset>
+}
+
+pub linear struct RetainedGizmos {
+    priv owners: Vec<Owner>
+    priv indices: Map<bevy.ecs.Entity,u64>
+}
+
+pub fn RetainedGizmos.new() -> RetainedGizmos {
+    RetainedGizmos { owners: Vec.new_linear(),indices: Map.new() }
+}
+
+pub fn RetainedGizmos.deinit(move store: RetainedGizmos) {
+    let RetainedGizmos { owners,.. } = move store
+    for owner in move owners {
+        let Owner { handle,.. } = move owner
+        handle.release()
+    }
+}
+
+priv fn detach(mut store: RetainedGizmos,id: bevy.ecs.Entity) {
+    let .Some(i) = store.indices.remove(id) else { return }
+    let .Ok(owner) = try store.owners.swap_remove(i) else { assert false; return }
+    if i < store.owners.len_linear() { store.indices.insert(store.owners.view_linear()[i].entity,i) }
+    let Owner { handle,.. } = move owner
+    handle.release()
+}
+
+pub fn RetainedGizmos.insert<B: bevy.ecs.ComponentSet + RetainedComponent>(
+    mut store: RetainedGizmos,mut world: bevy.ecs.World<B>,id: bevy.ecs.Entity,move gizmo: Gizmo
+) fails { bevy.ecs.ComponentError } {
+    let Gizmo { handle,line_config,depth_bias } = move gizmo
+    errdefer { handle.release() }
+    world.require_spatial(id,[.Transform(bevy.transform.Transform {}),.Visibility(.Inherited)],{ _,_,_ => })?
+    let value = GizmoInstance { asset: handle.id(),line_config,depth_bias }
+    let _ = world.insert_typed(id,RetainedComponent.from_gizmo<B>(move value))?
+    detach(mut store,id)
+    store.indices.insert(id,store.owners.len_linear())
+    store.owners.push_linear(Owner { entity: id,handle: move handle })
+}
+
+priv fn instance<B: bevy.ecs.ComponentSet + RetainedComponent>(
+    world: bevy.ecs.World<B>,owner: Owner,ty: bevy.reflect.TypeId
+) -> Option<GizmoInstance> {
+    let value = RetainedComponent.gizmo_instance<B>(world.get_typed(owner.entity,ty)?)?
+    if value.asset != owner.handle.id() { return .None }
+    .Some(value)
+}
+
+pub fn RetainedGizmos.track<B: bevy.ecs.ComponentSet + RetainedComponent>(
+    mut store: RetainedGizmos,world: bevy.ecs.World<B>
+) {
+    let ty = bevy.reflect.TypeId.of<GizmoInstance>()
+    let i = store.owners.len_linear()
+    while i > 0 {
+        i -= 1
+        let owner = store.owners.view_linear()[i]
+        if instance(world,owner,ty).is_none() {
+            let id = owner.entity
+            detach(mut store,id)
+        }
+    }
+}
+
+pub linear struct RetainedDraw {
+    pub entity: bevy.ecs.Entity
+    pub handle: bevy.asset.Handle<GizmoAsset>
+    pub transform: bevy.transform.GlobalTransform
+    pub config: GizmoConfig
+}
+
+pub linear struct GizmoBatch { pub draws: Vec<RetainedDraw> }
+
+pub fn GizmoBatch.deinit(move batch: GizmoBatch) {
+    let GizmoBatch { draws } = move batch
+    for item in move draws {
+        let RetainedDraw { handle,.. } = move item
+        handle.release()
+    }
+}
+
+/// The render frame can outlive a despawn or handle replacement in the main world.
+pub fn RetainedGizmos.extract<B: bevy.ecs.ComponentSet + RetainedComponent>(
+    store: RetainedGizmos,world: bevy.ecs.World<B>
+) -> GizmoBatch from {} {
+    let ty = bevy.reflect.TypeId.of<GizmoInstance>()
+    let draws = Vec.new_linear<RetainedDraw>()
+    for owner in store.owners.view_linear() {
+        let id = owner.entity
+        let .Some(value) = instance(world,owner,ty) else { continue }
+        let .Some(visible) = world.view_visibility(id) else { continue }
+        if !visible.get() { continue }
+        let .Some(transform) = world.global_transform(id) else { continue }
+        let config = GizmoConfig { line: value.line_config,depth_bias: value.depth_bias }
+        if world.render_layers(id) is .Some(mask) {
+            config.render_layers = bevy.camera.RenderLayers.from_layers(mask.layers())
+        }
+        draws.push_linear(RetainedDraw { entity: id,handle: owner.handle.share(),transform,config: move config })
+    }
+    GizmoBatch { draws: move draws }
+}

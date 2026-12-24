@@ -1,0 +1,53 @@
+namespace bevy.gizmos
+
+@derive(bevy.ecs.ComponentSet)
+priv enum RetainedTest { Shape(GizmoInstance) }
+
+impl RetainedComponent for RetainedTest {
+    fn from_gizmo(move instance: GizmoInstance) -> Self { .Shape(move instance) }
+    fn gizmo_instance(value: Self) -> Option<GizmoInstance> {
+        match value { .Shape(v) => .Some(v.clone()) }
+    }
+}
+
+test "Gizmo retained extraction keeps a strong reference after despawn and skips hidden instances" {
+    let w = bevy.ecs.World.new<RetainedTest>()?
+    let store = RetainedGizmos.new()
+    defer { store.deinit() }
+    let assets = bevy.asset.Assets.new<GizmoAsset>()
+    defer { assets.deinit() }
+    let id = w.spawn_empty()?
+    let hidden = w.spawn_empty()?
+    let invalid = w.spawn_empty()?
+    assert w.despawn(invalid)
+    w.insert_spatial(id,[.Transform(bevy.transform.Transform { translation: bevy.math.X }),
+        .RenderLayers(bevy.camera.RenderLayers.from_layers([3,82]))])?
+    let stale = Gizmo.new(assets.add(GizmoAsset.new()))
+    assert (try store.insert(mut w,invalid,move stale)).is_err()
+    store.insert(mut w,id,Gizmo.new(assets.add(GizmoAsset.new())))?
+    let retained = Gizmo.new(assets.add(GizmoAsset.new()))
+    let key = retained.handle.id()
+    retained.line_config.joints = .Round(8)
+    retained.depth_bias = -0.5
+    store.insert(mut w,id,move retained)?
+    store.insert(mut w,hidden,Gizmo.new(assets.add(GizmoAsset.new())))?
+    assets.track()
+    assert assets.len() == 2 && w.visibility(id) == .Some(.Inherited)
+    assert w.transform(hidden) == .Some(bevy.transform.Transform {})
+    w.propagate_transforms()
+    assert w.set_view_visible(id)
+    let batch = store.extract(w)
+    assert batch.draws.len_linear() == 1
+    let item = batch.draws.view_linear()[0]
+    assert item.entity == id && item.handle.id() == key
+    assert item.transform.translation == bevy.math.X
+    assert item.config.line.joints == .Round(8) && item.config.depth_bias == -0.5
+    assert item.config.render_layers.layers() == [3u64,82]
+    assert w.despawn(id) && w.despawn(hidden)
+    store.track(w)
+    assets.track()
+    assert assets.len() == 1 && assets.contains(key)
+    batch.deinit()
+    assets.track()
+    assert assets.is_empty()
+}

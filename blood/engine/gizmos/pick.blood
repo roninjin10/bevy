@@ -1,0 +1,154 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TransformGizmoMode { Translate, Rotate, Scale }
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TransformGizmoSpace { World, Local }
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TransformGizmoAxis { X, Y, Z, View }
+
+pub const AXIS_LENGTH: f32 = 1.0
+pub const AXIS_TIP_LENGTH: f32 = 0.2
+pub const AXIS_START_OFFSET: f32 = 0.2
+pub const AXIS_HIT_DISTANCE: f32 = 35.0
+pub const ROTATE_RING_RADIUS: f32 = 1.0
+pub const VIEW_CIRCLE_MAJOR: f32 = 0.15
+pub const VIEW_RING_MAJOR: f32 = 1.15
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TransformGizmoSettings {
+    pub mode: TransformGizmoMode = .Translate
+    pub space: TransformGizmoSpace = .World
+    pub axis_length: f32 = AXIS_LENGTH
+    pub rotate_ring_radius: f32 = ROTATE_RING_RADIUS
+    pub axis_hit_distance: f32 = AXIS_HIT_DISTANCE
+    pub snap_translate: Option<f32> = .None
+    pub snap_rotate: Option<f32> = .None
+    pub snap_scale: Option<f32> = .None
+    pub confine_cursor: bool = true
+    pub screen_scale_factor: f32 = 0.1
+    pub scale_sensitivity: f32 = 1.0
+}
+
+pub fn effective_space(settings: TransformGizmoSettings) -> TransformGizmoSpace {
+    if settings.mode == .Scale { .Local } else { settings.space }
+}
+
+pub fn gizmo_rotation(t: bevy.transform.GlobalTransform,space: TransformGizmoSpace) -> bevy.math.Quat {
+    if space == .Local && t.to_scale_rotation_translation() is .Some((_,rotation,_)) { return rotation }
+    bevy.math.Quat {}
+}
+
+pub fn axis_direction(
+    axis: TransformGizmoAxis,rotation: bevy.math.Quat,eye: bevy.transform.GlobalTransform
+) -> bevy.math.Vec3 {
+    match axis {
+        .X => rotation.apply(bevy.math.X),
+        .Y => rotation.apply(bevy.math.Y),
+        .Z => rotation.apply(bevy.math.Z),
+        .View => eye.z.neg().try_normalize() ?? bevy.math.Z.neg(),
+    }
+}
+
+pub fn translation_plane_normal(ray: bevy.math.Ray3d,axis: bevy.math.Vec3) -> bevy.math.Vec3 {
+    let vertical = ray.direction.cross(axis)
+    if vertical.length_squared() < std.f32.EPSILON { return axis.orthogonal() }
+    let unit = vertical.scale(1.0/vertical.length())
+    let normal = axis.cross(unit)
+    normal.scale(1.0/normal.length())
+}
+
+pub fn intersect_plane(
+    ray: bevy.math.Ray3d,normal: bevy.math.Vec3,origin: bevy.math.Vec3
+) -> Option<bevy.math.Vec3> {
+    let denominator = ray.direction.dot(normal)
+    if denominator.abs() > std.f32.EPSILON {
+        let distance = normal.dot(origin.sub(ray.origin))/denominator
+        return .Some(ray.direction.scale(distance).add(ray.origin))
+    }
+    .None
+}
+
+pub fn point_to_segment_dist(point: bevy.math.Vec2,a: bevy.math.Vec2,b: bevy.math.Vec2) -> f32 {
+    let ab = b.sub(a)
+    let t = (point.sub(a).dot(ab)/ab.length_squared()).clamp(0.0,1.0)
+    point.sub(a.add(ab.scale(t))).length()
+}
+
+priv fn screen_point(
+    camera: bevy.camera.Camera,eye: bevy.transform.GlobalTransform,p: bevy.math.Vec3
+) -> Option<bevy.math.Vec2> {
+    let .Ok(point) = try camera.world_to_viewport(eye,p) else { return .None }
+    .Some(point)
+}
+
+priv fn ring_distance(
+    cursor: bevy.math.Vec2,camera: bevy.camera.Camera,eye: bevy.transform.GlobalTransform,
+    center: bevy.math.Vec3,radius: f32
+) -> Option<(f32,f32)> {
+    let right = eye.x.try_normalize() ?? bevy.math.X
+    let start = screen_point(camera,eye,center)?
+    let edge = screen_point(camera,eye,center.add(right.scale(radius)))?
+    let size = edge.sub(start).length()
+    .Some((size,(cursor.sub(start).length()-size).abs()))
+}
+
+pub fn point_to_ring_screen_dist(
+    cursor: bevy.math.Vec2,camera: bevy.camera.Camera,eye: bevy.transform.GlobalTransform,
+    center: bevy.math.Vec3,normal: bevy.math.Vec3,radius: f32
+) -> f32 needs { bevy.math.Trigonometry } {
+    if ring_distance(cursor,camera,eye,center,radius) is .Some((size,d)) && d > size*0.5 {
+        return std.f32.MAX
+    }
+    let rotation = bevy.math.Quat.from_rotation_arc(bevy.math.Z,normal)
+    let best = std.f32.MAX
+    let prev: Option<bevy.math.Vec2> = .None
+    for i in 0..65 {
+        let (s,c) = bevy.math.Trigonometry.sin_cos((i%64).to_f32()*std.f32.TAU/64.0)
+        let point = center.add(rotation.apply(bevy.math.Vec3.new(c*radius,s*radius,0.0)))
+        let next = screen_point(camera,eye,point)
+        if prev is .Some(a) && next is .Some(b) {
+            let distance = point_to_segment_dist(cursor,a,b)
+            if distance < best { best = distance }
+        }
+        prev = next
+    }
+    best
+}
+
+pub fn hover_axis(
+    settings: TransformGizmoSettings,camera: bevy.camera.Camera,eye: bevy.transform.GlobalTransform,
+    target: bevy.transform.GlobalTransform,cursor: bevy.math.Vec2
+) -> Option<TransformGizmoAxis> needs { bevy.math.Trigonometry } {
+    let origin = target.translation
+    let rotation = gizmo_rotation(target,effective_space(settings))
+    let scale = if settings.screen_scale_factor > 0.0 {
+        eye.translation.sub(origin).length()*settings.screen_scale_factor
+    } else { 1.0 }
+    let best = settings.axis_hit_distance
+    let selected: Option<TransformGizmoAxis> = .None
+    for axis in [TransformGizmoAxis.X,.Y,.Z,.View] {
+        let direction = axis_direction(axis,rotation,eye)
+        let distance = if settings.mode == .Rotate {
+            let radius = if axis == .View { VIEW_RING_MAJOR } else { settings.rotate_ring_radius }
+            point_to_ring_screen_dist(cursor,camera,eye,origin,direction,radius*scale)
+        } else if axis != .View {
+            let start = origin.add(direction.scale(AXIS_START_OFFSET*scale))
+            let end = origin.add(direction.scale(settings.axis_length*scale))
+            let .Some(a) = screen_point(camera,eye,start) else { continue }
+            let .Some(b) = screen_point(camera,eye,end) else { continue }
+            point_to_segment_dist(cursor,a,b)
+        } else if settings.mode == .Translate {
+            let .Some((_,d)) = ring_distance(cursor,camera,eye,origin,VIEW_CIRCLE_MAJOR*scale) else { continue }
+            d
+        } else {
+            let .Some(p) = screen_point(camera,eye,origin) else { continue }
+            cursor.sub(p).length()
+        }
+        if distance < best && distance < std.f32.MAX {
+            best = distance
+            selected = .Some(axis)
+        }
+    }
+    selected
+}

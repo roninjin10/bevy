@@ -1,0 +1,128 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TransformGizmoFocus {}
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TransformGizmoCamera {}
+
+@derive(bevy.ecs.ComponentSet)
+pub enum TransformGizmoComponent {
+    Camera(bevy.camera.Camera)
+    @bevy.ecs.ComponentSet(sparse)
+    Focus(TransformGizmoFocus)
+    @bevy.ecs.ComponentSet(sparse)
+    Marked(TransformGizmoCamera)
+}
+
+pub trait GizmoCameraSource {
+    fn gizmo_camera(value: Self) -> Option<bevy.camera.Camera> from {}
+}
+
+impl GizmoCameraSource for TransformGizmoComponent {
+    fn gizmo_camera(value: Self) -> Option<bevy.camera.Camera> {
+        match value { .Camera(c) => .Some(c.clone()),_ => .None }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum TransformGizmoStep { Drag, Hover }
+
+@derive(Copy, Eq)
+pub enum CameraStatus { Missing, Unique, Marked, Ambiguous, MultipleMarked }
+
+pub struct TransformGizmoRuntime {
+    pub settings: TransformGizmoSettings = TransformGizmoSettings {}
+    pub state: TransformGizmoState = TransformGizmoState {}
+    pub camera_status: CameraStatus = .Missing
+}
+
+@derive(Copy)
+pub struct TransformGizmoPlugin {}
+
+priv fn install_tool<S>(
+    mut app: bevy.app.App<S>,system: (TransformGizmoStep) -> S from {}
+) fails { bevy.app.AppError } {
+    let drag = "bevy.gizmos.drag"
+    let hover = "bevy.gizmos.hover"
+    app.order_sets(.PostUpdate,drag,bevy.transform.PROPAGATE)?
+    app.order_sets(.PostUpdate,bevy.transform.PROPAGATE,hover)?
+    app.add_system_in_set(.PostUpdate,drag,system(.Drag))?
+    app.add_system_in_set(.PostUpdate,hover,system(.Hover))?
+}
+
+pub fn TransformGizmoPlugin.build<S>(
+    mut app: bevy.app.App<S>,system: (TransformGizmoStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.gizmos.TransformGizmoPlugin",{ mut a => try install_tool(mut a,system) })?
+}
+
+priv fn resolve_camera<B: bevy.ecs.ComponentSet>(
+    mut tool: TransformGizmoRuntime,w: bevy.ecs.World<B>
+) -> Option<bevy.ecs.Entity> {
+    tool.camera_status = .Missing
+    let camera = w.typed_id(bevy.reflect.TypeId.of<bevy.camera.Camera>())?
+    let marker = w.typed_id(bevy.reflect.TypeId.of<TransformGizmoCamera>())
+    let filters: Vec<bevy.ecs.Filter> = [.With(camera),.With(bevy.ecs.GLOBAL_TRANSFORM)]
+    if marker is .Some(key) {
+        let tagged = w.query(bevy.ecs.Query { filter: .All([.With(camera),.With(bevy.ecs.GLOBAL_TRANSFORM),.With(key)]) })
+        if !tagged.is_empty() {
+            tool.camera_status = if tagged.len() == 1 { .Marked } else { .MultipleMarked }
+            return .Some(tagged[0])
+        }
+    }
+    let candidates = w.query(bevy.ecs.Query { filter: .All(move filters) })
+    if candidates.len() > 1 { tool.camera_status = .Ambiguous; return .None }
+    if candidates.is_empty() { return .None }
+    tool.camera_status = .Unique
+    .Some(candidates[0])
+}
+
+pub fn TransformGizmoRuntime.run_world<B: bevy.ecs.ComponentSet + GizmoCameraSource>(
+    mut tool: TransformGizmoRuntime,step: TransformGizmoStep,mut w: bevy.ecs.World<B>,input: bevy.input.InputState
+) needs { bevy.math.Trigonometry,bevy.math.Exponential } fails { bevy.ecs.ComponentError } {
+    let filters: Vec<bevy.ecs.Filter> = [.With(bevy.ecs.WINDOW),.With(bevy.ecs.PRIMARY_WINDOW)]
+    if step == .Drag { filters.push(.With(bevy.ecs.CURSOR_OPTIONS)) }
+    let .Ok(window) = try w.single(bevy.ecs.Query { filter: .All(move filters) }) else { return }
+    if step == .Hover {
+        tool.state.hovered_axis = .None
+        if tool.state.active { return }
+    }
+    let .Some(id) = resolve_camera(mut tool,w) else { return }
+    let .Some(win) = w.window(window) else { return }
+    let .Some(cursor) = win.cursor_position() else { return }
+    let .Some(eye) = w.global_transform(id) else { return }
+    let .Some(component) = w.get_typed(id,bevy.reflect.TypeId.of<bevy.camera.Camera>()) else { return }
+    let .Some(camera) = GizmoCameraSource.gizmo_camera<B>(component) else { return }
+    let key = w.typed_id(bevy.reflect.TypeId.of<TransformGizmoFocus>())
+    if step == .Hover {
+        let .Some(focus) = key else { return }
+        let q = bevy.ecs.Query { filter: .All([.With(focus),.With(bevy.ecs.GLOBAL_TRANSFORM)]) }
+        let .Ok(target) = try w.single(q) else { return }
+        let .Some(global) = w.global_transform(target) else { return }
+        tool.state.hovered_axis = hover_axis(tool.settings,camera,eye,global,cursor)
+        return
+    }
+    let .Some(old) = w.cursor_options(window) else { return }
+    let options = old
+    if input.pointer.buttons.just_pressed(.Left) && !tool.state.active {
+        let .Some(focus) = key else { return }
+        let q = bevy.ecs.Query { filter: .All([.With(focus),.With(bevy.ecs.GLOBAL_TRANSFORM),.With(bevy.ecs.TRANSFORM)]) }
+        let .Some(target) = w.query(q).get_cloned(0) else { return }
+        let .Some(t) = w.transform(target) else { return }
+        let .Some(global) = w.global_transform(target) else { return }
+        tool.state.begin_drag(tool.settings,target,t,global,camera,eye,cursor,mut options)
+    } else if tool.state.active && input.pointer.buttons.pressed(.Left) {
+        let .Some(focus) = key else { return }
+        let .Some(target) = tool.state.entity else { return }
+        if !w.has_component(target,focus) { return }
+        let .Some(global) = w.global_transform(target) else { return }
+        let .Some(original) = w.transform(target) else { return }
+        let updated = original
+        tool.state.drag_to(tool.settings,global,mut updated,camera,eye,cursor)
+        if updated != original { let _ = w.edit_transform(target,{ mut t => t = updated }) }
+        return
+    } else {
+        tool.state.end_drag(tool.settings,mut options)
+    }
+    if options != old { w.insert_window(window,[.CursorOptions(options)])? }
+}

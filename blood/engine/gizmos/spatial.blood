@@ -1,0 +1,244 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq)
+pub struct Primitive3d {
+    pub resolution: Option<u32> = .None
+    pub major_resolution: Option<u32> = .None
+    pub minor_resolution: Option<u32> = .None
+    pub cell_count: bevy.math.UVec2 = bevy.math.UVec2 { x: 3,y: 3 }
+    pub spacing: bevy.math.Vec2 = bevy.math.Vec2 { x: 1.0,y: 1.0 }
+}
+
+pub fn GizmoBuffer.sphere(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry3d,radius: f32,color: bevy.color.Color,resolution: u32
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    if !g.enabled { return }
+    for axis in [bevy.math.X,bevy.math.Y,bevy.math.Z] {
+        let local = bevy.math.Isometry3d.from_rotation(bevy.math.Quat.from_rotation_arc(bevy.math.Z,axis))
+        g.ellipse(iso.mul(local),bevy.math.Vec2.splat(radius),color,resolution)
+    }
+}
+
+priv fn parallel_ring(
+    iso: bevy.math.Isometry3d,radius: f32,y: f32,resolution: u32
+) -> Vec<bevy.math.Vec3> from {} needs { bevy.math.Trigonometry } {
+    let ring = Vec.with_capacity<bevy.math.Vec3>(resolution.to_u64()+1)
+    for i in 0..(resolution.to_u64()+1) {
+        let p = circle_point(radius,resolution,i)
+        ring.push(iso.transform_point(bevy.math.Vec3.new(p.x,y,p.y)))
+    }
+    move ring
+}
+
+priv fn ring_edges(
+    mut g: GizmoBuffer,ring: [bevy.math.Vec3],color: bevy.color.Color
+) needs { bevy.color.ColorMath } {
+    let linear = color.to_linear()
+    for i in 1..ring.len() { segment(mut g,ring[i-1],ring[i],linear,linear) }
+}
+
+priv fn connect_rings(
+    mut g: GizmoBuffer,a: [bevy.math.Vec3],b: [bevy.math.Vec3],color: bevy.color.Color
+) needs { bevy.color.ColorMath } {
+    let linear = color.to_linear()
+    for i in 1..a.len() { segment(mut g,a[i],b[i],linear,linear) }
+}
+
+priv fn tapered(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry3d,base: f32,top: f32,half: f32,resolution: u32,color: bevy.color.Color
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    let a = parallel_ring(iso,base,-half,resolution)
+    let b = parallel_ring(iso,top,half,resolution)
+    ring_edges(mut g,a,color)
+    ring_edges(mut g,b,color)
+    connect_rings(mut g,a,b,color)
+}
+
+priv fn capsule(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry3d,p: bevy.shape.Capsule3d,resolution: u32,color: bevy.color.Color
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    let a = parallel_ring(iso,p.radius,-p.half_length,resolution)
+    let b = parallel_ring(iso,p.radius,p.half_length,resolution)
+    let low = iso.transform_point(bevy.math.Y.scale(-p.half_length))
+    let high = iso.transform_point(bevy.math.Y.scale(p.half_length))
+    let tip = bevy.math.Y.scale(p.half_length+p.radius)
+    let bottom = iso.transform_point(tip.neg())
+    let top = iso.transform_point(tip)
+    for point in a[1..] { g.arc_3d_between(low,point,bottom,color,.Short,.None) }
+    for point in b[1..] { g.arc_3d_between(high,point,top,color,.Short,.None) }
+    let (s,c) = bevy.math.Trigonometry.sin_cos(std.f32.PI*0.25)
+    let rotation = iso.rotation.mul(bevy.math.Quat { xyz: bevy.math.X.scale(s),w: c })
+    g.circle(bevy.math.Isometry3d.new(low,rotation),p.radius,color)
+    g.circle(bevy.math.Isometry3d.new(high,rotation),p.radius,color)
+    connect_rings(mut g,a,b,color)
+}
+
+priv fn torus(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry3d,p: bevy.shape.Torus,major: u32,minor: u32,color: bevy.color.Color
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    let inner = parallel_ring(iso,p.major_radius-p.minor_radius,0.0,major)
+    let outer = parallel_ring(iso,p.major_radius+p.minor_radius,0.0,major)
+    let top = parallel_ring(iso,p.major_radius,p.minor_radius,major)
+    let bottom = parallel_ring(iso,p.major_radius,-p.minor_radius,major)
+    ring_edges(mut g,inner,color)
+    ring_edges(mut g,outer,color)
+    ring_edges(mut g,top,color)
+    ring_edges(mut g,bottom,color)
+    // The terminal sample starts another cross section at the seam.
+    for i in 0..inner.len() {
+        let points = [inner[i],top[i],outer[i],bottom[i]]
+        let center = inner[i].add(top[i]).add(outer[i]).add(bottom[i]).scale(0.25)
+        for j in 0..4 { g.arc_3d_between(center,points[j],points[(j+1)%4],color,.Short,.Some(minor)) }
+    }
+}
+
+@derive(Copy)
+pub enum PrimitiveShape3d {
+    Dir3(bevy.math.Dir3)
+    Line3d(bevy.shape.Line3d)
+    Segment3d(bevy.shape.Segment3d)
+    Polyline3d([bevy.math.Vec3])
+    Triangle3d(bevy.shape.Triangle3d)
+    Cuboid(bevy.shape.Cuboid)
+    Tetrahedron(bevy.shape.Tetrahedron)
+    Sphere(bevy.shape.Sphere)
+    Plane3d(bevy.shape.Plane3d)
+    Cylinder(bevy.shape.Cylinder)
+    ConicalFrustum(bevy.shape.ConicalFrustum)
+    Cone(bevy.shape.Cone)
+    Capsule3d(bevy.shape.Capsule3d)
+    Torus(bevy.shape.Torus)
+}
+
+pub trait GizmoPrimitive3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d from { shape }
+}
+
+impl GizmoPrimitive3d for bevy.math.Dir3 {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Dir3(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Line3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Line3d(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Segment3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Segment3d(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Polyline3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Polyline3d(shape.vertices[..]) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Triangle3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Triangle3d(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Cuboid {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Cuboid(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Tetrahedron {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Tetrahedron(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Sphere {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Sphere(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Plane3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Plane3d(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Cylinder {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Cylinder(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.ConicalFrustum {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .ConicalFrustum(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Cone {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Cone(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Capsule3d {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Capsule3d(shape) }
+}
+
+impl GizmoPrimitive3d for bevy.shape.Torus {
+    fn gizmo_shape_3d(shape: Self) -> PrimitiveShape3d { .Torus(shape) }
+}
+
+pub fn GizmoBuffer.primitive_3d<P: GizmoPrimitive3d>(
+    mut g: GizmoBuffer,shape: P,iso: bevy.math.Isometry3d,color: bevy.color.Color,style: Primitive3d
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    if !g.enabled { return }
+    match shape.gizmo_shape_3d() {
+        .Dir3(p) => {
+            g.arrow(iso.translation,iso.transform_point(p.as_vec3()),color,Arrow {})
+        },
+        .Line3d(p) => {
+            let d = p.direction.as_vec3()
+            g.arrow(iso.translation,iso.transform_point(d),color,Arrow {})
+            g.line(iso.transform_point(d.scale(10000.0)),iso.transform_point(d.scale(-10000.0)),color)
+        },
+        .Segment3d(p) => {
+            g.line(iso.transform_point(p.vertices[0]),iso.transform_point(p.vertices[1]),color)
+        },
+        .Polyline3d(p) => {
+            let linear = color.to_linear()
+            for point in p { vertex(mut g,iso.transform_point(point),linear) }
+            end_strip(mut g)
+        },
+        .Triangle3d(p) => {
+            let v = p.vertices
+            g.lineloop([iso.transform_point(v[0]),iso.transform_point(v[1]),iso.transform_point(v[2])],color)
+        },
+        .Cuboid(p) => {
+            let h = p.half_size
+            let hi = bevy.math.Vec3.new(-h.x,h.y,h.z)
+            let v = box_points(hi.neg(),hi,{ point => iso.transform_point(point) })
+            for k in [0u64,4] {
+                for i in 0..4 { g.line(v[k+i],v[k+(i+1)%4],color) }
+            }
+            for i in 0..4 { g.line(v[i],v[i+4],color) }
+        },
+        .Tetrahedron(p) => {
+            let v = p.vertices
+            for i in 0..3 {
+                let a = iso.transform_point(v[i])
+                for j in (i+1)..4 { g.line(a,iso.transform_point(v[j]),color) }
+            }
+        },
+        .Sphere(p) => {
+            g.sphere(iso,p.radius,color,style.resolution ?? DEFAULT_CIRCLE_RESOLUTION)
+        },
+        .Plane3d(p) => {
+            let .Some(normal) = p.normal.try_normalize() else { return }
+            g.arrow(iso.translation,iso.transform_point(normal),color,Arrow {})
+            let rotation = iso.rotation.mul(bevy.math.Quat.from_rotation_arc(bevy.math.Z,normal))
+            g.grid(bevy.math.Isometry3d.new(iso.translation,rotation),style.cell_count,style.spacing,color,Grid2d {})
+        },
+        .Cylinder(p) => {
+            tapered(mut g,iso,p.radius,p.radius,p.half_height,style.resolution ?? 5,color)
+        },
+        .ConicalFrustum(p) => {
+            tapered(mut g,iso,p.radius_bottom,p.radius_top,p.height*0.5,style.resolution ?? 5,color)
+        },
+        .Cone(p) => {
+            let half = p.height*0.5
+            let apex = iso.transform_point(bevy.math.Y.scale(half))
+            let ring = parallel_ring(iso,p.radius,-half,style.resolution ?? 5)
+            for point in ring[1..] { g.line(point,apex,color) }
+            ring_edges(mut g,ring,color)
+        },
+        .Capsule3d(p) => {
+            capsule(mut g,iso,p,style.resolution ?? 4,color)
+        },
+        .Torus(p) => {
+            let count = style.resolution ?? 5
+            torus(mut g,iso,p,style.major_resolution ?? count,style.minor_resolution ?? count,color)
+        },
+    }
+}

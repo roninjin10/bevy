@@ -19,6 +19,8 @@ cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target
 cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin orbit > .blood/reference/orbit.bin
 cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin transitions > .blood/reference/transitions.bin
 cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin gizmos > .blood/reference/gizmos.bin
+cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin geometry > .blood/reference/gizmo_geometry.bin
+cargo run --quiet --locked --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target --bin handles > .blood/reference/handles.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/controller/Cargo.toml --target-dir verify/controller/target
 fi

@@ -1,0 +1,118 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ErasedGizmoConfigGroup {}
+
+@derive(bevy.reflect.TypePath)
+pub struct GizmoAsset {
+    pub buffer: GizmoBuffer = GizmoBuffer {}
+    priv group: bevy.reflect.TypeId
+}
+
+pub fn GizmoAsset.new() -> GizmoAsset {
+    GizmoAsset { group: bevy.reflect.TypeId.of<ErasedGizmoConfigGroup>() }
+}
+
+pub fn GizmoAsset.config_typeid(asset: GizmoAsset) -> view bevy.reflect.TypeId from { asset } {
+    asset.group
+}
+
+pub linear struct Gizmo {
+    pub handle: bevy.asset.Handle<GizmoAsset>
+    pub line_config: GizmoLineConfig = GizmoLineConfig {}
+    pub depth_bias: f32 = 0.0
+}
+
+pub fn Gizmo.new(move handle: bevy.asset.Handle<GizmoAsset>) -> Gizmo {
+    Gizmo { handle: move handle }
+}
+
+pub fn Gizmo.deinit(move value: Gizmo) {
+    let Gizmo { handle,.. } = move value
+    handle.release()
+}
+
+pub linear struct GizmoStorage {
+    pub current: GizmoBuffer = GizmoBuffer {}
+    priv fixed: GizmoBuffer = GizmoBuffer {}
+    priv parent: GizmoBuffer = GizmoBuffer {}
+    priv group: bevy.reflect.TypeId
+    priv owner: Option<bevy.asset.Handle<GizmoAsset>> = .None
+}
+
+pub fn GizmoStorage.new(move group: bevy.reflect.TypeId) -> GizmoStorage {
+    GizmoStorage { group: move group }
+}
+
+priv fn release_owner(move owner: Option<bevy.asset.Handle<GizmoAsset>>) {
+    match move owner { .Some(h) => h.release(),.None => {} }
+}
+
+pub fn GizmoStorage.deinit(move storage: GizmoStorage) {
+    let GizmoStorage { owner,.. } = move storage
+    release_owner(move owner)
+}
+
+pub fn GizmoStorage.id(storage: GizmoStorage) -> Option<bevy.asset.AssetId<GizmoAsset>> {
+    match storage.owner { .Some(h) => .Some(h.id()),.None => .None }
+}
+
+pub fn GizmoStorage.update_mesh(mut storage: GizmoStorage,mut assets: bevy.asset.Assets<GizmoAsset>) {
+    if storage.current.list_positions.len() == 0 && storage.current.strip_positions.len() == 0 {
+        release_owner(std.mem.replace(mut storage.owner,.None))
+        return
+    }
+    if storage.id() is .Some(id) {
+        let updated = assets.modify(id,{ mut asset =>
+            asset.buffer.swap(mut storage.current)
+        })
+        if updated {
+            storage.current.clear()
+            return
+        }
+    }
+    let asset = GizmoAsset { group: storage.group.clone() }
+    asset.buffer.swap(mut storage.current)
+    release_owner(std.mem.replace(mut storage.owner,.Some(assets.add(move asset))))
+}
+
+@derive(Copy, Eq)
+pub enum GizmoStep { Start, Clear, Collect, End, Propagate, Update }
+
+/// Keep the final fixed tick, including on frames that execute no fixed work.
+pub fn GizmoStorage.run(
+    mut s: GizmoStorage,step: GizmoStep,mut assets: bevy.asset.Assets<GizmoAsset>
+) {
+    match step {
+        .Start => s.current.swap(mut s.parent),
+        .Clear => s.fixed.clear(),
+        .Collect => s.current.queue(mut s.fixed),
+        .End => { s.current.clear(); s.current.swap(mut s.parent) },
+        .Propagate => s.current.append_storage(s.fixed),
+        .Update => s.update_mesh(mut assets),
+    }
+}
+
+pub const GIZMO_MESH_SYSTEMS: str = "bevy.gizmos.meshes"
+pub const PROPAGATE_GIZMOS: str = "bevy.gizmos.propagate"
+
+@derive(Copy)
+pub struct GizmoPlugin {}
+
+priv fn install_gizmos<S>(
+    mut app: bevy.app.App<S>,system: (GizmoStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_system(.BeforeFixed,system(.Start))
+    app.add_system(.FixedFirst,system(.Clear))
+    app.add_system(.FixedLast,system(.Collect))
+    app.add_system(.AfterFixed,system(.End))
+    app.order_sets(.Last,PROPAGATE_GIZMOS,GIZMO_MESH_SYSTEMS)?
+    app.add_system_in_set(.Last,PROPAGATE_GIZMOS,system(.Propagate))?
+    app.add_system_in_set(.Last,GIZMO_MESH_SYSTEMS,system(.Update))?
+}
+
+pub fn GizmoPlugin.build<S>(
+    mut app: bevy.app.App<S>,system: (GizmoStep) -> S from {}
+) fails { bevy.app.AppError } {
+    app.add_plugin("bevy.gizmos.GizmoPlugin",{ mut a => try install_gizmos(mut a,system) })?
+}

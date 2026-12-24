@@ -1,0 +1,84 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq)
+pub enum ArcPath { Short, Long }
+
+priv fn arc_resolution(angle: f32,resolution: Option<u32>) -> u32 {
+    match resolution {
+        .Some(count) => count,
+        .None => {
+            let samples = (angle.abs()/std.f32.TAU*DEFAULT_CIRCLE_RESOLUTION.to_f32()).ceil()
+            if samples.is_nan() { 0 } else if samples >= 4294967296.0 { 4294967295 } else { samples.to_u32() }
+        },
+    }
+}
+
+pub fn GizmoBuffer.arc_2d(
+    mut g: GizmoBuffer,iso: bevy.math.Isometry2d,angle: f32,radius: f32,
+    color: bevy.color.Color,resolution: Option<u32>
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    if !g.enabled { return }
+    let linear = color.to_linear()
+    let count = arc_resolution(angle,resolution)
+    for i in 0..(count.to_u64()+1) {
+        let theta = angle*i.to_f32()/count.to_f32()+std.f32.PI*0.5
+        let (s,c) = bevy.math.Trigonometry.sin_cos(theta)
+        let point = iso.transform_point(bevy.math.Vec2.new(c,s).scale(radius))
+        vertex(mut g,point.extend(0.0),linear)
+    }
+    end_strip(mut g)
+}
+
+pub fn GizmoBuffer.arc_2d_between(
+    mut g: GizmoBuffer,center: bevy.math.Vec2,a: bevy.math.Vec2,b: bevy.math.Vec2,
+    color: bevy.color.Color,path: ArcPath,resolution: Option<u32>
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    if !g.enabled { return }
+    let start = a.sub(center).try_normalize() ?? bevy.math.Vec2.splat(0.0)
+    let end = b.sub(center).try_normalize() ?? bevy.math.Vec2.splat(0.0)
+    let rotation = bevy.math.Vec2.new(0.0,1.0).angle_to(start)
+    let (s,c) = bevy.math.Trigonometry.sin_cos(rotation)
+    let iso = bevy.math.Isometry2d.new(center,bevy.math.Rot2 { sin: s,cos: c })
+    let angle = start.angle_to(end)
+    g.arc_2d(iso,if path == .Long { angle-std.f32.TAU } else { angle },center.sub(a).length(),color,resolution)
+}
+
+priv fn spatial_arc(
+    mut g: GizmoBuffer,start: bevy.math.Vec3,iso: bevy.math.Isometry3d,
+    angle: f32,radius: f32,color: bevy.color.Color,resolution: Option<u32>
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    if !g.enabled { return }
+    let linear = color.to_linear()
+    let count = arc_resolution(angle,resolution)
+    let sweep = angle.clamp(-std.f32.TAU,std.f32.TAU)
+    for i in 0..(count.to_u64()+1) {
+        let theta = sweep*(i.to_f32()/count.to_f32())
+        let (s,c) = bevy.math.Trigonometry.sin_cos(theta*0.5)
+        let rotation = bevy.math.Quat { xyz: bevy.math.Y.scale(s),w: c }
+        vertex(mut g,iso.transform_point(rotation.apply(start).scale(radius)),linear)
+    }
+    end_strip(mut g)
+}
+
+pub fn GizmoBuffer.arc_3d(
+    mut g: GizmoBuffer,angle: f32,radius: f32,iso: bevy.math.Isometry3d,
+    color: bevy.color.Color,resolution: Option<u32>
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    spatial_arc(mut g,bevy.math.X,iso,angle,radius,color,resolution)
+}
+
+pub fn GizmoBuffer.arc_3d_between(
+    mut g: GizmoBuffer,center: bevy.math.Vec3,a: bevy.math.Vec3,b: bevy.math.Vec3,
+    color: bevy.color.Color,path: ArcPath,resolution: Option<u32>
+) needs { bevy.color.ColorMath,bevy.math.Trigonometry } {
+    if !g.enabled { return }
+    let start = a.sub(center).try_normalize() ?? bevy.math.ZERO
+    let end = b.sub(center).try_normalize() ?? bevy.math.ZERO
+    let turn = if start == bevy.math.ZERO || end == bevy.math.ZERO { bevy.math.Quat {} }
+        else { bevy.math.Quat.from_rotation_arc(start,end) }
+    let (up,angle) = turn.to_axis_angle()
+    let sweep = if path == .Long && angle > 0.0 { std.f32.TAU-angle } else { angle }
+    let rotation = bevy.math.Quat.from_rotation_arc(bevy.math.Y,up)
+    let iso = bevy.math.Isometry3d.new(center,rotation)
+    spatial_arc(mut g,rotation.inverse().apply(start),iso,sweep,center.sub(a).length(),color,resolution)
+}

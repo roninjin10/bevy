@@ -1,0 +1,141 @@
+namespace bevy.gizmos
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct TransformGizmoState {
+    pub hovered_axis: Option<TransformGizmoAxis> = .None
+    pub active: bool = false
+    pub axis: Option<TransformGizmoAxis> = .None
+    pub start_transform: bevy.transform.Transform = bevy.transform.Transform {}
+    pub entity: Option<bevy.ecs.Entity> = .None
+    pub drag_start_world: bevy.math.Vec3 = bevy.math.ZERO
+    pub gizmo_origin: bevy.math.Vec3 = bevy.math.ZERO
+    priv saved_grab_mode: bevy.window.CursorGrabMode = .None
+}
+
+priv fn snap_value(value: f32,increment: f32) -> f32 { (value/increment).round()*increment }
+
+priv fn drag_hit(
+    ray: bevy.math.Ray3d,origin: bevy.math.Vec3,mode: TransformGizmoMode,axis: TransformGizmoAxis,
+    direction: bevy.math.Vec3
+) -> Option<bevy.math.Vec3> {
+    let normal = if axis == .View { direction }
+        else if mode == .Rotate { direction.try_normalize()? }
+        else { translation_plane_normal(ray,direction) }
+    let point = intersect_plane(ray,normal,origin)?
+    if mode == .Rotate {
+        let delta = point.sub(origin)
+        return .Some(delta.scale(1.0/delta.length()))
+    }
+    if axis == .View || mode == .Scale { return .Some(point) }
+    let unit = direction.try_normalize()?
+    .Some(unit.scale(point.sub(origin).dot(unit)).add(origin))
+}
+
+pub fn TransformGizmoState.begin_drag(
+    mut s: TransformGizmoState,settings: TransformGizmoSettings,id: bevy.ecs.Entity,
+    t: bevy.transform.Transform,global: bevy.transform.GlobalTransform,camera: bevy.camera.Camera,
+    eye: bevy.transform.GlobalTransform,cursor: bevy.math.Vec2,mut options: bevy.window.CursorOptions
+) {
+    if s.active { return }
+    let .Some(axis) = s.hovered_axis else { return }
+    let rotation = gizmo_rotation(global,effective_space(settings))
+    let direction = axis_direction(axis,rotation,eye)
+    let .Ok(ray) = try camera.viewport_to_world(eye,cursor) else { return }
+    // Scale starts at the axis projection, but measures the moving cursor
+    // against the original axis instead of projecting the hit a second time.
+    let mode = if settings.mode == .Scale { TransformGizmoMode.Translate } else { settings.mode }
+    let .Some(point) = drag_hit(ray,global.translation,mode,axis,direction) else { return }
+    s.active = true
+    s.axis = .Some(axis)
+    s.entity = .Some(id)
+    s.start_transform = t
+    s.drag_start_world = point
+    s.gizmo_origin = global.translation
+    if settings.confine_cursor {
+        s.saved_grab_mode = options.grab_mode
+        options.grab_mode = .Confined
+    }
+}
+
+pub fn TransformGizmoState.end_drag(
+    mut s: TransformGizmoState,settings: TransformGizmoSettings,mut options: bevy.window.CursorOptions
+) {
+    if !s.active { return }
+    s.active = false
+    s.axis = .None
+    s.entity = .None
+    if settings.confine_cursor { options.grab_mode = s.saved_grab_mode }
+}
+
+priv fn translate_drag(
+    s: TransformGizmoState,settings: TransformGizmoSettings,axis: TransformGizmoAxis,
+    direction: bevy.math.Vec3,point: bevy.math.Vec3
+) -> bevy.math.Vec3 {
+    let start = s.start_transform.translation
+    let delta = point.sub(s.drag_start_world)
+    let result = start.add(delta)
+    let .Some(step) = settings.snap_translate else { return result }
+    if axis == .View {
+        return bevy.math.Vec3.new(snap_value(result.x,step),snap_value(result.y,step),snap_value(result.z,step))
+    }
+    let unit = direction.try_normalize() ?? bevy.math.ZERO
+    start.add(unit.scale(snap_value(delta.dot(unit),step)))
+}
+
+priv fn scale_drag(
+    s: TransformGizmoState,settings: TransformGizmoSettings,axis: TransformGizmoAxis,
+    direction: bevy.math.Vec3,point: bevy.math.Vec3
+) -> Option<bevy.math.Vec3> needs { bevy.math.Exponential } {
+    let start = s.drag_start_world.sub(s.gizmo_origin)
+    let projection = if axis == .View {
+        let len = start.length()
+        if len <= std.f32.EPSILON { return .None }
+        bevy.math.Vec3.new(start.x/len,start.y/len,start.z/len)
+    } else { direction.try_normalize()? }
+    let a = start.dot(projection)
+    let b = point.sub(s.gizmo_origin).dot(projection)
+    let factor = if axis == .View {
+        bevy.math.Exponential.exp((b-a)*settings.scale_sensitivity)
+    } else if a.abs() > std.f32.EPSILON {
+        1.0+(b/a-1.0)*settings.scale_sensitivity
+    } else { 1.0 }
+    let scale = s.start_transform.scale
+    let value = scale.scale(factor).max(bevy.math.ONE.scale(0.01))
+    let selected = match axis { .X | .View => value.x,.Y => value.y,.Z => value.z }
+    let size = if settings.snap_scale is .Some(step) { snap_value(selected,step).max(step) } else { selected }
+    match axis {
+        .X => { scale.x = size },
+        .Y => { scale.y = size },
+        .Z => { scale.z = size },
+        .View => { scale = if settings.snap_scale.is_some() { bevy.math.ONE.scale(size) } else { value } },
+    }
+    .Some(scale)
+}
+
+pub fn TransformGizmoState.drag_to(
+    s: TransformGizmoState,settings: TransformGizmoSettings,global: bevy.transform.GlobalTransform,
+    mut t: bevy.transform.Transform,camera: bevy.camera.Camera,eye: bevy.transform.GlobalTransform,cursor: bevy.math.Vec2
+) needs { bevy.math.Trigonometry,bevy.math.Exponential } {
+    if !s.active { return }
+    let .Some(axis) = s.axis else { return }
+    let rotation = gizmo_rotation(global,effective_space(settings))
+    let direction = axis_direction(axis,rotation,eye)
+    let .Ok(ray) = try camera.viewport_to_world(eye,cursor) else { return }
+    let .Some(point) = drag_hit(ray,s.gizmo_origin,settings.mode,axis,direction) else { return }
+    match settings.mode {
+        .Translate => { t.translation = translate_drag(s,settings,axis,direction,point) },
+        .Rotate => {
+            let normal = if axis == .View { direction } else { direction.try_normalize() ?? direction }
+            let dot = s.drag_start_world.dot(point)
+            let det = normal.dot(s.drag_start_world.cross(point))
+            let angle = bevy.math.Trigonometry.atan2(det,dot)
+            if settings.snap_rotate is .Some(step) { angle = snap_value(angle,step) }
+            let (sin,cos) = bevy.math.Trigonometry.sin_cos(angle*0.5)
+            let turn = bevy.math.Quat { xyz: normal.scale(sin),w: cos }
+            t.rotation = turn.mul(s.start_transform.rotation)
+        },
+        .Scale => {
+            if scale_drag(s,settings,axis,direction,point) is .Some(scale) { t.scale = scale }
+        },
+    }
+}

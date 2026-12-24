@@ -1,0 +1,99 @@
+namespace bevy.gizmos
+
+@derive(bevy.ecs.ComponentSet)
+priv enum BoundsComponents {
+    Box(ShowAabbGizmo)
+    Planes(ShowFrustumGizmo)
+    Camera(bevy.camera.Camera)
+    Projection(bevy.camera.Projection)
+}
+
+impl BoundsMarker for BoundsComponents {
+    fn gizmo_color(value: Self) -> Option<bevy.color.Color> {
+        match value { .Box(v) => v.color,.Planes(v) => v.color,_ => .None }
+    }
+}
+
+impl bevy.ecs.LightingComponent for BoundsComponents {
+    fn lighting_input(value: Self) -> bevy.ecs.LightInput {
+        match value { .Camera(v) => .Camera(v.clone()),.Projection(p) => .Projection(p),_ => .Other }
+    }
+}
+
+test "Gizmo bounds markers override defaults and draw all skips hidden or absent visibility" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<BoundsComponents>()?
+        let g = GizmoBuffer.new()
+        let bounds = bevy.camera.Aabb { center: bevy.math.ZERO,half_extents: bevy.math.ONE }
+        let tagged = w.spawn_typed([.Box(ShowAabbGizmo { color: .Some(GRAY) })])?
+        let other = w.spawn_empty()?
+        for id in [tagged,other] {
+            w.insert_spatial(id,[.Aabb(bounds),.GlobalTransform(bevy.transform.GlobalTransform {})])?
+        }
+        let all = AabbGizmoConfigGroup { draw_all: true,default_color: .Some(WHITE) }
+        draw_aabbs(w,mut g,all)
+        assert g.strip_positions.len() == 0
+        w.insert_spatial(tagged,[.ViewVisibility(bevy.camera.ViewVisibility.hidden())])?
+        w.insert_spatial(other,[.ViewVisibility(bevy.camera.ViewVisibility.visible())])?
+        draw_aabbs(w,mut g,all)
+        assert g.strip_positions.len() == 11 && g.list_colors[0] == WHITE.to_linear()
+        g.clear()
+        w.insert_spatial(tagged,[.ViewVisibility(bevy.camera.ViewVisibility.visible())])?
+        draw_aabbs(w,mut g,AabbGizmoConfigGroup {})
+        assert g.strip_positions.len() == 11 && g.list_colors[0] == GRAY.to_linear()
+        g.clear()
+        draw_aabbs(w,mut g,all)
+        assert g.strip_positions.len() == 22 && g.list_colors[0] == GRAY.to_linear()
+        assert g.list_colors[6] == WHITE.to_linear()
+        assert color_from_entity(bevy.ecs.Entity.new(42,7)?) == bevy.color.Color.Oklcha(bevy.color.Oklcha.sequential_dispersed(42))
+    }
+}
+
+@derive(Copy, Eq)
+priv enum BoundsSystem { Propagate, Visibility, Frusta, Boxes, Planes, Skins }
+
+test "Gizmo bounds systems run after propagation, visibility and frustum updates" {
+    provide { bevy.color.PortableMath } {
+        let app = bevy.app.App.new<BoundsSystem>()
+        let config = GizmoConfigStore.new<BoundsGroup>()
+        AabbGizmoPlugin.build(mut app,mut config,.Boxes)?
+        FrustumGizmoPlugin.build(mut app,mut config,.Planes)?
+        SkinnedMeshBoundsGizmoPlugin.build(mut app,mut config,.Skins)?
+        assert config.len() == 3
+        app.add_system_in_set(.PostUpdate,bevy.camera.FINISH,.Visibility)?
+        app.add_system_in_set(.PostUpdate,bevy.camera.UPDATE_FRUSTA,.Frusta)?
+        app.add_system_in_set(.PostUpdate,bevy.transform.PROPAGATE,.Propagate)?
+        let world = bevy.ecs.World.new<BoundsComponents>()?
+        let id = world.spawn_typed([.Planes(ShowFrustumGizmo {})])?
+        world.insert_lighting(id,.Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(id,.Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let other = world.spawn_empty()?
+        world.insert_lighting(other,.Camera(bevy.camera.Camera {}))?
+        world.insert_lighting(other,.Projection(.Perspective(bevy.camera.PerspectiveProjection {})))?
+        let game = bevy.app.RunningApp.new(move app,move world)?
+        let g = GizmoBuffer.new()
+        let ready = 0u64
+        let frusta = false
+        let propagated = false
+        let skins = false
+        game.update(.Duration(bevy.time.Duration.from_nanos(16000000)),{ _,_ => .Ok(true) },{ call,mut w,mut _ =>
+            match call.system {
+                .Propagate => { w.propagate_transforms(); propagated = true; ready += 1 },
+                .Skins => { assert propagated; skins = true },
+                .Visibility => { ready += 1 },
+                .Frusta => { w.update_camera_frusta(); frusta = true },
+                .Boxes => { assert ready == 2; draw_aabbs(w,mut g,AabbGizmoConfigGroup {}) },
+                .Planes => {
+                    assert frusta
+                    draw_frusta(w,mut g,FrustumGizmoConfigGroup {})
+                },
+            }
+            .Ok(())
+        })?
+        assert skins
+        assert g.strip_positions.len() == 11 && g.list_colors[0] == color_from_entity(id).to_linear()
+        g.clear()
+        draw_frusta(game.world,mut g,FrustumGizmoConfigGroup { draw_all: true,default_color: .Some(GRAY) })
+        assert g.strip_positions.len() == 22 && g.list_colors[6] == GRAY.to_linear()
+    }
+}

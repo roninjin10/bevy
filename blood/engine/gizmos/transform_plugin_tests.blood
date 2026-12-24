@@ -1,0 +1,63 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq)
+priv enum ToolSystem { Gizmo(TransformGizmoStep), Propagate }
+
+test "Transform gizmo plugin resolves marked cameras and moves before propagation with the primary window" {
+    provide { bevy.math.PortableTrig,bevy.math.PortableExp } {
+        let app = bevy.app.App.new<ToolSystem>()
+        TransformGizmoPlugin.build(mut app,{ step => .Gizmo(step) })?
+        app.add_system_in_set(.PostUpdate,bevy.transform.PROPAGATE,.Propagate)?
+        let w = bevy.ecs.World.new<TransformGizmoComponent>()?
+        let window = w.spawn_empty()?
+        w.insert_window(window,[.PrimaryWindow,.Window(bevy.window.Window {}),.CursorOptions(bevy.window.CursorOptions { grab_mode: .Locked })])?
+        assert w.modify_window(window,{ mut win => win.set_cursor_position(.Some(bevy.math.Vec2.new(435.0,400.0))) })
+        let target = w.spawn_typed([.Focus(TransformGizmoFocus {})])?
+        w.insert_spatial(target,[.Transform(bevy.transform.Transform {})])?
+        let camera = w.spawn_typed([.Camera(tool_camera())])?
+        let other = w.spawn_typed([.Camera(tool_camera())])?
+        for id in [camera,other] {
+            w.insert_spatial(id,[.Transform(bevy.transform.Transform { translation: bevy.math.Z.scale(10.0) })])?
+        }
+        let game = bevy.app.RunningApp.new(move app,move w)?
+        let input = bevy.input.InputState.new(bevy.window.WindowMessages.new())
+        let tool = TransformGizmoRuntime {}
+        let trace: Vec<u64> = []
+        for frame in 0..6 {
+            input.pointer.buttons.clear()
+            if frame == 1 { let _ = game.world.insert_typed(camera,.Marked(TransformGizmoCamera {}))? }
+            if frame == 2 { input.pointer.buttons.press(.Left) }
+            if frame == 3 {
+                assert game.world.modify_window(window,{ mut win => win.set_cursor_position(.Some(bevy.math.Vec2.new(475.0,400.0))) })
+            }
+            if frame == 4 { input.pointer.buttons.release(.Left) }
+            if frame == 5 { let _ = game.world.insert_typed(other,.Marked(TransformGizmoCamera {}))? }
+            trace.clear()
+            game.update(.Duration(bevy.time.Duration {}),{ _,_ => .Ok(true) },{ call,mut world,mut _ =>
+                match call.system {
+                    .Gizmo(step) => {
+                        trace.push(if step == .Drag { 1 } else { 3 })
+                        if (try tool.run_world(step,mut world,input)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+                    },
+                    .Propagate => { trace.push(2); world.propagate_transforms() },
+                }
+                .Ok(())
+            })?
+            assert trace == [1u64,2,3]
+            if frame == 0 { assert tool.camera_status == .Ambiguous && tool.state.hovered_axis.is_none() }
+            if frame == 1 { assert tool.state.hovered_axis == .Some(.X) }
+            if frame == 2 {
+                assert tool.state.active && tool.state.hovered_axis.is_none()
+                assert game.world.cursor_options(window).get()?.grab_mode == .Confined
+            }
+            if frame == 3 {
+                let p = game.world.global_transform(target).get()?.translation
+                assert p.sub(bevy.math.X).length() < 0.00001
+            }
+            if frame == 4 {
+                assert !tool.state.active && game.world.cursor_options(window).get()?.grab_mode == .Locked
+            }
+            if frame == 5 { assert tool.camera_status == .MultipleMarked && tool.state.hovered_axis == .Some(.X) }
+        }
+    }
+}

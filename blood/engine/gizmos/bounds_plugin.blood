@@ -1,0 +1,126 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ShowAabbGizmo { pub color: Option<bevy.color.Color> = .None }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ShowFrustumGizmo { pub color: Option<bevy.color.Color> = .None }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct AabbGizmoConfigGroup {
+    pub draw_all: bool = false
+    pub default_color: Option<bevy.color.Color> = .None
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct FrustumGizmoConfigGroup {
+    pub draw_all: bool = false
+    pub default_color: Option<bevy.color.Color> = .None
+}
+
+@derive(Copy, Eq, bevy.ecs.ComponentSet)
+pub enum BoundsGroup { Boxes(AabbGizmoConfigGroup), Planes(FrustumGizmoConfigGroup), Skins(SkinnedMeshBoundsGizmoConfigGroup) }
+
+pub trait BoundsMarker {
+    fn gizmo_color(value: Self) -> Option<bevy.color.Color>
+}
+
+pub fn color_from_entity(id: bevy.ecs.Entity) -> bevy.color.Color {
+    .Oklcha(bevy.color.Oklcha.sequential_dispersed(id.index_u32()))
+}
+
+priv fn bounds_entities<B: bevy.ecs.ComponentSet>(
+    world: bevy.ecs.World<B>,marker: bevy.reflect.TypeId,component: bevy.ecs.ComponentId,tagged: bool
+) -> Vec<bevy.ecs.Entity> from {} {
+    let filters: Vec<bevy.ecs.Filter> = [.With(component)]
+    if world.typed_id(marker) is .Some(k) {
+        filters.push(if tagged { .With(k) } else { .Without(k) })
+    } else if tagged { return [] }
+    world.query(bevy.ecs.Query { filter: .All(move filters) })
+}
+
+priv fn bounds_tint<B: bevy.ecs.ComponentSet + BoundsMarker>(
+    world: bevy.ecs.World<B>,marker: bevy.reflect.TypeId,id: bevy.ecs.Entity,default_color: Option<bevy.color.Color>
+) -> bevy.color.Color {
+    if world.get_typed(id,marker) is .Some(value) {
+        if BoundsMarker.gizmo_color<B>(value) is .Some(c) { return c }
+    }
+    default_color ?? color_from_entity(id)
+}
+
+priv fn bounds_pass<B: bevy.ecs.ComponentSet + BoundsMarker>(
+    world: bevy.ecs.World<B>,mut g: GizmoBuffer,marker: bevy.reflect.TypeId,
+    component: bevy.ecs.ComponentId,draw_all: bool,default_color: Option<bevy.color.Color>
+) needs { bevy.color.ColorMath } {
+    if !g.enabled { return }
+    for tagged in [true,false] {
+        if !tagged && !draw_all { break }
+        for id in bounds_entities(world,marker,component,tagged) {
+            let tint = bounds_tint(world,marker,id,default_color)
+            if component == bevy.ecs.AABB {
+                let .Some(visible) = world.view_visibility(id) else { continue }
+                if !visible.get() { continue }
+                let .Some(bounds) = world.aabb(id) else { continue }
+                let .Some(transform) = world.global_transform(id) else { continue }
+                g.aabb_3d(bevy.shape.Aabb3d.from_min_max(bounds.min(),bounds.max()),transform,tint)
+            } else {
+                let .Some(f) = world.frustum(id) else { continue }
+                g.frustum(f,tint)
+            }
+        }
+    }
+}
+
+pub fn draw_aabbs<B: bevy.ecs.ComponentSet + BoundsMarker>(
+    world: bevy.ecs.World<B>,mut g: GizmoBuffer,config: AabbGizmoConfigGroup
+) needs { bevy.color.ColorMath } {
+    bounds_pass(world,mut g,bevy.reflect.TypeId.of<ShowAabbGizmo>(),bevy.ecs.AABB,config.draw_all,config.default_color)
+}
+
+pub fn draw_frusta<B: bevy.ecs.ComponentSet + BoundsMarker>(
+    world: bevy.ecs.World<B>,mut g: GizmoBuffer,config: FrustumGizmoConfigGroup
+) needs { bevy.color.ColorMath } {
+    bounds_pass(world,mut g,bevy.reflect.TypeId.of<ShowFrustumGizmo>(),bevy.ecs.FRUSTUM,config.draw_all,config.default_color)
+}
+
+@derive(Copy)
+pub struct AabbGizmoPlugin {}
+
+@derive(Copy)
+pub struct FrustumGizmoPlugin {}
+
+pub const FRUSTUM_GIZMO_SYSTEMS: str = "bevy.gizmos.frusta"
+pub const AABB_GIZMO_SYSTEMS: str = "bevy.gizmos.aabbs"
+
+priv fn install_aabbs<S>(mut app: bevy.app.App<S>,move draw: S) fails { bevy.app.AppError } {
+    app.order_sets(.PostUpdate,bevy.transform.PROPAGATE,AABB_GIZMO_SYSTEMS)?
+    app.order_sets(.PostUpdate,bevy.camera.FINISH,AABB_GIZMO_SYSTEMS)?
+    app.add_system_in_set(.PostUpdate,AABB_GIZMO_SYSTEMS,move draw)?
+}
+
+priv fn install_frusta<S>(mut app: bevy.app.App<S>,move draw: S) fails { bevy.app.AppError } {
+    app.order_sets(.PostUpdate,bevy.camera.UPDATE_FRUSTA,FRUSTUM_GIZMO_SYSTEMS)?
+    app.add_system_in_set(.PostUpdate,FRUSTUM_GIZMO_SYSTEMS,move draw)?
+}
+
+pub fn AabbGizmoPlugin.build<S>(
+    mut app: bevy.app.App<S>,mut store: GizmoConfigStore<BoundsGroup>,move draw: S
+) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.gizmos.AabbGizmoPlugin",move draw,{ mut a,move system =>
+        try install_aabbs(mut a,move system)
+    })?
+    if store.get_config<AabbGizmoConfigGroup,BoundsGroup>().is_none() {
+        store.insert(GizmoConfig {},.Boxes(AabbGizmoConfigGroup {}))
+    }
+}
+
+pub fn FrustumGizmoPlugin.build<S>(
+    mut app: bevy.app.App<S>,mut store: GizmoConfigStore<BoundsGroup>,move draw: S
+) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.gizmos.FrustumGizmoPlugin",move draw,{ mut a,move system =>
+        try install_frusta(mut a,move system)
+    })?
+    if store.get_config<FrustumGizmoConfigGroup,BoundsGroup>().is_none() {
+        store.insert(GizmoConfig {},.Planes(FrustumGizmoConfigGroup {}))
+    }
+}

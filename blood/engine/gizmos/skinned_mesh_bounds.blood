@@ -1,0 +1,62 @@
+namespace bevy.gizmos
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct ShowSkinnedMeshBoundsGizmo { pub color: Option<bevy.color.Color> = .None }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct SkinnedMeshBoundsGizmoConfigGroup {
+    pub draw_all: bool = false
+    pub default_color: bevy.color.Color = .LinearRgba(bevy.color.LinearRgba {})
+}
+
+/// Each joint contributes independently. A missing transform omits that
+/// joint alone, even if the combined culling box cannot be updated.
+pub fn draw_skinned_mesh_bounds<B: bevy.ecs.ComponentSet + BoundsMarker>(
+    world: bevy.ecs.World<B>,mut g: GizmoBuffer,config: SkinnedMeshBoundsGizmoConfigGroup,
+    assets: bevy.asset.Assets<bevy.mesh.Mesh>,poses: bevy.asset.Assets<bevy.mesh.SkinnedMeshInverseBindposes>
+) needs { bevy.color.ColorMath } {
+    if !g.enabled { return }
+    let marker = bevy.reflect.TypeId.of<ShowSkinnedMeshBoundsGizmo>()
+    for tagged in [true,false] {
+        if !tagged && !config.draw_all { break }
+        for id in bounds_entities(world,marker,bevy.ecs.DYNAMIC_SKINNED_MESH_BOUNDS,tagged) {
+            let .Some(instance) = world.mesh_3d(id) else { continue }
+            let .Some(skin) = world.skinned_mesh(id) else { continue }
+            let .Some(mesh) = assets.get(instance.id) else { continue }
+            let .Some(bounds) = mesh.skinned_mesh_bounds() else { continue }
+            let .Some(bind) = poses.get(skin.inverse_bindposes) else { continue }
+            let tint = bounds_tint(world,marker,id,.Some(config.default_color))
+            for joint in bounds.joints {
+                let i = joint.index.to_u64()
+                if i >= skin.joints.len() || i >= bind.matrices.len() { continue }
+                let entity = skin.joints[i]
+                if !world.matches_default_filters(entity) { continue }
+                let .Some(transform) = world.global_transform(entity) else { continue }
+                let matrix = transform.mul(bevy.transform.GlobalTransform.from_matrix(bind.matrices[i]))
+                let box = joint.bounds
+                g.aabb_3d(bevy.shape.Aabb3d.from_min_max(box.min(),box.max()),matrix,tint)
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub struct SkinnedMeshBoundsGizmoPlugin {}
+
+pub const SKINNED_BOUNDS_SYSTEMS: str = "bevy.gizmos.skinned_mesh_bounds"
+
+priv fn install_skin_bounds<S>(mut app: bevy.app.App<S>,move draw: S) fails { bevy.app.AppError } {
+    app.order_sets(.PostUpdate,bevy.transform.PROPAGATE,SKINNED_BOUNDS_SYSTEMS)?
+    app.add_system_in_set(.PostUpdate,SKINNED_BOUNDS_SYSTEMS,move draw)?
+}
+
+pub fn SkinnedMeshBoundsGizmoPlugin.build<S>(
+    mut app: bevy.app.App<S>,mut store: GizmoConfigStore<BoundsGroup>,move draw: S
+) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.gizmos.SkinnedMeshBoundsGizmoPlugin",move draw,{ mut a,move system =>
+        try install_skin_bounds(mut a,move system)
+    })?
+    if store.get_config<SkinnedMeshBoundsGizmoConfigGroup,BoundsGroup>().is_none() {
+        store.insert(GizmoConfig {},.Skins(SkinnedMeshBoundsGizmoConfigGroup {}))
+    }
+}
