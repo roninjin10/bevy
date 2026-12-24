@@ -1,0 +1,152 @@
+namespace bevy.feathers
+
+@derive(Eq)
+pub struct FeathersColorSwatchGridCell {
+    pub id: bevy.ecs.Entity
+    pub ring: bevy.ecs.Entity
+    pub content: bevy.ecs.Entity = bevy.ecs.PLACEHOLDER
+    pub color: Option<bevy.color.Color> = .None
+    pub swatch: Option<FeathersColorSwatch> = .None
+}
+
+pub struct FeathersColorSwatchGrid {
+    pub id: bevy.ecs.Entity
+    pub opaque_color_percentage: f32
+    pub cells: Vec<FeathersColorSwatchGridCell> = []
+    priv size: bevy.math.UVec2 = bevy.math.UVec2 { x: 0,y: 0 }
+}
+
+pub fn FeathersColorSwatchGrid.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,size: bevy.math.UVec2,opaque_color_percentage: f32,
+    mut focus: bevy.input_focus.InputFocus
+) -> FeathersColorSwatchGrid from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.NodeStyle {
+        display: .Grid,gap: bevy.ui.Val2.px(2.0,2.0),align_items: .Stretch
+    },.Px(0.0))?
+    errdefer { let _ = w.despawn(id) }
+    bevy.ui_widgets.attach_control(mut w,id,bevy.ui_widgets.Control { kind: .RadioGroup },mut focus)?
+    let _ = w.modify(id,{ mut n,_ => n.theme.focus_indicator = true })
+    let grid = FeathersColorSwatchGrid { id,opaque_color_percentage }
+    grid.resize(mut w,size)?
+    move grid
+}
+
+pub fn FeathersColorSwatchGrid.resize(
+    mut grid: FeathersColorSwatchGrid,mut w: bevy.ecs.World<bevy.ui.UiNode>,size: bevy.math.UVec2
+) fails { bevy.ecs.EntityError } {
+    if grid.size == size { return }
+    if size.x > 65535 || size.y > 65535 { fail .TooManyEntities }
+    let _ = w.get(grid.id)?
+    let _ = w.modify(grid.id,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(style) {
+            style.grid_template_columns = [bevy.ui.RepeatedGridTrack.flex(.Count(size.x.to_u16()),1.0)]
+            style.grid_template_rows = [bevy.ui.RepeatedGridTrack.px(.Count(size.y.to_u16()),20.0)]
+            n.layout_style = .Some(move style)
+        }
+    })
+    grid.size = size
+}
+
+priv fn new_cell(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) -> FeathersColorSwatchGridCell fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.NodeStyle {},.Px(0.0))?
+    errdefer { let _ = w.despawn(id) }
+    bevy.ui_widgets.attach_control(mut w,id,bevy.ui_widgets.Control { kind: .RadioButton },mut focus)?
+    let ring = child(mut w,id,bevy.ui.NodeStyle {
+        position_type: .Absolute,inset: bevy.ui.UiRect.all(.Px(0.0)),border: bevy.ui.UiRect.all(.Px(2.0))
+    },.Px(2.0))?
+    w.insert_picking(ring,[.Pickable(bevy.picking.IGNORE)])?
+    let _ = w.modify(ring,{ mut n,_ => n.z_index = .Some(1) })
+    FeathersColorSwatchGridCell { id,ring }
+}
+
+priv fn set_content(
+    mut cell: FeathersColorSwatchGridCell,mut w: bevy.ecs.World<bevy.ui.UiNode>,color: Option<bevy.color.Color>,opaque: f32
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    if w.contains(cell.content) {
+        if cell.color == color { return }
+        if cell.swatch is .Some(swatch) && color is .Some(value) {
+            swatch.set_color(mut w,value)?
+            cell.color = color
+            return
+        }
+    }
+    let old = cell.content
+    if color is .Some(value) {
+        let swatch = FeathersColorSwatch.spawn(mut w,cell.id,value,FeathersColorSwatchProps {
+            border_radius: 2.0,opaque_color_percentage: opaque
+        })?
+        let _ = w.modify(swatch.id,{ mut n,_ =>
+            if move n.layout_style.take() is .Some(style) {
+                style.height.preferred = .Percent(100.0)
+                style.width.min = .Px(0.0)
+                style.grow = 1.0
+                n.layout_style = .Some(move style)
+            }
+        })
+        cell.swatch = .Some(swatch)
+        cell.content = swatch.id
+    } else {
+        let empty = child(mut w,cell.id,bevy.ui.NodeStyle { grow: 1.0,border: bevy.ui.UiRect.all(.Px(1.0)) },.Px(0.0))?
+        let _ = w.modify(empty,{ mut n,_ => n.theme.border = .Some(bevy.feathers.tokens.BUTTON_BG.clone()) })
+        cell.swatch = .None
+        cell.content = empty
+    }
+    cell.color = color
+    if old != bevy.ecs.PLACEHOLDER { let _ = w.despawn(old) }
+}
+
+priv fn sync_cell(
+    cell: FeathersColorSwatchGridCell,mut w: bevy.ecs.World<bevy.ui.UiNode>,selected: Option<bevy.color.Color>
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let disabled = cell.color.is_none()
+    let checked = !disabled && selected == cell.color
+    let .Some(c) = w.get(cell.id)?.control else { fail .MissingComponent }
+    if c.disabled != disabled || c.checked != checked {
+        c.disabled = disabled
+        c.checked = checked
+        let _ = w.modify(cell.id,{ mut n,_ => n.control = .Some(c) })
+    }
+    sync_cursor(mut w,cell.id,disabled,.Pointer)?
+    let clear = bevy.color.Color.LinearRgba(bevy.color.LinearRgba { red: 0.0,green: 0.0,blue: 0.0,alpha: 0.0 })
+    let outer = if checked { bevy.feathers.palette.WHITE } else { clear }
+    let inner = if checked { bevy.feathers.palette.BLACK.to_linear() } else { clear.to_linear() }
+    let node = w.get(cell.ring)?
+    if node.style.outline is .Some(line) && line.color == outer && node.paint.border_color[0] == inner { return }
+    let _ = w.modify(cell.ring,{ mut n,_ =>
+        n.style.outline = .Some(bevy.ui.Outline { width: .Px(1.0),offset: .Px(0.0),color: outer })
+        n.paint.outline_color = outer.to_linear()
+        n.paint.border_color = [inner,inner,inner,inner]
+    })
+}
+
+/// Preserve the cell and ring through value changes and placeholder swaps.
+pub fn FeathersColorSwatchGrid.update(
+    mut grid: FeathersColorSwatchGrid,mut w: bevy.ecs.World<bevy.ui.UiNode>,colors: [bevy.color.Color],
+    selected: Option<bevy.color.Color>,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let count = grid.size.x.to_u64()*grid.size.y.to_u64()
+    for i in 0..count {
+        if i == grid.cells.len() { grid.cells.push(new_cell(mut w,grid.id,mut focus)?) }
+        let color: Option<bevy.color.Color> = if i < colors.len() { .Some(colors[i]) } else { .None }
+        set_content(mut grid.cells[i],mut w,color,grid.opaque_color_percentage)?
+        sync_cell(grid.cells[i],mut w,selected)?
+    }
+    while grid.cells.len() > count {
+        if grid.cells.try_pop() is .Some(cell) { let _ = w.despawn(cell.id) }
+    }
+}
+
+pub fn FeathersColorSwatchGrid.value_change(
+    grid: FeathersColorSwatchGrid,response: bevy.ui_widgets.WidgetResponse
+) -> Option<bevy.ui_widgets.ValueChange<bevy.color.Color>> {
+    let .Radio(id,.Some(source)) = response else { return .None }
+    if source != grid.id { return .None }
+    for cell in grid.cells {
+        if cell.id == id && cell.color is .Some(value) {
+            return .Some(bevy.ui_widgets.ValueChange { source,value,is_final: true })
+        }
+    }
+    .None
+}

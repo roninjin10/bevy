@@ -1,0 +1,112 @@
+namespace bevy.feathers
+
+priv const PLANE_HALF: f32 = 5.0
+
+@derive(Copy,Eq,bevy.render.ShaderEnum,bevy.reflect.TypePath)
+pub enum ColorPlaneKind {
+    RedGreen,RedBlue,GreenBlue,HueSaturation,HueLightness,OkhslHueSaturation,OkhslHueLightness
+}
+
+@derive(Copy,Eq)
+pub struct ColorPlaneMaterial {
+    pub kind: ColorPlaneKind
+    pub fixed_channel: f32
+}
+
+@derive(Copy,Eq)
+pub struct ColorPlaneState {
+    pub value: bevy.math.Vec3
+    pub dragging: bool = false
+    pub disabled: bool = false
+}
+
+@derive(Copy,Eq)
+pub struct FeathersColorPlane {
+    pub id: bevy.ecs.Entity
+    pub inner: bevy.ecs.Entity
+    pub thumb: bevy.ecs.Entity
+}
+
+pub fn FeathersColorPlane.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,kind: ColorPlaneKind,value: bevy.math.Vec3
+) -> FeathersColorPlane needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.NodeStyle {
+        height: bevy.ui.AxisStyle { min: .Px(100.0) },align_self: .Some(.Stretch),padding: bevy.ui.UiRect.all(.Px(4.0))
+    },.Px(5.0))?
+    errdefer { let _ = w.despawn(id) }
+    w.insert_window(id,[.EntityCursor(.System(.Crosshair))])?
+    let _ = w.modify(id,{ mut n,_ =>
+        n.theme.background = .Some(bevy.feathers.tokens.COLOR_PLANE_BG.clone())
+        n.color_plane = .Some(ColorPlaneState { value })
+    })
+    let inner = child(mut w,id,bevy.ui.NodeStyle { align_self: .Some(.Stretch),grow: 1.0 },.Px(0.0))?
+    let thumb = child(mut w,inner,bevy.ui.NodeStyle {
+        position_type: .Absolute,inset: bevy.ui.UiRect.new(.Percent(0.0),.Auto,.Percent(0.0),.Auto),
+        width: bevy.ui.AxisStyle { preferred: .Px(2.0*PLANE_HALF) },height: bevy.ui.AxisStyle { preferred: .Px(2.0*PLANE_HALF) },
+        border: bevy.ui.UiRect.all(.Px(1.0))
+    },.Percent(50.0))?
+    w.insert_picking(thumb,[.Pickable(bevy.picking.IGNORE)])?
+    let white = bevy.feathers.palette.WHITE.to_linear()
+    let black = bevy.feathers.palette.BLACK.to_linear()
+    let _ = w.modify(thumb,{ mut n,_ =>
+        n.color_thumb_owner = .Some(id)
+        n.paint.border_color = [white,white,white,white]
+        n.paint.outline_color = black
+        n.style.outline = .Some(bevy.ui.Outline { color: bevy.feathers.palette.BLACK })
+        n.style.transform.translation = bevy.ui.Val2.percent(-50.0,-50.0)
+    })
+    let plane = FeathersColorPlane { id,inner,thumb }
+    plane.set(mut w,kind,value)?
+    plane
+}
+
+pub fn FeathersColorPlane.set(
+    plane: FeathersColorPlane,mut w: bevy.ecs.World<bevy.ui.UiNode>,kind: ColorPlaneKind,value: bevy.math.Vec3
+) fails { bevy.ecs.EntityError } {
+    let .Some(state) = w.get(plane.id)?.color_plane else { return }
+    let material = ColorPlaneMaterial { kind,fixed_channel: value.z }
+    if w.get(plane.inner)?.paint.color_plane != .Some(material) {
+        let _ = w.modify(plane.inner,{ mut n,_ => n.paint.color_plane = .Some(material) })
+    }
+    if state.value != value {
+        state.value = value
+        let _ = w.modify(plane.id,{ mut n,_ => n.color_plane = .Some(state) })
+    }
+}
+
+pub fn FeathersColorPlane.set_disabled(
+    plane: FeathersColorPlane,mut w: bevy.ecs.World<bevy.ui.UiNode>,disabled: bool
+) fails { bevy.ecs.EntityError } {
+    let .Some(state) = w.get(plane.id)?.color_plane else { return }
+    if state.disabled == disabled { return }
+    state.disabled = disabled
+    let _ = w.modify(plane.id,{ mut n,_ => n.color_plane = .Some(state) })
+}
+
+priv fn plane_channel(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+pub fn ColorPlaneState.pointer(
+    mut state: ColorPlaneState,source: bevy.ecs.Entity,inner: bevy.ui.UiNode,event: bevy.picking.PointerEvent,
+    mut captures: bevy.picking.PointerCaptureMap,scale: f32
+) -> bevy.ui_widgets.WidgetResponse {
+    if event.kind is .DragStart { hit,.. } {
+        if !state.disabled {
+            state.dragging = true
+            captures.capture(event.pointer_id,event.entity,hit)
+        }
+        return .Consume
+    }
+    let active = state.dragging
+    let end = event.kind is .DragEnd { .. }
+    if end || event.kind is .Cancel(_) {
+        state.dragging = false
+        let _ = captures.release(event.pointer_id)
+    }
+    let press = event.kind is .Press { .. }
+    if !press && !end && !(event.kind is .Drag { .. }) { return .Propagate }
+    if state.disabled || (!press && !active) || scale <= 0.0 || inner.computed.inverse_scale_factor <= 0.0 { return .Consume }
+    let point = event.location.position.scale(1.0/inner.computed.inverse_scale_factor).div(bevy.math.Vec2.splat(scale))
+    let .Some(local) = inner.computed.normalize_point(inner.global.affine,point) else { return .Consume }
+    let value = bevy.math.Vec2.new(plane_channel(local.x+0.5),1.0-plane_channel(local.y+0.5))
+    .ColorPlane(bevy.ui_widgets.ValueChange { source,value,is_final: end })
+}

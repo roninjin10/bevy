@@ -519,6 +519,16 @@ text_source=../crates/bevy_text/src/text.rs
     sed -n '/^pub struct TextLineYBounds {/,/^}/p; /^pub fn scrollable_text_layout_width(/,/^}/p; /^fn scroll_to_axis(/,/^}/p; /^fn min_scroll_axis(/,/^}/p' ../crates/bevy_text/src/scroll.rs
 } > .blood/reference/text_scroll_types.rs
 
+slider=../crates/bevy_feathers/src/controls/color_slider.rs
+{
+    printf '%s\n' '#[derive(Copy,Clone,Default)]'
+    sed -n '/^pub enum ColorChannel {/,/^}/p; /^impl ColorChannel {/,/^}/p' "$slider"
+    printf '%s\n' 'fn interpolation(channel: ColorChannel, base_color: Color) -> InterpolationColorSpace {'
+    sed -n '/^            let color_space = match slider.channel {/,/^            };/p' "$slider" |
+        sed 's/let color_space = match slider.channel/match channel/; /warn_once!/d; s/^            };/            }/'
+    printf '%s\n' '}'
+} > .blood/reference/channel_types.rs
+
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
     cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \
@@ -541,7 +551,7 @@ fi
 
 set --
 for suite in \
-    world app messages input geometry transform hierarchy state dependent color spaces models \
+    world app messages input geometry transform hierarchy state dependent color spaces models channels \
     curves easing splines nurbs storage queries schedule access commands executor ticks \
     running sub_apps registry runner paths assets loaders dependencies readers memory metadata \
     meta_loads meta_write labels path_policy reload folders folder_waits pending settings \

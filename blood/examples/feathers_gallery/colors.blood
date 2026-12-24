@@ -1,0 +1,104 @@
+namespace feathers_gallery
+
+priv struct ColorEditor {
+    value: bevy.color.Color
+    sliders: Vec<bevy.feathers.FeathersColorSlider> = []
+    plane: bevy.feathers.FeathersColorPlane
+    swatch: bevy.feathers.FeathersColorSwatch
+    hex: bevy.ecs.Entity
+}
+
+priv fn color_caption(editor: ColorEditor,mut bindings: ui_example.Bindings) needs { bevy.color.ColorMath } {
+    bindings.labels.push(ui_example.Label { id: editor.hex,text: editor.value.to_srgba().to_hex(),size: 12.0 })
+}
+
+priv fn hue_range(color: bevy.color.Color) -> f32 {
+    if color.space() == .Srgba { 1.0 } else { 360.0 }
+}
+
+priv fn plane_kind(color: bevy.color.Color) -> bevy.feathers.ColorPlaneKind {
+    match color.space() { .Srgba => .RedBlue,.Hsla => .HueLightness,_ => .OkhslHueLightness }
+}
+
+priv fn plane_value(color: bevy.color.Color) -> bevy.math.Vec3 {
+    let c = color.components()
+    bevy.math.Vec3.new(c[0]/hue_range(color),c[2],c[1])
+}
+
+priv fn set_channels(
+    mut editor: ColorEditor,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,channels: [f32;4]
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError } {
+    let old = editor.value.components()
+    if old == channels { return }
+    editor.value = bevy.color.Color.from_components(editor.value.space(),channels)
+    editor.plane.set(mut w,plane_kind(editor.value),plane_value(editor.value))?
+    editor.swatch.set_color(mut w,editor.value)?
+    for i in 0..editor.sliders.len() {
+        let slider = editor.sliders[i]
+        if old[i] != channels[i] {
+            let _ = bevy.ui_widgets.slider_self_update(mut w,bevy.ui_widgets.ValueChange {
+                source: slider.id,value: channels[i],is_final: true
+            })
+        }
+        slider.set_base(mut w,editor.value)?
+    }
+    color_caption(editor,mut bindings)
+}
+
+priv fn apply_channel(
+    mut editor: ColorEditor,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,
+    change: bevy.ui_widgets.ValueChange<f32>
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError } {
+    for i in 0..editor.sliders.len() {
+        if editor.sliders[i].id != change.source { continue }
+        let channels = editor.value.components()
+        channels[i] = change.value
+        set_channels(mut editor,mut w,mut bindings,channels)?
+        return
+    }
+}
+
+priv fn build_colors(
+    mut state: Gallery,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings,
+    root: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let columns = row(mut w,root,16.0)?
+    let emerald = bevy.color.Color.Srgba(bevy.color.palettes.tailwind.EMERALD_800).with_alpha(0.7)
+    let amber = bevy.color.Color.Srgba(bevy.color.palettes.tailwind.AMBER_800)
+    let names = ["Srgba","Hsl","Okhsl"]
+    let colors = [emerald,amber.convert(.Hsla),amber.convert(.Okhsla)]
+    let channels = [bevy.feathers.ColorChannel.Red,.Green,.Blue,.Alpha,.HslHue,.HslSaturation,.HslLightness,.OkhslHue,.OkhslSaturation,.OkhslLightness]
+    let labels = ["Red","Green","Blue","Alpha","Hue","Saturation","Lightness","Hue","Saturation","Lightness"]
+    let index = 0u64
+    for i in 0..3 {
+        let side = node(mut w,columns,bevy.ui.NodeStyle {
+            direction: .Column,basis: .Px(0.0),grow: 1.0,align_self: .Some(.Start)
+        })?
+        let body = panel(mut w,mut bindings,side,names[i])?
+        let header = row(mut w,body,8.0)?
+        let swatch = bevy.feathers.FeathersColorSwatch.spawn(mut w,header,colors[i],bevy.feathers.FeathersColorSwatchProps {
+            opaque_color_percentage: if i == 0 { 30.0 } else { 0.0 }
+        })?
+        let _ = w.modify(swatch.id,{ mut n,_ =>
+            if move n.layout_style.take() is .Some(style) {
+                style.grow = 1.0
+                n.layout_style = .Some(move style)
+            }
+        })
+        let hex = caption(mut w,mut bindings,header,"",12.0)?
+        let plane = bevy.feathers.FeathersColorPlane.spawn(mut w,body,plane_kind(colors[i]),plane_value(colors[i]))?
+        let editor = ColorEditor { swatch,hex,plane,value: colors[i] }
+        color_caption(editor,mut bindings)
+        let count = if i == 0 { 4u64 } else { 3u64 }
+        for component in 0..count {
+            let control = bevy.feathers.FeathersColorSlider.spawn(mut w,body,bevy.feathers.FeathersColorSliderProps {
+                value: colors[i].components()[component],channel: channels[index]
+            },mut focus)?
+            let _ = w.modify(control.id,{ mut n,_ => n.accessible_label = .Some("${names[i]} ${labels[index]} Channel") })
+            control.set_base(mut w,colors[i])?
+            editor.sliders.push(control)
+            index += 1
+        }
+        state.colors.push(move editor)
+    }
+}
