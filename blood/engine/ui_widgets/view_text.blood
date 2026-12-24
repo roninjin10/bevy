@@ -1,0 +1,102 @@
+namespace bevy.ui_widgets
+
+@derive(Copy,Eq)
+pub enum TextKeys { None, Editing, Composing }
+
+pub fn TextKeys.handles(state: TextKeys,event: bevy.input.KeyboardInput) -> bool {
+    if state == .Composing { return true }
+    if state == .None { return false }
+    match event.logical_key {
+        .Home | .End | .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown |
+        .Space | .Character(_) | .Backspace | .Delete | .Enter | .Cut | .Copy | .Paste => true,
+        _ => false
+    }
+}
+
+@derive(Copy,Eq)
+pub enum TextAction { Idle, Editing, Submit, Blur }
+
+priv fn remap_ime(move e: bevy.window.Ime,source: bevy.ecs.Entity,target: bevy.ecs.Entity) -> Option<bevy.window.Ime> {
+    match move e {
+        .Preedit { window,value,cursor } => {
+            if window != source { return .None }
+            .Some(.Preedit { window: target,value: move value,cursor })
+        },
+        .Commit { window,value } => {
+            if window != source { return .None }
+            .Some(.Commit { window: target,value: move value })
+        },
+        .Enabled { window } => if window == source { .Some(.Enabled { window: target }) } else { .None },
+        .Disabled { window } => if window == source { .Some(.Disabled { window: target }) } else { .None }
+    }
+}
+
+priv fn edit_pointer_events(view: UiInput,id: bevy.ecs.Entity,mut field: TextField) {
+    let reader = view.edit_pointer
+    let pressed = false
+    while reader.read_next(view.gestures.messages) is .Some(e) {
+        if e.kind is .Release { button: .Primary,.. } && field.select_release {
+            field.select_release = false
+            field.input.queue_edit(.SelectAllIfCollapsed)
+        }
+        if e.entity != id { continue }
+        match e.kind {
+            .Press { button,count,.. } => {
+                let _ = field.widget.press(mut field.input,field.geometry,button,e.location.position,count.to_u32(),view.logical.pressed(.Shift))
+                if button == .Primary {
+                    pressed = true
+                    field.select_release = !field.editing && field.select_all_on_focus
+                }
+            },
+            .Drag { button,.. } => {
+                let _ = field.widget.drag(mut field.input,field.geometry,button,e.location.position)
+            },
+            .Cancel(_) => field.select_release = false,
+            _ => {}
+        }
+    }
+    if !pressed && !field.editing && field.select_all_on_focus { field.input.queue_edit(.SelectAll) }
+}
+
+/// Route one frame of source-window events to an application-owned field.
+/// Read from the snapshots taken before relay and picking so a second
+/// editor cannot consume events meant for the first.
+pub fn UiInput.edit_text(
+    mut view: UiInput,w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,mut field: TextField,ui_scale: f32
+) -> TextAction {
+    if field.edit_frame == .Some(view.edit_frame) { return if field.editing { .Editing } else { .Idle } }
+    field.edit_frame = .Some(view.edit_frame)
+    let enabled = !field.widget.disabled && field.widget.mode != .Static && w.matches_default_filters(id)
+    let submit = false
+    if enabled && (view.edit_target == .Some(id) || view.focus.is_focused(id)) {
+        let .Ok(n) = try w.get(id) else { return .Idle }
+        field.geometry = TextInputGeometry.from_node(n.computed,n.global,ui_scale)
+        edit_pointer_events(view,id,mut field)
+        let reader = view.edit_keys
+        while view.edit_target == .Some(id) && reader.read_next(view.events.raw) is .Some(event) {
+            match move event {
+                .KeyboardInput(e) => {
+                    let action = field.widget.keyboard(mut field.input,e,view.logical)
+                    if action == .BlurAndPropagate && view.focus.is_focused(id) { view.focus.clear() }
+                    if action == .Propagate && e.state.is_pressed() && (e.key_code == .Enter || e.key_code == .NumpadEnter) {
+                        submit = true
+                    }
+                },
+                .Ime(e) => {
+                    if field.widget.mode == .Editable && !field.input.is_masked() { receive_ime(mut field.input,move e) }
+                },
+                _ => {}
+            }
+        }
+    }
+    if enabled && view.focus.is_focused(id) {
+        field.editing = true
+        return if submit { .Submit } else { .Editing }
+    }
+    if !field.editing { return .Idle }
+    field.editing = false
+    field.select_release = false
+    field.input.queue_edit(.ImeSetCompose("",.None))
+    field.input.queue_edit(.CollapseSelection)
+    .Blur
+}

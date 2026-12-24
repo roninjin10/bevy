@@ -22,6 +22,11 @@ pub struct UiInput {
     priv pointer: bevy.ecs.MessageCursor<bevy.picking.PointerEvent>
     priv keyboard: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>
     priv navigation: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>
+    priv edit_frame: u64 = 0
+    priv edit_target: Option<bevy.ecs.Entity> = .None
+    priv edit_keys: bevy.ecs.MessageCursor<bevy.window.WindowEvent>
+    priv edit_pointer: bevy.ecs.MessageCursor<bevy.picking.PointerEvent>
+    priv logical: bevy.input.ButtonInput<bevy.input.Key>
     priv codes: bevy.input.ButtonInput<bevy.input.KeyCode>
 }
 
@@ -41,6 +46,7 @@ pub fn UiInput.new(mut world: bevy.ecs.World<bevy.ui.UiNode>, source: bevy.windo
     let gestures = bevy.picking.PointerEvents.new()
     UiInput {
         window, camera, widgets, tooltips: move tooltips, source: source.raw.cursor(), pointer: gestures.messages.cursor(),
+        edit_keys: events.raw.cursor(), edit_pointer: gestures.messages.cursor(), logical: bevy.input.ButtonInput.new(),
         keyboard: events.keyboard.keys.cursor(), navigation: events.keyboard.keys.cursor(), codes: bevy.input.ButtonInput.new(),
         gestures: move gestures, devices: move devices, picking: move picking, events: move events
     }
@@ -65,6 +71,10 @@ priv fn relay(
             .MouseButtonInput(e) => { if e.window != source { continue }; e.window = view_input.window; .MouseButtonInput(e) },
             .MouseWheel(e) => { if e.window != source { continue }; e.window = view_input.window; .MouseWheel(e) },
             .TouchInput(e) => { if e.window != source { continue }; e.window = view_input.window; .TouchInput(move e) },
+            .Ime(e) => {
+                let .Some(event) = remap_ime(move e,source,view_input.window) else { continue }
+                .Ime(move event)
+            },
             .KeyboardInput(e) => { if e.window != source { continue }; e.window = view_input.window; .KeyboardInput(move e) },
             _ => continue
         }
@@ -116,6 +126,9 @@ pub fn UiInput.update(
     source: bevy.window.WindowMessages, window: bevy.ecs.Entity, resolution: bevy.window.WindowResolution,
     ui_scale: f32, now: bevy.time.Duration
 ) -> Vec<WidgetResponse> from {} fails { bevy.ecs.ComponentError } {
+    input.edit_frame += 1
+    input.edit_keys = input.events.raw.cursor_current()
+    input.edit_pointer = input.gestures.messages.cursor_current()
     let lost_focus = relay(mut input,mut world,source,window)
     input.context_menus.sync(mut world,mut input.focus)
     let _ = world.modify_window(input.window, { mut win => win.resolution = resolution })
@@ -149,12 +162,17 @@ pub fn UiInput.update(
     }
     input.devices.deactivate(input.events, mut input.picking)
     let keys: view bevy.ecs.Messages<bevy.input.KeyboardInput> = input.events.keyboard.keys
+    input.edit_target = input.focus.get()
     for response in move input.widgets.keyboard(mut world, mut input.focus, mut input.visible, keys, mut input.keyboard) {
         changes.push(move response)
     }
     input.codes.clear()
+    input.logical.clear()
+    if lost_focus { input.codes.release_all(); input.logical.release_all() }
     while input.navigation.read_next(keys) is .Some(e) {
         if e.state.is_pressed() { input.codes.press(e.key_code) } else { input.codes.release(e.key_code) }
+        if e.state.is_pressed() { input.logical.press(e.logical_key.clone()) } else { input.logical.release(e.logical_key.clone()) }
+        if input.focus.get() is .Some(target) && (try world.get(target)) is .Ok(n) && n.text_keys.handles(e) { continue }
         let shift = input.codes.any_pressed([.ShiftLeft,.ShiftRight])
         if input.context_menus.key(world,input.focus,e,shift) is .Some(request) {
             changes.push(.ContextMenu(request))

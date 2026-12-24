@@ -1,0 +1,139 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq)
+pub struct FeathersTextInputProps {
+    pub visible_width: Option<f32> = .None
+    pub max_characters: Option<u64> = .None
+}
+
+pub struct FeathersTextInput {
+    pub container: bevy.ecs.Entity
+    pub id: bevy.ecs.Entity
+    pub field: bevy.ui_widgets.TextField
+    pub changed: bool = false
+    pub action: bevy.ui_widgets.TextAction = .Idle
+    priv mode: bevy.text.TextReadWriteMode = .Editable
+    priv masked: bool = false
+    priv cursor: Option<bevy.text.TextCursorStyle> = .None
+}
+
+pub fn FeathersTextInput.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,move text: str,
+    props: FeathersTextInputProps,mut focus: bevy.input_focus.InputFocus
+) -> FeathersTextInput from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let container = child(mut w,parent,bevy.ui.NodeStyle {
+        height: bevy.ui.AxisStyle { preferred: .Px(24.0) },grow: 1.0,justify: .Center,align_items: .Center,
+        padding: bevy.ui.UiRect.horizontal(.Px(3.0)),gap: bevy.ui.Val2.px(4.0,0.0)
+    },.Px(4.0))?
+    errdefer { let _ = w.despawn(container) }
+    let _ = w.modify(container,{ mut n,_ =>
+        n.theme = ThemeBinding {
+            focus_within_indicator: true,background: .Some(bevy.feathers.tokens.TEXT_INPUT_BG.clone()),
+            inherited_text: .Some(bevy.feathers.tokens.TEXT_INPUT_TEXT.clone()),font: .Some(InheritableFont.sans(13.0))
+        }
+    })
+    let id = child(mut w,container,bevy.ui.NodeStyle {
+        grow: if props.visible_width.is_some() { 0.0 } else { 1.0 }
+    },.Px(0.0))?
+    w.insert_focus(id,[.Focusable],mut focus)?
+    sync_cursor(mut w,id,false,.Text)?
+    let _ = w.modify(id,{ mut n,_ =>
+        n.text_keys = .Editing
+        n.theme.themed_text = true
+        n.accessibility = .Some(bevy.a11y.AccessibilityNode { role: .TextInput,value: .Some(text.clone()) })
+        n.style.overflow = bevy.ui.Overflow { x: .Clip,y: .Clip }
+    })
+    let field = bevy.ui_widgets.TextField.new(move text)
+    field.input.visible_width = props.visible_width
+    field.input.max_characters = props.max_characters
+    field.input.set_cursor_width(0.3)
+    FeathersTextInput { container,id,field: move field }
+}
+
+pub fn FeathersTextInput.cursor_style(
+    input: FeathersTextInput,w: bevy.ecs.World<bevy.ui.UiNode>,theme: ThemeProps
+) -> bevy.text.TextCursorStyle fails { bevy.ecs.EntityError } {
+    let level = w.get(input.id)?.theme_context
+    bevy.text.TextCursorStyle {
+        color: theme.context_color(bevy.feathers.tokens.TEXT_INPUT_CURSOR,level),
+        selection_color: theme.context_color(bevy.feathers.tokens.TEXT_INPUT_SELECTION,level),
+        unfocused_selection_color: theme.context_color(bevy.feathers.tokens.TEXT_INPUT_SELECTION_UNFOCUSED,level)
+    }
+}
+
+pub fn FeathersTextInput.set_disabled(
+    mut input: FeathersTextInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,disabled: bool
+) fails { bevy.ecs.ComponentError } {
+    if input.field.widget.disabled == disabled { return }
+    sync_cursor(mut w,input.id,disabled,.Text)?
+    input.field.widget.disabled = disabled
+    let _ = w.modify(input.container,{ mut n,_ =>
+        n.theme.inherited_text = .Some(if disabled { bevy.feathers.tokens.TEXT_INPUT_TEXT_DISABLED.clone() }
+            else { bevy.feathers.tokens.TEXT_INPUT_TEXT.clone() })
+    })
+    let _ = w.modify(input.id,{ mut n,_ =>
+        n.text_keys = if disabled { .None } else { .Editing }
+        if move n.accessibility.take() is .Some(a) {
+            a.disabled = disabled
+            n.accessibility = .Some(move a)
+        }
+    })
+}
+
+/// Glyphs, hit testing, the viewport and the intrinsic size share physical
+/// units. The face must be keyed by its physical size at the current scale.
+pub fn FeathersTextInput.layout(
+    mut input: FeathersTextInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,focus: bevy.input_focus.InputFocus,
+    mut clipboard: bevy.clipboard.Clipboard,mut atlases: bevy.text.FontAtlasSet,mut images: bevy.asset.Assets<bevy.image.Image>,
+    face: bevy.text.FontFace,settings: bevy.text.SimpleText,cursor: bevy.text.TextCursorStyle,scale: f32,delta: bevy.time.Duration
+) -> bool needs { bevy.math.Trigonometry,bevy.color.ColorMath } fails {
+    bevy.ecs.EntityError,bevy.text.FontRunError,bevy.text.OutlineError,bevy.text.RasterError,
+    bevy.image.TextureAccessError,bevy.text.TextError
+} {
+    let node = w.get(input.id)?
+    let measure = bevy.ui.TextInputMeasure.from_field(input.field.input,face,settings,1.0)
+    let size = bevy.ui.Measure.measure<bevy.ui.TextInputMeasure>(measure,bevy.ui.MeasureArgs {})
+    input.field.geometry = bevy.ui_widgets.TextInputGeometry.from_node(node.computed,node.global,scale)
+    let available = input.field.geometry.content.size()
+    input.field.input.viewport.size = if available.x > 0.0 { available } else { size }
+    let style = settings.clone()
+    style.layout.linebreak = .NoWrap
+    style.bounds = bevy.text.TextBounds.new_horizontal(input.field.input.viewport.size.x)
+    let edited = input.field.layout.update(mut input.field.input,mut clipboard,mut atlases,mut images,
+        face,style,bevy.text.accept_all,focus.is_focused(input.id),delta)?
+    let resized = node.layout_style is .Some(s) && s.intrinsic != size
+    let keys: bevy.ui_widgets.TextKeys = if input.field.widget.disabled || input.field.widget.mode == .Static { .None }
+        else if input.field.input.is_composing() { .Composing } else { .Editing }
+    let same_cursor = input.cursor is .Some(old) && old == cursor
+    let same_mode = input.mode == input.field.widget.mode && input.masked == input.field.input.is_masked()
+    if !resized && same_cursor && same_mode && node.text_keys == keys && node.text.is_some() && !input.field.layout.needs_redraw() {
+        return edited
+    }
+    input.mode = input.field.widget.mode
+    input.masked = input.field.input.is_masked()
+    input.cursor = .Some(cursor.clone())
+    let text = bevy.ui.UiText.extract(input.field.layout.info,[],bevy.ui.UiTextStyle {
+        mode: input.field.widget.mode,focused: input.field.layout.focused(),
+        cursor: .Some(cursor.clone()),viewport: .Some(input.field.input.viewport)
+    })
+    let value: Option<str> = if input.field.input.is_masked() { .None } else { .Some(input.field.input.value()) }
+    let _ = w.modify(input.id,{ mut n,_ =>
+        n.text_keys = keys
+        if resized && move n.layout_style.take() is .Some(s) {
+            s.intrinsic = size
+            n.layout_style = .Some(move s)
+        }
+        if move n.accessibility.take() is .Some(a) {
+            a.value = value.clone()
+            n.accessibility = .Some(move a)
+        }
+        n.text = .Some(text.clone())
+    })
+    edited
+}
+
+pub fn FeathersTextInput.set_text(mut entry: FeathersTextInput,move text: str) {
+    if entry.field.input.value() == text { return }
+    entry.field.input.queue_edit(.SelectAll)
+    entry.field.input.queue_edit(.Insert(move text))
+}
