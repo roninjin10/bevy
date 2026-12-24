@@ -1,0 +1,86 @@
+namespace bevy.image
+
+@derive(Copy,Eq)
+pub enum SvgError { Parse, InvalidSize, Allocation, NotFound, Unsupported }
+
+@derive(Copy,Eq)
+pub enum SvgRasterSize { Intrinsic, Scale(f32), Width(u32), Height(u32), Fit { width: u32, height: u32 } }
+
+pub fn SvgRasterSize.is_valid(size: SvgRasterSize) -> bool {
+    match size {
+        .Intrinsic => true,
+        .Scale(s) => s.is_finite() && s > 0.0,
+        .Width(n) | .Height(n) => n > 0,
+        .Fit { width,height } => width > 0 && height > 0
+    }
+}
+
+@derive(Copy,Eq)
+pub struct SvgRasterLayout {
+    pub width: u32
+    pub height: u32
+    pub transform: bevy.math.Affine2
+    priv element: Option<u64> = .None
+}
+
+priv fn svg_scale(x: f32, y: f32) -> bevy.math.Affine2 {
+    bevy.math.Affine2 { x: bevy.math.Vec2.new(x,0.0), y: bevy.math.Vec2.new(0.0,y) }
+}
+
+priv fn pixels(value: f32) -> u32 { value.round().max(1.0).min(8192.0).to_u32() }
+
+/// Center the requested bounds after rounding both dimensions to physical pixels.
+pub fn SvgRasterLayout.fit(
+    size: bevy.math.Vec2, origin: bevy.math.Vec2, requested: SvgRasterSize
+) -> SvgRasterLayout fails { SvgError } {
+    if !requested.is_valid() || !size.x.is_finite() || !size.y.is_finite() || size.x <= 0.0 || size.y <= 0.0 {
+        fail .InvalidSize
+    }
+    let scale = match requested {
+        .Intrinsic => 1.0f32,
+        .Scale(s) => s,
+        .Width(w) => w.to_f32()/size.x,
+        .Height(h) => h.to_f32()/size.y,
+        .Fit { width,height } => (width.to_f32()/size.x).min(height.to_f32()/size.y)
+    }
+    let out = size.scale(scale.min(8192.0/size.x.max(size.y)))
+    let width = pixels(out.x)
+    let height = pixels(out.y)
+    let canvas = bevy.math.Vec2.new(width.to_f32(),height.to_f32())
+    let factor = (canvas.x/size.x).min(canvas.y/size.y)
+    let transform = svg_scale(factor,factor)
+    transform.translation = canvas.sub(size.scale(factor)).scale(0.5).sub(origin.scale(factor))
+    SvgRasterLayout { width,height,transform }
+}
+
+pub fn SvgRasterLayout.resize(layout: SvgRasterLayout,width: u32,height: u32) -> SvgRasterLayout fails { SvgError } {
+    if width == 0 || height == 0 || width > 8192 || height > 8192 || layout.width == 0 || layout.height == 0 { fail .InvalidSize }
+    let scale = svg_scale(width.to_f32()/layout.width.to_f32(),height.to_f32()/layout.height.to_f32())
+    SvgRasterLayout { width,height,transform: scale.mul(layout.transform),element: layout.element }
+}
+
+/// Fill only the RGB of transparent neighbors. In-place writes never
+/// affect the next sample because its contribution is weighted by alpha.
+priv fn bleed_edges(mut data: Vec<u8>, width: u64, height: u64) {
+    for y in 0..height {
+        for x in 0..width {
+            let dst = (y*width+x)*4
+            if data[dst+3] != 0 { continue }
+            let sum = [0u32,0,0]
+            let weight = 0u32
+            let bottom = if y+2 < height { y+2 } else { height }
+            let right = if x+2 < width { x+2 } else { width }
+            for row in y.saturating_sub(1)..bottom {
+                for col in x.saturating_sub(1)..right {
+                    let src = (row*width+col)*4
+                    let alpha = data[src+3].to_u32()
+                    for i in 0..3 { sum[i] += data[src+i].to_u32()*alpha }
+                    weight += alpha
+                }
+            }
+            if weight > 0 {
+                for i in 0..3 { data[dst+i] = (sum[i]/weight).to_u8() }
+            }
+        }
+    }
+}

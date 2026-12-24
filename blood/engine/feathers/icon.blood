@@ -1,0 +1,116 @@
+namespace bevy.feathers
+
+@derive(Eq)
+pub struct SvgIcon {
+    pub svg: bevy.asset.AssetId<bevy.image.Svg>
+    pub themed: bool = true
+}
+
+priv fn spawn_icon(mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,source: SvgIcon) -> bevy.ecs.Entity
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.NodeStyle {
+        width: bevy.ui.AxisStyle { preferred: .Px(14.0) },height: bevy.ui.AxisStyle { preferred: .Px(14.0) }
+    },.Px(0.0))?
+    let _ = w.modify(id,{ mut node,_ =>
+        node.svg_icon = .Some(source.clone())
+        node.theme.themed_text = source.themed
+        node.paint.image = .Some(bevy.ui.UiImage {})
+    })
+    id
+}
+
+pub fn icon(mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,svg: bevy.asset.AssetId<bevy.image.Svg>)
+    -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    spawn_icon(mut w,parent,SvgIcon { svg })?
+}
+
+pub fn icon_untinted(mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,svg: bevy.asset.AssetId<bevy.image.Svg>)
+    -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    spawn_icon(mut w,parent,SvgIcon { svg,themed: false })?
+}
+
+priv linear struct IconRaster {
+    source: bevy.asset.AssetId<bevy.image.Svg>
+    height: u32
+    size: bevy.math.Vec2
+    image: bevy.asset.Handle<bevy.image.Image>
+}
+
+priv fn release_raster(move entry: IconRaster) {
+    let IconRaster { image,.. } = move entry
+    image.release()
+}
+
+/// The cache owns one strong handle per document and physical height.
+/// Nodes store the image ID, so changing tint never copies the texture.
+pub linear struct SvgIconRasters {
+    priv entries: Vec<IconRaster>
+}
+
+pub fn SvgIconRasters.new() -> SvgIconRasters { SvgIconRasters { entries: Vec.new_linear() } }
+
+pub fn SvgIconRasters.deinit(move cache: SvgIconRasters) {
+    let SvgIconRasters { entries } = move cache
+    for entry in move entries { release_raster(move entry) }
+}
+
+pub fn SvgIconRasters.forget(mut cache: SvgIconRasters,source: bevy.asset.AssetId<bevy.image.Svg>) {
+    let entries = std.mem.replace(mut cache.entries,Vec.new_linear<IconRaster>())
+    for entry in move entries {
+        if entry.source == source { release_raster(move entry) }
+        else { cache.entries.push_linear(move entry) }
+    }
+}
+
+priv fn resolve_icon(
+    mut cache: SvgIconRasters,docs: bevy.asset.Assets<bevy.image.Svg>,mut images: bevy.asset.Assets<bevy.image.Image>,
+    source: bevy.asset.AssetId<bevy.image.Svg>,height: u32
+) -> bevy.ui.UiImage from {} {
+    for entry in cache.entries.view_linear() {
+        if entry.source == source && entry.height == height {
+            return bevy.ui.UiImage { id: entry.image.id(),texture_size: entry.size }
+        }
+    }
+    let .Some(svg) = docs.get(source) else { return bevy.ui.UiImage {} }
+    let .Ok(image) = try svg.to_image(bevy.image.SvgImageOptions {
+        size: .Height(height),generate_mipmaps: false,asset_usage: bevy.asset.RenderAssetUsages { main_world: false }
+    }) else { return bevy.ui.UiImage {} }
+    let size = bevy.math.Vec2.new(image.width().to_f32(),image.height().to_f32())
+    let texture = images.add(move image)
+    let id = texture.id()
+    cache.entries.push_linear(IconRaster { source,height,size,image: move texture })
+    bevy.ui.UiImage { id,texture_size: size }
+}
+
+pub fn SvgIconRasters.update(
+    mut cache: SvgIconRasters,mut w: bevy.ecs.World<bevy.ui.UiNode>,docs: bevy.asset.Assets<bevy.image.Svg>,
+    mut images: bevy.asset.Assets<bevy.image.Image>,scale: f32,events: [bevy.asset.AssetEvent<bevy.image.Svg>]
+) -> u64 {
+    for event in events {
+        match event {
+            .Modified(id) | .Removed(id) => cache.forget(id),
+            _ => {}
+        }
+    }
+    let height = (14.0*scale).round().max(1.0).min(4294967040.0).to_u32()
+    let ids: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default,{ move id,node => if node.svg_icon.is_some() { ids.push(id) } })
+    let changes = 0u64
+    for id in ids {
+        let .Ok(node) = try w.get(id) else { continue }
+        let .Some(source) = node.svg_icon else { continue }
+        let raster = resolve_icon(mut cache,docs,mut images,source.svg,height)
+        let color = if node.paint.image is .Some(current) { current.color } else { bevy.color.LinearRgba {} }
+        raster.color = if source.themed { node.theme_text ?? bevy.color.LinearRgba {} } else { color }
+        if node.paint.image is .Some(old) && old.id == raster.id && old.texture_size == raster.texture_size && old.color == raster.color { continue }
+        let _ = w.modify(id,{ mut n,_ =>
+            let image = n.paint.image.take() ?? bevy.ui.UiImage {}
+            image.id = raster.id
+            image.texture_size = raster.texture_size
+            image.color = raster.color
+            n.paint.image = .Some(move image)
+        })
+        changes += 1
+    }
+    changes
+}

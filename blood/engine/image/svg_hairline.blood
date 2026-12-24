@@ -1,0 +1,73 @@
+namespace bevy.image
+
+/// For strokes narrower than a pixel the renderer distributes coverage
+/// between the two pixels bracketing each centerline sample. Endpoints
+/// use six fractional bits and interpolation uses sixteen.
+priv fn hair_segment(
+    mut data: Vec<u8>,size: bevy.math.UVec2,first: bevy.math.Vec2,last: bevy.math.Vec2,color: [u8;4]
+) {
+    for value in [first.x,first.y,last.x,last.y] {
+        if !value.is_finite() || value.abs() > 1000000.0 { return }
+    }
+    let a = (first.x*64.0).to_i64()
+    let b = (first.y*64.0).to_i64()
+    let c = (last.x*64.0).to_i64()
+    let d = (last.y*64.0).to_i64()
+    let horizontal = (c-a).abs() > (d-b).abs()
+    let start = if horizontal { a } else { b }
+    let end = if horizontal { c } else { d }
+    if start == end { return }
+    let v0 = if horizontal { b } else { a }
+    let v1 = if horizontal { d } else { c }
+    let lo = if start < end { start } else { end }
+    let hi = if start < end { end } else { start }
+    let base = if start < end { v0 } else { v1 }
+    let slope = (v1-v0)*65536/(end-start)
+    let span = if horizontal { size.x } else { size.y }
+    let limit = if horizontal { size.y } else { size.x }
+    if lo >= span.to_i64()*64 || hi <= 0 { return }
+    let begin = if lo < 0 { 0i64 } else { lo >> 6 }
+    let stop = if hi > span.to_i64()*64 { span.to_i64() } else { (hi+63) >> 6 }
+    for i in begin.to_u64()..stop.to_u64() {
+        let edge = i.to_i64()*64
+        let length = (if hi < edge+64 { hi } else { edge+64 }) - (if lo > edge { lo } else { edge })
+        let v = base*1024+((slope*(edge+32-lo)+32) >> 6)+32768
+        let alpha = (v >> 8) & 255
+        for j in 0..2 {
+            let row = (v >> 16)-1+j.to_i64()
+            if row < 0 || row >= limit.to_i64() { continue }
+            let offset = if horizontal { row.to_u64()*size.x.to_u64()+i } else { i*size.x.to_u64()+row.to_u64() }
+            let weight = ((if j == 0 { 255-alpha } else { alpha })*length) >> 6
+            let sample = color
+            sample[3] = ((color[3].to_u32()*weight.to_u32()+255) >> 8).to_u8()
+            over_pixel(mut data,offset*4,sample,1.0)
+        }
+    }
+}
+
+priv fn hairline(
+    mut data: Vec<u8>,layout: SvgRasterLayout,stroke: RoundStroke,ink: [u8;4]
+) -> bool {
+    let t = layout.transform
+    let dx = t.x.length()*2.0*stroke.radius
+    let dy = t.y.length()*2.0*stroke.radius
+    if dx > 1.0 || dy > 1.0 { return false }
+    let color = ink
+    let width = (dx+dy)*0.5
+    if width < 1.0 {
+        let alpha = (255*((width*256.0).to_u32())) >> 8
+        color[3] = ((alpha*ink[3].to_u32()+127)/255).to_u8()
+    }
+    let size = bevy.math.UVec2.new(layout.width,layout.height)
+    for i in 0..stroke.segments.len() {
+        let segment = stroke.segments[i]
+        let a = t.transform_point(segment.start)
+        let b = t.transform_point(segment.start.add(segment.delta))
+        // A semicircle of radius 0.5 covers pi/8 square pixels.
+        let cap = (b.sub(a).try_normalize() ?? bevy.math.Vec2.new(1.0,0.0)).scale(std.f32.PI/8.0)
+        if segment.first { a = a.sub(cap) }
+        if i+1 == stroke.segments.len() || stroke.segments[i+1].first { b = b.add(cap) }
+        hair_segment(mut data,size,a,b,color)
+    }
+    true
+}

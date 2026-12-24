@@ -1,0 +1,103 @@
+namespace bevy.image
+
+priv struct SvgTag {
+    name: str
+    attrs: Map<str,str> = Map.new()
+    closed: bool = false
+    end: bool = false
+}
+
+priv fn svg_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 13 }
+
+priv fn spaces(s: str, mut i: u64) {
+    while i < s.len() && svg_space(s.byte(i)) { i += 1 }
+}
+
+priv fn svg_name(s: str,mut i: u64) -> str from {} fails { SvgError } {
+    let start = i
+    while i < s.len() {
+        let b = s.byte(i)
+        if !(std.text.is_ascii_alpha(b) || b == 95 || b == 45 || b == 58 || (b >= 48 && b <= 57)) { break }
+        i += 1
+    }
+    if start == i { fail .Parse }
+    s[start..i].clone()
+}
+
+/// SVG drawing elements only. Never resolve entities or external resources.
+priv fn next_tag(s: str,mut i: u64) -> SvgTag from {} fails { SvgError } {
+    if i >= s.len() || s.byte(i) != 60 { fail .Parse }
+    i += 1
+    let end = i < s.len() && s.byte(i) == 47
+    if end { i += 1 }
+    let tag = SvgTag { name: svg_name(s,mut i)?,end }
+    loop {
+        spaces(s,mut i)
+        if i >= s.len() { fail .Parse }
+        if s.byte(i) == 62 { i += 1; break }
+        if end { fail .Parse }
+        if s.byte(i) == 47 {
+            if i+1 >= s.len() || s.byte(i+1) != 62 { fail .Parse }
+            i += 2
+            tag.closed = true
+            break
+        }
+        let key = svg_name(s,mut i)?
+        spaces(s,mut i)
+        if tag.attrs.contains(key) || i >= s.len() || s.byte(i) != 61 { fail .Parse }
+        i += 1
+        spaces(s,mut i)
+        if i >= s.len() { fail .Parse }
+        let quote = s.byte(i)
+        if quote != 34 && quote != 39 { fail .Parse }
+        i += 1
+        let start = i
+        while i < s.len() && s.byte(i) != quote && s.byte(i) != 60 { i += 1 }
+        if i >= s.len() || s.byte(i) != quote { fail .Parse }
+        tag.attrs.insert(move key,s[start..i].clone())
+        i += 1
+    }
+    move tag
+}
+
+priv fn svg_number(s: str,mut i: u64) -> f32 fails { SvgError } {
+    spaces(s,mut i)
+    if i < s.len() && s.byte(i) == 44 { i += 1; spaces(s,mut i) }
+    let start = i
+    if i < s.len() && (s.byte(i) == 45 || s.byte(i) == 43) { i += 1 }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != 46 && (b < 48 || b > 57) { break }
+        i += 1
+    }
+    if start == i { fail .Parse }
+    let .Ok(value) = try std.num.parse_f64(s[start..i]) else { fail .Parse }
+    if !value.to_f32().is_finite() { fail .Parse }
+    value.to_f32()
+}
+
+priv fn attribute_number(tag: SvgTag,key: str,fallback: f32) -> f32 fails { SvgError } {
+    let .Some(s) = tag.attrs.get_view(key) else { return fallback }
+    let i = 0u64
+    let value = svg_number(s,mut i)?
+    spaces(s,mut i)
+    if i < s.len() && s[i..s.len()] != "px" { fail .Unsupported }
+    value
+}
+
+priv fn svg_color(s: str,current: [u8;4]) -> [u8;4] fails { SvgError } {
+    match s {
+        "none" | "transparent" => [0,0,0,0],
+        "currentColor" => current,
+        "white" => [255,255,255,255],
+        "black" => [0,0,0,255],
+        "red" => [255,0,0,255],
+        "blue" => [0,0,255,255],
+        "green" => [0,128,0,255],
+        _ => {
+            if !s.starts_with("#") { fail .Unsupported }
+            let .Ok(c) = try bevy.color.Srgba.from_hex(s) else { fail .Parse }
+            c.to_u8_array()
+        }
+    }
+}

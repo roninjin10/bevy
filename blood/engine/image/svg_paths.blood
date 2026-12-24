@@ -1,0 +1,60 @@
+namespace bevy.image
+
+@derive(Copy)
+priv struct StrokeSegment { first: bool, start: bevy.math.Vec2, delta: bevy.math.Vec2, length_squared: f32 }
+
+priv struct RoundStroke {
+    segments: Vec<StrokeSegment> = []
+    radius: f32
+}
+
+/// A round-joined polyline is the union of its round-capped segments.
+/// Test the union once per sample so overlaps do not darken crossings.
+priv fn stroke_contains(stroke: RoundStroke,p: bevy.math.Vec2) -> bool {
+    for segment in stroke.segments {
+        let relative = p.sub(segment.start)
+        let t = if segment.length_squared == 0.0 { 0.0f32 }
+            else { (relative.dot(segment.delta)/segment.length_squared).max(0.0).min(1.0) }
+        if relative.sub(segment.delta.scale(t)).length_squared() <= stroke.radius*stroke.radius { return true }
+    }
+    false
+}
+
+priv fn stroke_path(mut svg: Svg,tag: SvgTag,paint: SvgPaint) fails { SvgError } {
+    if paint.fill[3] != 0 || tag.attrs.lookup("stroke-linecap") != .Some("round") ||
+        tag.attrs.lookup("stroke-linejoin") != .Some("round") { fail .Unsupported }
+    let .Some(s) = tag.attrs.get_view("d") else { fail .Parse }
+    let .Some(ink) = tag.attrs.get_view("stroke") else { return }
+    let color = svg_color(ink,paint.color)?
+    let radius = attribute_number(tag,"stroke-width",1.0)?*svg.viewport.x.x*0.5
+    if radius <= 0.0 || color[3] == 0 { return }
+    let stroke = RoundStroke { radius }
+    let bounds: Option<bevy.math.Rect> = .None
+    let i = 0u64
+    let first = true
+    let previous: Option<bevy.math.Vec2> = .None
+    loop {
+        spaces(s,mut i)
+        if i == s.len() { break }
+        let command = s.byte(i)
+        if command == 77 { previous = .None; first = true; i += 1 }
+        else if previous.is_none() { fail .Parse }
+        else if command == 76 { i += 1 }
+        else if std.text.is_ascii_alpha(command) { fail .Unsupported }
+        let x = svg_number(s,mut i)?
+        let y = svg_number(s,mut i)?
+        let point = svg.viewport.transform_point(bevy.math.Vec2.new(x,y))
+        if previous is .Some(start) {
+            let delta = point.sub(start)
+            stroke.segments.push(StrokeSegment { first,start,delta,length_squared: delta.length_squared() })
+            first = false
+            let rect = bevy.math.Rect.from_corners(start,point)
+            bounds = if bounds is .Some(before) { .Some(before.union(rect)) } else { .Some(rect) }
+        }
+        previous = .Some(point)
+    }
+    let .Some(rect) = bounds else { return }
+    svg.shapes.push(SvgShape {
+        id: tag.attrs.lookup("id") ?? "",geometry: .Stroke(move stroke),bounds: rect.inflate(radius),color
+    })
+}

@@ -289,6 +289,21 @@ controls=$feathers/controls
     printf '%s\n' '[bar_color,bg_color,text_token]}'
 } > .blood/reference/controls.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin controls > .blood/reference/controls.bin
+svg=../crates/bevy_image/src/svg.rs
+{
+    sed -n '/^const MAX_DIMENSION:/p; /^pub struct Svg {/,/^}/p' "$svg"
+    printf '%s\n' 'impl Svg {'
+    sed -n '/^    pub fn size(&self)/,/^}/p' "$svg"
+    printf '%s\n' '#[derive(Clone,Copy,Debug,Default)]'
+    sed -n '/^pub enum SvgRasterSize {/,/^}/p; /^impl SvgRasterSize {/,/^}/p; /^pub enum SvgSelector {/,/^}/p' "$svg" |
+        sed '/^pub enum SvgSelector/i\
+#[derive(Clone,Debug,Default,PartialEq)]
+'
+    sed -n '/^pub struct SvgRasterLayout {/,/^}/p; /^impl SvgRasterLayout {/,/^}/p; /^pub struct SvgRaster {/,/^}/p;
+        /^fn tiny_skia_to_affine2(/,/^}/p; /^fn affine2_to_tiny_skia(/,/^}/p;
+        /^fn to_pixels(/,/^}/p; /^fn bleed_edges</,/^}/p; /^fn find_node</,/^}/p' "$svg"
+} > .blood/reference/svg.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin svg > .blood/reference/svg.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

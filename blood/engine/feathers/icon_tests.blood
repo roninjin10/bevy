@@ -1,0 +1,48 @@
+namespace bevy.feathers
+
+test "Feathers SVG icons share physical rasters, tint independently and forget all scales on reload" {
+    provide { bevy.color.PortableMath } {
+        let docs = bevy.asset.Assets.new<bevy.image.Svg>()
+        defer { docs.deinit() }
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let cache = SvgIconRasters.new()
+        defer { cache.deinit() }
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let root = w.spawn(bevy.ui.UiNode { theme: ThemeBinding { inherited_text: .Some(bevy.feathers.tokens.BUTTON_TEXT_DISABLED.clone()) } })?
+        let key = bevy.asset.AssetId.default_id<bevy.image.Svg>()
+        let tinted = icon(mut w,root,key)?
+        let plain = icon_untinted(mut w,root,key)?
+        let theme = create_dark_theme()
+        let _ = theme.update(mut w)
+        let _ = cache.update(mut w,docs,mut images,1.0,[])
+        assert w.get(tinted)?.paint.image is .Some(blank) && blank.id == .Uuid(bevy.image.TRANSPARENT_IMAGE_UUID)
+        assert images.is_empty()
+        docs.insert(key,bevy.image.Svg.from_str("<svg width='16' height='16'><rect width='16' height='16' fill='white'/></svg>")?)?
+        let loaded = docs.drain_events()
+        assert cache.update(mut w,docs,mut images,1.5,loaded) == 2
+        assert images.len() == 1
+        let .Some(a) = w.get(tinted)?.paint.image else { assert false; return }
+        let .Some(b) = w.get(plain)?.paint.image else { assert false; return }
+        assert a.id == b.id && a.texture_size == bevy.math.Vec2.splat(21.0)
+        assert a.color == theme.color(bevy.feathers.tokens.BUTTON_TEXT_DISABLED).to_linear()
+        assert b.color == bevy.color.LinearRgba {} && b.color != a.color
+        let .Some(raster) = images.get(a.id) else { assert false; return }
+        assert !raster.asset_usage.main_world && raster.asset_usage.render_world && raster.texture_descriptor.mip_level_count == 1
+        w.clear_trackers()
+        assert cache.update(mut w,docs,mut images,1.49,[]) == 0 && !w.bundle_changed(tinted)
+        assert cache.update(mut w,docs,mut images,2.0,[]) == 2 && images.len() == 2
+        assert cache.update(mut w,docs,mut images,1.5,[]) == 2 && images.len() == 2
+        docs.insert(key,bevy.image.Svg.from_str("<svg width='24' height='12'><rect width='24' height='12' fill='red'/></svg>")?)?
+        let changed = docs.drain_events()
+        assert cache.update(mut w,docs,mut images,1.5,changed) == 2
+        images.track()
+        let .Some(fresh) = w.get(tinted)?.paint.image else { assert false; return }
+        assert fresh.id != a.id && images.len() == 1 && fresh.texture_size == bevy.math.Vec2.new(42.0,21.0)
+        let _ = docs.remove(key)
+        let removed = docs.drain_events()
+        assert cache.update(mut w,docs,mut images,1.5,removed) == 2
+        images.track()
+        assert images.is_empty() && w.get(plain)?.paint.image is .Some(missing) && missing.id == .Uuid(bevy.image.TRANSPARENT_IMAGE_UUID)
+    }
+}

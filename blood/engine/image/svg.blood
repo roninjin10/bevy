@@ -1,0 +1,145 @@
+namespace bevy.image
+
+pub enum SvgSelector { Document, ElementById(str) }
+
+priv enum SvgGeometry { Rectangle, Circle, Stroke(RoundStroke) }
+
+priv struct SvgShape {
+    id: str
+    geometry: SvgGeometry
+    bounds: bevy.math.Rect
+    color: [u8;4]
+}
+
+pub struct Svg {
+    priv extent: bevy.math.Vec2
+    priv viewport: bevy.math.Affine2 = bevy.math.Affine2 {}
+    priv shapes: Vec<SvgShape> = []
+}
+
+pub fn Svg.size(svg: Svg) -> bevy.math.Vec2 { svg.extent }
+
+priv fn svg_element(svg: Svg,id: str) -> Option<u64> {
+    if !id.is_empty() {
+        for i in 0..svg.shapes.len() {
+            if svg.shapes[i].id == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+pub fn Svg.contains_element_by_id(svg: Svg,id: str) -> bool { svg_element(svg,id).is_some() }
+
+pub fn Svg.raster_layout(svg: Svg,selector: SvgSelector,size: SvgRasterSize) -> SvgRasterLayout fails { SvgError } {
+    if !size.is_valid() { fail .InvalidSize }
+    let .ElementById(id) = selector else { return SvgRasterLayout.fit(svg.extent,bevy.math.Vec2.splat(0.0),size)? }
+    let .Some(index) = svg_element(svg,id) else { fail .NotFound }
+    let bounds = svg.shapes[index].bounds
+    let layout = SvgRasterLayout.fit(bounds.size(),bounds.min,size)?
+    layout.element = .Some(index)
+    layout
+}
+
+priv fn svg_root(tag: SvgTag) -> Svg fails { SvgError } {
+    if tag.name != "svg" || tag.end { fail .Parse }
+    let origin = bevy.math.Vec2.splat(0.0)
+    let box = bevy.math.Vec2.splat(0.0)
+    if tag.attrs.get_view("viewBox") is .Some(view) {
+        let i = 0u64
+        origin.x = svg_number(view,mut i)?
+        origin.y = svg_number(view,mut i)?
+        box.x = svg_number(view,mut i)?
+        box.y = svg_number(view,mut i)?
+        spaces(view,mut i)
+        if i != view.len() || box.x <= 0.0 || box.y <= 0.0 { fail .Parse }
+    }
+    let extent = bevy.math.Vec2.new(attribute_number(tag,"width",box.x)?,attribute_number(tag,"height",box.y)?)
+    if extent.x <= 0.0 || extent.y <= 0.0 { fail .Parse }
+    let svg = Svg { extent }
+    if box.x > 0.0 {
+        let scale = (extent.x/box.x).min(extent.y/box.y)
+        svg.viewport = svg_scale(scale,scale)
+        svg.viewport.translation = extent.sub(box.scale(scale)).scale(0.5).sub(origin.scale(scale))
+    }
+    move svg
+}
+
+@derive(Copy)
+priv struct SvgPaint {
+    color: [u8;4] = [0,0,0,255]
+    fill: [u8;4] = [0,0,0,255]
+    hidden: bool = false
+}
+
+priv fn tag_paint(tag: SvgTag,parent: SvgPaint) -> SvgPaint fails { SvgError } {
+    let paint = parent
+    if tag.attrs.get_view("display") is .Some(value) && value == "none" { paint.hidden = true }
+    if tag.name == "defs" || tag.name == "symbol" || tag.name == "image" || tag.name == "text" { paint.hidden = true }
+    if paint.hidden { return paint }
+    if tag.attrs.contains("transform") { fail .Unsupported }
+    if tag.attrs.get_view("color") is .Some(value) { paint.color = svg_color(value,parent.color)? }
+    if tag.attrs.get_view("fill") is .Some(value) { paint.fill = svg_color(value,paint.color)? }
+    paint
+}
+
+priv fn svg_draw(mut svg: Svg,tag: SvgTag,paint: SvgPaint) fails { SvgError } {
+    if paint.hidden || tag.name == "g" { return }
+    if tag.name == "path" { stroke_path(mut svg,tag,paint)?; return }
+    let geometry = SvgGeometry.Rectangle
+    let start = bevy.math.Vec2.splat(0.0)
+    let size = bevy.math.Vec2.splat(0.0)
+    match tag.name {
+        "rect" => {
+            start = bevy.math.Vec2.new(attribute_number(tag,"x",0.0)?,attribute_number(tag,"y",0.0)?)
+            size = bevy.math.Vec2.new(attribute_number(tag,"width",0.0)?,attribute_number(tag,"height",0.0)?)
+        },
+        "circle" => {
+            geometry = .Circle
+            let radius = attribute_number(tag,"r",0.0)?
+            start = bevy.math.Vec2.new(attribute_number(tag,"cx",0.0)?-radius,attribute_number(tag,"cy",0.0)?-radius)
+            size = bevy.math.Vec2.splat(radius*2.0)
+        },
+        _ => { fail .Unsupported }
+    }
+    if size.x <= 0.0 || size.y <= 0.0 || paint.fill[3] == 0 { return }
+    let min = svg.viewport.transform_point(start)
+    let max = svg.viewport.transform_point(start.add(size))
+    let id = tag.attrs.lookup("id") ?? ""
+    svg.shapes.push(SvgShape { id: move id,geometry: move geometry,bounds: bevy.math.Rect { min,max },color: paint.fill })
+}
+
+pub fn Svg.parse(bytes: [u8]) -> Svg from {} fails { SvgError } {
+    let .Ok(text) = try std.text.from_utf8_slice(bytes) else { fail .Parse }
+    Svg.from_str(text)?
+}
+
+/// Parse the drawing subset used by Feathers, with explicit failures for
+/// unsupported geometry. Limits on nesting keep the parser stack bounded.
+pub fn Svg.from_str(s: str) -> Svg from {} fails { SvgError } {
+    let i = 0u64
+    spaces(s,mut i)
+    let root = next_tag(s,mut i)?
+    let svg = svg_root(root)?
+    let stack: Vec<(str,SvgPaint)> = []
+    if !root.closed { stack.push(("svg",tag_paint(root,SvgPaint {})?)) }
+    while !stack.is_empty() {
+        let parent = stack[stack.len()-1].1
+        if parent.hidden { while i < s.len() && s.byte(i) != 60 { i += 1 } }
+        spaces(s,mut i)
+        let tag = next_tag(s,mut i)?
+        if tag.end {
+            let .Some((name,_)) = stack.try_pop() else { fail .Parse }
+            if tag.name != name { fail .Parse }
+        } else {
+            let paint = tag_paint(tag,parent)?
+            svg_draw(mut svg,tag,paint)?
+            if !tag.closed {
+                if stack.len() >= 256 { fail .Unsupported }
+                stack.push((tag.name.clone(),paint))
+            }
+        }
+    }
+    spaces(s,mut i)
+    if i != s.len() { fail .Parse }
+    move svg
+}

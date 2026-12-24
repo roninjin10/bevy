@@ -1,0 +1,54 @@
+namespace bevy.image
+
+test "SVG raster draws the four embedded Feathers icons from their original documents at physical size" {
+    provide { std.sys.Host } {
+        for name in ["chevron-right","chevron-down","grip-vertical","x"] {
+            let source = std.sys.Fs.read_regular_bounded("../crates/bevy_feathers/src/assets/icons/$name.svg",4096)?
+            let svg = Svg.parse(source)?
+            assert svg.size() == bevy.math.Vec2.splat(16.0)
+            let image = svg.to_image(SvgImageOptions { size: .Height(32),generate_mipmaps: false })?
+            let .Some(data) = image.data else { assert false; return }
+            assert data.len() == 4096 && data[3] == 0
+            let count = 0u64
+            for i in 0..1024 {
+                if data[i*4+3] == 0 { continue }
+                assert data[i*4] == 255 && data[i*4+1] == 255 && data[i*4+2] == 255
+                count += 1
+            }
+            assert count > 36 && count < 200
+            let at: u64 = if name == "chevron-right" { 16*32+19 } else if name == "chevron-down" { 19*32+16 }
+                else if name == "grip-vertical" { 8*32+12 } else { 16*32+16 }
+            assert data[at*4+3] > 128
+        }
+    }
+}
+
+test "SVG round strokes support multiple subpaths and reject incomplete coordinate pairs" {
+    let svg = Svg.from_str("<svg viewBox='0 0 10 10'><path id='mark' d='M1 1 L5 1 M5 5 9 5' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' fill='none'/></svg>")?
+    let crop = svg.raster_layout(.ElementById("mark"),.Intrinsic)?
+    assert crop.width == 10 && crop.height == 6
+    let raster = svg.rasterize(crop)?
+    assert raster.data[3] > 128 && raster.data[4*24+3] == 0 && raster.data[4*58+3] == 255
+    assert (try Svg.from_str("<svg viewBox='0 0 9 9'><path stroke='red' stroke-linecap='round' stroke-linejoin='round' fill='none' d='M2 2 L5'/></svg>")) is .Err(.Parse)
+}
+
+test "SVG hairlines use transformed stroke width and fractional round cap coverage" {
+    provide { std.sys.Host } {
+        let source = std.sys.Fs.read_regular_bounded("../crates/bevy_feathers/src/assets/icons/x.svg",4096)?
+        let svg = Svg.parse(source)?
+        let raster = svg.rasterize(svg.raster_layout(.Document,.Height(14))?)?
+        assert raster.data[(4*14+4)*4+3] == 223
+        assert raster.data[(4*14+5)*4+3] == 0
+        assert raster.data[(3*14+3)*4+3] == 174
+        assert raster.data[(10*14+10)*4+3] == 170
+    }
+}
+
+test "SVG circle coverage follows Bevy's cubic outline on a four-sample scan grid" {
+    let svg = Svg.from_str("<svg width='8' height='8'><circle cx='4' cy='4' r='2' fill='white'/></svg>")?
+    let raster = svg.rasterize(svg.raster_layout(.Document,.Intrinsic)?)?
+    let rows = [64u8,223,223,64, 223,255,255,223, 240,255,255,224, 64,224,224,64]
+    for i in 0..16 {
+        assert raster.data[((i/4+2)*8+i%4+2)*4+3] == rows[i]
+    }
+}

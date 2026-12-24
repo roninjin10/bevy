@@ -1,0 +1,99 @@
+namespace feathers_gallery
+
+test "Feathers gallery reverses each semantic luminance for the light theme, preserving aliases" {
+    provide { bevy.color.PortableMath } {
+        let dark = bevy.feathers.create_dark_theme()
+        let light = create_light_theme()
+        assert light.token_assignments.len() == dark.token_assignments.len()
+        for key in dark.token_assignments.keys_view() {
+            for level in [bevy.feathers.SurfaceLevel.Base,.Higher,.Highest,.Floating] {
+                let color = dark.context_color(key,level)
+                let actual = light.context_color(key,level)
+                let expected = color.with_luminance(1.0-color.luminance())
+                assert actual.space() == expected.space()
+                // LinearRgba::NONE has zero luminance. Bevy's scaling gives
+                // NaN for all three color channels and keeps alpha at zero.
+                if color.space() == .LinearRgba && color.luminance() == 0.0 {
+                    let v = actual.components()
+                    assert v[0].is_nan() && v[1].is_nan() && v[2].is_nan() && v[3] == 0.0
+                } else { assert actual == expected }
+            }
+        }
+    }
+}
+
+priv struct GalleryProbe {
+    state: Gallery
+    centers: Vec<bevy.math.Vec2> = []
+    dark: bool = false
+    expanded: bool = false
+    disabled: bool = false
+    choice: Option<u64> = .None
+}
+
+impl ui_example.FrameSystem for GalleryProbe {
+    fn on_widgets(mut probe: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        probe.state.on_widgets(mut w,mut input,mut bindings,events)?
+        let state = probe.state
+        let .Some(arrow) = state.disclosure else { fail .MissingComponent }
+        let .Some(bar) = state.slider else { fail .MissingComponent }
+        let .Some(mode) = w.get(state.switches[0].id)?.control else { fail .MissingComponent }
+        let .Some(button) = w.get(state.buttons[1].id)?.control else { fail .MissingComponent }
+        probe.dark = mode.checked
+        probe.disabled = button.disabled
+        probe.expanded = w.get(arrow.id)?.style.transform.rotation == bevy.math.Rot2.turn_fraction(0.25)
+        probe.choice = .None
+        for i in 0..state.radios.len() {
+            if w.get(state.radios[i].id)?.control is .Some(c) && c.checked {
+                assert probe.choice.is_none()
+                probe.choice = .Some(i)
+            }
+        }
+        probe.centers.clear()
+        for id in [state.switches[0].id,state.checks[0].id,state.buttons[1].id,state.radios[1].id,arrow.id,bar.id] {
+            probe.centers.push(w.get(id)?.global.affine.translation)
+        }
+    }
+}
+
+test "Feathers gallery controls flip theme, enable a button, choose radios and change the slider" {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let first = GalleryProbe { state: gallery() }
+        let pixels = ui_example.capture_with(Showcase {},mut first,.Headless,[.Move(0.0,0.0),.Move(0.0,0.0)])?
+        assert pixels.len() == WIDTH.to_u64()*HEIGHT.to_u64()*4
+        assert first.dark && first.disabled && !first.expanded && first.choice == .Some(0) && first.state.value == 20.0
+        let steps: Vec<ui_example.InputStep> = [.Move(0.0,0.0)]
+        assert first.centers.len() == 6
+        let arrow = first.centers[4]
+        let x = arrow.x.to_u64()
+        let y = arrow.y.to_u64()
+        let ink = 0u64
+        for row in y-9..y+9 {
+            for col in x-9..x+9 {
+                if pixels[(row*WIDTH.to_u64()+col)*4] > 100 { ink += 1 }
+            }
+        }
+        assert ink > 8 && ink < 90
+        for center in first.centers {
+            assert center.x > 0.0 && center.x < WIDTH.to_f32() && center.y > 0.0 && center.y < HEIGHT.to_f32()
+            steps.push(.Move(center.x.to_f64(),center.y.to_f64()))
+            steps.push(.Press)
+            steps.push(.Release)
+        }
+        steps.push(.Key(.ArrowRight,.ArrowRight))
+        let replay = GalleryProbe { state: gallery() }
+        let changed = ui_example.capture_with(Showcase {},mut replay,.Headless,steps)?
+        assert changed != pixels && !replay.dark
+        let base = bevy.feathers.palette.GRAY_0
+        let light = base.with_luminance(1.0-base.luminance())
+        assert pixels[0..4] == base.to_srgba().to_u8_array()
+        assert changed[0..4] == light.to_srgba().to_u8_array()
+        assert replay.expanded
+        assert !replay.disabled && replay.state.clicks == 1 && replay.choice == .Some(1)
+        assert replay.state.value == 30.0
+        let desktop = gallery()
+        assert ui_example.capture_with(Showcase {},mut desktop,.Hidden,steps)? == changed
+    }
+}

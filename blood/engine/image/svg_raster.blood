@@ -1,0 +1,109 @@
+namespace bevy.image
+
+pub struct SvgImageOptions {
+    pub size: SvgRasterSize = .Intrinsic
+    pub selector: SvgSelector = .Document
+    pub generate_mipmaps: bool = true
+    pub sampler: ImageSampler = ImageSampler.linear()
+    pub asset_usage: bevy.asset.RenderAssetUsages = bevy.asset.RenderAssetUsages {}
+}
+
+pub struct SvgRaster {
+    pub size: bevy.math.UVec2
+    pub data: Vec<u8>
+}
+
+priv fn covers(shape: SvgShape,p: bevy.math.Vec2) -> bool {
+    match shape.geometry {
+        .Rectangle => shape.bounds.contains(p),
+        .Stroke(stroke) => stroke_contains(stroke,p),
+        .Circle => {
+            let r = shape.bounds.width()*0.5
+            p.sub(shape.bounds.center()).length_squared() <= r*r
+        }
+    }
+}
+
+priv fn coverage(
+    shape: SvgShape,axis_aligned: bool,bounds: bevy.math.Rect,inverse: bevy.math.Affine2,x: f32,y: f32
+) -> f32 {
+    if axis_aligned && shape.geometry is .Rectangle {
+        return bounds.intersect(bevy.math.Rect.new(x,y,x+1.0,y+1.0)).area()
+    }
+    let samples = 0u32
+    let last = 0u32
+    for sy in 0..4 {
+        for sx in 0..4 {
+            let point = bevy.math.Vec2.new(x+(sx.to_f32()+0.5)*0.25,y+(sy.to_f32()+0.5)*0.25)
+            if covers(shape,inverse.transform_point(point)) { samples += 1; if sy == 3 { last += 1 } }
+        }
+    }
+    let coverage_u8 = samples*16 - (if last == 4 { 1u32 } else { 0u32 })
+    coverage_u8.to_f32()/255.0
+}
+
+priv fn over_pixel(mut data: Vec<u8>,at: u64,color: [u8;4],amount: f32) {
+    let src = (amount*color[3].to_f32()).round().to_u32()
+    if src == 0 { return }
+    let dst = data[at+3].to_u32()*(255-src)
+    let total = src*255+dst
+    for i in 0..3 {
+        data[at+i] = ((color[i].to_u32()*src*255+data[at+i].to_u32()*dst+total/2)/total).to_u8()
+    }
+    data[at+3] = (src+((dst+255) >> 8)).to_u8()
+}
+
+pub fn Svg.rasterize(svg: Svg,layout: SvgRasterLayout) -> SvgRaster from {} fails { SvgError } {
+    if layout.width == 0 || layout.height == 0 || layout.width > 8192 || layout.height > 8192 { fail .InvalidSize }
+    if layout.element is .Some(index) && index >= svg.shapes.len() { fail .NotFound }
+    let t = layout.transform
+    let .Some(inverse) = t.try_inverse() else { fail .InvalidSize }
+    let w = layout.width.to_u64()
+    let h = layout.height.to_u64()
+    let data = Vec.zeroed_u8(w*h*4)
+    let view = bevy.math.Rect.new(0.0,0.0,w.to_f32(),h.to_f32())
+    for i in 0..svg.shapes.len() {
+        if layout.element is .Some(index) && index != i { continue }
+        let shape = svg.shapes[i]
+        if shape.geometry is .Circle && scan_circle(mut data,layout,shape) { continue }
+        if shape.geometry is .Stroke(stroke) && hairline(mut data,layout,stroke,shape.color) { continue }
+        let a = shape.bounds.min
+        let b = shape.bounds.max
+        let bounds = bevy.math.Rect.from_corners(t.transform_point(a),t.transform_point(b))
+            .union_point(t.transform_point(bevy.math.Vec2.new(a.x,b.y)))
+            .union_point(t.transform_point(bevy.math.Vec2.new(b.x,a.y))).intersect(view)
+        if bounds.is_empty() { continue }
+        for y in bounds.min.y.floor().to_u64()..bounds.max.y.ceil().to_u64() {
+            for x in bounds.min.x.floor().to_u64()..bounds.max.x.ceil().to_u64() {
+                let amount = coverage(shape,t.x.y == 0.0 && t.y.x == 0.0,bounds,inverse,x.to_f32(),y.to_f32())
+                over_pixel(mut data,(y*w+x)*4,shape.color,amount)
+            }
+        }
+    }
+    bleed_edges(mut data,w,h)
+    SvgRaster { size: bevy.math.UVec2.new(layout.width,layout.height),data: move data }
+}
+
+/// Re-render each mip from the document with the same normalized bounds.
+pub fn Svg.to_image(svg: Svg,move options: SvgImageOptions) -> Image from {} fails { SvgError } {
+    let layout = svg.raster_layout(options.selector,options.size)?
+    let size = Extent3d.new(layout.width,layout.height,1)
+    let image = Image.new_uninit(size,.D2,.Rgba8UnormSrgb,options.asset_usage)
+    image.sampler = move options.sampler
+    let base = svg.rasterize(layout)?
+    let data = move base.data
+    if options.generate_mipmaps {
+        image.data_order = .MipMajor
+        let width = layout.width
+        let height = layout.height
+        while width > 1 || height > 1 {
+            if width > 1 { width /= 2 }
+            if height > 1 { height /= 2 }
+            let level = svg.rasterize(layout.resize(width,height)?)?
+            data.push_bytes(level.data)
+            image.texture_descriptor.mip_level_count += 1
+        }
+    }
+    image.data = .Some(move data)
+    move image
+}
