@@ -1,0 +1,148 @@
+namespace inspector
+
+priv const WIDTH: u32 = 640
+priv const HEIGHT: u32 = 1024
+priv const SCALE: f32 = 2.0
+
+@derive(Copy)
+priv struct Example {}
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv enum Beam { Spot,Wide,Point }
+
+@derive(bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv struct Lamp {
+    enabled: bool = true
+    name: str = "Key light"
+    beam: Beam = .Spot
+    @bevy.reflect.GetTypeRegistration(minimum: "0",maximum: "10000",precision: 1,step: "0.5",unit: "lm")
+    intensity: f32 = 720.0
+    tint: bevy.color.Srgba
+}
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv struct Coordinates { x: f32,y: f32,z: f32 }
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv struct Pose { position: Coordinates,aim: Coordinates }
+
+@derive(bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum Component { Lamp(Lamp),Pose(Pose) }
+
+priv struct Inspector {
+    world: bevy.ecs.World<Component>
+    registry: bevy.ecs.ComponentRegistry<Component>
+    id: bevy.ecs.Entity
+    theme: bevy.feathers.ThemeProps
+    sources: bevy.inspector.InspectorSources
+    panel: Option<bevy.inspector.DetailsPanel> = .None
+    clock: bevy.inspector.InspectionClock = bevy.inspector.InspectionClock {}
+    labels: Map<bevy.ecs.Entity,str>
+}
+
+priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let world = bevy.ecs.World.new<Component>()?
+    let id = world.spawn_typed([
+        .Lamp(Lamp { tint: bevy.color.Srgba.rgba_u8(255,191,102,255) }),
+        .Pose(Pose {
+            position: Coordinates { x: 4.0,y: 8.0,z: -2.0 },
+            aim: Coordinates { x: 0.0,y: 0.0,z: 0.0 }
+        })
+    ])?
+    Inspector {
+        world: move world,id,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
+        theme: bevy.feathers.create_dark_theme(),sources: bevy.inspector.InspectorSources.local(),labels: Map.new()
+    }
+}
+
+impl ui_example.Scene for Example {
+    fn view(_scene: Self) -> ui_example.View {
+        ui_example.View {
+            title: "Inspector",path: ".blood/inspector.png",interactive: true,width: WIDTH,height: HEIGHT,scale: SCALE,
+            icons: [ui_example.SvgDocument {
+                id: bevy.asset.AssetId.default_id<bevy.image.Svg>(),path: "../crates/bevy_feathers/src/assets/icons/chevron-right.svg"
+            }]
+        }
+    }
+
+    fn setup(_scene: Self,mut _w: bevy.ecs.World<bevy.ui.UiNode>,mut _bindings: ui_example.Bindings)
+        fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {}
+}
+
+priv fn labels(mut state: Inspector,w: bevy.ecs.World<bevy.ui.UiNode>,mut bindings: ui_example.Bindings) {
+    let current = Map.new<bevy.ecs.Entity,str>()
+    w.inspect(.Default,{ move id,node =>
+        if node.text_spans.len() != 1 || !node.label { return }
+        let text = node.text_spans[0]
+        current.insert(id,text.clone())
+        if state.labels.get_view(id) is .Some(previous) && previous == text { return }
+        let width: Option<f32> = .None
+        if node.layout_style is .Some(style) && style.width.preferred is .Px(px) && style.width.min == .Px(px) {
+            width = .Some(px)
+        }
+        let color = node.theme_text ?? bevy.color.LinearRgba { red: 0.85,green: 0.85,blue: 0.85 }
+        bindings.labels.push(ui_example.Label { id,text: text.clone(),width,size: 12.0,color: .LinearRgba(color) })
+    })
+    state.labels = move current
+}
+
+priv fn update(
+    mut state: Inspector,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse]
+) needs { bevy.color.ColorMath } fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+    let fresh = state.panel.is_none()
+    if fresh {
+        let root = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },height: bevy.ui.AxisStyle { preferred: .Percent(100.0) }
+        }) })?
+        w.insert_spatial(root,[.Visibility(.Inherited)])?
+        state.panel = .Some(bevy.inspector.DetailsPanel.spawn(mut w,root,bevy.asset.AssetId.default_id<bevy.image.Svg>())?)
+    }
+    let .Some(panel) = move state.panel.take() else { fail .MissingComponent }
+    defer { state.panel = .Some(move panel) }
+    state.clock.elapsed = bindings.elapsed
+    state.clock.log.record(state.world.read_change_tick(),state.clock.elapsed)
+    for event in events {
+        if (try panel.copy_component(state.registry.types,event,mut bindings.clipboard)) is .Err(_) { fail .MissingComponent }
+    }
+    let edits = panel.input(mut w,mut input,state.theme,SCALE,events)?
+    for edit in edits {
+        if (try panel.index.apply_edit(mut state.world,state.registry,state.sources,edit)) is .Err(_) { fail .MissingComponent }
+    }
+    let selected = bevy.inspector.InspectableEntity { entity: state.id }
+    panel.refresh(mut w,state.world,state.registry,.Some(selected),state.clock,mut input.focus)?
+    if fresh {
+        let context = bevy.ui.ValContext {
+            physical_size: bevy.math.Vec2.new(WIDTH.to_f32(),HEIGHT.to_f32()),scale_factor: SCALE
+        }
+        let _ = bevy.ui.compute_ui_layout(mut w,context,{ _,mut _ => 0.0 })
+        let _ = bevy.ui.update_computed_nodes(mut w,context,{ _,mut _ => 0.0 })
+    }
+    panel.layout(mut w)?
+    let _ = state.theme.update(mut w)
+    let _ = state.theme.update_focus(mut w,input.focus,input.visible)
+    labels(mut state,w,mut bindings)
+    state.world.clear_trackers()
+}
+
+impl ui_example.FrameSystem for Inspector {
+    fn visit_fields(mut state: Self,visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()) {
+        if move state.panel.take() is .Some(panel) {
+            panel.visit_fields(state.theme,visit)
+            state.panel = .Some(move panel)
+        }
+    }
+    fn on_widgets(mut state: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        provide { bevy.color.PortableMath } { update(mut state,mut w,mut input,mut bindings,events)? }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let result: Option<Inspector> = try demo()
+        let .Some(state) = move result else { return 1 }
+        ui_example.run_with(Example {},mut state,std.os.args())
+    }
+}

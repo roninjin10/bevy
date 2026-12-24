@@ -15,6 +15,21 @@ case "$batch_size" in
 esac
 
 mkdir -p .blood/reference
+# Extract the pinned Tick and TickLog algorithms without the surrounding ECS systems.
+change=../crates/bevy_ecs/src/change_detection
+{
+    printf '%s\n' 'use core::{fmt,time::Duration};'
+    sed -n '/^pub const CHECK_TICK_THRESHOLD:/p; /^pub const MAX_CHANGE_AGE:/p' "$change/mod.rs"
+    printf '%s\n' '#[derive(Copy, Clone, Default, Debug, Eq, Hash, PartialEq)]'
+    sed -n '/^pub struct Tick {$/,/^    pub(crate) fn relative_to(/p' "$change/tick.rs"
+    sed -n '/^    pub(crate) fn relative_to(/,/^    }$/p' "$change/tick.rs" | sed '1d'
+    printf '%s\n' '}'
+    sed -n '/^pub(crate) const LEVEL_LEN:/,/^fn interpolate(/p' ../crates/bevy_inspector/src/details_panel/tick_log.rs |
+        sed 's/derive(Resource, Debug, Default)/derive(Debug, Default)/'
+    sed -n '/^fn interpolate(/,/^}$/p' ../crates/bevy_inspector/src/details_panel/tick_log.rs | sed '1d'
+} > .blood/reference/tick_log.rs
+rustc --edition 2024 verify/tick_log.rs -o .blood/reference/tick_log
+.blood/reference/tick_log > .blood/reference/tick_log.bin
 # Exercise upstream number conversion without building the inspector's UI dependencies.
 writer=../crates/bevy_inspector/src/details_panel/edit.rs
 {

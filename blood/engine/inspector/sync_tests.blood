@@ -1,0 +1,68 @@
+namespace bevy.inspector
+
+test "Inspector refresh marks application writes for one refresh and suppresses inspector writes" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let index = DetailsIndex.new()
+        let clock = InspectionClock {}
+        let collapsed = DetailsCollapsed.new()
+        let id = w.spawn_typed([.Player(Hero { level: 1,name: "Kai",cache: 0 })])?
+        let selected = InspectableEntity { entity: id }
+        clock.log.record(w.read_change_tick(),clock.elapsed)
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert index.groups.len() == 2 && index.groups[0].details.key == "#entity"
+        assert index.groups[0].state == .Collapsed && index.groups[1].state == .Expanded
+        assert !index.groups[1].written && index.groups[1].marked.is_empty()
+        assert index.groups[1].ticks_text == .Some("added this frame, changed this frame\nadded tick 1, changed tick 1")
+        w.clear_trackers()
+        let _ = w.insert_typed(id,.Player(Hero { level: 4,name: "Kai",cache: 0 }))?
+        clock.elapsed = frame(1)
+        clock.log.record(w.read_change_tick(),clock.elapsed)
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert index.groups[1].written && index.groups[1].marked == ["level"] && index.groups[1].reuse
+        assert index.groups[1].ticks_text == .Some("added 1 frame ago, changed this frame\nadded tick 1, changed tick 2")
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert !index.groups[1].written && index.groups[1].marked.is_empty()
+        w.clear_trackers()
+        let _ = w.insert_typed(id,.Player(Hero { level: 4,name: "Kai",cache: 1 }))?
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert index.groups[1].written && index.groups[1].marked.is_empty()
+        w.clear_trackers()
+        let edit = FieldEdit { entity: id,component: "game.Hero",path: "level",value: .Number(.I32(9)) }
+        assert index.apply_edit(mut w,reg,InspectorSources.local(),edit)?.write == .Written
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert !index.groups[1].written && index.groups[1].marked.is_empty()
+        assert index.groups[1].details.fields[0].value == .Number(.I32(9))
+        collapsed.chosen.insert("game.Hero",.Collapsed)
+        w.clear_trackers()
+        let _ = w.insert_typed(id,.Player(Hero { level: 1,name: "Kai",cache: 1 }))?
+        index.refresh(w,reg,.Some(move selected),collapsed,clock)
+        assert index.groups[1].written && index.groups[1].marked.is_empty()
+        assert index.groups[1].ticks_text.is_none() && !index.groups[1].reuse
+    }
+}
+
+test "Inspector refresh distinguishes no selection, empty, removed and remote entities" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let index = DetailsIndex.new()
+        let clock = InspectionClock {}
+        let collapsed = DetailsCollapsed.new()
+        index.refresh(w,reg,.None,collapsed,clock)
+        assert index.empty == .Some(.NoSelection) && index.groups.is_empty()
+        let id = w.spawn_empty()?
+        let selected = InspectableEntity { entity: id }
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert index.empty == .Some(.NoComponents) && index.groups.len() == 1
+        let _ = w.insert_typed(id,.Locked(true))?
+        selected.source = .Remote(RemoteSource { host: "localhost",port: 15702 })
+        index.refresh(w,reg,.Some(selected.clone()),collapsed,clock)
+        assert index.empty.is_none() && index.groups.len() == 1
+        assert index.groups[0].details.key == "bool" && index.groups[0].ticks_text.is_none()
+        assert w.despawn(id)
+        index.refresh(w,reg,.Some(move selected),collapsed,clock)
+        assert index.empty == .Some(.Despawned) && index.groups.is_empty()
+    }
+}

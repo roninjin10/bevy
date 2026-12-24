@@ -1,0 +1,127 @@
+namespace bevy.inspector
+
+pub fn DetailsPanel.visit_fields(
+    mut panel: DetailsPanel,theme: bevy.feathers.ThemeProps,
+    visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()
+) {
+    for card in mut panel.cards {
+        for field in mut card.rows.fields {
+            let id = field.control.entity()
+            let old = std.mem.replace(mut field.control,.Label(id))
+            field.control = match move old {
+                .Text(entry) => { visit(mut entry,theme); .Text(move entry) },
+                .Number(number) => { visit(mut number.text,theme); .Number(move number) },
+                .Color { input,hex } => {
+                    visit(mut hex,theme)
+                    input.visit_fields(theme,visit)
+                    .Color { input: move input,hex: move hex }
+                },
+                other => move other,
+            }
+        }
+    }
+}
+
+priv fn control_input(
+    mut control: FieldControl,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut router: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps,scale: f32,mut changes: Vec<InspectorInput>
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let id = control.entity()
+    let old = std.mem.replace(mut control,.Label(id))
+    match move old {
+        .Text(entry) => {
+            if entry.changed { changes.push(.Text(id,entry.field.input.value())) }
+            control = .Text(move entry)
+        },
+        .Number(number) => {
+            defer { control = .Number(move number) }
+            for e in move number.update(mut w,mut router,theme,scale)? { changes.push(.Number(id,e.value)) }
+        },
+        .Color { input,hex } => {
+            defer { control = .Color { input: move input,hex: move hex } }
+            if hex.action == .Submit || hex.action == .Blur { changes.push(.Hex(hex.id,hex.field.input.value())) }
+            for e in move input.update_numbers(mut w,mut router,theme,scale)? { changes.push(.Color(id,e.value)) }
+            if input.commit_hex() is .Some(e) { changes.push(.Color(id,e.value)) }
+        },
+        other => control = move other,
+    }
+}
+
+priv fn control_style(
+    control: FieldControl,mut w: bevy.ecs.World<bevy.ui.UiNode>,router: bevy.ui_widgets.UiInput
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    match control {
+        .Bool(box) => box.refresh(mut w,router.hovered(w,box.id))?,
+        .Segments { buttons,.. } => {
+            for button in buttons { button.refresh(mut w,router.hovered(w,button.id))? }
+        },
+        .Select(select) => {
+            select.sync_width(mut w)?
+            select.menu.button.refresh(mut w,router.hovered(w,select.menu.button.id))?
+            for row in select.rows { row.refresh(mut w,router.hovered(w,row.id))? }
+        },
+        .Color { input,.. } => {
+            input.menu.button.refresh(mut w,router.hovered(w,input.menu.button.id))?
+            if input.popup is .Some(popup) {
+                let names = ["Wheel","RGB","HSL"]
+                for i in 0..popup.modes.len() {
+                    let button = popup.modes[i]
+                    update_caption(mut w,button.caption,names[i])?
+                    button.refresh(mut w,router.hovered(w,button.id))?
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn clicked(mut router: bevy.ui_widgets.UiInput,id: bevy.ecs.Entity) -> bool {
+    let hit = false
+    router.pointer_input(id,{ e,mut _ =>
+        if e.kind is .Click { button: .Primary,.. } { hit = true }
+    })
+    hit
+}
+
+pub fn DetailsPanel.input(
+    mut panel: DetailsPanel,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut router: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps,scale: f32,events: [bevy.ui_widgets.WidgetResponse]
+) -> Vec<FieldEdit> from {} needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let pending: Vec<InspectorInput> = []
+    let headers: Vec<bevy.ecs.Entity> = []
+    for card in mut panel.cards {
+        if clicked(mut router,card.header) || clicked(mut router,card.name) || clicked(mut router,card.memory) {
+            headers.push(card.header)
+        }
+        if card.split is .Some(split) {
+            let error: Option<bevy.ecs.EntityError> = .None
+            let handle = split.handle
+            router.pointer_input(handle,{ e,mut captures =>
+                if (try split.pointer(w,e,mut captures,scale)) is .Err(err) { error = .Some(err) }
+            })
+            if error is .Some(err) { fail err }
+            split.refresh(mut w,router.hovered(w,split.handle))?
+            card.split = .Some(split)
+        }
+        for field in mut card.rows.fields {
+            if field.control is .Group(group) && clicked(mut router,group.header) { let _ = group.toggle(mut w)? }
+            control_input(mut field.control,mut w,mut router,theme,scale,mut pending)?
+        }
+    }
+    for header in headers { let _ = panel.toggle(header) }
+    let edits: Vec<FieldEdit> = []
+    for event in pending {
+        if panel.respond(mut w,event,mut router.focus)? is .Some(edit) { edits.push(move edit) }
+    }
+    for event in events {
+        if panel.respond(mut w,.Widget(event.clone()),mut router.focus)? is .Some(edit) { edits.push(move edit) }
+    }
+    for card in panel.cards {
+        if card.copy_button is .Some(button) { button.refresh(mut w,router.hovered(w,button.id))? }
+        for field in card.rows.fields { control_style(field.control,mut w,router)? }
+    }
+    panel.bar.refresh(mut w,router.hovered(w,panel.bar.thumb))?
+    panel.layout(mut w)?
+    move edits
+}

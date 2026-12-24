@@ -1,0 +1,107 @@
+namespace bevy.inspector
+
+pub enum InspectorInput {
+    Widget(bevy.ui_widgets.WidgetResponse)
+    Number(bevy.ecs.Entity,bevy.ui_widgets.NumericValue)
+    Text(bevy.ecs.Entity,str)
+    Hex(bevy.ecs.Entity,str)
+    Color(bevy.ecs.Entity,bevy.color.Color)
+}
+
+priv fn select_variant(shown: FieldValue,index: u64) -> Option<FieldValue> from {} {
+    let .Variant { variants,selected } = shown else { return .None }
+    if index >= variants.len() || index == selected { return .None }
+    .Some(.Variant { variants: variants.clone(),selected: index })
+}
+
+priv fn widget_edit(
+    mut widget: FieldWidget,mut w: bevy.ecs.World<bevy.ui.UiNode>,response: bevy.ui_widgets.WidgetResponse,
+    mut settings: bevy.feathers.ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) -> Option<FieldValue> from {} needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = widget.control.entity()
+    if response is .Checkbox(e) {
+        if widget.control is .Bool(_) && e.source == id { return .Some(.Bool(e.value)) }
+        if widget.control is .Group(group) && e.source == group.disclosure.id {
+            response.self_update(mut w)
+            group.disclosure.refresh(mut w)?
+            bevy.feathers.show_flex(mut w,group.body,e.value)?
+            return .None
+        }
+    }
+    if response is .Activate(e) && widget.control is .Segments { buttons,.. } {
+        for i in 0..buttons.len() {
+            if buttons[i].id == e.entity { return select_variant(widget.shown,i) }
+        }
+    }
+    if widget.control is .Select(_) {
+        let .Select(select) = std.mem.replace(mut widget.control,.Label(id)) else { assert false; return .None }
+        defer { widget.control = .Select(move select) }
+        if select.respond(mut w,response,mut focus)? is .Some(e) && select.value(e.value) is .Some(option) {
+            let text = select.caption(w)?
+            update_caption(mut w,select.menu.button.caption,text)?
+            return select_variant(widget.shown,option.index)
+        }
+    }
+    if widget.control is .Color { .. } {
+        let .Color { input,hex } = std.mem.replace(mut widget.control,.Label(id)) else { assert false; return .None }
+        defer { widget.control = .Color { input: move input,hex: move hex } }
+        if input.respond(mut w,response,mut settings,mut focus)? is .Some(e) { return .Some(.Color(e.value)) }
+    }
+    .None
+}
+
+priv fn field_input(
+    mut widget: FieldWidget,mut w: bevy.ecs.World<bevy.ui.UiNode>,event: InspectorInput,
+    mut settings: bevy.feathers.ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) -> Option<FieldValue> from {} needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = widget.control.entity()
+    match event {
+        .Widget(response) => widget_edit(mut widget,mut w,response,mut settings,mut focus)?,
+        .Text(source,text) if id == source && widget.shown is .Text(previous) && previous != text => .Some(.Text(text.clone())),
+        .Number(source,n) if id == source && widget.shown is .Number(_) => .Some(.Number(n)),
+        .Color(source,c) if id == source && widget.shown is .Color(_) => .Some(.Color(c)),
+        .Hex(source,text) => {
+            let .Color(stored) = widget.shown else { return .None }
+            let .Color { input,hex } = std.mem.replace(mut widget.control,.Label(id)) else { assert false; return .None }
+            defer { widget.control = .Color { input: move input,hex: move hex } }
+            if hex.id != source { return .None }
+            let next = hex_edit(stored,text)
+            if next.is_none() { replace_text(mut hex,stored.to_srgba().to_hex()) }
+            move next
+        },
+        _ => .None,
+    }
+}
+
+/// Update the control immediately. The edit retains its original target
+/// even if another entity is selected before the ECS applies it.
+pub fn DetailsPanel.respond(
+    mut panel: DetailsPanel,mut w: bevy.ecs.World<bevy.ui.UiNode>,event: InspectorInput,
+    mut focus: bevy.input_focus.InputFocus
+) -> Option<FieldEdit> from {} needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    if event is .Widget(.Checkbox(e)) {
+        for card in panel.cards {
+            if card.disclosure.id == e.source {
+                panel.collapsed.chosen.insert(card.key.clone(),if e.value { .Expanded } else { .Collapsed })
+                return .None
+            }
+        }
+    }
+    let .Some(target) = panel.index.selection else { return .None }
+    for i in 0..panel.cards.len() {
+        for j in 0..panel.cards[i].rows.fields.len() {
+            let .Some(value) = field_input(mut panel.cards[i].rows.fields[j],mut w,event,mut panel.settings,mut focus)? else { continue }
+            if panel.cards[i].rows.fields[j].shown is .Color(old) && is_out_of_range(old) { panel.clipped_color = true }
+            apply_value(mut panel.cards[i].rows.fields[j].control,mut w,value,panel.settings,mut focus)?
+            panel.cards[i].rows.fields[j].shown = value.clone()
+            return .Some(FieldEdit {
+                entity: target.entity,source: target.source.clone(),component: panel.cards[i].key.clone(),
+                path: panel.cards[i].rows.fields[j].path.clone(),value: move value
+            })
+        }
+    }
+    .None
+}

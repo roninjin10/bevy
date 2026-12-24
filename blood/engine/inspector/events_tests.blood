@@ -1,0 +1,76 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv enum Mode { Off,On,Auto }
+
+@derive(Copy,Eq,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+priv enum Season { Spring,Summer,Autumn,Winter }
+
+@derive(bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "game")
+priv struct Options {
+    enabled: bool
+    label: str
+    @bevy.reflect.GetTypeRegistration(minimum: "1",maximum: "5")
+    level: i32
+    tint: bevy.color.Srgba
+    mode: Mode
+    season: Season
+}
+
+@derive(bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum Configuration { Options(Options) }
+
+test "Inspector controls route edits to the displayed entity and suppress refresh echoes" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<Configuration>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Configuration>()?
+        let ui = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let widgets = bevy.ui_widgets.UiWidgets.install(mut ui)?
+        let root = split_root(mut ui)?
+        let panel = DetailsPanel.spawn(mut ui,root,bevy.asset.AssetId.default_id<bevy.image.Svg>())?
+        let focus = bevy.input_focus.InputFocus.new()
+        let clock = InspectionClock {}
+        let sources = InspectorSources.local()
+        let id = w.spawn_typed([.Options(Options {
+            enabled: false,label: "one",level: 2,tint: bevy.color.Srgba.from_hex("#203040")?,mode: .Off,season: .Summer
+        })])?
+        let target = InspectableEntity { entity: id }
+        panel.refresh(mut ui,w,reg,.Some(target.clone()),clock,mut focus)?
+        let fields = panel.cards[1].rows.fields
+        let check = fields[0].control.entity()
+        let label = fields[1].control.entity()
+        let number = fields[2].control.entity()
+        let .Color { hex,.. } = fields[3].control else { assert false; return }
+        let code = hex.id
+        let .Segments { buttons,.. } = fields[4].control else { assert false; return }
+        let segment = buttons[2].id
+        let .Select(dropdown) = fields[5].control else { assert false; return }
+        let season = bevy.ui_widgets.ValueChange { source: dropdown.list.id,value: dropdown.rows[3].id,is_final: true }
+        let .Some(checked) = widgets.set_checked(ui,bevy.ui_widgets.SetChecked { entity: check,checked: true }) else { assert false; return }
+        assert panel.respond(mut ui,.Text(label,"one"),mut focus)?.is_none()
+        assert panel.respond(mut ui,.Text(code,"FFCC00"),mut focus)?.is_none()
+        assert panel.respond(mut ui,.Hex(code,"fff"),mut focus)?.is_none()
+        assert panel.respond(mut ui,.Hex(code,"203040"),mut focus)?.is_none()
+        assert panel.respond(mut ui,.Number(root,.I32(4)),mut focus)?.is_none()
+        let changes: Vec<InspectorInput> = [
+            .Widget(.Checkbox(checked)),.Text(label,"two"),.Number(number,.I32(12)),.Hex(code,"#FFCC00"),
+            .Widget(.Activate(bevy.ui_widgets.Activate { entity: segment })),.Widget(.List(season))
+        ]
+        w.clear_trackers()
+        for change in changes {
+            let .Some(edit) = panel.respond(mut ui,change,mut focus)? else { assert false; return }
+            assert edit.component == "game.Options" && edit.entity == id && edit.source == .Local
+            assert panel.index.apply_edit(mut w,reg,sources,edit)?.write == .Written
+        }
+        assert ui.get(check)?.control is .Some(c) && c.checked
+        assert panel.respond(mut ui,.Widget(.Activate(bevy.ui_widgets.Activate { entity: segment })),mut focus)?.is_none()
+        let .Some(.Options(options)) = w.get_typed(id,bevy.reflect.TypeId.of<Options>()) else { assert false; return }
+        assert options.enabled && options.label == "two" && options.level == 5
+        assert options.tint.to_hex() == "#FFCC00" && options.mode == .Auto && options.season == .Winter
+        panel.refresh(mut ui,w,reg,.Some(move target),clock,mut focus)?
+        assert !panel.index.groups[1].written
+        assert panel.cards[1].rows.fields[2].control is .Number(editor) && editor.editor.value == .I32(5)
+        assert panel.respond(mut ui,.Text(label,"stale"),mut focus)?.is_none()
+    }
+}

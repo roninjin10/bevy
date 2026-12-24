@@ -1,0 +1,70 @@
+namespace bevy.inspector
+
+priv fn replace_text(mut field: bevy.feathers.FeathersTextInput,move text: str) {
+    if field.field.input.value() == text { return }
+    field.field.input.clear()
+    field.field.input.queue_edit(.Insert(move text))
+}
+
+priv fn apply_value(
+    mut control: FieldControl,mut w: bevy.ecs.World<bevy.ui.UiNode>,value: FieldValue,
+    settings: bevy.feathers.ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = control.entity()
+    match value {
+        .Bool(checked) => {
+            let .Bool(box) = control else { return }
+            let response = bevy.ui_widgets.WidgetResponse.Checkbox(bevy.ui_widgets.ValueChange {
+                source: id,value: checked,is_final: true
+            })
+            response.self_update(mut w)
+            box.refresh(mut w,false)?
+        },
+        .Number(value_number) => {
+            let .Number(n) = std.mem.replace(mut control,.Label(id)) else { assert false; return }
+            n.set_value(value_number)
+            control = .Number(move n)
+        },
+        .Text(text) => {
+            let .Text(t) = std.mem.replace(mut control,.Label(id)) else { assert false; return }
+            replace_text(mut t,text.clone())
+            control = .Text(move t)
+        },
+        .Color(color) => {
+            let .Color { input,hex } = std.mem.replace(mut control,.Label(id)) else { assert false; return }
+            defer { control = .Color { input: move input,hex: move hex } }
+            input.set_value(mut w,color,settings,mut focus)?
+            replace_text(mut hex,color.to_srgba().to_hex())
+        },
+        .Label(text) => caption_node(mut w,id,text),
+        .Variant { selected,.. } => {
+            if control is .Segments { .. } {
+                let .Segments { buttons,.. } = std.mem.replace(mut control,.Label(id)) else { assert false; return }
+                defer { control = .Segments { id,buttons: move buttons } }
+                for i in 0..buttons.len() {
+                    buttons[i].variant = bevy.feathers.ButtonVariant.selected(i == selected)
+                    buttons[i].refresh(mut w,false)?
+                }
+            }
+        },
+    }
+}
+
+/// Only apply a refresh with matching row layout. Variant changes rebuild
+/// the card because they can replace an entire subtree.
+pub fn FieldRows.apply_values(
+    mut rows: FieldRows,mut w: bevy.ecs.World<bevy.ui.UiNode>,entries: [FieldEntry],
+    settings: bevy.feathers.ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) -> u64 needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    assert entries.len() == rows.fields.len()
+    let changed = 0u64
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        assert entry.path == rows.fields[i].path && entry.value.kind() == rows.fields[i].shown.kind()
+        if same_value(rows.fields[i].shown,entry.value) { continue }
+        apply_value(mut rows.fields[i].control,mut w,entry.value,settings,mut focus)?
+        rows.fields[i].shown = entry.value.clone()
+        changed += 1
+    }
+    changed
+}

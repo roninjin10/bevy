@@ -1,0 +1,44 @@
+namespace bevy.inspector
+
+@derive(Copy,bevy.reflect.TypePath,bevy.reflect.GetTypeRegistration,bevy.reflect.FromReflect,bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "game")
+@bevy.reflect.GetTypeRegistration(display_name: "Ability count")
+priv struct Abilities { count: u32 }
+
+@derive(bevy.ecs.ComponentSet,bevy.ecs.ReflectComponents)
+priv enum DetailData {
+    @bevy.ecs.ComponentSet(sparse)
+    Stats(Abilities)
+    @bevy.ecs.ReflectComponents(immutable)
+    Locked(bool)
+    Player(Hero)
+}
+
+test "Inspector component snapshots sort by display name, respect mutability and hide remote ticks" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<DetailData>()?
+        let registry = bevy.ecs.ComponentRegistry.new<DetailData>()?
+        let id = w.spawn_typed([.Locked(true),.Player(Hero { name: "Kai",level: 8,cache: 23 }),.Stats(Abilities { count: 4 })])?
+        w.clear_trackers()
+        let target = InspectableEntity { entity: id }
+        let local = inspect_components(w,registry,.Some(target.clone()))
+        assert local.len() == 3
+        assert local[0].key == "game.Abilities" && local[0].name == "Ability count" && local[0].memory == "4 B"
+        assert local[0].fields[0].value == .Number(.I64(4)) && local[0].ticks.is_some()
+        assert local[1].key == "game.Hero" && local[1].fields.len() == 2
+        assert local[1].fields[1].value == .Label("Kai")
+        assert local[2].key == "bool" && local[2].fields[0].value == .Label("true")
+        assert local[2].fields[0].annotations.read_only && local[2].ticks.is_some()
+        let .Some(key) = w.typed_id(bevy.reflect.TypeId.of<Abilities>()) else { assert false; return }
+        assert !w.is_changed(id,key)
+        target.source = .Remote(RemoteSource { host: "localhost",port: 15702 })
+        let remote = inspect_components(w,registry,.Some(target.clone()))
+        for component in remote {
+            assert component.ticks.is_none()
+            for row in component.fields { assert row.annotations.read_only && row.value.kind() == .Label }
+        }
+        assert inspect_components(w,registry,.None).is_empty()
+        assert w.despawn(id)
+        assert inspect_components(w,registry,.Some(move target)).is_empty()
+    }
+}

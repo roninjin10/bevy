@@ -1,0 +1,86 @@
+namespace bevy.inspector
+
+priv fn t(value: u32) -> bevy.ecs.Tick { bevy.ecs.Tick { value } }
+priv fn frame(i: u64) -> bevy.time.Duration { bevy.time.Duration.from_nanos(i*16666667) }
+
+test "Inspector tick log distinguishes frame ages from time even when reading an earlier tick" {
+    let log = TickLog {}
+    assert log.age(t(5),t(10),frame(0)).is_none()
+    for i in 0..40 { log.record(t(i.to_u32()*10),frame(i)) }
+    assert log.age(t(395),t(400),frame(39)) == .Some(.ThisFrame)
+    assert log.age(t(390),t(390),frame(39)) == .Some(.ThisFrame)
+    assert log.age(t(80),t(390),frame(39)) == .Some(.Frames(31))
+    assert log.age(t(79),t(390),frame(39)) is .Some(.Ago(_))
+    assert log.age(t(190),t(200),frame(20)) == .Some(.Frames(1))
+    assert log.age(t(181),t(200),frame(20)) == .Some(.Frames(2))
+    assert log.age(t(60),t(70),frame(7)) == .Some(.Ago(frame(1)))
+    assert log.age(t(55),t(70),frame(7)) == .Some(.Ago(bevy.time.Duration.from_nanos(25000001)))
+}
+
+test "Inspector tick log forgets expired samples and clamps to start while the oldest survives" {
+    let log = TickLog {}
+    log.record(t(0),frame(0))
+    log.record(t(10),bevy.time.Duration { secs: 1 })
+    assert log.age(t(std.u32.MAX),t(10),frame(99)) == .Some(.Ago(frame(99)))
+    let now = t(bevy.ecs.MAX_AGE+5)
+    log.record(now,bevy.time.Duration { secs: 60 })
+    assert log.len() == 2
+    assert log.age(t(5),now,bevy.time.Duration { secs: 60 }) == .Some(.Over(bevy.time.Duration { secs: 59 }))
+}
+
+test "Inspector tick age interpolates through wrapping ticks and caps offsets at u64 nanoseconds" {
+    let plain = TickLog {}
+    let wrapped = TickLog {}
+    let start = std.u32.MAX-5000
+    let n = 0u32
+    for i in 0..400 {
+        plain.record(t(n),frame(i))
+        wrapped.record(t(start.wrapping_add(n)),frame(i))
+        n += 1 + i.to_u32().wrapping_mul(7919)%97
+    }
+    let read = 0u32
+    while read < n {
+        assert plain.age(t(read),t(n),frame(400)) == wrapped.age(t(start.wrapping_add(read)),t(start.wrapping_add(n)),frame(400))
+        read += 13
+    }
+    let a = Sample { tick: t(0),elapsed: frame(0) }
+    let b = Sample { tick: t(3),elapsed: bevy.time.MAX_DURATION }
+    assert interpolate(a,b,t(1)) == bevy.time.Duration.from_nanos(std.u64.MAX)
+}
+
+test "Inspector tick ages use compact units" {
+    assert TickAge.ThisFrame.display() == "this frame"
+    assert TickAge.Frames(1).display() == "1 frame ago"
+    assert TickAge.Frames(12).display() == "12 frames ago"
+    let values: Vec<u64> = [840,3490,42900,134000,11100000]
+    let labels: Vec<str> = ["840ms ago","3.4s ago","42s ago","2m 14s ago","3h 5m ago"]
+    for i in 0..values.len() {
+        assert TickAge.Ago(bevy.time.Duration.from_nanos(values[i]*1000000)).display() == labels[i]
+    }
+    assert TickAge.Over(bevy.time.Duration { secs: 10800 }).display() == "over 3h 0m ago"
+}
+
+test "Inspector interpolation normalizes carried nanoseconds before adding to a fractional timestamp" {
+    let older = Sample { tick: t(0),elapsed: bevy.time.Duration { nanos: 900000000 } }
+    let newer = Sample { tick: t(3),elapsed: bevy.time.Duration { secs: 2,nanos: 800000000 } }
+    assert interpolate(older,newer,t(2)) == bevy.time.Duration { secs: 2,nanos: 166666666 }
+}
+
+test "Inspector tick history covers over nine and a half hours at 60 Hz in 512 slots" {
+    let log = TickLog {}
+    for i in 0..2200000 { log.record(t(i.to_u32()*3),frame(i)) }
+    assert log.len() == 512
+    let .Some(.Over(age)) = log.age(t(0),t(6599997),frame(2199999)) else { assert false; return }
+    assert age > bevy.time.Duration { secs: 34200 } && age < frame(2199999)
+}
+
+test "Inspector idle clocks hold no sample storage and allocate rings only on overflow" {
+    let log = TickLog.new()
+    assert std.mem.size_of<TickLog>() < 1024
+    assert log.allocated_levels() == 0
+    for i in 0..32 { log.record(t(i.to_u32()),frame(i)) }
+    assert log.allocated_levels() == 1
+    log.record(t(32),frame(32))
+    assert log.allocated_levels() == 2 && log.len() == 33
+    assert log.age(t(0),t(32),frame(32)) == .Some(.Ago(frame(32)))
+}

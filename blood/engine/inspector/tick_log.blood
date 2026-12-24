@@ -1,0 +1,135 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+priv struct Sample {
+    tick: bevy.ecs.Tick = bevy.ecs.Tick { value: 0 }
+    elapsed: bevy.time.Duration = bevy.time.Duration {}
+}
+
+@derive(Copy)
+priv struct Level {
+    next: u64 = 0
+    len: u64 = 0
+    pass_next: bool = true
+}
+
+pub struct TickLog {
+    priv samples: Vec<[Sample;32]> = []
+    priv levels: [Level;16] = [Level {};16]
+    priv first: Option<Sample> = .None
+}
+
+pub fn TickLog.allocated_levels(log: TickLog) -> u64 { log.samples.len() }
+
+pub fn TickLog.new() -> TickLog { TickLog {} }
+
+@derive(Copy,Eq)
+pub enum TickAge { ThisFrame,Frames(u64),Ago(bevy.time.Duration),Over(bevy.time.Duration) }
+
+priv fn age_duration(age: bevy.time.Duration) -> str {
+    let secs = age.secs
+    let ms = age.nanos/1000000
+    if secs == 0 { return "${ms}ms" }
+    if secs < 10 { return "$secs.${ms/100}s" }
+    if secs < 60 { return "${secs}s" }
+    if secs < 3600 { return "${secs/60}m ${secs%60}s" }
+    "${secs/3600}h ${secs%3600/60}m"
+}
+
+pub fn TickAge.display(age: TickAge) -> str {
+    match age {
+        .ThisFrame => "this frame",
+        .Frames(1) => "1 frame ago",
+        .Frames(n) => "$n frames ago",
+        .Ago(time) => "${age_duration(time)} ago",
+        .Over(time) => "over ${age_duration(time)} ago",
+    }
+}
+
+priv fn Level.position(level: Level,back: u64) -> u64 {
+    (level.next+31-back)%32
+}
+
+priv fn Level.push(mut level: Level,mut buffer: [Sample;32],sample: Sample) -> Option<Sample> {
+    let oldest = buffer[level.next]
+    buffer[level.next] = sample
+    level.next = (level.next+1)%32
+    if level.len < 32 { level.len += 1; return .None }
+    let pass = level.pass_next
+    level.pass_next = !pass
+    if pass { .Some(oldest) } else { .None }
+}
+
+priv fn Level.forget_expired(mut level: Level,buffer: [Sample;32],now: bevy.ecs.Tick) -> bool {
+    while level.len != 0 {
+        let oldest = buffer[level.position(level.len-1)]
+        if now.value.wrapping_sub(oldest.tick.value) <= bevy.ecs.MAX_AGE { return false }
+        level.len -= 1
+    }
+    true
+}
+
+/// Each full ring passes alternate evictions to the next coarser ring.
+pub fn TickLog.record(mut log: TickLog,tick: bevy.ecs.Tick,elapsed: bevy.time.Duration) {
+    let sample = Sample { tick,elapsed }
+    if log.first.is_none() { log.first = .Some(sample) }
+    for i in 0..16 {
+        if log.samples.len() == i { log.samples.push([Sample {};32]) }
+        let .Some(evicted) = log.levels[i].push(mut log.samples[i],sample) else { break }
+        sample = evicted
+    }
+    let level = log.samples.len()
+    while level > 0 {
+        level -= 1
+        if !log.levels[level].forget_expired(log.samples[level],tick) { break }
+    }
+}
+
+pub fn TickLog.len(log: TickLog) -> u64 {
+    let count = 0u64
+    for level in log.levels { count += level.len }
+    count
+}
+
+/// Split whole seconds before scaling. Each remainder is smaller than a
+/// 32-bit tick span, so the nanosecond numerator stays within u64.
+priv fn interpolate(older: Sample,newer: Sample,tick: bevy.ecs.Tick) -> bevy.time.Duration {
+    let span = std.num.max(1u64,newer.tick.value.wrapping_sub(older.tick.value).to_u64())
+    let part = tick.value.wrapping_sub(older.tick.value).to_u64()
+    let delta = newer.elapsed.minus(older.elapsed)
+    let fraction = delta.secs%span*part
+    let secs = delta.secs/span*part+fraction/span
+    let nanos = (fraction%span*1000000000+delta.nanos.to_u64()*part)/span
+    let limit = bevy.time.Duration.from_nanos(std.u64.MAX)
+    let offset = bevy.time.Duration { secs: secs+nanos/1000000000,nanos: (nanos%1000000000).to_u32() }
+    older.elapsed.plus(if offset > limit { limit } else { offset })
+}
+
+pub fn TickLog.age(
+    log: TickLog,tick: bevy.ecs.Tick,now: bevy.ecs.Tick,elapsed: bevy.time.Duration
+) -> Option<TickAge> {
+    let newer: Option<Sample> = .None
+    let frames = 0u64
+    for i in 0..log.samples.len() {
+        let level = log.levels[i]
+        for back in 0..level.len {
+            let older = log.samples[i][level.position(back)]
+            if now.value.wrapping_sub(older.tick.value) > bevy.ecs.MAX_AGE { continue }
+            if tick == older.tick || tick.newer_than(older.tick,now) {
+                if i == 0 {
+                    if frames == 0 { return .Some(.ThisFrame) }
+                    return .Some(.Frames(frames))
+                }
+                if newer is .Some(next) && tick != older.tick {
+                    return .Some(.Ago(elapsed.minus(interpolate(older,next,tick))))
+                }
+                return .Some(.Ago(elapsed.minus(older.elapsed)))
+            }
+            newer = .Some(older)
+            frames += 1
+        }
+    }
+    let .Some(oldest) = newer else { return .None }
+    let duration = elapsed.minus(oldest.elapsed)
+    if log.first == newer { .Some(.Ago(duration)) } else { .Some(.Over(duration)) }
+}

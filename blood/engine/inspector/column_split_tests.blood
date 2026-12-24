@@ -1,0 +1,120 @@
+namespace bevy.inspector
+
+priv fn split_layout(mut w: bevy.ecs.World<bevy.ui.UiNode>) {
+    let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(400.0,240.0),scale_factor: 2.0 }
+    let _ = bevy.ui.compute_ui_layout(mut w,ctx,{ _,mut _ => 0.0 })
+    let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _,mut _ => 0.0 })
+}
+
+priv fn split_root(mut w: bevy.ecs.World<bevy.ui.UiNode>) -> bevy.ecs.Entity fails { bevy.ecs.EntityError } {
+    w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+        direction: .Column,width: bevy.ui.AxisStyle { preferred: .Px(200.0) },
+        height: bevy.ui.AxisStyle { preferred: .Px(120.0) }
+    }) })?
+}
+
+test "Inspector column split aligns fresh and measured rows at physical scale and skips unchanged styles" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let root = split_root(mut w)?
+    let split = ColumnSplit.attach(mut w,root)?
+    assert w.children(root).len() == 1 && w.entity_cursor(split.handle) is .Some(.System(.ColResize))
+    assert w.visibility(split.line) == .Some(.Hidden)
+    split.fraction = 0.9
+    assert split.clamped() == 0.75
+    split.fraction = 0.5
+    split.layout(mut w,[])?
+    split_layout(mut w)
+    let leading: Vec<bevy.ecs.Entity> = []
+    for indent in [0.0f32,12.0,24.0,105.0] {
+        let row = bevy.feathers.child(mut w,root,bevy.ui.NodeStyle {
+            padding: bevy.ui.UiRect { left: .Px(indent) },height: bevy.ui.AxisStyle { preferred: .Px(20.0) }
+        },.Px(0.0))?
+        leading.push(bevy.feathers.child(mut w,row,bevy.ui.NodeStyle {},.Px(0.0))?)
+    }
+    let expected = [97.5f32,85.5,73.5,0.0]
+    for _ in 0..2 {
+        split.layout(mut w,leading)?
+        assert w.get(split.handle)?.layout_style is .Some(s) && s.inset.left == .Px(97.5)
+        for i in 0..leading.len() {
+            let .Some(style) = w.get(leading[i])?.layout_style else { assert false; return }
+            assert style.width.preferred == .Px(expected[i]) && style.width.min == .Px(expected[i])
+        }
+        split_layout(mut w)
+    }
+    assert w.get(split.handle)?.computed.size == bevy.math.Vec2.new(10.0,240.0)
+    assert w.get(split.handle)?.global.affine.translation.x == 200.0
+    w.clear_trackers()
+    split.layout(mut w,leading)?
+    assert !w.bundle_changed(split.handle)
+    for id in leading { assert !w.bundle_changed(id) }
+}
+
+test "Inspector column split estimates unmeasured descendants from ancestor content and logical margins" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let root = split_root(mut w)?
+    split_layout(mut w)
+    let panel = bevy.feathers.child(mut w,root,bevy.ui.NodeStyle {
+        border: bevy.ui.UiRect { left: .Px(2.0) },padding: bevy.ui.UiRect { left: .Px(8.0) }
+    },.Px(0.0))?
+    let split = ColumnSplit.attach(mut w,panel)?
+    let row = bevy.feathers.child(mut w,panel,bevy.ui.NodeStyle {
+        margin: bevy.ui.UiRect { left: .Px(4.0) }
+    },.Px(0.0))?
+    let label = bevy.feathers.child(mut w,row,bevy.ui.NodeStyle {},.Px(0.0))?
+    split.layout(mut w,[label])?
+    assert w.get(split.handle)?.layout_style is .Some(s) && s.inset.left == .Px(81.5)
+    assert w.get(label)?.layout_style is .Some(s) && s.width.preferred == .Px(69.5)
+}
+
+test "Inspector column drag tracks total distance, captures primary input and restores its start on cancel" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let root = split_root(mut w)?
+    let split = ColumnSplit.attach(mut w,root)?
+    let second = split_root(mut w)?
+    let other = ColumnSplit.attach(mut w,second)?
+    split_layout(mut w)
+    let captures = bevy.picking.PointerCaptureMap.new()
+    let hit = bevy.picking.HitData { camera: root,depth: 0.0 }
+    let event = bevy.picking.PointerEvent {
+        entity: split.handle,pointer_id: .Mouse,location: bevy.picking.Location {
+            target: .Window(root),position: bevy.math.Vec2.new(80.0,20.0)
+        },kind: .DragStart { button: .Secondary,hit }
+    }
+    split.refresh(mut w,true)?
+    assert w.visibility(split.line) == .Some(.Inherited)
+    assert !split.pointer(w,event,mut captures,2.0)?
+    event.kind = .DragStart { button: .Primary,hit }
+    assert !other.pointer(w,event,mut captures,2.0)?
+    split.disabled = true
+    split.refresh(mut w,true)?
+    assert w.entity_cursor(split.handle) is .Some(.System(.NotAllowed))
+    assert w.visibility(split.line) == .Some(.Hidden)
+    assert !split.pointer(w,event,mut captures,2.0)?
+    split.disabled = false
+    assert split.pointer(w,event,mut captures,2.0)?
+    assert captures.get(.Mouse) is .Some((id,_)) && id == split.handle
+    split.refresh(mut w,false)?
+    assert w.visibility(split.line) == .Some(.Inherited)
+    assert w.get(split.line)?.theme.background is .Some(t) && t == bevy.feathers.tokens.SPLIT_PANE_HANDLE_PRESSED
+    let travel = [40.0f32,-40.0,1000.0,-1000.0]
+    let expected = [0.5f32,0.3,0.75,0.15]
+    for i in 0..travel.len() {
+        let distance = bevy.math.Vec2.new(travel[i],7.0)
+        event.kind = .Drag { button: .Primary,distance,delta: distance }
+        assert split.pointer(w,event,mut captures,2.0)?
+        assert (split.fraction-expected[i]).abs() < 0.00001
+    }
+    event.kind = .Cancel(hit)
+    assert split.pointer(w,event,mut captures,2.0)?
+    assert split.fraction == 0.4 && !captures.is_captured(.Mouse)
+    event.kind = .DragStart { button: .Primary,hit }
+    assert split.pointer(w,event,mut captures,1.0)?
+    let distance = bevy.math.Vec2.new(40.0,7.0)
+    event.kind = .Drag { button: .Primary,distance,delta: distance }
+    assert split.pointer(w,event,mut captures,1.0)?
+    event.kind = .DragEnd { button: .Primary,distance }
+    assert split.pointer(w,event,mut captures,1.0)?
+    assert split.fraction == 0.6 && !captures.is_captured(.Mouse)
+    split.refresh(mut w,false)?
+    assert w.visibility(split.line) == .Some(.Hidden)
+}

@@ -1,0 +1,126 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub enum Axis { X,Y,Z,W }
+
+pub enum FieldControl {
+    Bool(bevy.feathers.FeathersCheckbox)
+    Number(bevy.feathers.FeathersNumberInput)
+    Text(bevy.feathers.FeathersTextInput)
+    Color { input: bevy.feathers.FeathersColorInput,hex: bevy.feathers.FeathersTextInput }
+    Select(bevy.feathers.FeathersSelect<bevy.feathers.OptionIndex>)
+    Segments { id: bevy.ecs.Entity,buttons: Vec<bevy.feathers.FeathersButton> }
+    Group(FieldGroup)
+    Vector(bevy.ecs.Entity)
+    Label(bevy.ecs.Entity)
+}
+
+pub fn FieldControl.entity(control: FieldControl) -> bevy.ecs.Entity {
+    match control {
+        .Bool(c) => c.id,.Number(n) => n.id,.Text(t) => t.id,
+        .Color { input,.. } => input.menu.id,.Select(s) => s.menu.id,
+        .Segments { id,.. } => id,.Label(id) | .Vector(id) => id,.Group(group) => group.block,
+    }
+}
+
+priv fn number_props(entry: FieldEntry,axis: Option<Axis>) -> bevy.feathers.FeathersNumberInputProps from {} {
+    let props = bevy.feathers.FeathersNumberInputProps { interior_label_text: entry.annotations.unit.clone() }
+    if axis is .Some(a) {
+        props.label_text = .Some(match a { .X => "X",.Y => "Y",.Z => "Z",.W => "W" })
+        props.sigil_color = match a {
+            .X => bevy.feathers.tokens.TEXT_INPUT_X_AXIS.clone(),
+            .Y => bevy.feathers.tokens.TEXT_INPUT_Y_AXIS.clone(),
+            .Z => bevy.feathers.tokens.TEXT_INPUT_Z_AXIS.clone(),
+            .W => bevy.feathers.tokens.TEXT_INPUT_W_AXIS.clone(),
+        }
+    }
+    move props
+}
+
+priv fn fill(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity) {
+    let _ = w.modify(id,{ mut node,_ =>
+        if move node.layout_style.take() is .Some(style) {
+            style.grow = 1.0
+            style.width.min = .Px(0.0)
+            style.basis = .Px(0.0)
+            node.layout_style = .Some(move style)
+        }
+    })
+}
+
+priv fn caption_node(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,text: str) {
+    let _ = w.modify(id,{ mut node,_ =>
+        node.text_spans = [text.clone()]
+        node.label = true
+        node.theme.themed_text = true
+        node.style.overflow.x = .Clip
+    })
+}
+
+priv fn variant_control(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,entry: FieldEntry,
+    variants: [str],selected: u64,mut focus: bevy.input_focus.InputFocus
+) -> FieldControl from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let labels: Vec<str> = []
+    for name in variants { labels.push(entry.annotations.variant_label(name)) }
+    if entry.unit_enum && labels.len() >= 2 && labels.len() <= 3 {
+        let id = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle { gap: bevy.ui.Val2.px(1.0,0.0) },.Px(0.0))?
+        errdefer { let _ = w.despawn(id) }
+        fill(mut w,id)
+        let buttons: Vec<bevy.feathers.FeathersButton> = []
+        for i in 0..labels.len() {
+            let props = bevy.feathers.FeathersButtonProps {
+                variant: bevy.feathers.ButtonVariant.selected(i == selected),
+                corners: if i == 0 { .Left } else if i+1 == labels.len() { .Right } else { .None }
+            }
+            let button = bevy.feathers.FeathersButton.spawn(mut w,id,props,mut focus)?
+            caption_node(mut w,button.caption,labels[i])
+            fill(mut w,button.id)
+            buttons.push(button)
+        }
+        return .Segments { id,buttons: move buttons }
+    }
+    let options = bevy.feathers.list_rows_from_strings(labels,.Some(selected))
+    let props = bevy.feathers.FeathersSelectProps { options: move options }
+    let widget = bevy.feathers.FeathersSelect.spawn(mut w,parent,move props,mut focus)?
+    let current = widget.caption(w)?
+    caption_node(mut w,widget.menu.button.caption,current)
+    for i in 0..widget.rows.len() { caption_node(mut w,widget.rows[i].id,labels[i]) }
+    fill(mut w,widget.menu.id)
+    .Select(move widget)
+}
+
+pub fn FieldControl.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,entry: FieldEntry,
+    axis: Option<Axis>,mut focus: bevy.input_focus.InputFocus
+) -> FieldControl from {} needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    match entry.value {
+        .Bool(b) => .Bool(bevy.feathers.FeathersCheckbox.spawn(mut w,parent,b,mut focus)?),
+        .Text(text) => .Text(bevy.feathers.FeathersTextInput.spawn(mut w,parent,text.clone(),bevy.feathers.FeathersTextInputProps {},mut focus)?),
+        .Number(n) => {
+            let options = bevy.feathers.NumberInputOptions { hard: entry.limit,precision: entry.annotations.precision }
+            if entry.annotations.step is .Some(step) {
+                options.step = .Some(bevy.feathers.NumberInputStep { value: step })
+                options.snap_to_step = true
+            }
+            let editor = bevy.feathers.NumberEditor.new(n,bevy.feathers.StandardUnits {},options)
+            let number = bevy.feathers.FeathersNumberInput.spawn_with(mut w,parent,move editor,number_props(entry,axis),mut focus)?
+            fill(mut w,number.id)
+            .Number(move number)
+        },
+        .Color(color) => {
+            let cell = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle { align_items: .Center,gap: bevy.ui.Val2.px(6.0,0.0) },.Px(0.0))?
+            errdefer { let _ = w.despawn(cell) }
+            let input = bevy.feathers.FeathersColorInput.spawn(mut w,cell,color,0.0,mut focus)?
+            let hex = bevy.feathers.FeathersTextInput.spawn(mut w,cell,color.to_srgba().to_hex(),bevy.feathers.FeathersTextInputProps {},mut focus)?
+            .Color { input: move input,hex: move hex }
+        },
+        .Variant { variants,selected } => variant_control(mut w,parent,entry,variants,selected,mut focus)?,
+        .Label(text) => {
+            let id = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle { grow: 1.0 },.Px(0.0))?
+            caption_node(mut w,id,text)
+            .Label(id)
+        },
+    }
+}

@@ -1,0 +1,146 @@
+namespace bevy.inspector
+
+@derive(Copy)
+pub struct FieldGroup {
+    pub block: bevy.ecs.Entity
+    pub header: bevy.ecs.Entity
+    pub body: bevy.ecs.Entity
+    pub disclosure: bevy.feathers.FeathersDisclosureToggle
+}
+
+pub fn FieldGroup.toggle(group: FieldGroup,mut w: bevy.ecs.World<bevy.ui.UiNode>) -> bool fails { bevy.ecs.EntityError } {
+    let .Some(check) = w.get(group.disclosure.id)?.control else { return false }
+    if check.disabled { return false }
+    let event = bevy.ui_widgets.WidgetResponse.Checkbox(bevy.ui_widgets.ValueChange {
+        source: group.disclosure.id,value: !check.checked,is_final: true
+    })
+    event.self_update(mut w)
+    group.disclosure.refresh(mut w)?
+    bevy.feathers.show_flex(mut w,group.body,!check.checked)?
+    true
+}
+
+pub struct FieldWidget {
+    pub shown: FieldValue
+    pub path: str
+    pub row: Option<bevy.ecs.Entity>
+    pub control: FieldControl
+}
+
+pub struct FieldRows {
+    pub fields: Vec<FieldWidget> = []
+    pub leading: Vec<bevy.ecs.Entity> = []
+}
+
+pub fn FieldRows.widget(rows: FieldRows,path: str) -> Option<bevy.ecs.Entity> {
+    for item in rows.fields { if item.path == path { return .Some(item.control.entity()) } }
+    .None
+}
+
+priv fn vector_axes(entry: FieldEntry,children: [FieldEntry]) -> bool {
+    if entry.value != .Label("") || children.len() < 2 || children.len() > 4 { return false }
+    let names = ["x","y","z","w"]
+    for i in 0..children.len() {
+        let axis = children[i]
+        if axis.depth != entry.depth+1 || axis.value.kind() != .Number ||
+           !std.text.eq_ignore_ascii_case(axis.label,names[i]) || axis.path != join(entry.path,names[i]) { return false }
+    }
+    true
+}
+
+priv fn row_label(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,label: str
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let cell = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle { shrink: 0.0 },.Px(0.0))?
+    caption_node(mut w,cell,label)
+    cell
+}
+
+priv fn spawn_group(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,label: str,indent: f32,
+    icon: bevy.asset.AssetId<bevy.image.Svg>,mut focus: bevy.input_focus.InputFocus
+) -> FieldGroup fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let block = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle {
+        direction: .Column,gap: bevy.ui.Val2.px(0.0,6.0),
+        padding: bevy.ui.UiRect { left: .Px(6.0),top: .Px(6.0),bottom: .Px(6.0) },
+        margin: bevy.ui.UiRect { left: .Px(indent),right: .Px(6.0) }
+    },.Px(5.0))?
+    errdefer { let _ = w.despawn(block) }
+    let _ = w.modify(block,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.GROUP_BG.clone()) })
+    let header = bevy.feathers.child(mut w,block,bevy.ui.NodeStyle {
+        align_items: .Center,gap: bevy.ui.Val2.px(4.0,0.0)
+    },.Px(0.0))?
+    w.insert_window(header,[.EntityCursor(.System(.Pointer))])?
+    let disclosure = bevy.feathers.FeathersDisclosureToggle.spawn(mut w,header,icon,true,mut focus)?
+    let _ = row_label(mut w,header,label)?
+    let body = bevy.feathers.child(mut w,block,bevy.ui.NodeStyle {
+        direction: .Column,gap: bevy.ui.Val2.px(0.0,6.0),width: bevy.ui.AxisStyle { min: .Px(0.0) }
+    },.Px(0.0))?
+    FieldGroup { block,header,body,disclosure }
+}
+
+priv fn spawn_line(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,indent: f32,direction: bevy.ui.FlexDirection
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let row = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle {
+        direction,align_items: if direction == .Column { .Stretch } else { .Center },
+        gap: bevy.ui.Val2.px(6.0,2.0),width: bevy.ui.AxisStyle { min: .Px(0.0) },
+        padding: bevy.ui.UiRect { left: .Px(indent),right: .Px(4.0) },
+        border: bevy.ui.UiRect { right: .Px(2.0) }
+    },.Px(0.0))?
+    let _ = w.modify(row,{ mut n,_ =>
+        n.theme.border = .Some(bevy.feathers.tokens.TAB_STRIPE.clone())
+        n.style.overflow.x = .Clip
+    })
+    row
+}
+
+priv fn add_fields(
+    mut rows: FieldRows,mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,
+    entries: [FieldEntry],depth: u64,icon: bevy.asset.AssetId<bevy.image.Svg>,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let i = 0u64
+    while i < entries.len() {
+        let entry = entries[i]
+        let end = i+1
+        while end < entries.len() && entries[end].depth > entry.depth { end += 1 }
+        let children = entries[i+1..end]
+        let indent = (std.num.max(depth,entry.depth)-depth).to_f32()*12.0
+        let vector = vector_axes(entry,children)
+        if !vector && !children.is_empty() && entry.value == .Label("") {
+            let group = spawn_group(mut w,parent,entry.label,indent,icon,mut focus)?
+            rows.fields.push(FieldWidget { shown: entry.value.clone(),path: entry.path.clone(),row: .None,control: .Group(group) })
+            add_fields(mut rows,mut w,group.body,children,entry.depth+1,icon,mut focus)?
+            i = end
+            continue
+        }
+        let stacked = vector || entry.value.kind() == .Color
+        let row = spawn_line(mut w,parent,indent,if stacked { .Column } else { .Row })?
+        let label = row_label(mut w,row,entry.label)?
+        if !stacked { rows.leading.push(label) }
+        if vector {
+            let inputs = bevy.feathers.child(mut w,row,bevy.ui.NodeStyle { gap: bevy.ui.Val2.px(8.0,0.0) },.Px(0.0))?
+            rows.fields.push(FieldWidget { shown: entry.value.clone(),path: entry.path.clone(),row: .None,control: .Vector(row) })
+            let axes: [Axis;4] = [.X,.Y,.Z,.W]
+            for j in 0..children.len() {
+                let widget = FieldControl.spawn(mut w,inputs,children[j],.Some(axes[j]),mut focus)?
+                rows.fields.push(FieldWidget { shown: children[j].value.clone(),path: children[j].path.clone(),row: .Some(row),control: move widget })
+            }
+            i = end
+        } else {
+            let widget = FieldControl.spawn(mut w,row,entry,.None,mut focus)?
+            rows.fields.push(FieldWidget { shown: entry.value.clone(),path: entry.path.clone(),row: .Some(row),control: move widget })
+            i += 1
+        }
+    }
+}
+
+pub fn FieldRows.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,entries: [FieldEntry],
+    icon: bevy.asset.AssetId<bevy.image.Svg>,mut focus: bevy.input_focus.InputFocus
+) -> FieldRows from {} needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let rows = FieldRows {}
+    add_fields(mut rows,mut w,parent,entries,0,icon,mut focus)?
+    move rows
+}

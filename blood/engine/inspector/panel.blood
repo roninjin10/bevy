@@ -1,0 +1,128 @@
+namespace bevy.inspector
+
+pub struct DetailsPanel {
+    pub id: bevy.ecs.Entity
+    pub body: bevy.ecs.Entity
+    pub bar: bevy.feathers.FeathersScrollbar
+    pub index: DetailsIndex
+    pub collapsed: DetailsCollapsed
+    /// True after editing a color outside the picker's representable range.
+    pub clipped_color: bool = false
+    pub settings: bevy.feathers.ColorInputSettings = bevy.feathers.ColorInputSettings {}
+    pub cards: Vec<DetailsCard> = []
+    pub message: Option<bevy.ecs.Entity> = .None
+    priv fractions: Map<str,f32>
+    priv chevron: bevy.asset.AssetId<bevy.image.Svg>
+}
+
+pub fn DetailsPanel.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,chevron: bevy.asset.AssetId<bevy.image.Svg>
+) -> DetailsPanel fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = bevy.feathers.child(mut w,parent,bevy.ui.NodeStyle {
+        direction: .Column,width: bevy.ui.AxisStyle { preferred: .Px(320.0) },height: bevy.ui.AxisStyle { max: .Percent(100.0) }
+    },.Px(0.0))?
+    errdefer { let _ = w.despawn(id) }
+    let heading = bevy.feathers.child(mut w,id,bevy.ui.NodeStyle {
+        align_items: .Center,height: bevy.ui.AxisStyle { preferred: .Px(26.0) },shrink: 0.0,
+        padding: bevy.ui.UiRect.horizontal(.Px(8.0))
+    },.Px(0.0))?
+    let _ = row_label(mut w,heading,"Details")?
+    let _ = w.modify(heading,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.SUBPANE_HEADER_BG.clone()) })
+    let frame = bevy.feathers.child(mut w,id,bevy.ui.NodeStyle {
+        direction: .Column,grow: 1.0,height: bevy.ui.AxisStyle { min: .Px(0.0) },
+        padding: bevy.ui.UiRect { left: .Px(6.0),top: .Px(6.0),right: .Px(14.0),bottom: .Px(6.0) }
+    },.Px(0.0))?
+    let _ = w.modify(frame,{ mut n,_ =>
+        n.scrollbar_gutter = .Some(bevy.feathers.ScrollbarGutter { size: .Px(14.0) })
+        n.theme.background = .Some(bevy.feathers.tokens.SUBPANE_BODY_BG.clone())
+    })
+    let body = bevy.feathers.child(mut w,frame,bevy.ui.NodeStyle {
+        grow: 1.0,direction: .Column,align_items: .Stretch,gap: bevy.ui.Val2.px(0.0,6.0),
+        height: bevy.ui.AxisStyle { min: .Px(0.0) }
+    },.Px(0.0))?
+    let _ = w.modify(body,{ mut n,_ => n.scroll_area = true; n.style.overflow.y = .Scroll })
+    let bar = bevy.feathers.FeathersScrollbar.spawn(mut w,frame,bevy.feathers.FeathersScrollbarProps { target: body })?
+    let _ = w.modify(bar.id,{ mut n,_ =>
+        n.layout_style = .Some(bevy.ui.NodeStyle {
+            position_type: .Absolute,inset: bevy.ui.UiRect { left: .Auto,right: .Px(4.0) },
+            width: bevy.ui.AxisStyle { preferred: .Px(4.0) }
+        })
+    })
+    DetailsPanel { id,body,bar,chevron,index: DetailsIndex.new(),collapsed: DetailsCollapsed.new(),fractions: Map.new() }
+}
+
+pub fn DetailsPanel.toggle(mut panel: DetailsPanel,target: bevy.ecs.Entity) -> bool {
+    for card in panel.cards {
+        if target != card.header && target != card.disclosure.id { continue }
+        for group in panel.index.groups {
+            if group.details.key != card.key { continue }
+            panel.collapsed.chosen.insert(card.key.clone(),if group.state.is_expanded() { .Collapsed } else { .Expanded })
+            return true
+        }
+    }
+    false
+}
+
+pub fn DetailsPanel.layout(panel: DetailsPanel,mut w: bevy.ecs.World<bevy.ui.UiNode>) fails { bevy.ecs.EntityError } {
+    for card in panel.cards {
+        if card.split is .Some(split) { split.layout(mut w,card.rows.leading)? }
+    }
+}
+
+priv fn DetailsPanel.reconcile(
+    mut panel: DetailsPanel,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut focus: bevy.input_focus.InputFocus,
+    reset: bool,changed: bool
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let saved = focused_control(w,panel.cards,focus)
+    if changed && saved.is_some() { focus.clear() }
+    for card in panel.cards {
+        if card.split is .Some(split) { panel.fractions.insert(card.key.clone(),split.fraction) }
+    }
+    if reset {
+        for child in w.children(panel.body) { let _ = w.despawn(child) }
+        panel.cards.clear()
+        panel.message = .None
+    }
+    if panel.message.is_none() && panel.index.empty is .Some(empty) {
+        panel.message = .Some(row_label(mut w,panel.body,empty.message())?)
+    }
+    let next: Vec<DetailsCard> = []
+    for group in panel.index.groups {
+        let discard = changed && saved is .Some(active) && active.key == group.details.key
+        let kept = false
+        if group.reuse && !discard {
+            for i in 0..panel.cards.len() {
+                if panel.cards[i].key != group.details.key { continue }
+                panel.cards[i].refresh(mut w,group,panel.settings,mut focus)?
+                let .Ok(card) = try panel.cards.swap_remove(i) else { assert false; return }
+                next.push(move card)
+                kept = true
+                break
+            }
+        }
+        if !kept {
+            let fraction = panel.fractions.lookup_str(group.details.key) ?? 0.4
+            next.push(DetailsCard.spawn(mut w,panel.body,group,fraction,panel.chevron,mut focus)?)
+        }
+    }
+    for old in panel.cards { let _ = w.despawn(old.id) }
+    panel.cards = move next
+    for i in 0..panel.cards.len() {
+        let id = panel.cards[i].id
+        if w.children_view(panel.body) is .Some(list) && i < list.len() && list[i] == id { continue }
+        w.insert_child(panel.body,i,id)?
+    }
+    if !changed && saved is .Some(active) { restore_control(active,w,panel.cards,mut focus) }
+}
+
+pub fn DetailsPanel.refresh<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut panel: DetailsPanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,w: bevy.ecs.World<B>,
+    registry: bevy.ecs.ComponentRegistry<B>,selection: Option<InspectableEntity>,clock: InspectionClock,
+    mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let previous = panel.index.empty
+    let changed = panel.index.selection != selection
+    panel.index.refresh(w,registry,selection,panel.collapsed,clock)
+    let reset = previous != panel.index.empty
+    panel.reconcile(mut ui,mut focus,reset,changed)?
+}

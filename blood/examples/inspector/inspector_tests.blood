@@ -1,0 +1,79 @@
+namespace inspector
+
+priv struct Probe {
+    state: Inspector
+    check: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+}
+
+impl ui_example.FrameSystem for Probe {
+    fn visit_fields(mut probe: Self,visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()) {
+        probe.state.visit_fields(visit)
+    }
+    fn on_widgets(mut probe: Self,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+        mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
+        fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
+        probe.state.on_widgets(mut w,mut input,mut bindings,events)?
+        if probe.state.panel is .Some(panel) {
+            for card in panel.cards {
+                if card.rows.widget("enabled") is .Some(id) { probe.check = w.get(id)?.global.affine.translation }
+            }
+        }
+    }
+}
+
+priv fn enabled(probe: Probe) -> bool {
+    let .Some(.Lamp(lamp)) = probe.state.world.get_typed(probe.state.id,bevy.reflect.TypeId.of<Lamp>()) else { return false }
+    lamp.enabled
+}
+
+test "Inspector sample routes a physical click through picking into the inspected component" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let state = Probe { state: demo()? }
+        let frame = ui_example.capture_with(Example {},mut state,.Headless,[.Move(0.0,0.0),.Move(0.0,0.0)])?
+        assert frame.len() == WIDTH.to_u64()*HEIGHT.to_u64()*4
+        assert state.check.x > 0.0 && state.check.y > 0.0 && enabled(state)
+        let x = state.check.x.to_f64()
+        let y = state.check.y.to_f64()
+        let clicked = Probe { state: demo()? }
+        let second = ui_example.capture_with(Example {},mut clicked,.Headless,[
+            .Move(0.0,0.0),.Move(x,y),.Press,.Release,.Move(0.0,0.0)
+        ])?
+        assert !enabled(clicked)
+        assert frame != second
+    }
+}
+
+priv fn ink(frame: [u8],left: u64,top: u64,right: u64,bottom: u64) -> u64 {
+    let pixels = 0u64
+    for y in top..bottom {
+        for x in left..right {
+            let i = 4*(y*WIDTH.to_u64()+x)
+            if frame[i] > 180 && frame[i+1] > 180 && frame[i+2] > 180 { pixels += 1 }
+        }
+    }
+    pixels
+}
+
+test "Inspector first draw fits the name, intensity and hex code inside their fields" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let state = demo()?
+        let first = ui_example.capture_with(Example {},mut state,.Headless,[])?
+        let tested = 0u64
+        state.visit_fields({ mut field,_ =>
+            let size = field.field.input.viewport.size
+            assert size.y >= 24.0 && size.x > 0.0
+            assert !field.field.layout.info.glyphs.is_empty()
+            let geo = field.field.geometry
+            let start = geo.transform.transform_point(geo.content.min)
+            let end = geo.transform.transform_point(geo.content.max)
+            assert start.x >= 0.0 && start.y >= 0.0 && end.x <= WIDTH.to_f32() && end.y <= HEIGHT.to_f32()
+            let text = field.field.input.value()
+            if text == "720" || text == "#FFBF66" || text == "Key light" {
+                let x = if text == "720" { (start.x+end.x)*0.5 } else { start.x }
+                assert ink(first,x.to_u64(),start.y.to_u64(),end.x.to_u64(),end.y.to_u64()) > 100
+                tested += 1
+            }
+        })
+        assert tested == 3
+    }
+}

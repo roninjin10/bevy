@@ -1,0 +1,148 @@
+namespace bevy.inspector
+
+priv const HANDLE_WIDTH: f32 = 5.0
+
+@derive(Copy)
+priv struct ColumnDrag { start: f32,width: f32 }
+
+@derive(Copy)
+pub struct ColumnSplit {
+    pub disabled: bool = false
+    priv drag: Option<ColumnDrag> = .None
+    pub root: bevy.ecs.Entity
+    pub handle: bevy.ecs.Entity
+    pub line: bevy.ecs.Entity
+    pub fraction: f32 = 0.4
+    pub min: f32 = 0.15
+    pub max: f32 = 0.75
+}
+
+pub fn ColumnSplit.clamped(split: ColumnSplit) -> f32 { split.fraction.min(split.max).max(split.min) }
+
+pub fn ColumnSplit.attach(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,root: bevy.ecs.Entity
+) -> ColumnSplit fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let handle = bevy.feathers.child(mut w,root,bevy.ui.NodeStyle {
+        position_type: .Absolute,inset: bevy.ui.UiRect { left: .Auto,right: .Auto },
+        width: bevy.ui.AxisStyle { preferred: .Px(HANDLE_WIDTH) },justify: .Center
+    },.Px(0.0))?
+    errdefer { let _ = w.despawn(handle) }
+    let _ = w.modify(handle,{ mut n,_ => n.z_index = .Some(1) })
+    w.insert_window(handle,[.EntityCursor(.System(.ColResize))])?
+    let line = bevy.feathers.child(mut w,handle,bevy.ui.NodeStyle {
+        width: bevy.ui.AxisStyle { preferred: .Px(1.0) }
+    },.Px(0.0))?
+    w.insert_picking(line,[.Pickable(bevy.picking.IGNORE)])?
+    w.insert_spatial(line,[.Visibility(.Hidden)])?
+    let _ = w.modify(line,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.SPLIT_PANE_HANDLE.clone()) })
+    ColumnSplit { root,handle,line }
+}
+
+priv fn px(value: bevy.ui.Val) -> f32 { if value is .Px(x) { x } else { 0.0 } }
+
+@derive(Copy)
+priv struct ColumnEdges { left: f32,right: f32,padding_left: f32,scale: f32 }
+
+/// Accumulate logical insets up to the first measured ancestor. A fresh
+/// flex row stretches across the content box until layout supplies its size.
+priv fn column_edges(
+    w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,content: bool
+) -> Option<ColumnEdges> fails { bevy.ecs.EntityError } {
+    let current = id
+    let left = 0.0f32
+    let right = 0.0f32
+    let pad = 0.0f32
+    loop {
+        let node = w.get(current)?
+        let inner = content || current != id
+        if node.layout.is_some() {
+            let scale = 1.0/node.computed.inverse_scale_factor
+            let half = node.computed.size.x*0.5
+            let x = node.global.affine.translation.x
+            let inset = if inner { node.computed.content_inset() } else { bevy.ui.BorderRect {} }
+            let start = x-half+inset.min_inset.x+left*scale
+            let padding_left = if current == id { x-half+node.computed.border.min_inset.x } else { start-pad*scale }
+            return .Some(ColumnEdges { left: start,right: x+half-inset.max_inset.x-right*scale,padding_left,scale })
+        }
+        if node.layout_style is .Some(s) {
+            left += px(s.margin.left)
+            right += px(s.margin.right)
+            if inner {
+                left += px(s.border.left)+px(s.padding.left)
+                right += px(s.border.right)+px(s.padding.right)
+                if current == id { pad = px(s.padding.left) }
+            }
+        }
+        let .Some(parent) = w.parent(current) else { return .None }
+        current = parent
+    }
+}
+
+priv fn position_column(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,handle: bool,offset: f32
+) fails { bevy.ecs.EntityError } {
+    let value = bevy.ui.Val.Px((offset-0.5*HANDLE_WIDTH).max(0.0))
+    let .Some(s) = w.get(id)?.layout_style else { return }
+    if (if handle { s.inset.left } else { s.width.preferred }) == value { return }
+    let _ = w.modify(id,{ mut node,_ =>
+        if move node.layout_style.take() is .Some(style) {
+            if handle { style.inset.left = value } else {
+                style.width.preferred = value
+                style.width.min = value
+            }
+            node.layout_style = .Some(move style)
+        }
+    })
+}
+
+/// Pass leading cells owned by this split, excluding nested panels.
+pub fn ColumnSplit.layout(
+    split: ColumnSplit,mut w: bevy.ecs.World<bevy.ui.UiNode>,leading: [bevy.ecs.Entity]
+) fails { bevy.ecs.EntityError } {
+    let .Some(bounds) = column_edges(w,split.root,true)? else { return }
+    let boundary = bounds.left+split.clamped()*(bounds.right-bounds.left)
+    position_column(mut w,split.handle,true,(boundary-bounds.padding_left)/bounds.scale)?
+    for cell in leading {
+        if column_edges(w,cell,false)? is .Some(row) {
+            position_column(mut w,cell,false,(boundary-row.left)/bounds.scale)?
+        }
+    }
+}
+
+pub fn ColumnSplit.refresh(
+    split: ColumnSplit,mut w: bevy.ecs.World<bevy.ui.UiNode>,hovered: bool
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let pressed = split.drag.is_some()
+    bevy.feathers.refresh_split_line(mut w,split.handle,split.line,
+        bevy.feathers.SplitLineState { disabled: split.disabled,pressed,hovered },.ColResize)?
+    let visibility: bevy.camera.Visibility = if !split.disabled && (pressed || hovered) { .Inherited } else { .Hidden }
+    if w.visibility(split.line) != .Some(visibility) { w.insert_spatial(split.line,[.Visibility(visibility)])? }
+}
+
+pub fn ColumnSplit.pointer(
+    mut split: ColumnSplit,w: bevy.ecs.World<bevy.ui.UiNode>,event: bevy.picking.PointerEvent,
+    mut captures: bevy.picking.PointerCaptureMap,ui_scale: f32
+) -> bool fails { bevy.ecs.EntityError } {
+    if event.entity != split.handle { return false }
+    match event.kind {
+        .DragStart { button: .Primary,hit } => {
+            if split.disabled { return false }
+            let node = w.get(split.root)?.computed
+            split.drag = .Some(ColumnDrag { start: split.clamped(),width: node.content_box().size().x*node.inverse_scale_factor })
+            captures.capture(event.pointer_id,split.handle,hit)
+        },
+        .Drag { button: .Primary,distance,.. } => {
+            let .Some(drag) = split.drag else { return false }
+            if !split.disabled && drag.width > 0.0 {
+                split.fraction = (drag.start+distance.x/ui_scale/drag.width).min(split.max).max(split.min)
+            }
+        },
+        .Cancel(_) | .DragEnd { button: .Primary,.. } => {
+            let .Some(drag) = move split.drag.take() else { return false }
+            if event.kind is .Cancel(_) { split.fraction = drag.start }
+            let _ = captures.release(event.pointer_id)
+        },
+        _ => return false
+    }
+    true
+}

@@ -1,0 +1,112 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq)
+pub enum EmptyState { NoSelection, Despawned, NoComponents }
+
+pub fn EmptyState.message(state: EmptyState) -> str {
+    match state {
+        .NoSelection => "No entity selected",
+        .Despawned => "The selected entity no longer exists",
+        .NoComponents => "The selected entity has no components",
+    }
+}
+
+pub struct DetailsGroup {
+    pub details: ComponentDetails
+    pub state: CollapseState
+    pub judged_rows: u64
+    pub ticks_text: Option<str> = .None
+    pub written: bool = false
+    pub marked: Vec<str> = []
+    pub reuse: bool = false
+}
+
+priv fn ticks_text(ticks: bevy.ecs.ComponentTicks,clock: InspectionClock,now: bevy.ecs.Tick) -> str from {} {
+    let line = "added tick ${ticks.added.value}, changed tick ${ticks.changed.value}"
+    if clock.log.age(ticks.added,now,clock.elapsed) is .Some(a) &&
+        clock.log.age(ticks.changed,now,clock.elapsed) is .Some(b) {
+        return "added ${a.display()}, changed ${b.display()}\n$line"
+    }
+    move line
+}
+
+priv fn layout_matches(a: FieldEntry,b: FieldEntry) -> bool needs { bevy.color.ColorMath } {
+    if a.path != b.path || a.label != b.label || a.depth != b.depth || a.value.kind() != b.value.kind() ||
+        a.limit != b.limit || a.annotations != b.annotations || a.unit_enum != b.unit_enum { return false }
+    !(a.value is .Variant { .. }) || same_value(a.value,b.value)
+}
+
+priv fn compare_group(mut group: DetailsGroup,old: DetailsGroup) needs { bevy.color.ColorMath } {
+    if old.state != group.state || old.details.registered != group.details.registered { return }
+    group.reuse = true
+    if !group.state.is_expanded() { return }
+    let previous = old.details.fields
+    if old.ticks_text.is_some() != group.ticks_text.is_some() || previous.len() != group.details.fields.len() {
+        group.reuse = false
+    }
+    for i in 0..group.details.fields.len() {
+        let row = group.details.fields[i]
+        if group.reuse && !layout_matches(previous[i],row) { group.reuse = false }
+        if !group.written { continue }
+        for item in previous {
+            if item.path != row.path { continue }
+            if !same_value(item.value,row.value) { group.marked.push(row.path.clone()) }
+            break
+        }
+    }
+}
+
+priv fn next_group<B>(
+    index: DetailsIndex,w: bevy.ecs.World<B>,target: InspectableEntity,move details: ComponentDetails,
+    collapsed: DetailsCollapsed,clock: InspectionClock
+) -> DetailsGroup from { details } needs { bevy.color.ColorMath } {
+    let group = DetailsGroup { judged_rows: details.fields.len(),state: .Expanded,details: move details }
+    let previous: Option<u64> = .None
+    let same = index.selection is .Some(last) && last == target
+    for i in 0..index.groups.len() {
+        if index.groups[i].details.key == group.details.key {
+            previous = .Some(i)
+            if same { group.judged_rows = index.groups[i].judged_rows }
+            break
+        }
+    }
+    group.state = if w.is_resource_entity(target.entity) { collapsed.resource_state(group.details.key) }
+        else { collapsed.state(group.details.key,group.judged_rows) }
+    if group.details.ticks is .Some(ticks) {
+        if group.state.is_expanded() { group.ticks_text = .Some(ticks_text(ticks,clock,w.read_change_tick())) }
+        if same && previous is .Some(i) && index.groups[i].details.ticks is .Some(old) && old.changed != ticks.changed {
+            let last = index.inspector_writes.lookup((target.entity,group.details.key.clone()))
+            group.written = last != .Some(ticks.changed)
+        }
+    }
+    if previous is .Some(i) { compare_group(mut group,index.groups[i]) }
+    move group
+}
+
+/// A group keeps the row count that decided its initial expansion until
+/// selection changes. The change marks always describe a single refresh.
+pub fn DetailsIndex.refresh<B: bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents>(
+    mut index: DetailsIndex,w: bevy.ecs.World<B>,reg: bevy.ecs.ComponentRegistry<B>,
+    selection: Option<InspectableEntity>,collapsed: DetailsCollapsed,clock: InspectionClock
+) needs { bevy.color.ColorMath } {
+    let groups: Vec<DetailsGroup> = []
+    let empty: Option<EmptyState> = .Some(.NoSelection)
+    if selection is .Some(target) {
+        if !w.contains(target.entity) { empty = .Some(.Despawned) }
+        else {
+            let components = inspect_components(w,reg,selection)
+            empty = if components.is_empty() { .Some(.NoComponents) } else { .None }
+            if target.source == .Local && entity_section(w,target.entity,clock) is .Some(section) {
+                groups.push(next_group(index,w,target,move section,collapsed,clock))
+            }
+            for data in move components {
+                data.registered = reg.types.get_with_type_path(data.key).is_some()
+                groups.push(next_group(index,w,target,move data,collapsed,clock))
+            }
+        }
+    }
+    index.groups = move groups
+    index.selection = selection.clone()
+    index.empty = empty
+    index.inspector_writes.clear()
+}
