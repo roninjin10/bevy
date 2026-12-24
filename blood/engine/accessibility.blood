@@ -1,0 +1,164 @@
+namespace bevy.a11y
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum Role {
+    Window, GenericContainer, Image, Label, TabList, Tab, Button, CheckBox, Switch,
+    RadioGroup, RadioButton, Slider, Splitter, ListBox, ListItem
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum Orientation { Horizontal, Vertical }
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct AccessibilityNode {
+    pub role: Role
+    pub label: Option<str> = .None
+    pub value: Option<str> = .None
+    pub disabled: bool = false
+    pub selected: Option<bool> = .None
+    pub toggled: Option<bool> = .None
+    pub orientation: Option<Orientation> = .None
+    pub numeric_value: Option<f64> = .None
+    pub min_numeric_value: Option<f64> = .None
+    pub max_numeric_value: Option<f64> = .None
+    pub numeric_value_step: Option<f64> = .None
+}
+
+priv fn default_role(node: bevy.ui.UiNode) -> Option<Role> {
+    if node.label { return .Some(.Label) }
+    if node.tab_list.is_some() { return .Some(.TabList) }
+    if node.tab.is_some() { return .Some(.Tab) }
+    if node.list_box.is_some() { return .Some(.ListBox) }
+    if node.list_item.is_some() { return .Some(.ListItem) }
+    if node.slider.is_some() { return .Some(.Slider) }
+    if node.split_handle.is_some() { return .Some(.Splitter) }
+    if node.control is .Some(control) {
+        return .Some(match control.kind {
+            .Button => .Button, .Checkbox => .CheckBox, .RadioButton => .RadioButton, .RadioGroup => .RadioGroup
+        })
+    }
+    if node.paint.image.is_some() { return .Some(.Image) }
+    .None
+}
+
+/// Resolve required roles and interaction states from the same retained
+/// components used by input. An explicit role can specialize a control.
+pub fn describe(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<AccessibilityNode> from {} {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(node) = try w.get(id) else { return .None }
+    let accessible = if node.accessibility is .Some(custom) { custom.clone() } else {
+        let .Some(role) = default_role(node) else { return .None }
+        AccessibilityNode { role }
+    }
+    if node.label {
+        accessible.role = .Label
+        accessible.value = .Some(std.text.join(node.text_spans," "))
+    } else if node.paint.image.is_some() {
+        accessible.role = .Image
+        if w.children_view(id) is .Some(children) {
+            for child in children[..] {
+                let .Ok(caption) = try w.get(child) else { continue }
+                if !caption.text_spans.is_empty() { accessible.label = .Some(std.text.join(caption.text_spans," ")) }
+            }
+        }
+    }
+    if node.accessible_label.is_some() { accessible.label = node.accessible_label.clone() }
+    if node.tab_list is .Some(list) { accessible.disabled = list.disabled }
+    if node.tab is .Some(tab) {
+        accessible.disabled = tab.disabled
+        accessible.selected = .Some(tab.selected)
+    }
+    if node.list_item is .Some(row) {
+        accessible.disabled = row.disabled
+        accessible.selected = .Some(row.selected)
+    }
+    if node.split_handle is .Some(handle) { accessible.disabled = handle.disabled }
+    if node.control is .Some(c) {
+        accessible.disabled = c.disabled
+        if c.kind == .Checkbox || c.kind == .RadioButton { accessible.toggled = .Some(c.checked) }
+    }
+    if node.slider is .Some(s) {
+        accessible.disabled = s.disabled
+        accessible.orientation = if s.orientation == .Vertical { .Some(.Vertical) } else { .Some(.Horizontal) }
+        accessible.numeric_value = .Some(s.value.to_f64())
+        accessible.min_numeric_value = .Some(s.range.start.to_f64())
+        accessible.max_numeric_value = .Some(s.range.end.to_f64())
+        if s.step is .Some(step) { accessible.numeric_value_step = .Some(step.to_f64()) }
+    }
+    .Some(move accessible)
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct AccessibilityPlugin {
+    pub requested: bool = false
+    pub manage_updates: bool = true
+}
+
+@derive(Eq)
+pub struct TreeNode {
+    pub id: u64
+    pub data: AccessibilityNode
+    pub children: Vec<u64> = []
+    pub bounds: Option<[f64; 4]> = .None
+    pub transform: Option<[f64; 6]> = .None
+}
+
+@derive(Eq)
+pub struct TreeUpdate {
+    pub nodes: Vec<TreeNode>
+    pub focus: u64
+}
+
+priv fn transform_columns(affine: bevy.math.Affine2) -> Option<[f64; 6]> {
+    if affine == (bevy.math.Affine2 {}) { return .None }
+    for v in [affine.x,affine.y,affine.translation] {
+        if !v.x.is_finite() || !v.y.is_finite() { return .None }
+    }
+    .Some([affine.x.x.to_f64(),affine.x.y.to_f64(),affine.y.x.to_f64(),affine.y.y.to_f64(),
+        affine.translation.x.to_f64(),affine.translation.y.to_f64()])
+}
+
+/// Produce the full primary window update in ECS iteration order. A node
+/// under an inaccessible layout wrapper is a direct child of the window.
+pub fn AccessibilityPlugin.tree(
+    access: AccessibilityPlugin, w: bevy.ecs.World<bevy.ui.UiNode>, focus: bevy.input_focus.InputFocus, focus_changed: bool
+) -> Option<TreeUpdate> from {} {
+    if !access.requested || !access.manage_updates { return .None }
+    let .Some(root) = w.primary_window() else { return .None }
+    let .Some(window) = w.window(root) else { return .None }
+    let data = AccessibilityNode { role: .Window }
+    if window.focused { data.label = .Some(window.title.clone()) }
+    let nodes: Vec<TreeNode> = [TreeNode { id: root.to_bits(), data: move data }]
+    let indices = Map.new<bevy.ecs.Entity,u64>()
+    let ids: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default,{ move id, node =>
+        let .Some(item) = describe(w,id) else { return }
+        let half_x = 0.5 * node.computed.size.x.to_f64()
+        let half_y = 0.5 * node.computed.size.y.to_f64()
+        indices.insert(id,nodes.len())
+        ids.push(id)
+        nodes.push(TreeNode {
+            id: id.to_bits(), data: move item, bounds: .Some([-half_x,-half_y,half_x,half_y])
+        })
+    })
+    if ids.is_empty() && !focus_changed { return .None }
+    if focus.get() is .Some(id) && !indices.contains(id) { return .None }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Ok(node) = try w.get(id) else { return .None }
+        let inverse = bevy.math.Affine2 {}
+        if w.parent(id) is .Some(parent) && indices.contains(parent) {
+            let .Ok(p) = try w.get(parent) else { return .None }
+            inverse = p.global.try_inverse() ?? inverse
+        } else {
+            nodes[0].children.push(id.to_bits())
+        }
+        nodes[i+1].transform = transform_columns(inverse.mul(node.global.affine))
+        if w.children_view(id) is .Some(children) {
+            for child in children[..] {
+                if indices.contains(child) { nodes[i+1].children.push(child.to_bits()) }
+            }
+        }
+    }
+    .Some(TreeUpdate { nodes: move nodes, focus: (focus.get() ?? root).to_bits() })
+}

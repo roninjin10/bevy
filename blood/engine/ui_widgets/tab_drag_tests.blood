@@ -1,0 +1,135 @@
+namespace bevy.ui_widgets
+
+priv fn start_drag(id: bevy.ecs.Entity) -> bevy.picking.PointerEvent from {} {
+    slider_pointer(id, .DragStart { button: .Primary, hit: bevy.picking.HitData { camera: id, depth: 0.0 } })
+}
+
+priv fn drag_tab(id: bevy.ecs.Entity, x: f32) -> bevy.picking.PointerEvent from {} {
+    let distance = bevy.math.Vec2.new(x,0.0)
+    slider_pointer(id,.Drag { button: .Primary, distance, delta: distance })
+}
+
+test "Tab list drag threshold, scaled preview, suppressed click and ordered observer dispatch" {
+    let f = tabs_fixture(TabList { drag: .Reorder })?
+    let events = TabDragGestures {}
+    let tab = f.tabs[0]
+    let caption = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(tab,caption)?
+    for i in 0..4 {
+        let _ = f.w.modify(f.tabs[i], { mut node, _ =>
+            node.global = bevy.ui.UiGlobalTransform.from_xy(10.0 + i.to_f32()*20.0, 0.0)
+            node.computed.inverse_scale_factor = 0.5
+        })
+    }
+    let pointers: Vec<bevy.picking.Pointer> = []
+    assert events.pointer(mut f.w,start_drag(caption),pointers,2.0) == .Consume
+    assert events.pointer(mut f.w,drag_tab(caption,3.999),pointers,2.0) == .Consume
+    assert events.pointer(mut f.w,control_event(caption,true),pointers,2.0) == .Propagate
+    let accepted = events.pointer(mut f.w,drag_tab(caption,4.0),pointers,2.0)
+    assert accepted is .TabDrag(a) && a.phase == .Started && a.tab == tab && a.source == f.list
+    assert f.w.get(tab)?.tab_dragging == .Some(.Mouse)
+    events.sync_previews(mut f.w)
+    let point = TabInsertionPoint { pointer_id: .Mouse, tab, index: 3, slot: 4 }
+    assert f.w.get(f.list)?.tab_preview == [point]
+    f.w.clear_trackers()
+    events.sync_previews(mut f.w)
+    assert !f.w.bundle_changed(f.list)
+    assert events.pointer(mut f.w,control_event(caption,true),pointers,2.0) == .Consume
+    let end = slider_pointer(caption,.DragEnd { button: .Primary, distance: bevy.math.Vec2.new(4.0,0.0) })
+    end.location.position.x = 49.0
+    let finished = events.pointer(mut f.w,end,pointers,2.0)
+    let .TabDrag(done) = finished else { assert false; return }
+    assert done.phase == .Completed(.Some(TabDrop { destination: f.list, index: 1 }))
+    assert f.w.get(tab)?.tab_dragging.is_none()
+    events.sync_previews(mut f.w)
+    assert f.w.get(f.list)?.tab_preview.is_empty()
+    let moved = f.w.add_observer(bevy.reflect.TypeId.of<TabMoved>())?
+    let lifecycle = f.w.add_observer(bevy.reflect.TypeId.of<TabDragLifecycle>())?
+    let seen: Vec<bevy.ecs.Entity> = []
+    done.emit(f.w,{ move id, e =>
+        if e is .Moved(m) { assert m.tab == tab && m.to_strip == f.list && m.index == 1 }
+        seen.push(id)
+    })
+    assert seen == [moved,lifecycle]
+}
+
+test "Tab list rejects locked, disabled and duplicate drags, Escape consumes clicks until release" {
+    let f = tabs_fixture(TabList { drag: .Reorder })?
+    let events = TabDragGestures {}
+    let tab = f.tabs[0]
+    let ps: Vec<bevy.picking.Pointer> = []
+    for i in [1u64,3] { assert events.pointer(mut f.w,start_drag(f.tabs[i]),ps,1.0) == .Propagate }
+    assert events.pointer(mut f.w,start_drag(tab),ps,1.0) == .Consume
+    assert events.pointer(mut f.w,start_drag(f.tabs[2]),ps,1.0) == .Propagate
+    let other = start_drag(tab)
+    other.pointer_id = .Touch(1)
+    assert events.pointer(mut f.w,other,ps,1.0) == .Propagate
+    assert events.escape(mut f.w).is_empty()
+    assert events.pointer(mut f.w,drag_tab(tab,6.0),ps,1.0) is .TabDrag(_)
+    let cancelled = events.escape(mut f.w)
+    assert cancelled.len() == 1 && cancelled[0] is .TabDrag(e) && e.phase == .Cancelled
+    assert f.w.get(tab)?.tab_dragging.is_none()
+    assert events.escape(mut f.w).is_empty()
+    assert events.pointer(mut f.w,control_event(tab,true),ps,1.0) == .Consume
+    let end = slider_pointer(tab,.DragEnd { button: .Primary, distance: bevy.math.Vec2.new(6.0,0.0) })
+    assert events.pointer(mut f.w,end,ps,1.0) == .Consume
+    assert events.pointer(mut f.w,control_event(tab,true),ps,1.0) == .Propagate
+}
+
+test "Tab list external drops resolve ancestors, ignore disabled strips and track each pointer independently" {
+    let f = tabs_fixture(TabList { drag: .External })?
+    let events = TabDragGestures {}
+    let tab = f.tabs[0]
+    let other = f.tabs[2]
+    let dest = f.w.spawn(bevy.ui.UiNode { tab_list: .Some(TabList { drag: .External, orientation: .Vertical }) })?
+    let ignored = f.w.spawn(bevy.ui.UiNode { tab_list: .Some(TabList { drag: .External, disabled: true }) })?
+    let child = f.w.spawn(bevy.ui.UiNode { global: bevy.ui.UiGlobalTransform.from_xy(100.0,20.0),
+        computed: bevy.ui.ComputedNode { inverse_scale_factor: 1.0 }, tab: .Some(Tab {}) })?
+    f.w.add_child(dest,child)?
+    let ps = [bevy.picking.Pointer { id: .Mouse, interaction: [
+        (ignored,bevy.picking.HitData { camera: dest, depth: 0.0 }),
+        (child,bevy.picking.HitData { camera: dest, depth: 1.0 })
+    ] },bevy.picking.Pointer { id: .Touch(1), interaction: [(dest,bevy.picking.HitData { camera: dest, depth: 0.0 })] }]
+    let start = start_drag(other)
+    start.pointer_id = .Touch(1)
+    let drag = drag_tab(other,5.0)
+    drag.pointer_id = .Touch(1)
+    drag.location.position.y = 10.0
+    assert events.pointer(mut f.w,start_drag(tab),ps,1.0) == .Consume
+    assert events.pointer(mut f.w,start,ps,1.0) == .Consume
+    assert events.pointer(mut f.w,drag_tab(tab,5.0),ps,1.0) is .TabDrag(_)
+    assert events.pointer(mut f.w,drag,ps,1.0) is .TabDrag(_)
+    events.sync_previews(mut f.w)
+    assert f.w.get(dest)?.tab_preview == [
+        TabInsertionPoint { pointer_id: .Mouse, tab, index: 1, slot: 1 },
+        TabInsertionPoint { pointer_id: .Touch(1), tab: other, index: 0, slot: 0 }
+    ]
+    let cancel = slider_pointer(ignored,.Cancel(bevy.picking.HitData { camera: dest, depth: 0.0 }))
+    assert events.pointer(mut f.w,cancel,ps,1.0) is .TabDrag(c) && c.phase == .Cancelled
+    assert f.w.get(tab)?.tab_dragging.is_none() && f.w.get(other)?.tab_dragging == .Some(.Touch(1))
+    let end = slider_pointer(other,.DragEnd { button: .Primary, distance: bevy.math.Vec2.new(5.0,0.0) })
+    end.pointer_id = .Touch(1)
+    assert events.pointer(mut f.w,end,[],1.0) is .TabDrag(e) && e.phase == .Completed(.None)
+    events.sync_previews(mut f.w)
+    assert f.w.get(dest)?.tab_preview.is_empty()
+}
+
+test "Tab list drag cleanup cancels lost pointers and despawned headers once" {
+    let f = tabs_fixture(TabList { drag: .Reorder })?
+    let events = TabDragGestures {}
+    let ps: Vec<bevy.picking.Pointer> = []
+    let pointers = bevy.picking.PointerEvents.new()
+    for i in [0u64,2] {
+        let tab = f.tabs[i]
+        let _ = events.pointer(mut f.w,start_drag(tab),ps,1.0)
+        let _ = events.pointer(mut f.w,drag_tab(tab,9.0),ps,1.0)
+        events.sync_previews(mut f.w)
+        assert !f.w.get(f.list)?.tab_preview.is_empty()
+        if i == 2 { assert f.w.despawn(tab) }
+        let changes = events.cleanup(mut f.w,pointers)
+        assert changes.len() == 1 && changes[0] is .TabDrag(c) && c.phase == .Cancelled && c.tab == tab
+        events.sync_previews(mut f.w)
+        assert f.w.get(f.list)?.tab_preview.is_empty()
+        assert events.cleanup(mut f.w,pointers).is_empty()
+    }
+}

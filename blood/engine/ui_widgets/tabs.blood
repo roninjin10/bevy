@@ -1,0 +1,145 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TabActivation { Manual, Automatic }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TabDragMode { Disabled, Reorder, External }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TabList {
+    pub orientation: ControlOrientation = .Horizontal
+    pub activation: TabActivation = .Manual
+    pub drag: TabDragMode = .Disabled
+    pub selected: Option<bevy.ecs.Entity> = .None
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Tab {
+    pub selected: bool = false
+    pub disabled: bool = false
+    pub locked: bool = false
+}
+
+pub fn attach_tab(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, tab: Tab, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let _ = world.get(id)?
+    if world.tab_index(id).is_none() { world.insert_focus(id, [.TabIndex(-1)], mut focus)? }
+    let _ = world.modify(id, { mut node, _ => node.tab = .Some(tab) })
+}
+
+pub fn tablist_self_update(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, change: ValueChange<Option<bevy.ecs.Entity>>
+) {
+    if !w.matches_default_filters(change.source) { return }
+    let .Ok(node) = try w.get(change.source) else { return }
+    let .Some(list) = node.tab_list else { return }
+    if list.selected == change.value { return }
+    list.selected = change.value
+    let _ = w.modify(change.source, { mut n, _ => n.tab_list = .Some(list) })
+}
+
+priv fn tab_data(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<Tab> {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(node) = try w.get(id) else { return .None }
+    node.tab
+}
+
+priv fn tab_change(list: TabList, id: bevy.ecs.Entity, tab: bevy.ecs.Entity) -> WidgetResponse {
+    if list.selected == .Some(tab) { return .Consume }
+    .Tab(ValueChange { source: id, value: .Some(tab), is_final: true })
+}
+
+priv fn tab_click(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, list: TabList, original: bevy.ecs.Entity
+) -> WidgetResponse {
+    if list.disabled { return .Propagate }
+    let cursor = original
+    while cursor != id {
+        let .Some(parent) = w.parent(cursor) else { break }
+        if tab_data(w, cursor) is .Some(tab) {
+            if tab.disabled || parent != id { return .Propagate }
+            return tab_change(list,id,cursor)
+        }
+        cursor = parent
+    }
+    .Propagate
+}
+
+priv fn tab_key(
+    w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, tab: Tab, key: bevy.input.KeyboardInput,
+    mut focus: bevy.input_focus.InputFocus, mut visible: bevy.input_focus.InputFocusVisible
+) -> WidgetResponse {
+    if !key.state.is_pressed() || key.repeat { return .Propagate }
+    let .Some(parent) = w.parent(id) else { return .Propagate }
+    if !w.matches_default_filters(parent) { return .Propagate }
+    let .Ok(node) = try w.get(parent) else { return .Propagate }
+    let .Some(list) = node.tab_list else { return .Propagate }
+    if list.disabled { return .Propagate }
+    match key.key_code {
+        .Enter | .NumpadEnter | .Space => {
+            if tab.disabled { return .Propagate }
+            return tab_change(list,parent,id)
+        },
+        .ArrowLeft | .ArrowRight => if list.orientation != .Horizontal { return .Propagate },
+        .ArrowUp | .ArrowDown => if list.orientation != .Vertical { return .Propagate },
+        .Home | .End => {},
+        _ => { return .Propagate }
+    }
+    let enabled: Vec<bevy.ecs.Entity> = []
+    let current: Option<u64> = .None
+    let selected: Option<u64> = .None
+    for child in w.children(parent) {
+        let .Some(item) = tab_data(w,child) else { continue }
+        if item.disabled { continue }
+        if child == id { current = .Some(enabled.len()) }
+        if list.selected == .Some(child) { selected = .Some(enabled.len()) }
+        enabled.push(child)
+    }
+    if enabled.is_empty() { return .Consume }
+    let index = current ?? (selected ?? enabled.len())
+    let last = enabled.len() - 1
+    let next = enabled[match key.key_code {
+        .ArrowLeft | .ArrowUp => if index == 0 || index > last { last } else { index-1 },
+        .ArrowRight | .ArrowDown => if index >= last { 0u64 } else { index+1 },
+        .Home => 0u64,
+        _ => last
+    }]
+    if focus.get() != .Some(next) { focus.set(next,.Navigated) }
+    visible.value = true
+    if list.activation == .Automatic { tab_change(list,parent,next) } else { .Consume }
+}
+
+/// Keep one enabled header in the tab order. Focus wins over selection,
+/// then the first enabled header provides the fallback.
+pub fn update_tablist_derived_state(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.ComponentError } {
+    let lists: Vec<(bevy.ecs.Entity,TabList)> = []
+    w.inspect(.Default, { move id, node => if node.tab_list is .Some(list) { lists.push((id,list)) } })
+    for (id,list) in lists {
+        let children = w.children(id)
+        let first: Option<bevy.ecs.Entity> = .None
+        let selected: Option<bevy.ecs.Entity> = .None
+        let focused: Option<bevy.ecs.Entity> = .None
+        for child in children {
+            let .Some(tab) = tab_data(w,child) else { continue }
+            if tab.disabled { continue }
+            if first.is_none() { first = .Some(child) }
+            if list.selected == .Some(child) { selected = .Some(child) }
+            if focus.get() == .Some(child) { focused = .Some(child) }
+        }
+        let roving = if focused.is_some() { focused } else if selected.is_some() { selected } else { first }
+        for child in children {
+            let .Some(tab) = tab_data(w,child) else { continue }
+            let index = if roving == .Some(child) { 0i32 } else { -1i32 }
+            if w.tab_index(child) != .Some(index) { w.insert_focus(child,[.TabIndex(index)],mut focus)? }
+            if tab.selected != (selected == .Some(child)) {
+                tab.selected = selected == .Some(child)
+                let _ = w.modify(child,{ mut n, _ => n.tab = .Some(tab) })
+            }
+        }
+    }
+}

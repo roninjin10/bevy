@@ -1,0 +1,47 @@
+namespace parity
+
+priv fn ui_accessibility(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    if data.len() != 163840 { fail .UiAccessibilityMismatch }
+    let compared: Option<()> = try compare_accessibility(data)
+    if compared.is_none() { fail .UiAccessibilityMismatch }
+}
+
+priv fn compare_accessibility(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError
+} {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = world.spawn_empty()?
+    world.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    let parent = world.spawn(bevy.ui.UiNode {})?
+    let child = world.spawn(bevy.ui.UiNode { tab: .Some(bevy.ui_widgets.Tab {}) })?
+    world.add_child(parent,child)?
+    let focus = bevy.input_focus.InputFocus.from_entity(child)
+    let plugin = bevy.a11y.AccessibilityPlugin { requested: true }
+    for i in 0..4096 {
+        let size = bevy.math.Vec2.new((i*71%241).to_f32()*0.25,(i*131%351).to_f32()*0.75)
+        let origin = bevy.math.Vec2.new(i.to_f32()-82.0,-48.0)
+        let x: f32 = match i % 8 { 0 => 0.0, 1 => std.f32.from_bits(0x7fc00000), 2 => std.f32.from_bits(1), 3 => -1.0, _ => 2.0 }
+        let p = bevy.math.Affine2 { x: bevy.math.Vec2.new(x,0.0), y: bevy.math.Vec2.new(0.25,0.5), translation: origin }
+        let t = bevy.math.Affine2 { x: bevy.math.Vec2.new(0.0,1.0), y: bevy.math.Vec2.new(-1.0,0.0), translation: size }
+        let _ = world.modify(parent,{ mut n, _ =>
+            n.tab_list = if i % 5 == 0 { .None } else { .Some(bevy.ui_widgets.TabList {}) }
+            n.global.affine = p
+        })
+        let _ = world.modify(child,{ mut n, _ =>
+            n.global.affine = if i % 17 == 0 { p } else { t }
+            n.computed.size = size
+        })
+        let .Some(tree) = plugin.tree(world,focus,false) else { fail .UiAccessibilityMismatch }
+        let node = tree.nodes[tree.nodes.len()-1]
+        let .Some(bounds) = node.bounds else { fail .UiAccessibilityMismatch }
+        let matrix = node.transform ?? [0.0,0.0,0.0,0.0,0.0,0.0]
+        for j in 0..10 {
+            let expected = std.f32.from_bits(std.bytes.load_u32_le(data,(i*10+j)*4))
+            let actual = if j < 4 { bounds[j].to_f32() } else { matrix[j-4].to_f32() }
+            if actual != expected {
+                std.sys.Stdio.write_out("Accessibility $i field $j expected $expected got $actual\n")?
+                fail .UiAccessibilityMismatch
+            }
+        }
+    }
+}

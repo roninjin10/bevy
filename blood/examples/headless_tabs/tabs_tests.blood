@@ -1,0 +1,81 @@
+namespace headless_tabs
+
+test "Tab showcase builds seven strips and keeps locked tabs selectable" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let bindings = ui_example.Bindings {}
+    setup_tabs(mut world,mut bindings)?
+    let strips: Vec<bevy.ecs.Entity> = []
+    let count = 0u64
+    world.inspect(.Default,{ move id, n =>
+        if n.tab_list.is_some() { strips.push(id) }
+        if n.tab.is_some() { count += 1 }
+    })
+    assert count == 19 && strips.len() == 7 && bindings.labels.len() == 25
+    let first = world.children(strips[0])[0]
+    assert bevy.a11y.describe(world,first) is .Some(a) && a.label == .Some("General")
+    let children = world.children(strips[4])
+    assert world.get(children[1])?.tab is .Some(locked) && locked.locked && !locked.disabled
+    let input = bevy.ui_widgets.UiInput.new(mut world,bevy.window.WindowMessages.new())?
+    let state = TabStyles {}
+    let target = world.children(strips[3])[1]
+    let responses: Vec<bevy.ui_widgets.WidgetResponse> = [
+        .Tab(bevy.ui_widgets.ValueChange { source: strips[3], value: .Some(target), is_final: true })
+    ]
+    paint_tabs(mut state,mut world,mut input,responses)?
+    assert state.controlled == .Some(target)
+    assert world.get(target)?.tab is .Some(tab) && tab.selected
+    let source = world.children(strips[5])[0]
+    let moved: Vec<bevy.ui_widgets.WidgetResponse> = [
+        .TabDrag(bevy.ui_widgets.TabDragLifecycle {
+            source: strips[5], tab: source, pointer_id: .Mouse,
+            phase: .Completed(.Some(bevy.ui_widgets.TabDrop { destination: strips[6], index: 1 }))
+        })
+    ]
+    paint_tabs(mut state,mut world,mut input,moved)?
+    assert world.children(strips[6])[1] == source && world.children(strips[5]).len() == 1
+}
+
+priv fn selected_at(pixels: [u8], x: u64, y: u64) -> bool {
+    let i = (y*640+x)*4
+    pixels[i] == 46 && pixels[i+1] == 87 && pixels[i+2] == 133
+}
+
+test "Tab showcase receives keyboard activation and drag previews through the desktop input path" {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let system = TabStyles {}
+        let start = ui_example.capture_with(Showcase {},mut system,.Headless,[])?
+        assert start.len() == 640*744*4
+        let bands: Vec<u64> = []
+        for y in 1..744 {
+            if selected_at(start,30,y) && !selected_at(start,30,y-1) { bands.push(y) }
+        }
+        assert bands.len() == 5
+        let y0 = bands[0]+6
+        let keys: Vec<ui_example.InputStep> = [
+            .Move(55.0,y0.to_f64()),.Press,.Release,.Key(.ArrowRight,.ArrowRight)
+        ]
+        let next = ui_example.capture_with(Showcase {},mut system,.Headless,keys)?
+        assert !selected_at(next,30,y0) && selected_at(next,145,y0)
+        let y = bands[4]+6
+        let drag: Vec<ui_example.InputStep> = [
+            .Move(50.0,y.to_f64()),.Press,.Move(310.0,y.to_f64())
+        ]
+        let preview = ui_example.capture_with(Showcase {},mut system,.Headless,drag)?
+        assert !selected_at(preview,30,y)
+        let orange = 0u64
+        for x in 300..460 {
+            let i = (y*640+x)*4
+            if preview[i] == 255 && preview[i+1] == 173 && preview[i+2] == 56 { orange += 1 }
+        }
+        assert orange == 1
+        drag.push(.Release)
+        let done = ui_example.capture_with(Showcase {},mut system,.Headless,drag)?
+        assert !selected_at(done,30,y) && selected_at(done,260,y)
+        assert ui_example.capture_with(Showcase {},mut system,.Hidden,drag)? == done
+        let cancel: Vec<ui_example.InputStep> = [
+            .Move(50.0,y.to_f64()),.Press,.Move(310.0,y.to_f64()),.Key(.Escape,.Escape),.Release
+        ]
+        let restored = ui_example.capture_with(Showcase {},mut system,.Headless,cancel)?
+        assert selected_at(restored,30,y) && !selected_at(restored,260,y)
+    }
+}

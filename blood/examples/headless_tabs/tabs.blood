@@ -1,0 +1,195 @@
+namespace headless_tabs
+
+@derive(Copy)
+priv struct Showcase {}
+
+priv fn rgb(red: f32, green: f32, blue: f32) -> bevy.color.LinearRgba {
+    provide { bevy.color.PortableMath } { bevy.color.Srgba { red, green, blue }.to_linear() }
+}
+
+priv fn child(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, parent: bevy.ecs.Entity, move node: bevy.ui.UiNode
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let id = w.spawn(move node)?
+    w.add_child(parent, id)?
+    w.insert_spatial(id, [.Visibility(.Inherited)])?
+    id
+}
+
+priv fn label(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings, parent: bevy.ecs.Entity,
+    move text: str, section: bool
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle { shrink: 0.0 })
+    })?
+    let color = if section { rgb(0.72,0.76,0.84) } else { rgb(0.88,0.89,0.92) }
+    bindings.labels.push(ui_example.Label {
+        id, text: move text, size: if section { 17.0 } else { 16.0 }, color: .LinearRgba(color)
+    })
+}
+
+priv struct Header { title: str, disabled: bool = false, locked: bool = false }
+
+priv fn strip(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings, root: bevy.ecs.Entity,
+    move title: str, list: bevy.ui_widgets.TabList, labels: [Header]
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError } {
+    if title != "" { label(mut w,mut bindings,root,move title,true)? }
+    let parent = child(mut w,root,bevy.ui.UiNode {
+        tab_list: .Some(list),
+        layout_style: .Some(bevy.ui.NodeStyle {
+            direction: if list.orientation == .Vertical { .Column } else { .Row },
+            align_items: .Stretch, width: bevy.ui.AxisStyle { min: .Px(112.0) }, height: bevy.ui.AxisStyle { min: .Px(36.0) }
+        }),
+        paint: bevy.ui.UiPaint { background_color: rgb(0.10,0.11,0.14) }
+    })?
+    let focus = bevy.input_focus.InputFocus.new()
+    for i in 0..labels.len() {
+        let header = child(mut w,parent,bevy.ui.UiNode {
+            accessible_label: .Some(labels[i].title.clone()),
+            layout_style: .Some(bevy.ui.NodeStyle {
+                width: bevy.ui.AxisStyle { min: .Px(112.0) }, height: bevy.ui.AxisStyle { min: .Px(36.0) },
+                padding: bevy.ui.UiRect.axes(.Px(12.0),.Px(8.0)), border: bevy.ui.UiRect.all(.Px(1.0)),
+                justify: .Center, align_items: .Center
+            })
+        })?
+        let tab = bevy.ui_widgets.Tab { disabled: labels[i].disabled, locked: labels[i].locked }
+        bevy.ui_widgets.attach_tab(mut w,header,tab,mut focus)?
+        label(mut w,mut bindings,header,labels[i].title.clone(),false)?
+        if i == 0 && list.drag != .External {
+            bevy.ui_widgets.tablist_self_update(mut w,bevy.ui_widgets.ValueChange { source: parent, value: .Some(header), is_final: true })
+        }
+    }
+    parent
+}
+
+priv fn setup_tabs(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings
+) fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let root = world.spawn(bevy.ui.UiNode {
+        layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Percent(100.0) }, height: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+            direction: .Column, align_items: .Start, padding: bevy.ui.UiRect.all(.Px(24.0)), gap: bevy.ui.Val2.px(0.0,18.0)
+        }),
+        style: bevy.ui.NodeGeometry { overflow: bevy.ui.Overflow { y: .Scroll } },
+        paint: bevy.ui.UiPaint { background_color: rgb(0.06,0.07,0.09) }
+    })?
+    world.insert_spatial(root,[.Visibility(.Inherited)])?
+    let focus = bevy.input_focus.InputFocus.new()
+    world.insert_focus(root,[.TabGroup(bevy.input_focus.TabGroup.new(0))],mut focus)?
+    let _ = strip(mut world,mut bindings,root,"Horizontal automatic - self-updating",
+        bevy.ui_widgets.TabList { activation: .Automatic },[
+            Header { title: "General" }, Header { title: "Rendering" }, Header { title: "Disabled", disabled: true }
+        ])?
+    let _ = strip(mut world,mut bindings,root,"Horizontal manual - focus and selection are separate",
+        bevy.ui_widgets.TabList {},[
+            Header { title: "Scene" }, Header { title: "Assets" }, Header { title: "Inspector" }
+        ])?
+    let _ = strip(mut world,mut bindings,root,"Vertical manual",
+        bevy.ui_widgets.TabList { orientation: .Vertical },[
+            Header { title: "Transform" }, Header { title: "Visibility" }, Header { title: "Metadata" }
+        ])?
+    let controlled = strip(mut world,mut bindings,root,"Controlled - observer updates external state",
+        bevy.ui_widgets.TabList {},[
+            Header { title: "External A" }, Header { title: "External B" }
+        ])?
+    let _ = world.observe(bevy.reflect.TypeId.of<bevy.ui_widgets.ValueChange<Option<bevy.ecs.Entity>>>(),[controlled])?
+    let _ = strip(mut world,mut bindings,root,"Reorder - drag a tab past its neighbor's center",
+        bevy.ui_widgets.TabList { drag: .Reorder },[
+            Header { title: "Outline" }, Header { title: "Locked", locked: true }, Header { title: "Timeline" }, Header { title: "Console" }
+        ])?
+    let _ = strip(mut world,mut bindings,root,"External - drag tabs between these two lists",
+        bevy.ui_widgets.TabList { drag: .External },[
+            Header { title: "Scene" }, Header { title: "Game" }
+        ])?
+    let _ = strip(mut world,mut bindings,root,"",bevy.ui_widgets.TabList { drag: .External },[
+            Header { title: "Assets" }, Header { title: "Log" }
+        ])?
+    let _ = world.add_observer(bevy.reflect.TypeId.of<bevy.ui_widgets.TabMoved>())?
+}
+
+@derive(Copy)
+priv struct TabStyles { controlled: Option<bevy.ecs.Entity> = .None }
+
+priv fn paint_tabs(
+    mut state: TabStyles, mut world: bevy.ecs.World<bevy.ui.UiNode>,
+    mut input: bevy.ui_widgets.UiInput, responses: [bevy.ui_widgets.WidgetResponse]
+) fails { bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    for response in responses {
+        if response is .TabDrag(lifecycle) {
+            let request: Option<bevy.ui_widgets.TabMoved> = .None
+            lifecycle.emit(world,{ move _, event => if event is .Moved(moved) { request = .Some(moved) } })
+            if request is .Some(m) { world.insert_child(m.to_strip,m.index,m.tab)? }
+        } else if response is .Tab(selection) {
+            let .Ok(node) = try world.get(selection.source) else { continue }
+            let .Some(list) = node.tab_list else { continue }
+            if list.drag == .External { continue }
+            let controlled = false
+            response.emit(world,{ mut _, e =>
+                if e is .Tab(value) {
+                    state.controlled = value.value
+                    controlled = true
+                }
+            })
+            if controlled {
+                selection.value = state.controlled
+                bevy.ui_widgets.tablist_self_update(mut world,selection)
+            } else { response.self_update(mut world) }
+        }
+    }
+    bevy.ui_widgets.update_tablist_derived_state(mut world,mut input.focus)?
+    let strips: Vec<bevy.ecs.Entity> = []
+    world.inspect(.Default,{ move id, n => if n.tab_list.is_some() { strips.push(id) } })
+    for id in strips {
+        let children = world.children(id)
+        for i in 0..children.len() {
+            let header = children[i]
+            let .Ok(node) = try world.get(header) else { continue }
+            let .Some(tab) = node.tab else { continue }
+            let bg = if tab.disabled || node.tab_dragging.is_some() { rgb(0.10,0.10,0.11) }
+                else if tab.selected { rgb(0.18,0.34,0.52) }
+                else if input.hovered(world,header) { rgb(0.20,0.21,0.26) }
+                else { rgb(0.13,0.14,0.18) }
+            let stroke = if input.visible.value && input.focus.get() == .Some(header) { rgb(0.45,0.78,1.0) } else { rgb(0.24,0.25,0.30) }
+            let border = [stroke,stroke,stroke,stroke]
+            if (try world.get(id)) is .Ok(strip_node) {
+                for point in strip_node.tab_preview {
+                    if point.slot == i { border[0] = rgb(1.0,0.68,0.22) }
+                    if point.slot >= children.len() && i + 1 == children.len() { border[2] = rgb(1.0,0.68,0.22) }
+                }
+            }
+            if node.paint.background_color != bg || node.paint.border_color != border {
+                let _ = world.modify(header,{ mut n, _ =>
+                    n.paint.background_color = bg
+                    n.paint.border_color = border
+                })
+            }
+        }
+    }
+}
+
+impl ui_example.Scene for Showcase {
+    fn view(_example: Self) -> ui_example.View {
+        ui_example.View { title: "Tabs", path: ".blood/headless_tabs.png", width: 640, height: 744, interactive: true }
+    }
+
+    fn setup(_example: Self, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut bindings: ui_example.Bindings)
+        fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+        setup_tabs(mut world,mut bindings)?
+    }
+}
+
+impl ui_example.FrameSystem for TabStyles {
+    fn on_widgets(mut state: Self, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut input: bevy.ui_widgets.UiInput,
+        events: [bevy.ui_widgets.WidgetResponse]) fails { bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+        paint_tabs(mut state,mut world,mut input,events)?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let system = TabStyles {}
+        ui_example.run_with(Showcase {},mut system,std.os.args())
+    }
+}

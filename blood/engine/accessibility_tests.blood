@@ -1,0 +1,131 @@
+namespace bevy.a11y
+
+test "Accessibility roles and selection follow tabs, list boxes, radio buttons and checkboxes" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let list = w.spawn(bevy.ui.UiNode { tab_list: .Some(bevy.ui_widgets.TabList {}) })?
+    let tab = w.spawn(bevy.ui.UiNode { accessible_label: .Some("Render") })?
+    w.add_child(list,tab)?
+    let focus = bevy.input_focus.InputFocus.new()
+    bevy.ui_widgets.attach_tab(mut w,tab,bevy.ui_widgets.Tab { locked: true },mut focus)?
+    assert describe(w,list) is .Some(strip) && strip.role == .TabList
+    assert describe(w,tab) is .Some(header) && header.role == .Tab && header.selected == .Some(false) && !header.disabled
+    bevy.ui_widgets.tablist_self_update(mut w,bevy.ui_widgets.ValueChange { source: list, value: .Some(tab), is_final: true })
+    bevy.ui_widgets.update_tablist_derived_state(mut w,mut focus)?
+    assert describe(w,tab) is .Some(picked) && picked.selected == .Some(true) && picked.label == .Some("Render")
+    let container = w.spawn(bevy.ui.UiNode { list_box: .Some(bevy.ui_widgets.ListBox {}) })?
+    let row = w.spawn(bevy.ui.UiNode { list_item: .Some(bevy.ui_widgets.ListItem { disabled: true }) })?
+    assert describe(w,container) is .Some(box) && box.role == .ListBox
+    assert describe(w,row) is .Some(item) && item.role == .ListItem && item.disabled && item.selected == .Some(false)
+    let check = w.spawn(bevy.ui.UiNode { accessibility: .Some(AccessibilityNode { role: .Switch }) })?
+    bevy.ui_widgets.attach_control(mut w,check,bevy.ui_widgets.Control { kind: .Checkbox, checked: true },mut focus)?
+    assert describe(w,check) is .Some(toggle) && toggle.role == .Switch && toggle.toggled == .Some(true)
+    let change: bevy.ui_widgets.WidgetResponse = .Checkbox(bevy.ui_widgets.ValueChange { source: check, value: false, is_final: true })
+    change.self_update(mut w)
+    assert describe(w,check) is .Some(clear) && clear.toggled == .Some(false)
+    let radio = w.spawn(bevy.ui.UiNode { control: .Some(bevy.ui_widgets.Control { kind: .RadioButton }) })?
+    assert describe(w,radio) is .Some(r) && r.role == .RadioButton && r.toggled == .Some(false)
+}
+
+test "Accessibility slider exposes numeric range, optional step and declared orientation" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let id = w.spawn(bevy.ui.UiNode {
+        slider: .Some(bevy.ui_widgets.Slider {
+            range: bevy.ui_widgets.SliderRange.new(-5.0,3.0), value: -1.25, step: .Some(0.25)
+        }),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(10.0,80.0) }
+    })?
+    let .Some(slider) = describe(w,id) else { assert false; return }
+    assert slider.role == .Slider && slider.orientation == .Some(.Horizontal)
+    assert slider.min_numeric_value == .Some(-5.0) && slider.max_numeric_value == .Some(3.0)
+    assert slider.numeric_value == .Some(-1.25) && slider.numeric_value_step == .Some(0.25)
+    let _ = w.modify(id,{ mut node, _ =>
+        node.slider = .Some(bevy.ui_widgets.Slider { orientation: .Vertical, step: .None, disabled: true })
+    })
+    assert describe(w,id) is .Some(v) && v.orientation == .Some(.Vertical) && v.numeric_value_step.is_none() && v.disabled
+    let split = w.spawn(bevy.ui.UiNode { split_handle: .Some(bevy.ui_widgets.SplitPaneHandle {}) })?
+    assert describe(w,split) is .Some(h) && h.role == .Splitter
+}
+
+test "Accessibility tree gates inactive updates and links only direct accessible children" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let window = w.spawn_empty()?
+    w.insert_window(window,[.Window(bevy.window.Window { title: "Dock" }),.PrimaryWindow])?
+    let root = w.spawn(bevy.ui.UiNode {
+        tab_list: .Some(bevy.ui_widgets.TabList {}),
+        global: bevy.ui.UiGlobalTransform.from_xy(6.0,8.0)
+    })?
+    let child = w.spawn(bevy.ui.UiNode {
+        tab: .Some(bevy.ui_widgets.Tab {}), global: bevy.ui.UiGlobalTransform.from_xy(10.0,16.0),
+        computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(25.0,8.0) }
+    })?
+    let group = w.spawn(bevy.ui.UiNode {})?
+    let other = w.spawn(bevy.ui.UiNode {
+        accessibility: .Some(AccessibilityNode { role: .Label, value: .Some("Name") })
+    })?
+    w.add_child(root,child)?
+    w.add_child(root,group)?
+    w.add_child(group,other)?
+    let focus = bevy.input_focus.InputFocus.from_entity(child)
+    let access = AccessibilityPlugin {}
+    assert access.tree(w,focus,false).is_none()
+    access.requested = true
+    access.manage_updates = false
+    assert access.tree(w,focus,false).is_none()
+    access.manage_updates = true
+    let .Some(tree) = access.tree(w,focus,false) else { assert false; return }
+    assert tree.focus == child.to_bits() && tree.nodes.len() == 4
+    assert tree.nodes[0].id == window.to_bits() && tree.nodes[0].data.label == .Some("Dock")
+    assert tree.nodes[0].children == [root.to_bits(),other.to_bits()]
+    assert tree.nodes[1].children == [child.to_bits()]
+    assert tree.nodes[2].bounds == .Some([-12.5,-4.0,12.5,4.0])
+    assert tree.nodes[2].transform == .Some([1.0,0.0,0.0,1.0,4.0,8.0])
+    assert tree.nodes[3].transform.is_none()
+    focus.set(group,.Navigated)
+    assert access.tree(w,focus,true).is_none()
+    focus.clear()
+    let _ = w.modify_window(window,{ mut win => win.focused = false })
+    let .Some(unfocused) = access.tree(w,focus,true) else { assert false; return }
+    assert unfocused.focus == window.to_bits() && unfocused.nodes[0].data.label.is_none()
+}
+
+test "Accessibility tree handles absent windows, empty updates, singular parents and nonfinite transforms" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let access = AccessibilityPlugin { requested: true }
+    let focus = bevy.input_focus.InputFocus.new()
+    assert access.tree(w,focus,true).is_none()
+    let window = w.spawn_empty()?
+    w.insert_window(window,[.Window(bevy.window.Window {}),.PrimaryWindow])?
+    assert access.tree(w,focus,false).is_none()
+    assert access.tree(w,focus,true) is .Some(t) && t.nodes.len() == 1
+    let parent = w.spawn(bevy.ui.UiNode {
+        accessibility: .Some(AccessibilityNode { role: .GenericContainer }),
+        global: bevy.ui.UiGlobalTransform { affine: bevy.math.Affine2 { x: bevy.math.Vec2.splat(0.0) } }
+    })?
+    let child = w.spawn(bevy.ui.UiNode {
+        tab: .Some(bevy.ui_widgets.Tab {}), global: bevy.ui.UiGlobalTransform.from_xy(-3.0,2.0)
+    })?
+    w.add_child(parent,child)?
+    assert access.tree(w,focus,false) is .Some(a) && a.nodes[2].transform == .Some([1.0,0.0,0.0,1.0,-3.0,2.0])
+    let _ = w.modify(child,{ mut node, _ => node.global.affine.translation.x = 0.0f32 / 0.0f32 })
+    assert access.tree(w,focus,false) is .Some(b) && b.nodes[2].transform.is_none()
+}
+
+test "Accessibility label spans join with spaces, image names use the last text child, overrides clear" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let image = w.spawn(bevy.ui.UiNode { paint: bevy.ui.UiPaint { image: .Some(bevy.ui.UiImage {}) } })?
+    let a = w.spawn(bevy.ui.UiNode { text_spans: ["First"] })?
+    let b = w.spawn(bevy.ui.UiNode { label: true, text_spans: ["Download","progress"] })?
+    let empty = w.spawn(bevy.ui.UiNode { label: true })?
+    for child in [a,b,empty] { w.add_child(image,child)? }
+    assert describe(w,a).is_none()
+    assert describe(w,b) is .Some(node) && node.role == .Label && node.value == .Some("Download progress")
+    assert describe(w,empty) is .Some(blank) && blank.value == .Some("")
+    assert describe(w,image) is .Some(icon) && icon.role == .Image && icon.label == .Some("Download progress")
+    let _ = w.modify(image,{ mut n, _ => n.accessible_label = .Some("Download") })
+    assert describe(w,image) is .Some(named) && named.label == .Some("Download")
+    let _ = w.modify(image,{ mut n, _ => n.accessible_label = .None })
+    assert w.despawn(b)
+    assert describe(w,image) is .Some(first) && first.label == .Some("First")
+    assert w.despawn(a)
+    assert describe(w,image) is .Some(clear) && clear.label.is_none()
+}

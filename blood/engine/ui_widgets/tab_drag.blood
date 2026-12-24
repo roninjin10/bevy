@@ -1,0 +1,249 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TabInsertionPoint {
+    pub pointer_id: bevy.picking.PointerId
+    pub tab: bevy.ecs.Entity
+    pub index: u64
+    pub slot: u64
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TabDrop { pub destination: bevy.ecs.Entity, pub index: u64 }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct TabMoved {
+    pub from_strip: bevy.ecs.Entity
+    pub tab: bevy.ecs.Entity
+    pub to_strip: bevy.ecs.Entity
+    pub index: u64
+}
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum TabDragPhase { Started, Completed(Option<TabDrop>), Cancelled }
+
+@derive(Eq, bevy.reflect.TypePath)
+pub struct TabDragLifecycle {
+    pub source: bevy.ecs.Entity
+    pub tab: bevy.ecs.Entity
+    pub pointer_id: bevy.picking.PointerId
+    pub phase: TabDragPhase
+}
+
+@derive(Eq)
+pub enum TabDragEvent { Moved(TabMoved), Lifecycle(TabDragLifecycle) }
+
+/// The tab owner decides how to move its contents. Both drag events are
+/// global so a destination strip can listen even if it has no tabs.
+pub fn TabDragLifecycle.emit<B>(
+    event: TabDragLifecycle, world: bevy.ecs.World<B>,
+    dispatch: (move bevy.ecs.Entity, TabDragEvent) -> () from {} fails E
+) fails E {
+    if event.phase is .Completed(.Some(drop)) {
+        let moved = TabMoved { from_strip: event.source, tab: event.tab, to_strip: drop.destination, index: drop.index }
+        world.trigger(mut moved,{ move id, mut e => dispatch(id,.Moved(e))? })?
+    }
+    let lifecycle = event.clone()
+    world.trigger(mut lifecycle,{ move id, mut e => dispatch(id,.Lifecycle(e.clone()))? })?
+}
+
+@derive(Copy, Eq)
+priv enum TabDragState { Pending, Accepted, Cancelled }
+
+@derive(Copy, Eq)
+priv struct TabTarget { drop: TabDrop, slot: u64 }
+
+priv struct TabGesture {
+    pointer: bevy.picking.PointerId
+    tab: bevy.ecs.Entity
+    source: bevy.ecs.Entity
+    state: TabDragState = .Pending
+    preview: Option<TabTarget> = .None
+}
+
+pub struct TabDragGestures {
+    priv gestures: Vec<TabGesture> = []
+    priv dirty: bool = false
+}
+
+priv fn remove_gesture(mut state: TabDragGestures, index: u64) {
+    let .Ok(_) = try state.gestures.remove(index) else { assert false; return }
+    state.dirty = true
+}
+
+priv fn list_data(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<TabList> {
+    if !w.matches_default_filters(id) { return .None }
+    let .Ok(node) = try w.get(id) else { return .None }
+    node.tab_list
+}
+
+priv fn drag_header(w: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> Option<bevy.ecs.Entity> {
+    let cursor: Option<bevy.ecs.Entity> = .Some(id)
+    while cursor is .Some(target) {
+        if tab_data(w,target).is_some() { return cursor }
+        cursor = w.parent(target)
+    }
+    .None
+}
+
+priv fn external_strip(
+    w: bevy.ecs.World<bevy.ui.UiNode>, pointers: [bevy.picking.Pointer], pointer: bevy.picking.PointerId
+) -> Option<bevy.ecs.Entity> {
+    for p in pointers {
+        if p.id != pointer { continue }
+        // The picking pass has already sorted hits by depth.
+        for (hit,_) in p.interaction {
+            let cursor: Option<bevy.ecs.Entity> = .Some(hit)
+            while cursor is .Some(target) {
+                if list_data(w,target) is .Some(list) {
+                    if list.drag == .External && !list.disabled { return cursor }
+                    break
+                }
+                cursor = w.parent(target)
+            }
+        }
+    }
+    .None
+}
+
+priv fn tab_target(
+    w: bevy.ecs.World<bevy.ui.UiNode>, g: TabGesture, pointers: [bevy.picking.Pointer],
+    position: bevy.math.Vec2, scale: f32
+) -> Option<TabTarget> {
+    let .Some(source) = list_data(w,g.source) else { return .None }
+    let destination = g.source
+    match source.drag {
+        .Disabled => return .None,
+        .Reorder => {},
+        .External => {
+            let .Some(target) = external_strip(w,pointers,g.pointer) else { return .None }
+            destination = target
+        }
+    }
+    let .Some(list) = list_data(w,destination) else { return .None }
+    if list.disabled { return .None }
+    let cursor = axis(list.orientation, position) / scale.max(0.00000011920928955078125)
+    let slot = 0u64
+    let index = 0u64
+    for child in w.children(destination) {
+        if tab_data(w,child).is_none() { continue }
+        let .Ok(node) = try w.get(child) else { return .None }
+        if cursor < axis(list.orientation,node.global.affine.translation) * node.computed.inverse_scale_factor { break }
+        slot += 1
+        if child != g.tab { index += 1 }
+    }
+    .Some(TabTarget { drop: TabDrop { destination, index }, slot })
+}
+
+priv fn drag_phase(mut w: bevy.ecs.World<bevy.ui.UiNode>, g: TabGesture, phase: TabDragPhase) -> WidgetResponse {
+    let _ = w.modify(g.tab,{ mut node, _ =>
+        node.tab_dragging = if phase == .Started { .Some(g.pointer) } else { .None }
+    })
+    .TabDrag(TabDragLifecycle { source: g.source, tab: g.tab, pointer_id: g.pointer, phase })
+}
+
+pub fn TabDragGestures.pointer(
+    mut state: TabDragGestures, mut w: bevy.ecs.World<bevy.ui.UiNode>, event: bevy.picking.PointerEvent,
+    pointers: [bevy.picking.Pointer], scale: f32
+) -> WidgetResponse {
+    match event.kind {
+        .DragStart { button: .Primary, .. } | .Drag { .. } | .DragEnd { .. } | .Click { button: .Primary, .. } | .Cancel(_) => {},
+        _ => return .Propagate
+    }
+    let pointer = event.pointer_id
+    let header = drag_header(w,event.entity)
+    if event.kind is .DragStart { .. } {
+        let .Some(tab) = header else { return .Propagate }
+        let .Some(data) = tab_data(w,tab) else { return .Propagate }
+        let .Some(source) = w.parent(tab) else { return .Propagate }
+        let .Some(list) = list_data(w,source) else { return .Propagate }
+        if data.locked || data.disabled || list.disabled || list.drag == .Disabled { return .Propagate }
+        for g in state.gestures { if g.pointer == pointer || g.tab == tab { return .Propagate } }
+        state.gestures.push(TabGesture { pointer, tab, source })
+        return .Consume
+    }
+    for i in 0..state.gestures.len() {
+        let g = state.gestures[i]
+        if g.pointer != pointer { continue }
+        if event.kind is .Cancel(_) {
+            remove_gesture(mut state,i)
+            if g.state == .Accepted { return drag_phase(mut w,g,.Cancelled) }
+            return .Propagate
+        }
+        if header != .Some(g.tab) { continue }
+        if event.kind is .Click { .. } {
+            return if g.state == .Pending { .Propagate } else { .Consume }
+        }
+        if event.kind is .Drag { distance, .. } {
+            if g.state == .Cancelled { return .Consume }
+            let accepting = g.state == .Pending
+            if accepting && distance.length_squared() < 16.0 { return .Consume }
+            state.gestures[i].state = .Accepted
+            let next = tab_target(w,g,pointers,event.location.position,scale)
+            if g.preview != next {
+                state.dirty = true
+                state.gestures[i].preview = next
+            }
+            if accepting { return drag_phase(mut w,g,.Started) }
+            return .Consume
+        }
+        remove_gesture(mut state,i)
+        if g.state != .Accepted { return .Consume }
+        let target = tab_target(w,g,pointers,event.location.position,scale)
+        let drop: Option<TabDrop> = if target is .Some(t) { .Some(t.drop) } else { .None }
+        return drag_phase(mut w,g,.Completed(drop))
+    }
+    .Propagate
+}
+
+pub fn TabDragGestures.escape(
+    mut state: TabDragGestures, mut w: bevy.ecs.World<bevy.ui.UiNode>
+) -> Vec<WidgetResponse> from {} {
+    let events: Vec<WidgetResponse> = []
+    for i in 0..state.gestures.len() {
+        let g = state.gestures[i]
+        if g.state != .Accepted { continue }
+        state.gestures[i].state = .Cancelled
+        state.gestures[i].preview = .None
+        state.dirty = true
+        events.push(drag_phase(mut w,g,.Cancelled))
+    }
+    move events
+}
+
+pub fn TabDragGestures.sync_previews(mut state: TabDragGestures, mut w: bevy.ecs.World<bevy.ui.UiNode>) {
+    if !state.dirty { return }
+    state.dirty = false
+    let lists: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default,{ move id, node => if node.tab_list.is_some() { lists.push(id) } })
+    for id in lists {
+        let entries: Vec<TabInsertionPoint> = []
+        for g in state.gestures {
+            let .Some(t) = g.preview else { continue }
+            if t.drop.destination == id {
+                entries.push(TabInsertionPoint { pointer_id: g.pointer, tab: g.tab, index: t.drop.index, slot: t.slot })
+            }
+        }
+        let .Ok(node) = try w.get(id) else { continue }
+        if node.tab_preview != entries {
+            let _ = w.modify(id,{ mut n, _ => n.tab_preview = entries.clone() })
+        }
+    }
+}
+
+pub fn TabDragGestures.cleanup(
+    mut state: TabDragGestures, mut w: bevy.ecs.World<bevy.ui.UiNode>, pointers: bevy.picking.PointerEvents
+) -> Vec<WidgetResponse> from {} {
+    let events: Vec<WidgetResponse> = []
+    let i = 0u64
+    while i < state.gestures.len() {
+        let g = state.gestures[i]
+        if pointers.is_dragging(g.pointer,.Primary) && tab_data(w,g.tab).is_some() {
+            i += 1
+            continue
+        }
+        remove_gesture(mut state,i)
+        if g.state == .Accepted { events.push(drag_phase(mut w,g,.Cancelled)) }
+    }
+    move events
+}

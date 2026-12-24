@@ -1,0 +1,66 @@
+namespace parity
+
+priv fn ui_tab_keys(data: [u8]) needs { std.sys.Stdio } fails { VerificationError } {
+    if data.len() != 184320 { fail .UiTabKeysMismatch }
+    let compared: Option<()> = try compare_tab_keys(data)
+    if compared.is_none() { fail .UiTabKeysMismatch }
+}
+
+priv fn compare_tab_keys(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.HierarchyError
+} {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = bevy.ui_widgets.UiWidgets.install(mut world)?
+    let window = world.spawn_empty()?
+    let list = world.spawn(bevy.ui.UiNode {})?
+    let tabs: Vec<bevy.ecs.Entity> = []
+    for j in 0..4 {
+        let id = world.spawn(bevy.ui.UiNode { tab: .Some(bevy.ui_widgets.Tab { locked: j == 3 }) })?
+        world.add_child(list,id)?
+        tabs.push(id)
+    }
+    tabs.push(world.spawn_empty()?)
+    let messages = bevy.input.KeyboardMessages.new()
+    let reader = messages.keys.cursor()
+    let codes: Vec<bevy.input.KeyCode> = [.ArrowLeft,.ArrowUp,.ArrowRight,.ArrowDown,.Home,.End,.Space,.Enter,.NumpadEnter,.Tab]
+    for i in 0..61440 {
+        for j in 0..4 {
+            let item = bevy.ui_widgets.Tab { disabled: (i & (1u64 << j)) != 0, locked: j == 3 }
+            let _ = world.modify(tabs[j], { mut n, _ => n.tab = .Some(item) })
+        }
+        let initial = i / 64 % 6
+        let selection: Option<bevy.ecs.Entity> = if initial == 5 { .None } else { .Some(tabs[initial]) }
+        let _ = world.modify(list, { mut n, _ =>
+            n.tab_list = .Some(bevy.ui_widgets.TabList {
+                selected: selection, orientation: if i / 15360 % 2 == 0 { .Horizontal } else { .Vertical },
+                activation: if i < 30720 { .Manual } else { .Automatic }
+            })
+        })
+        let focus = bevy.input_focus.InputFocus.from_entity(tabs[i / 16 % 4])
+        let visible = bevy.input_focus.InputFocusVisible {}
+        let _ = messages.keys.write(bevy.input.KeyboardInput {
+            key_code: codes[i / 384 % 10], logical_key: .Enter, text: .None, window,
+            repeat: i / 3840 % 2 != 0, state: if i / 7680 % 2 == 0 { .Pressed } else { .Released }
+        })
+        let events = widgets.keyboard(mut world, mut focus, mut visible, messages.keys, mut reader)
+        messages.keys.clear()
+        let actual = [255u8,255,255]
+        actual[1] = if visible.value { 1 } else { 0 }
+        if events.len() > 1 { fail .UiTabKeysMismatch }
+        if events.len() == 1 {
+            let .Tab(change) = events[0] else { fail .UiTabKeysMismatch }
+            if change.source != list || !change.is_final { fail .UiTabKeysMismatch }
+            actual[2] = 254
+            for j in 0..4 { if change.value == .Some(tabs[j]) { actual[2] = j.to_u8() } }
+        }
+        for j in 0..4 { if focus.get() == .Some(tabs[j]) { actual[0] = j.to_u8() } }
+        for k in 0..3 {
+            let expected = data[i*3+k]
+            let got = actual[k]
+            if expected != got {
+                std.sys.Stdio.write_out("Tab key case $i field $k expected $expected got $got\n")?
+                fail .UiTabKeysMismatch
+            }
+        }
+    }
+}

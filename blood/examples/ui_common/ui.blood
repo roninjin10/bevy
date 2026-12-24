@@ -6,12 +6,14 @@ pub struct Texture {
     pub settings: bevy.image.ImageLoaderSettings = bevy.image.ImageLoaderSettings {}
 }
 
-@derive(Copy)
-pub enum MouseStep { Move(f64, f64), Wheel(bevy.input.MouseScrollUnit, f32, f32), Press, Release }
+pub enum InputStep { Key(bevy.input.KeyCode, bevy.input.Key), Move(f64, f64), Wheel(bevy.input.MouseScrollUnit, f32, f32), Press, Release }
 
-priv fn playback(mut messages: bevy.window.WindowMessages, step: MouseStep) {
+priv fn playback(mut messages: bevy.window.WindowMessages, step: InputStep) {
     let window = bevy.ecs.PLACEHOLDER
     let event: bevy.window.WindowEvent = match step {
+        .Key(code,key) => .KeyboardInput(bevy.input.KeyboardInput {
+            window, key_code: code, logical_key: key.clone(), text: .None, repeat: false, state: .Pressed
+        }),
         .Move(x, y) => .CursorMoved(bevy.window.RawCursorMoved { window, physical_position: bevy.math.DVec2.new(x,y) }),
         .Wheel(unit, x, y) => .MouseWheel(bevy.input.MouseWheel { window, unit, x, y, phase: .Moved }),
         .Press => .MouseButtonInput(bevy.input.MouseButtonInput { window, button: .Left, state: .Pressed }),
@@ -46,7 +48,32 @@ pub fn capture<T: Scene>(example: T, mode: bevy_example.Mode) -> Vec<u8> from {}
     capture_input(example, mode, [])?
 }
 
-pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [MouseStep]) -> Vec<u8> from {}
+pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [InputStep]) -> Vec<u8> from {}
+    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
+        std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.sprite_render.SpriteMeshError,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError } {
+    let system = SelfUpdate {}
+    capture_with(example,mut system,mode,steps)?
+}
+
+pub trait FrameSystem {
+    fn on_widgets(mut system: Self, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut input: bevy.ui_widgets.UiInput,
+        events: [bevy.ui_widgets.WidgetResponse]) fails { bevy.ecs.HierarchyError, bevy.ecs.ComponentError }
+}
+
+@derive(Copy)
+priv struct SelfUpdate {}
+
+impl FrameSystem for SelfUpdate {
+    fn on_widgets(mut _system: Self, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut _input: bevy.ui_widgets.UiInput,
+        events: [bevy.ui_widgets.WidgetResponse]) fails { bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+        for response in events { response.self_update(mut world) }
+    }
+}
+
+pub fn capture_with<T: Scene, U: FrameSystem>(example: T, mut system: U, mode: bevy_example.Mode, steps: [InputStep]) -> Vec<u8> from {}
     needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
     fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
         std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError,
@@ -98,6 +125,7 @@ pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [Mous
         }
         desktop.update_with_messages(d, mut game, mode.step(16666667), { status => status }, { _, _ => .Ok(true) },
             { call, devices, events, mut world, mut _ =>
+                let escape_handled = false
                 if move input.take() is .Some(router) {
                     defer { input = .Some(move router) }
                     let changes = if mode == .Window {
@@ -109,13 +137,19 @@ pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [Mous
                         try router.update(mut ui.world, mut ui.stack, script, bevy.ecs.PLACEHOLDER, size, ui.scale, call.time.elapsed)
                     }
                     let .Ok(responses) = move changes else { return .Err(.DispatchFailed(call.node)) }
-                    for response in responses { response.self_update(mut ui.world) }
+                    for response in responses {
+                        if response is .TabDrag(drag) && drag.phase == .Cancelled { escape_handled = true }
+                    }
+                    let ok: Option<()> = try system.on_widgets(mut ui.world,mut router,responses)
+                    if ok.is_none() {
+                        return .Err(.DispatchFailed(call.node))
+                    }
                     let _ = router.process_focus_changes(mut ui.world)
                     update_fills(bindings.fills, mut ui.world, router)
                     let icon = cursor.resolve(ui.world, .Some(router.picking.hover))
                     if (try icon.apply(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
                 }
-                if devices.keyboard.codes.just_pressed(.Escape) {
+                if !escape_handled && devices.keyboard.codes.just_pressed(.Escape) {
                     let _ = world.write_message(bevy.app.APP_EXIT, bevy.app.AppExit.success())
                 }
                 .Ok(())
@@ -127,6 +161,9 @@ pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [Mous
         if window is .Some(id) {
             let _ = desktop.windows.sync_image_cursors(game.world, scene.images, scene.layouts)?
             let _ = desktop.draw_2d_with_ui(d, mut scene, mut game.world, id, mut ui, { _, mut _ => 0.0 })?
+            if input is .Some(router) {
+                let _ = desktop.windows.sync_accessibility(id,ui.world,router.focus,bevy.a11y.AccessibilityPlugin { requested: true })?
+            }
         } else {
             let _ = scene.frame(d, mut game.world)?
             let _ = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
@@ -139,8 +176,15 @@ pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [Mous
 pub fn run<T: Scene>(example: T, args: [str]) -> u8 needs {
     std.sys.Clock, std.sys.Fs, std.sys.Stdio, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.ColorMath
 } {
+    let system = SelfUpdate {}
+    run_with(example,mut system,args)
+}
+
+pub fn run_with<T: Scene, U: FrameSystem>(example: T, mut system: U, args: [str]) -> u8 needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Stdio, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.ColorMath
+} {
     let .Some(mode) = bevy_example.Mode.parse(args) else { return 64 }
-    let result: Option<Vec<u8>> = try capture(example, mode)
+    let result: Option<Vec<u8>> = try capture_with(example,mut system,mode,[])
     let .Some(pixels) = move result else { return 1 }
     if mode == .Window { return 0 }
     let view = example.view()

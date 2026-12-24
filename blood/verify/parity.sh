@@ -170,6 +170,20 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     echo '}'
 } > .blood/reference/listbox.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin listbox > .blood/reference/listbox.bin
+{
+    echo 'fn navigate(mut input: Input, tablist: TabList, selection: Selected, tabs: Tabs, focus: &mut Focus, focus_visible: &mut Visible, commands: &mut Changes) { let children = [0,1,2,3]; let parent = Parent;'
+    sed -n '/^fn tab_on_key_input(/,/^}/p' ../crates/bevy_ui_widgets/src/tabs.rs | sed -n '/^    let event = /,$p'
+} > .blood/reference/tab_keys.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin tab_keys > .blood/reference/tab_keys.bin
+{
+    echo 'impl Global {'
+    sed -n '/^    pub fn try_inverse(&self)/,/^    }$/p' ../crates/bevy_ui/src/ui_transform.rs
+    echo '}'
+    echo 'fn sync(accessible: &mut Record, node: Node, ui_transform: Global, maybe_parent_transform: Option<Global>) {'
+    sed -n '/^fn sync_bounds_and_transforms(/,/^}/p' ../crates/bevy_ui/src/accessibility.rs | sed -n '/^        accessible.set_bounds(/,/^            accessible.clear_transform();/p'
+    echo '}}'
+} > .blood/reference/accessibility.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin accessibility > .blood/reference/accessibility.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

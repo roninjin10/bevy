@@ -1,0 +1,182 @@
+namespace bevy_metal
+
+priv struct AxCache {
+    objects: Map<u64,Object> = Map.new()
+    records: Map<u64,AxRecord> = Map.new()
+    roots: Vec<u64> = []
+}
+
+@derive(Eq)
+priv struct AxRecord {
+    parent: u64
+    rect: ContentRect
+    data: bevy.a11y.AccessibilityNode
+    focused: bool
+    children: Vec<u64>
+}
+
+priv fn role_name(role: bevy.a11y.Role) -> str {
+    match role {
+        .Window => "AXWindow", .GenericContainer => "AXGroup", .Image => "AXImage", .Label => "AXStaticText",
+        .TabList => "AXTabGroup", .Tab | .RadioButton => "AXRadioButton",
+        .Button => "AXButton", .CheckBox | .Switch => "AXCheckBox", .RadioGroup => "AXRadioGroup",
+        .Slider => "AXSlider", .Splitter => "AXSplitter", .ListBox => "AXList", .ListItem => "AXRow"
+    }
+}
+
+priv fn ax_number(n: Option<f64>) -> Option<Object> needs { AppKit } {
+    if n is .Some(v) { .Some(AppKit.double_number(AppKit.numbers(),v)) } else { .None }
+}
+
+priv fn ax_text(s: Option<str>) -> Option<Object> needs { Metal } {
+    if s is .Some(text) { .Some(ns_string(text)) } else { .None }
+}
+
+priv fn write_properties(element: Object, record: AxRecord) needs { AppKit, Metal } {
+    let data = record.data
+    AppKit.ax_set_role(element,ns_string(role_name(data.role)))
+    AppKit.ax_set_label(element,ax_text(data.label))
+    AppKit.ax_set_selected(element,data.selected ?? false)
+    AppKit.ax_set_enabled(element,!data.disabled)
+    AppKit.ax_set_focus(element,record.focused)
+    AppKit.ax_set_orientation(element,match data.orientation {
+        .None => 0, .Some(.Vertical) => 1, .Some(.Horizontal) => 2
+    })
+    AppKit.ax_set_min(element,ax_number(data.min_numeric_value))
+    AppKit.ax_set_max(element,ax_number(data.max_numeric_value))
+    let value = ax_text(data.value)
+    if data.numeric_value.is_some() { value = ax_number(data.numeric_value) }
+    if data.toggled is .Some(checked) { value = ax_number(.Some(if checked { 1.0 } else { 0.0 })) }
+    if data.role == .Tab { value = ax_number(.Some(if data.selected == .Some(true) { 1.0 } else { 0.0 })) }
+    AppKit.ax_set_value(element,value)
+    AppKit.ax_set_frame(element,record.rect)
+}
+
+priv fn ax_children_list(ids: [u64], objects: Map<u64,Object>) -> Object needs { AppKit } fails { MetalError } {
+    let array = AppKit.empty_array(AppKit.arrays())
+    for id in ids {
+        let .Some(element) = objects.lookup(id) else { fail .InvalidTarget }
+        AppKit.array_push(array,element)
+    }
+    array
+}
+
+priv fn node_affine(node: bevy.a11y.TreeNode) -> bevy.math.Affine2 {
+    let .Some(m) = node.transform else { return bevy.math.Affine2 {} }
+    bevy.math.Affine2 {
+        x: bevy.math.Vec2.new(m[0].to_f32(),m[1].to_f32()),
+        y: bevy.math.Vec2.new(m[2].to_f32(),m[3].to_f32()),
+        translation: bevy.math.Vec2.new(m[4].to_f32(),m[5].to_f32())
+    }
+}
+
+/// Work in physical pixels through the hierarchy. The accessibility
+/// frame is the bounding rectangle of the transformed four corners.
+priv fn node_frame(node: bevy.a11y.TreeNode, global: bevy.math.Affine2) -> ContentRect {
+    let b = node.bounds ?? [0.0,0.0,0.0,0.0]
+    let lo = global.transform_point(bevy.math.Vec2.new(b[0].to_f32(),b[1].to_f32()))
+    let hi = lo
+    for i in 1..4 {
+        let p = global.transform_point(bevy.math.Vec2.new(b[(i%2)*2].to_f32(),b[1+(i/2)*2].to_f32()))
+        lo = lo.min(p)
+        hi = hi.max(p)
+    }
+    ContentRect { x: lo.x.to_f64(), y: lo.y.to_f64(), width: (hi.x-lo.x).to_f64(), height: (hi.y-lo.y).to_f64() }
+}
+
+priv fn ax_records(tree: bevy.a11y.TreeUpdate, scale: f64, bounds: ContentRect, flipped: bool)
+    -> Map<u64,AxRecord> from {} fails { MetalError } {
+    let indices = Map.new<u64,u64>()
+    for i in 0..tree.nodes.len() {
+        let id = tree.nodes[i].id
+        if indices.contains(id) { fail .InvalidTarget }
+        indices.insert(id,i)
+    }
+    if !indices.contains(tree.focus) { fail .InvalidTarget }
+    let window = tree.nodes[0].id
+    let records = Map.new<u64,AxRecord>()
+    let globals = Map.new<u64,bevy.math.Affine2>()
+    globals.insert(window,bevy.math.Affine2 {})
+    let order: Vec<u64> = [window]
+    let i = 0u64
+    while i < order.len() {
+        let parent = order[i]
+        i += 1
+        let .Some(parent_index) = indices.lookup(parent) else { fail .InvalidTarget }
+        let .Some(outer) = globals.lookup(parent) else { fail .InvalidTarget }
+        let origin = if parent == window {
+            ContentRect { width: bounds.width * scale, height: bounds.height * scale }
+        } else { node_frame(tree.nodes[parent_index],outer) }
+        for child in tree.nodes[parent_index].children {
+            if globals.contains(child) { fail .InvalidTarget }
+            let .Some(index) = indices.lookup(child) else { fail .InvalidTarget }
+            let n = tree.nodes[index]
+            let global = outer.mul(node_affine(n))
+            let rect = node_frame(n,global)
+            let x = (rect.x - origin.x) / scale
+            let y = if parent == window && flipped { (rect.y - origin.y) / scale }
+                else { (origin.y + origin.height - rect.y - rect.height) / scale }
+            let frame = ContentRect { x, y, width: rect.width / scale, height: rect.height / scale }
+            if !x.is_finite() || !y.is_finite() || !frame.width.is_finite() || !frame.height.is_finite() { fail .InvalidExtent }
+            globals.insert(child,global)
+            order.push(child)
+            records.insert(child,AxRecord {
+                parent, rect: frame, focused: tree.focus == child, data: n.data.clone(), children: n.children.clone()
+            })
+        }
+    }
+    if order.len() != tree.nodes.len() { fail .InvalidTarget }
+    move records
+}
+
+/// Publish a primary-window tree on the main thread. Keep the same
+/// NSAccessibilityElement while its entity and generation survive.
+pub fn NativeWindow.accessibility(mut w: NativeWindow, tree: bevy.a11y.TreeUpdate) -> u64
+    needs { AppKit, Metal } fails { MetalError } {
+    if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    if tree.nodes.is_empty() || tree.nodes[0].data.role != .Window { fail .InvalidTarget }
+    let pool = Metal.push_pool()
+    defer { Metal.pop_pool(pool) }
+    let .Some(view) = AppKit.content_view(w.handle) else { fail .InvalidTarget }
+    let next = ax_records(tree,AppKit.scale(w.handle),AppKit.bounds(view),AppKit.flipped(view))?
+    for id in next.keys_view() {
+        if w.ax.objects.contains(id) { continue }
+        let .Some(raw) = AppKit.allocate(AppKit.ax_elements()) else { fail .Allocation }
+        let .Some(element) = AppKit.ax_init(raw) else { fail .Allocation }
+        w.ax.objects.insert(id,element)
+    }
+    let changes = 0u64
+    for id in next.keys_view() {
+        let .Some(record) = next.get_view(id) else { fail .InvalidTarget }
+        if w.ax.records.get_view(id) is .Some(old) && old == record { continue }
+        let .Some(element) = w.ax.objects.lookup(id) else { fail .InvalidTarget }
+        let parent = w.ax.objects.lookup(record.parent) ?? view
+        AppKit.ax_set_parent(element,parent)
+        write_properties(element,record)
+        AppKit.ax_set_children(element,ax_children_list(record.children[..],w.ax.objects)?)
+        changes += 1
+    }
+    let roots = tree.nodes[0].children
+    if w.ax.roots != roots {
+        AppKit.ax_set_children(view,ax_children_list(roots,w.ax.objects)?)
+        w.ax.roots = roots.clone()
+    }
+    let stale: Vec<u64> = []
+    for id in w.ax.objects.keys_view() { if !next.contains(id) { stale.push(id) } }
+    for id in stale {
+        if w.ax.objects.remove(id) is .Some(dead) { Metal.release(dead) }
+    }
+    w.ax.records = move next
+    changes
+}
+
+/// A retained UI may have its own window entity, distinct from the
+/// desktop window that presents the texture.
+pub fn NativeWindows.sync_accessibility(
+    mut windows: NativeWindows, target: bevy.ecs.Entity, world: bevy.ecs.World<bevy.ui.UiNode>,
+    focus: bevy.input_focus.InputFocus, access: bevy.a11y.AccessibilityPlugin
+) -> u64 needs { AppKit, Metal } fails { MetalError } {
+    let .Some(i) = windows.indices.lookup(target) else { fail .InvalidTarget }
+    let .Some(tree) = access.tree(world,focus,true) else { return 0 }
+    windows.rows[i].native.accessibility(tree)?
+}

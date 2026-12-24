@@ -1,0 +1,109 @@
+namespace bevy.ui_widgets
+
+priv struct TabFixture {
+    w: bevy.ecs.World<bevy.ui.UiNode>
+    widgets: UiWidgets
+    list: bevy.ecs.Entity
+    tabs: Vec<bevy.ecs.Entity> = []
+    focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
+    visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    capture: bevy.picking.PointerCaptureMap = bevy.picking.PointerCaptureMap.new()
+}
+
+priv fn tabs_fixture(list: TabList) -> TabFixture fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut w)?
+    let id = w.spawn(bevy.ui.UiNode { tab_list: .Some(list) })?
+    let f = TabFixture { w: move w, widgets, list: id }
+    for i in 0..4 {
+        let child = f.w.spawn(bevy.ui.UiNode {})?
+        f.w.add_child(f.list, child)?
+        attach_tab(mut f.w, child, Tab { disabled: i == 1, locked: i == 3 }, mut f.focus)?
+        f.tabs.push(child)
+    }
+    move f
+}
+
+priv fn tab_keypress(mut f: TabFixture, code: bevy.input.KeyCode) -> Vec<WidgetResponse> from {} {
+    let messages = bevy.input.KeyboardMessages.new()
+    let reader = messages.keys.cursor()
+    let _ = messages.keys.write(keystroke(code,.Enter,.None))
+    f.widgets.keyboard(mut f.w, mut f.focus, mut f.visible, messages.keys, mut reader)
+}
+
+test "Tab list manual activation separates roving focus from controlled selection" {
+    let f = tabs_fixture(TabList {})?
+    for tab in f.tabs {
+        assert f.w.has_component(tab,bevy.ecs.FOCUSABLE) && f.w.tab_index(tab) == .Some(-1)
+    }
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    assert f.w.tab_index(f.tabs[0]) == .Some(0)
+    f.focus.set(f.tabs[0],.Pressed)
+    assert tab_keypress(mut f,.ArrowDown).is_empty()
+    assert !f.visible.value && f.focus.get() == .Some(f.tabs[0])
+    assert tab_keypress(mut f,.ArrowRight).is_empty()
+    assert f.visible.value && f.focus.get() == .Some(f.tabs[2])
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    assert f.w.tab_index(f.tabs[0]) == .Some(-1) && f.w.tab_index(f.tabs[2]) == .Some(0)
+    assert f.w.get(f.tabs[2])?.tab is .Some(tab) && !tab.selected
+    let pressed = tab_keypress(mut f,.Enter)
+    assert pressed.len() == 1 && pressed[0] == .Tab(ValueChange { source: f.list, value: .Some(f.tabs[2]), is_final: true })
+    assert f.w.get(f.list)?.tab_list is .Some(list) && list.selected.is_none()
+    pressed[0].self_update(mut f.w)
+    assert tab_keypress(mut f,.Space).is_empty()
+    assert tab_keypress(mut f,.End).is_empty()
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    assert f.w.tab_index(f.tabs[3]) == .Some(0) && f.w.tab_index(f.tabs[2]) == .Some(-1)
+    assert f.w.get(f.tabs[2])?.tab is .Some(selected) && selected.selected
+    f.focus.clear()
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    assert f.w.tab_index(f.tabs[2]) == .Some(0)
+    f.w.clear_trackers()
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    for t in f.tabs { assert !f.w.bundle_changed(t) && !f.w.is_changed(t,bevy.ecs.TAB_INDEX) }
+}
+
+test "Tab list automatic vertical navigation skips disabled headers, wraps and emits optional entity changes" {
+    let f = tabs_fixture(TabList { orientation: .Vertical, activation: .Automatic })?
+    f.focus.set(f.tabs[0],.Navigated)
+    assert tab_keypress(mut f,.ArrowRight).is_empty()
+    let codes: [bevy.input.KeyCode; 6] = [.ArrowUp,.ArrowDown,.ArrowDown,.End,.Home,.ArrowUp]
+    let expected = [3u64,0,2,3,0,3]
+    let observer = f.w.add_observer(bevy.reflect.TypeId.of<ValueChange<Option<bevy.ecs.Entity>>>())?
+    let count = 0u64
+    for i in 0..codes.len() {
+        let result = tab_keypress(mut f,codes[i])
+        let target = f.tabs[expected[i]]
+        assert result.len() == 1 && f.focus.get() == .Some(target)
+        result[0].emit(f.w, { mut on, event =>
+            assert on.observer() == observer && on.original_event_target() == f.list
+            assert event is .Tab(change) && change.value == .Some(target) && change.is_final
+            count += 1
+        })
+        result[0].self_update(mut f.w)
+    }
+    assert count == 6
+    let clear: WidgetResponse = .Tab(ValueChange { source: f.list, value: .None, is_final: true })
+    clear.self_update(mut f.w)
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    for id in f.tabs { assert f.w.get(id)?.tab is .Some(item) && !item.selected }
+}
+
+test "Tab list click resolves a caption to its direct enabled header and consumes reselection" {
+    let f = tabs_fixture(TabList {})?
+    let caption = f.w.spawn(bevy.ui.UiNode {})?
+    f.w.add_child(f.tabs[3],caption)?
+    let click = control_event(caption,true)
+    let result = f.widgets.pointer(mut f.w,click,mut f.capture,mut f.focus,mut f.visible,1.0)
+    assert result is .Tab(e) && e.value == .Some(f.tabs[3])
+    result.self_update(mut f.w)
+    assert f.widgets.pointer(mut f.w,click,mut f.capture,mut f.focus,mut f.visible,1.0) == .Consume
+    f.w.add_child(f.tabs[1],caption)?
+    assert f.widgets.pointer(mut f.w,click,mut f.capture,mut f.focus,mut f.visible,1.0) == .Propagate
+    f.w.add_child(f.list,caption)?
+    f.w.add_child(caption,f.tabs[3])?
+    let nested = control_event(f.tabs[3],true)
+    assert f.widgets.pointer(mut f.w,nested,mut f.capture,mut f.focus,mut f.visible,1.0) == .Propagate
+    update_tablist_derived_state(mut f.w, mut f.focus)?
+    assert f.w.tab_index(f.tabs[0]) == .Some(0)
+}

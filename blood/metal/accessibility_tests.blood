@@ -1,0 +1,126 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "AppKit accessibility exposes nested tabs and updates selection without changing element identity" {
+    provide { Metal, AppKit } {
+        let d = Device.open()?
+        defer { d.release() }
+        let settings = bevy.window.Window { visible: false, focused: false,
+            resolution: bevy.window.WindowResolution.new(400,240).with_scale_factor_override(1.0) }
+        let native = d.window(mut settings)?
+        defer { native.release() }
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let host = w.spawn_empty()?
+        w.insert_window(host,[.Window(settings.clone()),.PrimaryWindow])?
+        let strip = w.spawn(bevy.ui.UiNode {
+            tab_list: .Some(bevy.ui_widgets.TabList {}),
+            computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(300.0,40.0) },
+            global: bevy.ui.UiGlobalTransform.from_xy(160.0,70.0)
+        })?
+        let header = w.spawn(bevy.ui.UiNode {
+            tab: .Some(bevy.ui_widgets.Tab { selected: true }), accessible_label: .Some("Scene"),
+            computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(100.0,40.0) },
+            global: bevy.ui.UiGlobalTransform.from_xy(60.0,70.0)
+        })?
+        w.add_child(strip,header)?
+        let focus = bevy.input_focus.InputFocus.from_entity(header)
+        let access = bevy.a11y.AccessibilityPlugin { requested: true }
+        let .Some(tree) = access.tree(w,focus,true) else { assert false; return }
+        assert native.accessibility(tree)? == 2
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let .Some(view) = AppKit.content_view(native.handle) else { assert false; return }
+        let .Some(groups) = AppKit.ax_children(view) else { assert false; return }
+        assert AppKit.array_count(groups) == 1
+        let group = AppKit.array_get(groups,0)
+        assert read_string(AppKit.ax_role(group))? == "AXTabGroup"
+        let .Some(items) = AppKit.ax_children(group) else { assert false; return }
+        assert AppKit.array_count(items) == 1
+        let tab = AppKit.array_get(items,0)
+        assert read_string(AppKit.ax_role(tab))? == "AXRadioButton"
+        let .Some(label) = AppKit.ax_label(tab) else { assert false; return }
+        assert read_string(label)? == "Scene" && AppKit.ax_selected(tab) && AppKit.ax_enabled(tab)
+        let frame = AppKit.ax_frame(tab)
+        let scale = AppKit.scale(native.handle)
+        assert (frame.width * scale - 100.0).abs() < 0.01 && (frame.height * scale - 40.0).abs() < 0.01
+        assert native.accessibility(tree)? == 0
+        let _ = w.modify(header,{ mut node, _ =>
+            node.tab = .Some(bevy.ui_widgets.Tab { disabled: true })
+            node.accessible_label = .None
+        })
+        let .Some(next) = access.tree(w,focus,false) else { assert false; return }
+        assert native.accessibility(next)? == 1
+        let .Some(updated) = AppKit.ax_children(group) else { assert false; return }
+        assert AppKit.array_get(updated,0).ptr == tab.ptr
+        assert !AppKit.ax_selected(tab) && !AppKit.ax_enabled(tab) && AppKit.ax_label(tab).is_none()
+        focus.clear()
+        assert w.despawn(header)
+        let .Some(removed) = access.tree(w,focus,true) else { assert false; return }
+        let _ = native.accessibility(removed)?
+        if AppKit.ax_children(group) is .Some(rest) { assert AppKit.array_count(rest) == 0 }
+        assert !native.visible()
+    }
+}
+
+@target(os: "macos")
+test "AppKit accessibility publishes a retained slider with value, name and frame and removes stale nodes" {
+    provide { Metal, AppKit } {
+        let d = Device.open()?
+        defer { d.release() }
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let events = bevy.window.WindowMessages.new()
+        let input = bevy.ui_widgets.UiInput.new(mut w,events)?
+        let _ = w.modify_window(input.window,{ mut win =>
+            win.visible = false
+            win.focused = false
+            win.resolution = bevy.window.WindowResolution.new(320,200)
+        })
+        windows.sync(d,mut w,mut events)?
+        let slider = w.spawn(bevy.ui.UiNode {
+            slider: .Some(bevy.ui_widgets.Slider { value: 0.25, orientation: .Vertical }),
+            accessible_label: .Some("Amount"),
+            computed: bevy.ui.ComputedNode { size: bevy.math.Vec2.new(24.0,70.0) },
+            global: bevy.ui.UiGlobalTransform.from_xy(42.0,80.0)
+        })?
+        let access = bevy.a11y.AccessibilityPlugin {}
+        assert windows.sync_accessibility(input.window,w,input.focus,access)? == 0
+        access.requested = true
+        assert windows.sync_accessibility(input.window,w,input.focus,access)? == 1
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let .Some(native) = windows.get(input.window) else { assert false; return }
+        let .Some(view) = AppKit.content_view(native.handle) else { assert false; return }
+        let .Some(controls) = AppKit.ax_children(view) else { assert false; return }
+        assert AppKit.array_count(controls) == 1
+        let element = AppKit.array_get(controls,0)
+        assert read_string(AppKit.ax_role(element))? == "AXSlider"
+        let .Some(number) = AppKit.ax_value(element) else { assert false; return }
+        assert AppKit.double_value(number) == 0.25 && AppKit.ax_orientation(element) == 1
+        let rect = AppKit.ax_frame(element)
+        let scale = AppKit.scale(native.handle)
+        assert (rect.x * scale - 30.0).abs() < 0.01 && (rect.width * scale - 24.0).abs() < 0.01
+        assert w.despawn(slider)
+        let _ = windows.sync_accessibility(input.window,w,input.focus,access)?
+        if AppKit.ax_children(view) is .Some(left) { assert AppKit.array_count(left) == 0 }
+    }
+}
+
+test "AppKit accessibility rejects duplicate children, cycles, detached subtrees and missing focus" {
+    let bounds = ContentRect { width: 300.0, height: 200.0 }
+    let tree = bevy.a11y.TreeUpdate { focus: 1, nodes: [
+        bevy.a11y.TreeNode { id: 1, data: bevy.a11y.AccessibilityNode { role: .Window }, children: [2,2] },
+        bevy.a11y.TreeNode { id: 2, data: bevy.a11y.AccessibilityNode { role: .RadioGroup } }
+    ] }
+    assert (try ax_records(tree,1.0,bounds,false)) is .Err(.InvalidTarget)
+    tree.nodes[0].children = [2]
+    tree.nodes[1].children = [1]
+    assert (try ax_records(tree,1.0,bounds,false)) is .Err(.InvalidTarget)
+    tree.nodes[1].children = []
+    tree.nodes[0].children = []
+    assert (try ax_records(tree,1.0,bounds,false)) is .Err(.InvalidTarget)
+    tree.nodes[0].children = [2]
+    tree.focus = 3
+    assert (try ax_records(tree,1.0,bounds,false)) is .Err(.InvalidTarget)
+}
