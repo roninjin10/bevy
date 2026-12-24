@@ -1,0 +1,91 @@
+namespace blur
+
+priv fn render(mode: bevy_example.Mode) -> Vec<bevy.image.DynamicImage>
+    needs { std.sys.Fs, std.sys.Clock, bevy.image.Zstd, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath, bevy.math.Trigonometry }
+    fails {
+        bevy_metal.MetalError, bevy.image.TextureAccessError, bevy.mesh.MeshAccessError, bevy.time.TimeError,
+        bevy.ecs.EntityError, bevy.ecs.ComponentError, bevy.ecs.HierarchyError, bevy.app.AppError, bevy.pbr.LightBufferError,
+        bevy.light.CascadeError, bevy.light.ClusterError, bevy.pbr.SunError, std.sys.IoError, NotFound, bevy.image.Ktx2Error,
+        bevy.text.FontError, bevy.text.FontRunError, bevy.text.RasterError, bevy.text.OutlineError, bevy.text.TextError
+    } {
+    if mode == .Window { bevy_metal.launch_application()? }
+    let d = bevy_metal.Device.open()?
+    defer { d.release() }
+    let app = bevy.app.App.new<bevy_metal.DesktopSystem<u8>>()
+    app.add_time()?
+    app.add_system(.Update, .User(0))
+    let scene = d.offscreen_3d(mut app, 960, 540, bevy.image.ImagePlugin.default_linear())?
+    defer { scene.release() }
+    let ui = d.ui_pass()?
+    defer { ui.release() }
+    let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+    let desktop = bevy_metal.Desktop.build(mut app, mut world, mode.plugin("Bevy • Blur playground", 960, 540))?
+    defer { desktop.release() }
+    let motion = setup(d, mut scene, mut world)?
+    let window = world.primary_window()
+    let game = bevy.app.RunningApp.new(move app, move world)?
+    let atlas = bevy.text.FontAtlasSet.new()
+    defer { atlas.deinit() }
+    let face = bevy.text.FontFace.parse(std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?)?
+    let playback = bevy.window.WindowMessages.new()
+    let controls = if mode == .Window { panel(mut ui, desktop.runtime.messages)? } else { panel(mut ui, playback)? }
+    let frames: Vec<bevy.image.DynamicImage> = []
+    let step = 0u64
+    let now = bevy.time.Duration {}
+    while mode == .Window || step < 8 {
+        desktop.update(d, mut game, mode.step(125000000), { status => .AppExit(status) }, { _, _ => .Ok(true) },
+            { call, input, mut w, mut _ =>
+                if input.keyboard.codes.just_pressed(.Escape) {
+                    let _ = w.write_message(bevy.app.APP_EXIT, .AppExit(bevy.app.AppExit.success()))
+                }
+                now = call.time.elapsed
+                animate(motion, mut w, now.seconds(), call.time.delta.seconds())
+                .Ok(())
+            })?
+        if game.should_exit({ value =>
+            if value is .AppExit(status) { return status }
+            bevy.app.AppExit.error()
+        }) is .Some(status) {
+            if status.is_error() { fail bevy.app.AppError.SystemFailed }
+            break
+        }
+        if mode == .Window {
+            let .Some(id) = window else { fail NotFound {} }
+            let .Some(native) = game.world.window(id) else { break }
+            synchronize(mut controls, mut ui, desktop.runtime.messages, id, native.resolution, now)?
+        } else {
+            playback.rotate_messages()
+            sample(controls, ui.world, mut playback, bevy.ecs.PLACEHOLDER, step)?
+            synchronize(mut controls, mut ui, playback, bevy.ecs.PLACEHOLDER, bevy.window.WindowResolution.new(960, 540), now)?
+        }
+        paint(mut controls, mut ui.world, mut scene, mut atlas, face)?
+        let (report, overlay) = if window is .Some(target) {
+            desktop.draw_3d_with_ui(d, mut scene, mut game.world, target, motion.camera, mut ui, { _, mut _ => 0.0 })?
+        } else {
+            let drawn = scene.frame(d, mut game.world, motion.camera)?
+            (drawn, scene.composite_ui(d, mut ui, game.world, motion.camera, { _, mut _ => 0.0 })?)
+        }
+        if mode != .Window && (step == 0 || step == 2 || step == 5 || step == 7) {
+            if report.draws < 16 || report.shadow_draws == 0 || overlay.blur_passes == 0 ||
+                overlay.missing_images != 0 || row(controls.state.algorithm) != frames.len() { fail NotFound {} }
+            frames.push(bevy.image.DynamicImage { size: bevy.math.UVec2.new(960, 540), format: .Rgba8, data: scene.read()? })
+        }
+        step += 1
+    }
+    move frames
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bevy_zstd.LibZstd, bevy_zstd.NativeZstd, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let .Some(mode) = bevy_example.Mode.parse(std.os.args()) else { return 64 }
+        let result: Option<Vec<bevy.image.DynamicImage>> = try render(mode)
+        let .Some(frames) = result else { return 1 }
+        for i in 0..frames.len() {
+            let .Ok(bytes) = try frames[i].encode_png() else { return 2 }
+            let path = ".blood/blur-$i.png"
+            std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => { return 3 } }
+            std.sys.Stdio.write_out("$path\n") catch { std.sys.IoError { .. } => { return 4 } }
+        }
+        0
+    }
+}

@@ -141,6 +141,12 @@ widget_dir=../crates/bevy_ui_widgets/src
     echo '} 255 }'
 } > .blood/reference/control_keys.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin slider > .blood/reference/slider.bin
+{
+    echo 'fn caption(value: (f32,), precision: i32) -> String {'
+    sed -n '/^                let label = format!("{}", value.0);/,/^                };/p' ../crates/bevy_feathers/src/controls/slider.rs | sed 's/text\.0 = if/return if/'
+    echo '}'
+} > .blood/reference/feathers.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin feathers > .blood/reference/feathers.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

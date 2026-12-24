@@ -1,0 +1,117 @@
+namespace blur
+
+priv const ALGORITHMS: [Algorithm; 4] = [.Gaussian, .BoxBlur, .DualKawase, .Bokeh]
+
+priv struct Panel {
+    state: BlurDemoState = BlurDemoState {}
+    input: bevy.ui_widgets.UiInput
+    mask: bevy.ecs.Entity
+    panel_id: bevy.ecs.Entity
+    heading: bevy.ecs.Entity
+    group: bevy.ecs.Entity
+    radios: Vec<bevy.feathers.FeathersRadio> = []
+    bars: Vec<bevy.feathers.FeathersSlider> = []
+    labels: Vec<bevy.ecs.Entity> = []
+    last: Option<Algorithm> = .None
+    values: [Option<f32>; 2] = [.None, .None]
+}
+
+priv fn rgba(red: f32, green: f32, blue: f32, alpha: f32) -> bevy.color.Color {
+    .Srgba(bevy.color.Srgba { red, green, blue, alpha })
+}
+
+priv fn child(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>, parent: bevy.ecs.Entity, move style: bevy.ui.NodeStyle
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let id = w.spawn(bevy.ui.UiNode { layout_style: .Some(move style) })?
+    errdefer { let _ = w.despawn(id) }
+    w.add_child(parent, id)?
+    w.insert_spatial(id, [.Visibility(.Inherited)])?
+    id
+}
+
+priv fn panel(mut ui: bevy_metal.UiPass, messages: bevy.window.WindowMessages) -> Panel from {}
+    needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError } {
+    let input = bevy.ui_widgets.UiInput.new(mut ui.world, messages)?
+    let root = ui.world.spawn(bevy.ui.UiNode {
+        target_camera: .Some(input.camera),
+        layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Percent(100.0) }, height: bevy.ui.AxisStyle { preferred: .Percent(100.0) },
+            justify: .Center, align_items: .Center
+        })
+    })?
+    ui.world.insert_spatial(root, [.Visibility(.Inherited)])?
+    let panel_id = child(mut ui.world, root, bevy.ui.NodeStyle {
+        position_type: .Absolute, inset: bevy.ui.UiRect.new(.Px(10.0), .Auto, .Auto, .Px(10.0)),
+        width: bevy.ui.AxisStyle { preferred: .Px(340.0) }, direction: .Column, gap: bevy.ui.Val2.px(0.0, 10.0),
+        padding: bevy.ui.UiRect.axes(.Px(20.0), .Px(18.0))
+    })?
+    let _ = ui.world.modify(panel_id, { mut n, _ =>
+        n.z_index = .Some(1)
+        n.style.radius = bevy.ui.BorderRadius.all(bevy.ui.CornerRadius.circular(.Px(28.0)))
+        n.paint.background_color = rgba(0.05, 0.08, 0.11, 0.25).to_linear()
+        let edge = rgba(0.85, 0.92, 1.0, 0.65).to_linear()
+        n.paint.border_color = [edge, edge, edge, edge]
+    })
+    ui.world.insert_focus(panel_id, [.TabGroup(bevy.input_focus.TabGroup.new(0))], mut input.focus)?
+    let heading = child(mut ui.world, panel_id, bevy.ui.NodeStyle {})?
+    let group = child(mut ui.world, panel_id, bevy.ui.NodeStyle { direction: .Column, gap: bevy.ui.Val2.px(0.0, 4.0) })?
+    bevy.ui_widgets.attach_control(mut ui.world, group, bevy.ui_widgets.Control { kind: .RadioGroup }, mut input.focus)?
+    ui.world.insert_focus(group, [.TabIndex(0)], mut input.focus)?
+    let mask = child(mut ui.world, root, bevy.ui.NodeStyle {
+        width: bevy.ui.AxisStyle { preferred: .Percent(75.0) }, height: bevy.ui.AxisStyle { preferred: .Percent(75.0) },
+        justify: .Center, align_items: .FlexEnd, padding: bevy.ui.UiRect.all(.Px(14.0)), border: bevy.ui.UiRect.all(.Px(12.0))
+    })?
+    let _ = ui.world.modify(mask, { mut n, _ =>
+        n.blur_region = true
+        n.style.radius = bevy.ui.BorderRadius.all(bevy.ui.CornerRadius.circular(.Px(36.0)))
+        let edge = rgba(0.85, 0.92, 1.0, 0.45).to_linear()
+        n.paint.border_color = [edge, edge, edge, edge]
+    })
+    let controls = Panel { input: move input, mask, panel_id, heading, group }
+    for algo in ALGORITHMS {
+        controls.radios.push(bevy.feathers.FeathersRadio.spawn(mut ui.world, group, algo == .Gaussian, mut controls.input.focus)?)
+    }
+    for i in 0..2 {
+        controls.labels.push(child(mut ui.world, panel_id, bevy.ui.NodeStyle {})?)
+        let spec = parameter(controls.state, i)
+        let bar = bevy.feathers.FeathersSlider.spawn(mut ui.world, panel_id, spec.slider, mut controls.input.focus)?
+        ui.world.insert_focus(bar.id, [.TabIndex(i.to_i32() + 1)], mut controls.input.focus)?
+        controls.bars.push(bar)
+    }
+    ui.blur = .Some(bevy.ui_render.BlurRegionCamera.new(settings(controls.state)))
+    move controls
+}
+
+priv fn synchronize(
+    mut p: Panel, mut ui: bevy_metal.UiPass, messages: bevy.window.WindowMessages, window: bevy.ecs.Entity,
+    resolution: bevy.window.WindowResolution, now: bevy.time.Duration
+) fails { bevy.ecs.ComponentError } {
+    let previous = p.state.algorithm
+    let responses = p.input.update(mut ui.world, mut ui.stack, messages, window, resolution, ui.scale, now)?
+    let _ = p.input.focus.process_recorded_changes()
+    if responses.is_empty() { return }
+    for response in responses {
+        response.self_update(mut ui.world)
+        if response.selected() is .Some(group) && group.source == p.group {
+            for algo in ALGORITHMS {
+                if p.radios[row(algo)].id == group.value { p.state.algorithm = algo }
+            }
+        }
+        if response is .Slider(change) {
+            for i in 0..2 {
+                if p.bars[i].id == change.source { adjust(mut p.state, i, change.value) }
+            }
+        }
+    }
+    if previous != p.state.algorithm {
+        for i in 0..2 {
+            let spec = parameter(p.state, i)
+            let _ = ui.world.modify(p.bars[i].id, { mut n, _ => n.slider = .Some(spec.slider) })
+        }
+    }
+    if move ui.blur.take() is .Some(camera) {
+        camera.settings = settings(p.state)
+        ui.blur = .Some(move camera)
+    }
+}

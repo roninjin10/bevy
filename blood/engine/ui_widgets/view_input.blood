@@ -1,0 +1,128 @@
+namespace bevy.ui_widgets
+
+/// Bridge a single display to a separate retained UI world. Remap events
+/// before dispatch so that a scene entity can never alias a UI control.
+pub struct UiInput {
+    pub window: bevy.ecs.Entity
+    pub camera: bevy.ecs.Entity
+    pub focus: bevy.input_focus.InputFocus = bevy.input_focus.InputFocus.new()
+    pub visible: bevy.input_focus.InputFocusVisible = bevy.input_focus.InputFocusVisible {}
+    pub picking: bevy.picking.PickingState
+    pub widgets: UiWidgets
+    priv devices: bevy.picking.PickingDevices
+    priv events: bevy.window.WindowMessages
+    priv gestures: bevy.picking.PointerEvents
+    priv source: bevy.ecs.MessageCursor<bevy.window.WindowEvent>
+    priv pointer: bevy.ecs.MessageCursor<bevy.picking.PointerEvent>
+    priv keyboard: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>
+    priv navigation: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>
+    priv codes: bevy.input.ButtonInput<bevy.input.KeyCode>
+}
+
+pub fn UiInput.new(mut world: bevy.ecs.World<bevy.ui.UiNode>, source: bevy.window.WindowMessages) -> UiInput from {}
+    fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let window = world.spawn_empty()?
+    errdefer { let _ = world.despawn(window) }
+    world.insert_window(window, [.Window(bevy.window.Window {}), .PrimaryWindow])?
+    let camera = world.spawn_empty()?
+    errdefer { let _ = world.despawn(camera) }
+    let widgets = UiWidgets.install(mut world)?
+    let picking = bevy.picking.PickingState.new()
+    let events = bevy.window.WindowMessages.new()
+    let devices = bevy.picking.PickingDevices.new(events)
+    devices.startup(mut picking)
+    let gestures = bevy.picking.PointerEvents.new()
+    UiInput {
+        window, camera, widgets, source: source.raw.cursor(), pointer: gestures.messages.cursor(),
+        keyboard: events.keyboard.keys.cursor(), navigation: events.keyboard.keys.cursor(), codes: bevy.input.ButtonInput.new(),
+        gestures: move gestures, devices: move devices, picking: move picking, events: move events
+    }
+}
+
+priv fn relay(
+    mut view_input: UiInput, events: bevy.window.WindowMessages, source: bevy.ecs.Entity
+) {
+    view_input.events.rotate_messages()
+    while view_input.source.read_next(events.raw) is .Some(raw) {
+        let mapped: bevy.window.WindowEvent = match move raw {
+            .CursorMoved(e) => { if e.window != source { continue }; e.window = view_input.window; .CursorMoved(e) },
+            .MouseButtonInput(e) => { if e.window != source { continue }; e.window = view_input.window; .MouseButtonInput(e) },
+            .MouseWheel(e) => { if e.window != source { continue }; e.window = view_input.window; .MouseWheel(e) },
+            .TouchInput(e) => { if e.window != source { continue }; e.window = view_input.window; .TouchInput(move e) },
+            .KeyboardInput(e) => { if e.window != source { continue }; e.window = view_input.window; .KeyboardInput(move e) },
+            _ => continue
+        }
+        let _ = view_input.events.raw.write(move mapped)
+    }
+}
+
+pub fn UiInput.hovered(input: UiInput, world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> bool {
+    for p in input.picking.pointers {
+        for (hit, _) in p.interaction {
+            let target: Option<bevy.ecs.Entity> = .Some(hit)
+            while target is .Some(current) {
+                if current == id { return true }
+                target = world.parent(current)
+            }
+        }
+    }
+    false
+}
+
+priv fn pick_view(
+    mut input: UiInput, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut stack: bevy.ui.UiStack,
+    resolution: bevy.window.WindowResolution, ui_scale: f32
+) fails { bevy.ecs.ComponentError } {
+    let size = resolution.physical_size()
+    let scale = resolution.scale_factor()
+    let camera = bevy.camera.Camera {}
+    let ortho = bevy.camera.OrthographicProjection.default_2d()
+    camera.update_target(mut ortho, bevy.camera.RenderTargetInfo { physical_size: size, scale_factor: scale }, false)
+    let cameras = [bevy.picking.PickingCamera {
+        entity: input.camera, camera: move camera, target: .Some(.Window(input.window)),
+        projection: .Orthographic(ortho), transform: bevy.transform.GlobalTransform {}
+    }]
+    input.picking.begin_frame()
+    input.devices.collect(world, input.events, mut input.picking)
+    input.picking.process_input(world, cameras)
+    input.picking.window_hits()
+    world.propagate_visibility()
+    stack.update_and_pick(mut world, cameras, bevy.ui.UiFrameSettings {
+        ui_scale, context: bevy.ui.ValContext { physical_size: size.as_vec2(), scale_factor: scale * ui_scale }
+    }, mut input.picking, { _, mut _ => 0.0 })
+    input.picking.update_hover(mut world)?
+}
+
+pub fn UiInput.update(
+    mut input: UiInput, mut world: bevy.ecs.World<bevy.ui.UiNode>, mut stack: bevy.ui.UiStack,
+    source: bevy.window.WindowMessages, window: bevy.ecs.Entity, resolution: bevy.window.WindowResolution,
+    ui_scale: f32, now: bevy.time.Duration
+) -> Vec<WidgetResponse> from {} fails { bevy.ecs.ComponentError } {
+    relay(mut input, source, window)
+    let _ = world.modify_window(input.window, { mut win => win.resolution = resolution })
+    input.events.send_typed_window_events(mut world)
+    pick_view(mut input, mut world, mut stack, resolution, ui_scale)?
+    input.gestures.update(world, input.picking, now)
+    let changes: Vec<WidgetResponse> = []
+    while input.pointer.read_next(input.gestures.messages) is .Some(event) {
+        if event.kind is .Press { button: .Primary, .. } {
+            let acquire = bevy.input_focus.AcquireFocus { focused_entity: event.entity, window: input.window }
+            let _ = acquire.dispatch(world, mut input.focus)
+            input.visible.value = false
+        }
+        let response = input.widgets.pointer(mut world, event, mut input.picking.hover.captures,
+            mut input.focus, mut input.visible, ui_scale)
+        if response != .Propagate && response != .Consume { changes.push(response) }
+    }
+    input.devices.deactivate(input.events, mut input.picking)
+    let keys: view bevy.ecs.Messages<bevy.input.KeyboardInput> = input.events.keyboard.keys
+    for response in move input.widgets.keyboard(world, mut input.focus, keys, mut input.keyboard) {
+        changes.push(response)
+    }
+    input.codes.clear()
+    while input.navigation.read_next(keys) is .Some(e) {
+        if e.state.is_pressed() { input.codes.press(e.key_code) } else { input.codes.release(e.key_code) }
+        let _ = bevy.input_focus.handle_tab_navigation(world, mut input.focus, mut input.visible, e, input.codes)
+    }
+    move changes
+}

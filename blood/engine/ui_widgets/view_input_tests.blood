@@ -1,0 +1,52 @@
+namespace bevy.ui_widgets
+
+priv fn send_pointer(mut events: bevy.window.WindowMessages, window: bevy.ecs.Entity, x: f64) {
+    let _ = events.raw.write(.CursorMoved(bevy.window.RawCursorMoved {
+        window, physical_position: bevy.math.DVec2.new(x, 24.0)
+    }))
+}
+
+priv fn send_button(mut events: bevy.window.WindowMessages, window: bevy.ecs.Entity, state: bevy.input.ButtonState) {
+    let _ = events.raw.write(.MouseButtonInput(bevy.input.MouseButtonInput { window, button: .Left, state }))
+}
+
+test "UI view input maps a foreign window at 2x scale and captures a drag beyond its slider" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let messages = bevy.window.WindowMessages.new()
+        let view = UiInput.new(mut w, messages)?
+        let stack = bevy.ui.UiStack.new()
+        let root = w.spawn(bevy.ui.UiNode { target_camera: .Some(view.camera), layout_style: .Some(bevy.ui.NodeStyle {
+            width: bevy.ui.AxisStyle { preferred: .Px(100.0) }, height: bevy.ui.AxisStyle { preferred: .Px(24.0) }
+        }) })?
+        let bar = bevy.feathers.FeathersSlider.spawn(mut w, root, Slider { value: 0.25, step: .Some(0.1) }, mut view.focus)?
+        let size = bevy.window.WindowResolution.new(600, 400).with_scale_factor_override(2.0)
+        let now = bevy.time.Duration {}
+        let window = root
+        send_pointer(mut messages, view.window, 50.0)
+        send_button(mut messages, view.window, .Pressed)
+        let _ = view.update(mut w, mut stack, messages, window, size, 1.0, now)?
+        assert view.focus.get().is_none()
+        send_pointer(mut messages, window, 50.0)
+        send_button(mut messages, window, .Pressed)
+        let _ = view.update(mut w, mut stack, messages, window, size, 1.0, now)?
+        assert view.focus.is_focused(bar.id)
+        assert view.hovered(w, bar.id)
+        send_pointer(mut messages, window, 100.0)
+        let changed = view.update(mut w, mut stack, messages, window, size, 1.0, now)?
+        assert changed.len() == 1 && changed[0] is .Slider(value) && value.value == 0.5 && !value.is_final
+        assert view.picking.hover.captures.is_captured(.Mouse)
+        send_pointer(mut messages, window, 350.0)
+        send_button(mut messages, window, .Released)
+        let released = view.update(mut w, mut stack, messages, window, size, 1.0, now)?
+        assert released.len() >= 1 && released[released.len() - 1] is .Slider(last) && last.value == 1.0 && last.is_final
+        assert !view.picking.hover.captures.is_captured(.Mouse)
+        released[released.len() - 1].self_update(mut w)
+        let _ = messages.raw.write(.KeyboardInput(bevy.input.KeyboardInput {
+            window, state: .Pressed, key_code: .ArrowLeft, logical_key: .ArrowLeft, repeat: false, text: .None
+        }))
+        let key = view.update(mut w, mut stack, messages, window, size, 1.0, now)?
+        assert key.len() == 1 && key[0] is .Slider(k) && k.source == bar.id && k.value == 0.9
+        assert view.update(mut w, mut stack, messages, window, size, 1.0, now)?.is_empty()
+    }
+}

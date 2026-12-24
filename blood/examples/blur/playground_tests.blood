@@ -1,0 +1,131 @@
+namespace blur
+
+@target(os: "macos")
+test "Blur playground scene renders moving colored lights and spinning meshes over a shadowed floor" {
+    provide { std.sys.Host, bevy_zstd.LibZstd, bevy_zstd.NativeZstd, bevy_metal.Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let device = bevy_metal.Device.open()?
+        defer { device.release() }
+        let app = bevy.app.App.new<u8>()
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let scene = device.offscreen_3d(mut app, 480, 270, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let motion = setup(device, mut scene, mut world)?
+        assert motion.orbits.len() == 3 && motion.spins.len() == 6
+        assert scene.ambient.brightness == 80.0
+        animate(motion, mut world, 0.0, 0.0)
+        let .Some(lamp) = world.transform(motion.orbits[0].id) else { assert false; return }
+        assert lamp.translation == bevy.math.Vec3.new(6.0, 3.0, -2.0)
+        let report = scene.frame(device, mut world, motion.camera)?
+        assert report.missing_images == 0 && report.missing_materials == 0 && report.missing_meshes == 0
+        assert report.draws >= 16 && report.shadow_draws > 0
+        let first = scene.read()?
+        animate(motion, mut world, 1.0, 1.0)
+        let .Some(next) = world.transform(motion.orbits[0].id) else { assert false; return }
+        assert (next.translation.x - 5.526366).abs() < 0.0001 && (next.translation.z - 0.33651).abs() < 0.0001
+        let .Some(cube) = world.transform(motion.spins[1].id) else { assert false; return }
+        assert cube.rotation.xyz.y > 0.33 && cube.rotation.xyz.x > 0.1
+        let _ = scene.frame(device, mut world, motion.camera)?
+        let second = scene.read()?
+        let moved = 0u64
+        let saturated = 0u64
+        for j in 0..129600 {
+            let i = j * 4
+            if (first[i].to_f32() - second[i].to_f32()).abs() > 10.0 { moved += 1 }
+            if (first[i+1].to_f32() - first[i+2].to_f32()).abs() > 50.0 { saturated += 1 }
+        }
+        assert moved > 10000 && saturated > 1000
+    }
+}
+
+test "Blur playground restores each algorithm's edited parameters and disables the unused bokeh control" {
+    let state = BlurDemoState {}
+    assert settings(state) == bevy.ui_render.GAUSSIAN
+    assert parameter(state, 0).label == "Circle of confusion"
+    assert parameter(state, 0).slider.range.end == 400.0
+    let sigma = parameter(state, 1).slider
+    assert sigma.range.start == 0.05 && sigma.range.end == 0.5 && sigma.step == .Some(0.01)
+    assert sigma.precision == .Some(bevy.ui_widgets.SliderPrecision { digits: 2 })
+    adjust(mut state, 1, 0.39)
+    state.algorithm = .BoxBlur
+    assert settings(state) == bevy.ui_render.BOX_BLUR
+    assert parameter(state, 0).label == "Kernel radius" && parameter(state, 1).slider.step == .Some(0.1)
+    adjust(mut state, 0, 23.0)
+    state.algorithm = .DualKawase
+    assert settings(state) == bevy.ui_render.DUAL_KAWASE
+    assert parameter(state, 0).slider.range.start == 1.0 && parameter(state, 0).slider.range.end == 6.0
+    adjust(mut state, 1, 1.9)
+    state.algorithm = .Bokeh
+    assert settings(state) == bevy.ui_render.BOKEH
+    assert parameter(state, 0).slider.precision == .Some(bevy.ui_widgets.SliderPrecision { digits: 0 })
+    let unused = parameter(state, 1)
+    assert unused.slider.disabled && unused.label == "(unused)" && unused.slider.value == 0.0
+    adjust(mut state, 0, 63.0)
+    adjust(mut state, 1, 1.0)
+    assert settings(state) == .Bokeh(63) && parameter(state, 1).slider.value == 0.0
+    state.algorithm = .DualKawase
+    assert settings(state) == .DualKawase(3, 1.9)
+    state.algorithm = .Gaussian
+    assert settings(state) == .Gaussian(100.0, 0.39)
+    state.algorithm = .BoxBlur
+    assert settings(state) == .BoxBlur(23, 2.0)
+}
+
+@target(os: "macos")
+test "Blur playground routes radio clicks, key navigation and slider edits to the camera through the retained panel" {
+    provide { std.sys.Host, bevy_zstd.LibZstd, bevy_zstd.NativeZstd, bevy_metal.Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let device = bevy_metal.Device.open()?
+        defer { device.release() }
+        let app = bevy.app.App.new<u8>()
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let scene = device.offscreen_3d(mut app, 960, 540, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let motion = setup(device, mut scene, mut world)?
+        animate(motion, mut world, 0.0, 0.0)
+        let ui = device.ui_pass()?
+        defer { ui.release() }
+        let messages = bevy.window.WindowMessages.new()
+        let controls = panel(mut ui, messages)?
+        let atlas = bevy.text.FontAtlasSet.new()
+        defer { atlas.deinit() }
+        let face = bevy.text.FontFace.parse(std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?)?
+        let resolution = bevy.window.WindowResolution.new(960, 540)
+        let window = motion.camera
+        for i in 0..8 {
+            sample(controls, ui.world, mut messages, window, i)?
+            synchronize(mut controls, mut ui, messages, window, resolution, bevy.time.Duration.from_nanos(i * 16000000))?
+            paint(mut controls, mut ui.world, mut scene, mut atlas, face)?
+            let .Some(camera) = ui.blur else { assert false; return }
+            if i == 1 {
+                assert controls.input.hovered(ui.world, controls.radios[1].id)
+                assert controls.input.focus.is_focused(controls.radios[1].id)
+            }
+            if i == 4 { assert controls.input.focus.is_focused(controls.bars[0].id) }
+            match i {
+                0 | 1 => { assert camera.settings == .Gaussian(100.0, 0.25) },
+                2 => { assert camera.settings == .BoxBlur(8, 2.0) },
+                3 | 4 => { assert camera.settings == .DualKawase(3, 1.5) },
+                5 | 6 => { assert camera.settings == .DualKawase(4, 1.5) },
+                _ => {
+                    assert camera.settings == .Bokeh(24)
+                    assert ui.world.get(controls.bars[1].id)?.slider is .Some(s) && s.disabled
+                }
+            }
+            let _ = scene.frame(device, mut world, motion.camera)?
+            let report = scene.composite_ui(device, mut ui, world, motion.camera, { _, mut _ => 0.0 })?
+            assert report.blur_passes > 0 && report.missing_images == 0 && report.dropped_blur_regions == 0
+            assert report.draws >= 4
+            assert ui.world.get(controls.mask)?.computed.size == bevy.math.Vec2.new(720.0, 405.0)
+            let panel_node = ui.world.get(controls.panel_id)?
+            assert panel_node.computed.size.x == 340.0
+            // Six children, five 10px gaps, two 18px insets.
+            let expected = 86.0f32
+            let children = ui.world.children(controls.panel_id)
+            assert children.len() == 6
+            for child_id in children { expected += ui.world.get(child_id)?.computed.size.y }
+            assert (panel_node.computed.size.y - expected).abs() < 1.0
+            assert panel_node.global.affine.translation.x == 180.0
+            assert (panel_node.global.affine.translation.y + panel_node.computed.size.y * 0.5 - 530.0).abs() <= 1.0
+            assert ui.world.get(controls.bars[1].id)?.computed.size == bevy.math.Vec2.new(300.0, 24.0)
+        }
+    }
+}
