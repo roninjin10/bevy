@@ -1,0 +1,68 @@
+namespace bevy.picking
+
+@derive(Eq, bevy.reflect.TypePath)
+pub enum EntityCursor { System(bevy.window.SystemCursorIcon), Custom(bevy.window.CustomCursor) }
+
+pub fn EntityCursor.default() -> EntityCursor { .System(.Default) }
+
+pub fn EntityCursor.to_cursor_icon(c: EntityCursor) -> bevy.window.CursorIcon from {} {
+    match c { .System(icon) => .System(icon), .Custom(custom) => .Custom(custom.clone()) }
+}
+
+pub fn EntityCursor.eq_cursor_icon(c: EntityCursor, icon: bevy.window.CursorIcon) -> bool {
+    match (c, icon) {
+        (.System(a), .System(b)) => a == b,
+        (.Custom(a), .Custom(b)) => a == b,
+        _ => false
+    }
+}
+
+pub struct CursorIconPlugin {
+    pub default_cursor: EntityCursor = .System(.Default)
+    pub override_cursor: Option<EntityCursor> = .None
+}
+
+pub fn CursorIconPlugin.build<S>(mut app: bevy.app.App<S>, move update: S) fails { bevy.app.AppError } {
+    app.add_plugin_with("bevy.picking.cursor", move update, { mut a, move system =>
+        try a.add_system_in_set(.PreUpdate, LAST, move system)
+    })?
+}
+
+pub fn CursorIconPlugin.resolve<B>(
+    plugin: CursorIconPlugin, world: bevy.ecs.World<B>, hover: Option<view HoverState>
+) -> EntityCursor from {} {
+    if plugin.override_cursor is .Some(cursor) { return cursor.clone() }
+    let .Some(state) = hover else { return plugin.default_cursor.clone() }
+    if state.current.get_view(.Mouse) is .Some(hits) {
+        for item in hits.keys_view() {
+            let id: Option<bevy.ecs.Entity> = .Some(item)
+            while id is .Some(e) {
+                if world.matches_default_filters(e) && world.window(e).is_none() {
+                    if world.entity_cursor(e) is .Some(cursor) { return cursor.to_owned() }
+                }
+                id = world.parent(e)
+            }
+        }
+    }
+    plugin.default_cursor.clone()
+}
+
+/// All windows use the cursor chosen for the mouse. Preserve the change
+/// tick of an existing icon if no part of its description has changed.
+pub fn CursorIconPlugin.update<B>(
+    plugin: CursorIconPlugin, mut world: bevy.ecs.World<B>, hover: Option<view HoverState>
+) -> u64 fails { bevy.ecs.ComponentError } {
+    plugin.resolve(world, hover).apply(mut world)?
+}
+
+/// Apply a cursor selected in a separate UI world to the display world.
+pub fn EntityCursor.apply<B>(selected: EntityCursor, mut world: bevy.ecs.World<B>) -> u64 fails { bevy.ecs.ComponentError } {
+    let windows = world.query(bevy.ecs.Query { filter: .With(bevy.ecs.WINDOW) })
+    let changed = 0u64
+    for window in windows {
+        if world.cursor_icon(window) is .Some(icon) && selected.eq_cursor_icon(icon) { continue }
+        world.insert_window(window, [.CursorIcon(selected.to_cursor_icon())])?
+        changed += 1
+    }
+    changed
+}

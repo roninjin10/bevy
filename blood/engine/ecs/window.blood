@@ -8,13 +8,18 @@ pub const CLOSING_WINDOW: ComponentId = ComponentId { index: 20 }
 pub const RESOLVED_DISPLAY_TARGET: ComponentId = ComponentId { index: 21 }
 pub const WINDOW_SURFACE_COLOR_SPACES: ComponentId = ComponentId { index: 22 }
 
+pub const CURSOR_ICON: ComponentId = ComponentId { index: 74 }
+pub const ENTITY_CURSOR: ComponentId = ComponentId { index: 75 }
+
 priv fn is_window_key(key: ComponentId) -> bool {
-    key.index >= WINDOW.index && key.index <= WINDOW_SURFACE_COLOR_SPACES.index
+    key == CURSOR_ICON || key == ENTITY_CURSOR || key.index >= WINDOW.index && key.index <= WINDOW_SURFACE_COLOR_SPACES.index
 }
 
 @derive(Eq)
 pub enum WindowComponent {
     Window(bevy.window.Window)
+    CursorIcon(bevy.window.CursorIcon)
+    EntityCursor(bevy.picking.EntityCursor)
     CursorOptions(bevy.window.CursorOptions)
     DisplayTarget(bevy.window.DisplayTarget)
     PrimaryWindow
@@ -25,6 +30,8 @@ pub enum WindowComponent {
 
 priv struct WindowColumns {
     values: Map<Entity, Stored<bevy.window.Window>>
+    icons: Map<Entity, Stored<bevy.window.CursorIcon>>
+    entities: Map<Entity, Stored<bevy.picking.EntityCursor>>
     cursor: Map<Entity, Stored<bevy.window.CursorOptions>>
     display: Map<Entity, Stored<bevy.window.DisplayTarget>>
     primary: Map<Entity, Stored<()>>
@@ -35,7 +42,7 @@ priv struct WindowColumns {
 
 priv fn new_window_columns() -> WindowColumns {
     WindowColumns {
-        values: Map.new(), cursor: Map.new(), display: Map.new(), primary: Map.new(),
+        values: Map.new(), icons: Map.new(), entities: Map.new(), cursor: Map.new(), display: Map.new(), primary: Map.new(),
         closing: Map.new(), resolved: Map.new(), spaces: Map.new()
     }
 }
@@ -43,6 +50,7 @@ priv fn new_window_columns() -> WindowColumns {
 impl BuiltinComponent for WindowComponent {
     fn builtin_id(v: Self) -> ComponentId {
         match v {
+            .CursorIcon(_) => CURSOR_ICON, .EntityCursor(_) => ENTITY_CURSOR,
             .Window(_) => WINDOW, .CursorOptions(_) => CURSOR_OPTIONS, .DisplayTarget(_) => DISPLAY_TARGET,
             .PrimaryWindow => PRIMARY_WINDOW, .ClosingWindow => CLOSING_WINDOW,
             .ResolvedDisplayTarget(_) => RESOLVED_DISPLAY_TARGET, .WindowSurfaceColorSpaces(_) => WINDOW_SURFACE_COLOR_SPACES,
@@ -56,6 +64,8 @@ impl BuiltinComponent for WindowComponent {
 
     fn set_column(move v: Self, mut columns: BuiltinColumns, id: Entity, now: Tick) {
         match move v {
+            .CursorIcon(icon) => put_builtin_value(mut columns.windows.icons, id, move icon, now),
+            .EntityCursor(cursor) => put_builtin_value(mut columns.windows.entities, id, move cursor, now),
             .Window(value) => put_builtin_value(mut columns.windows.values, id, move value, now),
             .CursorOptions(value) => put_builtin_value(mut columns.windows.cursor, id, value, now),
             .DisplayTarget(value) => put_builtin_value(mut columns.windows.display, id, value, now),
@@ -68,6 +78,8 @@ impl BuiltinComponent for WindowComponent {
 }
 
 priv fn clamp_windows(mut s: WindowColumns, now: Tick) {
+    clamp_column(mut s.icons, now)
+    clamp_column(mut s.entities, now)
     clamp_column(mut s.values, now)
     clamp_column(mut s.cursor, now)
     clamp_column(mut s.display, now)
@@ -78,6 +90,8 @@ priv fn clamp_windows(mut s: WindowColumns, now: Tick) {
 }
 
 priv fn window_tick(s: WindowColumns, id: Entity, key: ComponentId, added: bool) -> Option<Tick> {
+    if key == CURSOR_ICON { return column_tick(s.icons, id, added) }
+    if key == ENTITY_CURSOR { return column_tick(s.entities, id, added) }
     if key == WINDOW { return column_tick(s.values, id, added) }
     if key == CURSOR_OPTIONS { return column_tick(s.cursor, id, added) }
     if key == DISPLAY_TARGET { return column_tick(s.display, id, added) }
@@ -88,7 +102,9 @@ priv fn window_tick(s: WindowColumns, id: Entity, key: ComponentId, added: bool)
 }
 
 priv fn clear_window(mut s: WindowColumns, id: Entity, key: ComponentId) {
-    if key == WINDOW { let _ = s.values.remove(id) }
+    if key == CURSOR_ICON { let _ = s.icons.remove(id) }
+    else if key == ENTITY_CURSOR { let _ = s.entities.remove(id) }
+    else if key == WINDOW { let _ = s.values.remove(id) }
     else if key == CURSOR_OPTIONS { let _ = s.cursor.remove(id) }
     else if key == DISPLAY_TARGET { let _ = s.display.remove(id) }
     else if key == PRIMARY_WINDOW { let _ = s.primary.remove(id) }
@@ -99,6 +115,16 @@ priv fn clear_window(mut s: WindowColumns, id: Entity, key: ComponentId) {
 
 pub fn World.window<B>(w: World<B>, id: Entity) -> Option<view bevy.window.Window> from { w } {
     let .Some(cell) = w.storage.builtins.windows.values.get_view(id) else { return .None }
+    .Some(cell.value)
+}
+
+pub fn World.cursor_icon<B>(w: World<B>, id: Entity) -> Option<view bevy.window.CursorIcon> from { w } {
+    let .Some(cell) = w.storage.builtins.windows.icons.get_view(id) else { return .None }
+    .Some(cell.value)
+}
+
+pub fn World.entity_cursor<B>(w: World<B>, id: Entity) -> Option<view bevy.picking.EntityCursor> from { w } {
+    let .Some(cell) = w.storage.builtins.windows.entities.get_view(id) else { return .None }
     .Some(cell.value)
 }
 
@@ -154,6 +180,8 @@ pub fn World.remove_window_component_observed<B>(
 }
 
 pub fn World.window_component<B>(w: World<B>, id: Entity, key: ComponentId) -> Option<WindowComponent> {
+    if key == CURSOR_ICON && w.cursor_icon(id) is .Some(v) { return .Some(.CursorIcon(v.to_owned())) }
+    if key == ENTITY_CURSOR && w.entity_cursor(id) is .Some(v) { return .Some(.EntityCursor(v.to_owned())) }
     if key == WINDOW && w.window(id) is .Some(v) { return .Some(.Window(v.to_owned())) }
     if key == CURSOR_OPTIONS && w.cursor_options(id) is .Some(v) { return .Some(.CursorOptions(v)) }
     if key == DISPLAY_TARGET && w.display_target(id) is .Some(v) { return .Some(.DisplayTarget(v)) }

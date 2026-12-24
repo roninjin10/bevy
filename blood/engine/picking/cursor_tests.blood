@@ -1,0 +1,79 @@
+namespace bevy.picking
+
+test "Cursor icons follow the nearest mouse ancestor, ignore window cursors, and update all active windows once" {
+    let w = bevy.ecs.World.new<u8>()?
+    let a = w.spawn_empty()?
+    let b = w.spawn_empty()?
+    let c = w.spawn_empty()?
+    for win in [a,b,c] { w.insert_window(win, [.Window(bevy.window.Window {})])? }
+    assert w.set_disabled(c, true)
+    let plugin = CursorIconPlugin {}
+    let hover = HoverState.new()
+    assert plugin.update(mut w, .None)? == 2
+    assert w.cursor_icon(a) is .Some(.System(.Default)) && w.cursor_icon(c).is_none()
+    w.clear_trackers()
+    assert plugin.update(mut w, .Some(hover))? == 0
+    assert !w.is_changed(b, bevy.ecs.CURSOR_ICON)
+    let row = w.spawn_empty()?
+    let button = w.spawn_empty()?
+    let caption = w.spawn_empty()?
+    w.add_child(a, row)?
+    w.add_child(row, button)?
+    w.add_child(button, caption)?
+    w.insert_window(a, [.EntityCursor(.System(.Help))])?
+    w.insert_window(row, [.EntityCursor(.System(.ColResize))])?
+    w.insert_window(button, [.EntityCursor(.System(.Pointer))])?
+    let hits = bevy.ecs.Messages.new<PointerHits>()
+    let input = bevy.ecs.Messages.new<PointerInput>()
+    let pointers: Vec<Pointer> = [Pointer { id: .Mouse }, Pointer { id: .Touch(1) }]
+    let _ = hits.write(PointerHits { pointer: .Touch(1), order: 1.0, picks: [(row, hit(0.0))] })
+    let _ = hits.write(PointerHits { pointer: .Mouse, order: 1.0, picks: [(caption, hit(0.0))] })
+    hover.update(mut w, mut pointers, hits, input)?
+    assert plugin.update(mut w, .Some(hover))? == 2
+    assert w.cursor_icon(a) is .Some(.System(.Pointer))
+    assert w.cursor_icon(b) is .Some(.System(.Pointer))
+    assert w.remove_window_component(button, bevy.ecs.ENTITY_CURSOR)
+    assert plugin.update(mut w, .Some(hover))? == 2
+    assert w.cursor_icon(b) is .Some(.System(.ColResize))
+    plugin.override_cursor = .Some(.System(.Progress))
+    assert plugin.update(mut w, .Some(hover))? == 2
+    assert w.cursor_icon(b) is .Some(.System(.Progress))
+    plugin.override_cursor = .None
+    plugin.default_cursor = .System(.Text)
+    assert w.remove_window_component(row, bevy.ecs.ENTITY_CURSOR)
+    assert plugin.update(mut w, .Some(hover))? == 2
+    assert w.cursor_icon(b) is .Some(.System(.Text))
+    assert w.despawn(a) && w.entity_cursor(a).is_none() && w.cursor_icon(a).is_none()
+}
+
+test "Cursor icons preserve custom image and URL metadata and compare hotspots before rewriting the ECS" {
+    let world = bevy.ecs.World.new<u8>()?
+    let id = world.spawn_empty()?
+    world.insert_window(id, [.Window(bevy.window.Window {})])?
+    let plugin = CursorIconPlugin { default_cursor: .Custom(.Url(bevy.window.CustomCursorUrl {
+        url: "icons/grab.png", hotspot: (4,8)
+    })) }
+    assert plugin.update(mut world, .None)? == 1
+    let .Some(cursor) = world.cursor_icon(id) else { assert false; return }
+    assert cursor.as_system().is_none() && plugin.default_cursor.eq_cursor_icon(cursor)
+    plugin.override_cursor = .Some(.Custom(.Url(bevy.window.CustomCursorUrl { url: "icons/grab.png", hotspot: (8,8) })))
+    assert plugin.update(mut world, .None)? == 1
+    assert plugin.update(mut world, .None)? == 0
+    plugin.override_cursor = .Some(.Custom(.Image(bevy.window.CustomCursorImage { flip_x: true, hotspot: (2,1) })))
+    assert plugin.update(mut world, .None)? == 1
+    assert world.cursor_icon(id) is .Some(.Custom(.Image(pic))) && pic.flip_x && pic.hotspot == (2,1)
+}
+
+test "Cursor icons round trip through dynamic window component access and disappear on removal" {
+    let w = bevy.ecs.World.new<u8>()?
+    let id = w.spawn_empty()?
+    w.insert_window(id, [.CursorIcon(.System(.ZoomIn)), .EntityCursor(.Custom(.Url(bevy.window.CustomCursorUrl {
+        url: "cursor.png", hotspot: (2,4)
+    })))])?
+    assert w.window_component(id, bevy.ecs.CURSOR_ICON) is .Some(.CursorIcon(.System(.ZoomIn)))
+    let .Some(.EntityCursor(.Custom(.Url(url)))) = w.window_component(id, bevy.ecs.ENTITY_CURSOR) else { assert false; return }
+    assert url.url == "cursor.png" && url.hotspot.1 == 4
+    assert w.remove_window_component(id, bevy.ecs.CURSOR_ICON)
+    assert w.window_component(id, bevy.ecs.CURSOR_ICON).is_none()
+    assert w.despawn(id) && w.window_component(id, bevy.ecs.ENTITY_CURSOR).is_none()
+}

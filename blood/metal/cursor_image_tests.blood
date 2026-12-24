@@ -1,0 +1,51 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "AppKit raster cursors retry pending assets, transform hotspots, cache native icons and detach" {
+    provide { AppKit, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let events = bevy.window.WindowMessages.new()
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let id = world.spawn_empty()?
+        let images = bevy.asset.Assets.new<bevy.image.Image>()
+        defer { images.deinit() }
+        let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+        defer { layouts.deinit() }
+        let w = bevy.window.Window { visible: false, focused: false, resolution: bevy.window.WindowResolution.new(100, 80) }
+        let desc = bevy.window.CustomCursorImage { flip_x: true, flip_y: true, hotspot: (2,3) }
+        world.insert_window(id, [.Window(move w), .CursorIcon(.Custom(.Image(desc.clone())))])?
+        windows.sync(d, mut world, mut events)?
+        assert windows.sync_image_cursors(world, images, layouts)?.pending == 1
+        assert windows.cursor_updates == 0
+        let image = bevy.image.Image.new_fill(bevy.image.Extent3d.new(16,8,1), .D2, [30,70,90,255], .Rgba8Unorm, bevy.asset.RenderAssetUsages {})?
+        images.insert(desc.id, move image)?
+        let report = windows.sync_image_cursors(world, images, layouts)?
+        assert report.created == 1 && report.pending == 0 && report.invalid == 0 && windows.cursor_updates == 1
+        let cursor = windows.cursor_cache.view_linear()[0].handle
+        let spot = AppKit.hotspot(cursor)
+        assert spot.x == 13.0 && spot.y == 4.0
+        let size = AppKit.image_size(AppKit.cursor_image(cursor))
+        assert size.width == 16.0 && size.height == 8.0
+        windows.sync(d, mut world, mut events)?
+        assert windows.sync_image_cursors(world, images, layouts)?.created == 0 && windows.cursor_updates == 0
+        world.insert_window(id, [.CursorIcon(.System(.Pointer))])?
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 1
+        world.insert_window(id, [.CursorIcon(.Custom(.Image(desc.clone())))])?
+        windows.sync(d, mut world, mut events)?
+        assert windows.sync_image_cursors(world, images, layouts)?.reused == 1 && windows.cursor_updates == 1
+        assert windows.cursor_cache.len_linear() == 1
+        let invalid = desc
+        invalid.flip_x = false
+        invalid.hotspot = (16,0)
+        world.insert_window(id, [.CursorIcon(.Custom(.Image(invalid)))])?
+        windows.sync(d, mut world, mut events)?
+        assert windows.sync_image_cursors(world, images, layouts)?.invalid == 1 && windows.cursor_updates == 0
+        assert world.remove_window_component(id, bevy.ecs.CURSOR_ICON)
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 1
+    }
+}

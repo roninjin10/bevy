@@ -4,6 +4,9 @@ priv linear struct HostedWindow {
     id: bevy.ecs.Entity
     native: NativeWindow
     settings: bevy.window.Window
+    image_index: Option<u64> = .None
+    cursor: Option<bevy.window.SystemCursorIcon> = .None
+    cursor_resolution: Option<bevy.window.WindowResolution> = .None
     close_pending: bool = false
     held: Map<bevy.input.KeyCode, bevy.input.Key> = Map.new()
 }
@@ -19,20 +22,26 @@ pub struct EventReport {
 /// involving AppKit must run on the main thread.
 pub linear struct NativeWindows {
     priv initialized: bool = false
+    pub cursor_updates: u64 = 0
     pub last_poll: EventReport = EventReport {}
+    priv cursor_cache: Vec<CachedCursor>
     priv rows: Vec<HostedWindow>
     priv indices: Map<bevy.ecs.Entity, u64>
 }
 
 pub fn NativeWindows.new() -> NativeWindows {
-    NativeWindows { rows: Vec.new_linear(), indices: Map.new() }
+    NativeWindows { cursor_cache: Vec.new_linear(), rows: Vec.new_linear(), indices: Map.new() }
 }
 
 pub fn NativeWindows.release(move windows: NativeWindows) needs { Metal, AppKit } {
-    let NativeWindows { rows, .. } = move windows
+    let NativeWindows { rows, cursor_cache, .. } = move windows
     for row in move rows {
         let HostedWindow { native, .. } = move row
         native.release()
+    }
+    for cached in move cursor_cache {
+        let CachedCursor { handle, .. } = move cached
+        Metal.release(handle)
     }
 }
 
@@ -87,6 +96,7 @@ pub fn NativeWindows.sync<B>(
     mut windows: NativeWindows, d: Device, mut world: bevy.ecs.World<B>, mut events: bevy.window.WindowMessages
 ) needs { Metal, AppKit } fails { MetalError, bevy.ecs.ComponentError } {
     if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    windows.cursor_updates = 0
     remove_closed(mut windows, mut world, mut events)
     let ids = world.query(bevy.ecs.Query { filter: .With(bevy.ecs.WINDOW) })
     for id in ids {
@@ -120,6 +130,19 @@ pub fn NativeWindows.sync<B>(
             let _ = events.created.write(bevy.window.WindowCreated { window: id })
         }
         update_display(mut world, id)?
+        if world.cursor_icon(id) is .Some(.Custom(.Image(_))) { continue }
+        let cursor: Option<bevy.window.SystemCursorIcon> = if world.cursor_icon(id) is .Some(icon) { icon.as_system() } else { .None }
+        if windows.indices.lookup(id) is .Some(index) {
+            let resolution = windows.rows.view_linear()[index].settings.resolution
+            if windows.rows.view_linear()[index].image_index.is_some() || windows.rows.view_linear()[index].cursor != cursor ||
+                (cursor.is_some() && windows.rows.view_linear()[index].cursor_resolution != .Some(resolution)) {
+                windows.rows.view_linear()[index].native.set_cursor(cursor)?
+                windows.rows[index].image_index = .None
+                windows.rows[index].cursor = cursor
+                windows.rows[index].cursor_resolution = .Some(resolution)
+                windows.cursor_updates += 1
+            }
+        }
     }
 }
 

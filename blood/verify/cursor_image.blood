@@ -1,0 +1,60 @@
+namespace parity
+
+priv fn ui_cursor_image(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 212992 { fail .UiCursorMismatch }
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let handle = layouts.add(bevy.image.TextureAtlasLayout.from_grid(bevy.math.UVec2.new(4,4), 2, 1, .None, .None))
+    defer { handle.release() }
+    let formats: [bevy.image.TextureFormat; 8] = [
+        .Rgba8Unorm, .Rgba8UnormSrgb, .Rgba8Snorm, .Rgba8Uint, .Rgba8Sint, .Rgba32Float, .Rgba32Float, .Rgba32Float
+    ]
+    let offset = 0u64
+    for i in 0..4096 {
+        let f = i % 8
+        let bytes = Vec.zeroed_u8(if f >= 5 { 512 } else { 128 })
+        for j in 0..128 {
+            let channel = (i * 137 + j * 83) % 351
+            if f >= 5 {
+                let value = (channel.to_f32() - 48.0) / 256.0
+                std.bytes.store_u32_le_slice(mut bytes, j * 4, value.to_bits())
+            } else { bytes[j] = (channel % 256).to_u8() }
+        }
+        let image = bevy.image.Image.new_uninit(bevy.image.Extent3d.new(8,4,1), .D2, formats[f], bevy.asset.RenderAssetUsages {})
+        image.data = .Some(move bytes)
+        if offset + 4 > data.len() { fail .UiCursorMismatch }
+        let w = data[offset].to_u64()
+        let h = data[offset+1].to_u64()
+        if w == 0 || h == 0 || offset + 4 + w*h*4 > data.len() { fail .UiCursorMismatch }
+        let cursor = bevy.window.CustomCursorImage {
+            flip_x: i / 8 % 2 == 1, flip_y: i / 16 % 2 == 1,
+            hotspot: ((i / 512 % w).to_u16(), ((i / 512 + i / 128) % h).to_u16())
+        }
+        let tile = i / 32 % 4
+        if tile != 0 { cursor.texture_atlas = .Some((handle.id(), tile - 1)) }
+        cursor.rect = match i / 128 % 4 {
+            0 => .None,
+            1 => .Some(bevy.math.URect { min: bevy.math.UVec2.new(0,0), max: bevy.math.UVec2.new(4,4) }),
+            2 => .Some(bevy.math.URect { min: bevy.math.UVec2.new(1,0), max: bevy.math.UVec2.new(4,2) }),
+            _ => .Some(bevy.math.URect { min: bevy.math.UVec2.new(2,2), max: bevy.math.UVec2.new(3,4) })
+        }
+        let .Some(result) = cursor.rasterize(image, layouts) else { fail .UiCursorMismatch }
+        let (hx, hy) = result.hotspot
+        if result.size.x.to_u64() != w || result.size.y.to_u64() != h || hx != data[offset+2].to_u16() ||
+            hy != data[offset+3].to_u16() || result.rgba.len() != w*h*4 {
+            std.sys.Stdio.write_out("Cursor $i has wrong dimensions or hotspot ($hx, $hy)\n")?
+            fail .UiCursorMismatch
+        }
+        offset += 4
+        for j in 0..result.rgba.len() {
+            let expected = data[offset+j]
+            let actual = result.rgba[j]
+            if expected != actual {
+                std.sys.Stdio.write_out("Cursor $i byte $j expected $expected got $actual\n")?
+                fail .UiCursorMismatch
+            }
+        }
+        offset += result.rgba.len()
+    }
+    if offset != data.len() { fail .UiCursorMismatch }
+}

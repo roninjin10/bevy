@@ -1,0 +1,56 @@
+namespace bevy_metal
+
+@target(os: "macos")
+test "AppKit cursor icons resolve to system objects and attach only to their native content view" {
+    provide { AppKit, Metal, bevy.color.PortableMath } {
+        let d = Device.open()?
+        defer { d.release() }
+        let win = bevy.window.Window { visible: false, focused: false }
+        let native = d.window(mut win)?
+        defer { native.release() }
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let arrow = system_cursor(.Default)
+        let col = system_cursor(.ColResize)
+        let row = system_cursor(.RowResize)
+        assert arrow.ptr != col.ptr && arrow.ptr != row.ptr && col.ptr != row.ptr
+        assert system_cursor(.EwResize).ptr == col.ptr && system_cursor(.NsResize).ptr == row.ptr
+        assert system_cursor(.Pointer).ptr != arrow.ptr && system_cursor(.Text).ptr != arrow.ptr
+        assert system_cursor(.NotAllowed).ptr == system_cursor(.NoDrop).ptr
+        let old = AppKit.current_cursor(AppKit.cursor_class())
+        native.set_cursor(.Some(.RowResize))?
+        native.set_cursor(.Some(.ColResize))?
+        native.set_cursor(.None)?
+        assert !native.visible() && AppKit.current_cursor(AppKit.cursor_class()).ptr == old.ptr
+    }
+}
+
+@target(os: "macos")
+test "AppKit cursor icons update on icon and bounds changes without replaying on idle frames" {
+    provide { AppKit, Metal } {
+        let d = Device.open()?
+        defer { d.release() }
+        let world = bevy.ecs.World.new<u8>()?
+        let events = bevy.window.WindowMessages.new()
+        let windows = NativeWindows.new()
+        defer { windows.release() }
+        let id = world.spawn_empty()?
+        let w = bevy.window.Window { visible: false, focused: false, resolution: bevy.window.WindowResolution.new(300, 200) }
+        world.insert_window(id, [.Window(move w), .CursorIcon(.System(.Pointer))])?
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 1
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 0
+        assert world.modify_window(id, { mut native => native.resolution.set(384.0, 288.0) })
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 1
+        world.insert_window(id, [.CursorIcon(.System(.RowResize))])?
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 1
+        assert world.remove_window_component(id, bevy.ecs.CURSOR_ICON)
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 1
+        windows.sync(d, mut world, mut events)?
+        assert windows.cursor_updates == 0 && windows.get(id) is .Some(n) && !n.visible()
+    }
+}

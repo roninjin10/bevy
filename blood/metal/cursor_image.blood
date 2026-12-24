@@ -1,0 +1,69 @@
+namespace bevy_metal
+
+priv linear struct CachedCursor {
+    key: bevy.window.CustomCursorImage
+    handle: Object
+}
+
+@derive(Copy, Eq)
+pub struct CursorReport {
+    pub pending: u64 = 0
+    pub invalid: u64 = 0
+    pub created: u64 = 0
+    pub reused: u64 = 0
+}
+
+priv fn build_cursor(move raster: bevy.window.CursorRaster) -> Object needs { Metal, AppKit } fails { MetalError } {
+    let (x,y) = raster.hotspot
+    let point = WindowPoint { x: x.to_f64(), y: y.to_f64() }
+    let source = bevy.image.DynamicImage { size: raster.size, format: .Rgba8, data: move raster.rgba }
+    let .Ok(bytes) = try source.encode_png() else { fail .InvalidTarget }
+    let .Some(data) = AppKit.data(AppKit.data_class(), bytes, bytes.len()) else { fail .Allocation }
+    let .Some(raw_image) = AppKit.allocate(AppKit.image_class()) else { fail .Allocation }
+    let .Some(image) = AppKit.init_image(raw_image, data) else { fail .InvalidTarget }
+    defer { Metal.release(image) }
+    let .Some(raw_cursor) = AppKit.allocate(AppKit.cursor_class()) else { fail .Allocation }
+    let .Some(handle) = AppKit.init_cursor(raw_cursor, image, point) else { fail .InvalidTarget }
+    handle
+}
+
+/// Run after window sync with the scene's asset stores. During asynchronous
+/// loading, retain the current icon until the requested image is ready.
+pub fn NativeWindows.sync_image_cursors<B>(
+    mut windows: NativeWindows, world: bevy.ecs.World<B>, images: bevy.asset.Assets<bevy.image.Image>,
+    layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> CursorReport needs { Metal, AppKit } fails { MetalError } {
+    if AppKit.on_main_thread() == 0 { fail .NotMainThread }
+    let report = CursorReport {}
+    for i in 0..windows.len() {
+        let id = windows.rows.view_linear()[i].id
+        let .Some(.Custom(.Image(desc))) = world.cursor_icon(id) else { continue }
+        // Bevy caches per image, cell, flips and region. The first hotspot
+        // for that key belongs to the cached native cursor.
+        let key = desc.clone()
+        key.hotspot = (0,0)
+        let resolution = windows.rows.view_linear()[i].settings.resolution
+        if windows.rows.view_linear()[i].image_index is .Some(current) &&
+            windows.cursor_cache.view_linear()[current].key == key &&
+            windows.rows.view_linear()[i].cursor_resolution == .Some(resolution) { continue }
+        let pool = Metal.push_pool()
+        defer { Metal.pop_pool(pool) }
+        let slot = 0u64
+        while slot < windows.cursor_cache.len_linear() && windows.cursor_cache.view_linear()[slot].key != key { slot += 1 }
+        if slot == windows.cursor_cache.len_linear() {
+            let .Some(image) = images.get(desc.id) else { report.pending += 1; continue }
+            let .Some(raster) = desc.rasterize(image, layouts) else { report.invalid += 1; continue }
+            let handle = build_cursor(move raster)?
+            windows.cursor_cache.push_linear(CachedCursor { key: move key, handle })
+            report.created += 1
+        } else { report.reused += 1 }
+        let .Some(content) = AppKit.content_view(windows.rows.view_linear()[i].native.handle) else { fail .InvalidTarget }
+        AppKit.discard_cursor_rects(content)
+        AppKit.add_cursor_rect(content, AppKit.bounds(content), windows.cursor_cache.view_linear()[slot].handle)
+        windows.rows[i].image_index = .Some(slot)
+        windows.rows[i].cursor = .None
+        windows.rows[i].cursor_resolution = .Some(resolution)
+        windows.cursor_updates += 1
+    }
+    report
+}

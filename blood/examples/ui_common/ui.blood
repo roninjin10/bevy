@@ -6,7 +6,21 @@ pub struct Texture {
     pub settings: bevy.image.ImageLoaderSettings = bevy.image.ImageLoaderSettings {}
 }
 
+@derive(Copy)
+pub enum MouseStep { Move(f64, f64), Press, Release }
+
+priv fn playback(mut messages: bevy.window.WindowMessages, step: MouseStep) {
+    let window = bevy.ecs.PLACEHOLDER
+    let event: bevy.window.WindowEvent = match step {
+        .Move(x, y) => .CursorMoved(bevy.window.RawCursorMoved { window, physical_position: bevy.math.DVec2.new(x,y) }),
+        .Press => .MouseButtonInput(bevy.input.MouseButtonInput { window, button: .Left, state: .Pressed }),
+        .Release => .MouseButtonInput(bevy.input.MouseButtonInput { window, button: .Left, state: .Released })
+    }
+    let _ = messages.raw.write(move event)
+}
+
 pub struct View {
+    pub interactive: bool = false
     pub textures: Vec<Texture> = []
     pub scale: f32 = 1.0
     pub clear: Option<bevy.color.Color> = .Some(.LinearRgba(bevy.color.LinearRgba { red: 0.0, green: 0.0, blue: 0.0 }))
@@ -19,10 +33,18 @@ pub struct View {
 pub trait Scene {
     fn view(example: Self) -> View from {}
     fn setup(example: Self, mut world: bevy.ecs.World<bevy.ui.UiNode>)
-        fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError }
+        fails { bevy.ecs.EntityError, bevy.ecs.HierarchyError, bevy.ecs.ComponentError }
 }
 
 pub fn capture<T: Scene>(example: T, mode: bevy_example.Mode) -> Vec<u8> from {}
+    needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
+    fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
+        std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError,
+        bevy.ecs.HierarchyError, bevy.image.TextureAccessError, bevy_metal.MetalError, bevy.sprite_render.SpriteMeshError } {
+    capture_input(example, mode, [])?
+}
+
+pub fn capture_input<T: Scene>(example: T, mode: bevy_example.Mode, steps: [MouseStep]) -> Vec<u8> from {}
     needs { std.sys.Fs, std.sys.Clock, bevy_metal.AppKit, bevy_metal.Metal, bevy.color.ColorMath }
     fails { bevy.app.AppError, bevy.time.TimeError, bevy.ecs.ComponentError, bevy.ecs.EntityError,
         std.sys.IoError, NotFound, bevy.asset.InvalidGenerationError, bevy.asset.ParseAssetPathError, bevy.image.ImageLoaderError,
@@ -32,7 +54,7 @@ pub fn capture<T: Scene>(example: T, mode: bevy_example.Mode) -> Vec<u8> from {}
     let app = bevy.app.App.new<bevy_metal.DesktopSystem<u8>>()
     app.add_time()?
     let w = bevy.ecs.World.new<bevy.app.AppExit>()?
-    let desktop = bevy_metal.Desktop.build(mut app, mut w, mode.plugin(move view.title, view.width, view.height))?
+    let desktop = bevy_metal.Desktop.build(mut app, mut w, mode.plugin(view.title.clone(), view.width, view.height))?
     defer { desktop.release() }
     let window = w.primary_window()
     app.add_system(.Update, .User(0))
@@ -53,11 +75,39 @@ pub fn capture<T: Scene>(example: T, mode: bevy_example.Mode) -> Vec<u8> from {}
     defer { ui.release() }
     ui.scale = view.scale
     example.setup(mut ui.world)?
+    let script = bevy.window.WindowMessages.new()
+    let input: Option<bevy.ui_widgets.UiInput> = .None
+    if view.interactive {
+        input = if mode == .Window { .Some(bevy.ui_widgets.UiInput.new(mut ui.world, desktop.runtime.messages)?) }
+            else { .Some(bevy.ui_widgets.UiInput.new(mut ui.world, script)?) }
+    }
+    let cursor = bevy.picking.CursorIconPlugin {}
+    let frame = 0u64
     let game = bevy.app.RunningApp.new(move app, move w)?
     loop {
-        desktop.update(d, mut game, mode.step(16666667), { status => status }, { _, _ => .Ok(true) },
-            { _, input, mut world, mut _ =>
-                if input.keyboard.codes.just_pressed(.Escape) {
+        if mode != .Window && frame < steps.len() {
+            script.rotate_messages()
+            playback(mut script, steps[frame])
+        }
+        desktop.update_with_messages(d, mut game, mode.step(16666667), { status => status }, { _, _ => .Ok(true) },
+            { call, devices, events, mut world, mut _ =>
+                if move input.take() is .Some(router) {
+                    defer { input = .Some(move router) }
+                    let changes = if mode == .Window {
+                        let .Some(id) = window else { return .Err(.DispatchFailed(call.node)) }
+                        let .Some(win) = world.window(id) else { return .Ok(()) }
+                        try router.update(mut ui.world, mut ui.stack, events, id, win.resolution, ui.scale, call.time.elapsed)
+                    } else {
+                        let size = bevy.window.WindowResolution.new(view.width, view.height)
+                        try router.update(mut ui.world, mut ui.stack, script, bevy.ecs.PLACEHOLDER, size, ui.scale, call.time.elapsed)
+                    }
+                    let .Ok(responses) = move changes else { return .Err(.DispatchFailed(call.node)) }
+                    for response in responses { response.self_update(mut ui.world) }
+                    let _ = router.focus.process_recorded_changes()
+                    let icon = cursor.resolve(ui.world, .Some(router.picking.hover))
+                    if (try icon.apply(mut world)) is .Err(_) { return .Err(.DispatchFailed(call.node)) }
+                }
+                if devices.keyboard.codes.just_pressed(.Escape) {
                     let _ = world.write_message(bevy.app.APP_EXIT, bevy.app.AppExit.success())
                 }
                 .Ok(())
@@ -67,12 +117,14 @@ pub fn capture<T: Scene>(example: T, mode: bevy_example.Mode) -> Vec<u8> from {}
             return []
         }
         if window is .Some(id) {
+            let _ = desktop.windows.sync_image_cursors(game.world, scene.images, scene.layouts)?
             let _ = desktop.draw_2d_with_ui(d, mut scene, mut game.world, id, mut ui, { _, mut _ => 0.0 })?
         } else {
             let _ = scene.frame(d, mut game.world)?
             let _ = scene.composite_ui(d, mut ui, { _, mut _ => 0.0 })?
         }
-        if mode != .Window { return scene.read()? }
+        frame += 1
+        if mode != .Window && frame >= steps.len() { return scene.read()? }
     }
 }
 

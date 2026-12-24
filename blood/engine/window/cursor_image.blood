@@ -1,0 +1,77 @@
+namespace bevy.window
+
+pub struct CursorRaster {
+    pub size: bevy.math.UVec2
+    pub hotspot: (u16, u16)
+    pub rgba: Vec<u8>
+}
+
+priv fn cursor_bounds(
+    cursor: CustomCursorImage, size: bevy.math.UVec2, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> Option<bevy.math.URect> {
+    let bounds = bevy.math.URect { min: bevy.math.UVec2.new(0, 0), max: size }
+    if cursor.texture_atlas is .Some(pair) {
+        let (id, index) = pair
+        if layouts.get(id) is .Some(layout) && index < layout.len() { bounds = layout.textures[index] }
+    }
+    if cursor.rect is .Some(rect) {
+        let start = bounds.min
+        if start.x > size.x || start.y > size.y || rect.max.x > size.x - start.x || rect.max.y > size.y - start.y {
+            return .None
+        }
+        if rect.max.x <= rect.min.x || rect.max.y <= rect.min.y { return .None }
+        bounds = bevy.math.URect { min: start.add(rect.min), max: start.add(rect.max) }
+    }
+    if bounds.min.x >= bounds.max.x || bounds.min.y >= bounds.max.y || bounds.max.x > size.x || bounds.max.y > size.y {
+        return .None
+    }
+    .Some(bounds)
+}
+
+priv fn cursor_axis(point: u16, extent: u32, flip: bool) -> Option<u16> {
+    if extent > 65535 || extent == 0 { return .None }
+    if point.to_u32() >= extent { return if flip { .Some(0) } else { .None } }
+    .Some(if flip { (extent - 1).to_u16() - point } else { point })
+}
+
+/// Extract only the requested pixels. Texture coordinates are relative to
+/// the atlas cell while hotspots are relative to the cropped image.
+pub fn CustomCursorImage.rasterize(
+    cursor: CustomCursorImage, image: bevy.image.Image, layouts: bevy.asset.Assets<bevy.image.TextureAtlasLayout>
+) -> Option<CursorRaster> from {} {
+    let .Some(data) = image.data else { return .None }
+    let stride = match image.texture_descriptor.format {
+        .Rgba8Unorm | .Rgba8UnormSrgb | .Rgba8Snorm | .Rgba8Uint | .Rgba8Sint => 4u64,
+        .Rgba32Float => 16u64,
+        _ => { return .None }
+    }
+    let pitch = image.width().to_u64()
+    if pitch * image.height().to_u64() > data.len() / stride { return .None }
+    let rect = cursor_bounds(cursor, image.size(), layouts)?
+    let size = bevy.math.UVec2.new(rect.max.x - rect.min.x, rect.max.y - rect.min.y)
+    let (hx, hy) = cursor.hotspot
+    let hotspot = (cursor_axis(hx, size.x, cursor.flip_x)?, cursor_axis(hy, size.y, cursor.flip_y)?)
+    let width = size.x.to_u64()
+    let height = size.y.to_u64()
+    let rgba = Vec.zeroed_u8(width * height * 4)
+    for y in 0..height {
+        let row = (rect.min.y.to_u64() + (if cursor.flip_y { height - 1 - y } else { y })) * pitch + rect.min.x.to_u64()
+        if stride == 4 && !cursor.flip_x {
+            rgba.copy_from_slice(y * width * 4, data, row * 4, width * 4)
+            continue
+        }
+        for x in 0..width {
+            let at = (row + (if cursor.flip_x { width - 1 - x } else { x })) * stride
+            let dest = (y * width + x) * 4
+            if stride == 4 {
+                rgba.copy_from_slice(dest, data, at, 4)
+            } else {
+                for i in 0..4 {
+                    let sample = std.f32.from_bits(std.bytes.load_u32_le(data, at + i * 4))
+                    rgba[dest+i] = if sample > 0.0 { (sample.min(1.0) * 255.0).round().to_u8() } else { 0 }
+                }
+            }
+        }
+    }
+    .Some(CursorRaster { size, hotspot, rgba: move rgba })
+}

@@ -1,0 +1,46 @@
+namespace bevy.window
+
+test "Cursor raster crops relative to atlas, flips both axes and retains the pointer location" {
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let layout = layouts.add(bevy.image.TextureAtlasLayout.from_grid(bevy.math.UVec2.new(3,2), 2, 1, .None, .None))
+    defer { layout.release() }
+    let bytes: Vec<u8> = []
+    for i in 0..12 { bytes.push(i.to_u8()); bytes.push(80); bytes.push(40); bytes.push(255) }
+    let image = bevy.image.Image.new(bevy.image.Extent3d.new(6,2,1), .D2, move bytes, .Rgba8UnormSrgb, bevy.asset.RenderAssetUsages {})?
+    let cursor = CustomCursorImage {
+        texture_atlas: .Some((layout.id(), 1)),
+        rect: .Some(bevy.math.URect { min: bevy.math.UVec2.new(1,0), max: bevy.math.UVec2.new(3,2) }),
+        flip_x: true, flip_y: true, hotspot: (0,1)
+    }
+    let .Some(icon) = cursor.rasterize(image, layouts) else { assert false; return }
+    assert icon.size == bevy.math.UVec2.new(2,2)
+    assert icon.hotspot.0 == 1 && icon.hotspot.1 == 0
+    let expected: Vec<u8> = [11,80,40,255, 10,80,40,255, 5,80,40,255, 4,80,40,255]
+    assert icon.rgba == expected
+    cursor.texture_atlas = .Some((layout.id(), 2))
+    assert cursor.rasterize(image, layouts) is .Some(fallback) && fallback.rgba[0] == 8
+    cursor.rect = .Some(bevy.math.URect { min: bevy.math.UVec2.new(0,0), max: bevy.math.UVec2.new(7,1) })
+    assert cursor.rasterize(image, layouts).is_none()
+}
+
+test "Cursor raster clamps float channels and rejects missing pixels, unsupported formats and invalid hotspots" {
+    let layouts = bevy.asset.Assets.new<bevy.image.TextureAtlasLayout>()
+    defer { layouts.deinit() }
+    let cursor = CustomCursorImage {}
+    let image = bevy.image.Image.default_uninit()
+    assert cursor.rasterize(image, layouts).is_none()
+    image.texture_descriptor.format = .Rgba32Float
+    image.data = .Some([0,0,0,191, 0,0,0,63, 0,0,0,64, 0,0,192,127])
+    let expected: Vec<u8> = [0,128,255,0]
+    assert cursor.rasterize(image, layouts) is .Some(icon) && icon.rgba == expected
+    image.data = .Some([1,2,3,4])
+    assert cursor.rasterize(image, layouts).is_none()
+    image.texture_descriptor.format = .Bgra8Unorm
+    assert cursor.rasterize(image, layouts).is_none()
+    image.texture_descriptor.format = .Rgba8Snorm
+    cursor.hotspot = (0,1)
+    assert cursor.rasterize(image, layouts).is_none()
+    cursor.flip_y = true
+    assert cursor.rasterize(image, layouts) is .Some(clamped) && clamped.hotspot.1 == 0 && clamped.rgba[3] == 4
+}
