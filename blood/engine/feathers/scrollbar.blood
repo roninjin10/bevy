@@ -1,0 +1,73 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq,bevy.reflect.TypePath)
+pub struct ScrollbarGutter { pub size: bevy.ui.Val }
+
+@derive(Copy)
+pub struct FeathersScrollbarProps {
+    pub target: bevy.ecs.Entity
+    pub orientation: bevy.ui_widgets.ControlOrientation = .Vertical
+    pub auto_hide: bool = true
+}
+
+@derive(Copy,Eq)
+pub struct FeathersScrollbar { pub id: bevy.ecs.Entity,pub thumb: bevy.ecs.Entity }
+
+pub fn FeathersScrollbar.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,props: FeathersScrollbarProps
+) -> FeathersScrollbar fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.NodeStyle {},.Px(3.0))?
+    errdefer { let _ = w.despawn(id) }
+    let _ = w.modify(id,{ mut n,_ =>
+        n.scrollbar = .Some(bevy.ui_widgets.Scrollbar {
+            target: props.target,orientation: props.orientation,min_thumb_length: 8.0
+        })
+        n.scrollbar_auto_hide = props.auto_hide
+        n.theme.background = .Some(bevy.feathers.tokens.SCROLLBAR_BG.clone())
+    })
+    let thumb = child(mut w,id,bevy.ui.NodeStyle {},.Px(3.0))?
+    let _ = w.modify(thumb,{ mut n,_ =>
+        n.layout_style = .None
+        n.scrollbar_thumb = .Some(bevy.ui_widgets.ScrollbarThumb { border_radius: RoundedCorners.All.to_border_radius(3.0) })
+        n.theme.background = .Some(bevy.feathers.tokens.SCROLLBAR_THUMB.clone())
+    })
+    sync_cursor(mut w,thumb,false,.Pointer)?
+    FeathersScrollbar { id,thumb }
+}
+
+pub fn FeathersScrollbar.refresh(
+    bar: FeathersScrollbar,mut w: bevy.ecs.World<bevy.ui.UiNode>,hovered: bool
+) fails { bevy.ecs.EntityError } {
+    let node = w.get(bar.thumb)?
+    let dragging = node.scrollbar_thumb is .Some(thumb) && thumb.drag.dragging
+    let token = if hovered || dragging { bevy.feathers.tokens.SCROLLBAR_THUMB_HOVER } else { bevy.feathers.tokens.SCROLLBAR_THUMB }
+    if node.theme.background is .Some(previous) && previous == token { return }
+    let _ = w.modify(bar.thumb,{ mut n,_ => n.theme.background = .Some(token.clone()) })
+}
+
+/// Both dimensions are physical pixels. A track only owns the gutter on
+/// its axis, and hiding the track must not remove it from layout.
+pub fn update_scrollbar_visibility(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity) -> u64 {
+    let .Ok(node) = try w.get(id) else { return 0 }
+    if !node.scrollbar_auto_hide || w.visibility(id).is_none() { return 0 }
+    let .Some(bar) = node.scrollbar else { return 0 }
+    let .Ok(target) = try w.get(bar.target) else { return 0 }
+    let area = target.computed
+    let visible = area.size.sub(area.scrollbar_size).max(bevy.math.Vec2.splat(0.0))
+    let vertical = bar.orientation == .Vertical
+    let overflows = if vertical { area.content_size.y > visible.y } else { area.content_size.x > visible.x }
+    let changed = if w.update_visibility(id,if overflows { .Inherited } else { .Hidden }) { 1u64 } else { 0u64 }
+    let .Some(parent) = w.parent(id) else { return changed }
+    let .Ok(frame) = try w.get(parent) else { return changed }
+    let .Some(gutter) = frame.scrollbar_gutter else { return changed }
+    let .Some(style) = frame.layout_style else { return changed }
+    let size = if overflows { gutter.size } else { bevy.ui.Val.Px(0.0) }
+    if (if vertical { style.padding.right } else { style.padding.bottom }) == size { return changed }
+    let _ = w.modify(parent,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(s) {
+            if vertical { s.padding.right = size } else { s.padding.bottom = size }
+            n.layout_style = .Some(move s)
+        }
+    })
+    changed+1
+}

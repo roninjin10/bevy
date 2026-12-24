@@ -1,0 +1,61 @@
+namespace bevy.feathers
+
+test "Feathers list rows prioritize disabled then selected then hover and keep accessible state in sync" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let parent = w.spawn(bevy.ui.UiNode {})?
+    let row = FeathersListRow.spawn(mut w,parent,bevy.ui_widgets.ListItem {})?
+    assert w.parent(row.caption) == .Some(row.id)
+    assert w.get(row.id)?.layout_style is .Some(style) && style.height.min == .Px(24.0) && style.width.min == .Px(24.0)
+    for i in 0..8 {
+        let selected = i%2 == 1
+        let disabled = i/2%2 == 1
+        let hovered = i >= 4
+        let _ = w.modify(row.id,{ mut n,_ => n.list_item = .Some(bevy.ui_widgets.ListItem { selected,disabled }) })
+        row.refresh(mut w,hovered)?
+        let bg = if disabled { bevy.feathers.tokens.LISTROW_BG }
+            else if selected { bevy.feathers.tokens.LISTROW_BG_SELECTED }
+            else if hovered { bevy.feathers.tokens.LISTROW_BG_HOVER } else { bevy.feathers.tokens.LISTROW_BG }
+        let text = if disabled { bevy.feathers.tokens.LISTROW_TEXT_DISABLED } else { bevy.feathers.tokens.LISTROW_TEXT }
+        let node = w.get(row.id)?
+        assert node.theme.background == .Some(bg) && node.theme.inherited_text == .Some(text)
+        let .Some(.System(icon)) = w.entity_cursor(row.id) else { assert false; return }
+        assert icon == (if disabled { bevy.window.SystemCursorIcon.NotAllowed } else { bevy.window.SystemCursorIcon.Pointer })
+        assert bevy.a11y.describe(w,row.id) is .Some(info) && info.role == .ListItem && info.selected == .Some(selected) && info.disabled == disabled
+        w.clear_trackers()
+        row.refresh(mut w,hovered)?
+        assert !w.bundle_changed(row.id)
+    }
+}
+
+test "Feathers list view moves its non-pickable outline with visible focus and drops it on blur" {
+    let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let input = bevy.ui_widgets.UiInput.new(mut w,bevy.window.WindowMessages.new())?
+    let parent = w.spawn(bevy.ui.UiNode {})?
+    let list = FeathersListView.spawn(mut w,parent,mut input.focus)?
+    assert bevy.a11y.describe(w,list.id) is .Some(a) && a.role == .ListBox
+    assert w.get(list.inner)?.scroll_area && w.get(list.inner)?.style.overflow.y == .Scroll
+    assert w.get(list.bar.id)?.scrollbar is .Some(track) && track.target == list.inner
+    let first = FeathersListRow.spawn(mut w,list.inner,bevy.ui_widgets.ListItem {})?
+    let other = FeathersListRow.spawn(mut w,list.inner,bevy.ui_widgets.ListItem { selected: true })?
+    input.focus.set(list.id,.Navigated)
+    let _ = input.process_focus_changes(mut w)
+    input.visible.value = false
+    list.refresh(mut w,input)?
+    assert list.outline.is_none()
+    input.visible.value = true
+    list.refresh(mut w,input)?
+    let .Some(outline) = list.outline else { assert false; return }
+    assert w.parent(outline) == .Some(other.id) && w.pickable(outline) == .Some(bevy.picking.IGNORE)
+    assert w.get(outline)?.theme.border == .Some(bevy.feathers.tokens.FOCUS_RING.clone())
+    assert w.get(outline)?.layout_style is .Some(s) && s.border == bevy.ui.UiRect.all(.Px(2.0))
+    list.refresh(mut w,input)?
+    assert list.outline == .Some(outline)
+    let _ = w.modify(list.id,{ mut n,_ => n.list_box = .Some(bevy.ui_widgets.ListBox { active: .Some(first.id) }) })
+    list.refresh(mut w,input)?
+    assert !w.contains(outline)
+    let .Some(next) = list.outline else { assert false; return }
+    assert w.parent(next) == .Some(first.id)
+    input.focus.clear()
+    list.refresh(mut w,input)?
+    assert !w.contains(next) && list.outline.is_none()
+}

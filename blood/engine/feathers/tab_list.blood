@@ -1,0 +1,106 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq,bevy.reflect.TypePath)
+pub struct TabFillets { pub start: bool = true,pub end: bool = true }
+
+@derive(Copy,Eq)
+pub enum TabAdornment { Start,End }
+
+@derive(Copy,Eq)
+pub struct FeathersTabList { pub id: bevy.ecs.Entity }
+
+pub fn FeathersTabList.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,state: bevy.ui_widgets.TabList,fillets: TabFillets
+) -> FeathersTabList fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let vertical = state.orientation == .Vertical
+    let id = child(mut w,parent,bevy.ui.NodeStyle {
+        direction: if vertical { .Column } else { .Row },align_items: .Stretch,
+        height: bevy.ui.AxisStyle { min: .Px(if vertical { 24.0 } else { 28.0 }) },
+        padding: if vertical { bevy.ui.UiRect.px(3.0,0.0,8.0,8.0) } else { bevy.ui.UiRect.px(8.0,8.0,3.0,0.0) },
+        border: if vertical { bevy.ui.UiRect.px(1.0,0.0,1.0,1.0) } else { bevy.ui.UiRect.px(1.0,1.0,1.0,0.0) }
+    },.Px(0.0))?
+    let _ = w.modify(id,{ mut n,_ =>
+        n.tab_list = .Some(state)
+        n.tab_fillets = .Some(fillets)
+        if vertical { n.style.overflow.y = .Clip } else { n.style.overflow.x = .Clip }
+        n.theme = ThemeBinding {
+            background: .Some(bevy.feathers.tokens.TAB_STRIP_BG.clone()),
+            border: .Some(bevy.feathers.tokens.TAB_STRIP_BORDER.clone()),surface: .Some(.Base)
+        }
+    })
+    FeathersTabList { id }
+}
+
+/// A move uses a tab index after removing the dragged tab. Preserve
+/// unrelated children when converting it to a hierarchy insertion point.
+pub fn FeathersTabList.child_index(
+    list: FeathersTabList,w: bevy.ecs.World<bevy.ui.UiNode>,tab: bevy.ecs.Entity,index: u64
+) -> u64 {
+    let seen = 0u64
+    let pos = 0u64
+    let end = 0u64
+    let .Some(children) = w.children_view(list.id) else { return 0 }
+    for id in children[..] {
+        if id == tab { continue }
+        if (try w.get(id)) is .Ok(n) && n.tab.is_some() {
+            if seen == index { return pos }
+            seen += 1
+            end = pos+1
+        }
+        pos += 1
+    }
+    end
+}
+
+pub fn FeathersTabList.adornment(
+    list: FeathersTabList,mut w: bevy.ecs.World<bevy.ui.UiNode>,edge: TabAdornment
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,list.id,bevy.ui.NodeStyle { align_items: .Center,gap: bevy.ui.Val2.px(2.0,0.0),shrink: 0.0 },.Px(0.0))?
+    let _ = w.modify(id,{ mut n,_ => n.tab_adornment = .Some(edge) })
+    id
+}
+
+priv fn tab_margin(edge: TabAdornment,vertical: bool) -> bevy.ui.UiRect {
+    if edge == .End { return if vertical { bevy.ui.UiRect.top(.Auto) } else { bevy.ui.UiRect.left(.Auto) } }
+    if vertical { bevy.ui.UiRect.bottom(.Px(4.0)) } else { bevy.ui.UiRect.right(.Px(4.0)) }
+}
+
+pub fn FeathersTabList.refresh(
+    list: FeathersTabList,mut w: bevy.ecs.World<bevy.ui.UiNode>
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError } {
+    let strip = w.get(list.id)?
+    let .Some(state) = strip.tab_list else { return }
+    let token = if strip.tab_preview.is_empty() { bevy.feathers.tokens.TAB_STRIP_BORDER }
+        else { bevy.feathers.tokens.TAB_STRIP_BORDER_PREVIEW }
+    if !(strip.theme.border is .Some(old) && old == token) {
+        let _ = w.modify(list.id,{ mut n,_ => n.theme.border = .Some(token.clone()) })
+    }
+    let children = w.children(list.id)
+    let start: Vec<bevy.ecs.Entity> = []
+    let end: Vec<bevy.ecs.Entity> = []
+    for id in children {
+        let .Ok(node) = try w.get(id) else { continue }
+        let .Some(edge) = node.tab_adornment else { continue }
+        if edge == .Start { start.push(id) } else { end.push(id) }
+        let margin = tab_margin(edge,state.orientation == .Vertical)
+        if node.layout_style is .Some(s) && s.margin != margin {
+            let _ = w.modify(id,{ mut n,_ =>
+                if move n.layout_style.take() is .Some(style) {
+                    style.margin = margin.clone()
+                    n.layout_style = .Some(move style)
+                }
+            })
+        }
+    }
+    // Move starts from left to right, then ends from right to left.
+    for i in 0..start.len() {
+        if children[i] != start[i] { w.insert_child(list.id,i,start[i])? }
+    }
+    if end.is_empty() { return }
+    let ordered = w.children(list.id)
+    for k in 0..end.len() {
+        let i = end.len()-1-k
+        let pos = ordered.len()-1-k
+        if ordered[pos] != end[i] { w.insert_child(list.id,pos,end[i])? }
+    }
+}

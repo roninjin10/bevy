@@ -1,0 +1,87 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq)
+pub struct FeathersTabInsertionIndicator {
+    pub id: bevy.ecs.Entity
+    pub list: bevy.ecs.Entity
+    pub pointer_id: bevy.picking.PointerId
+}
+
+pub struct TabInsertionIndicators { pub entries: Vec<FeathersTabInsertionIndicator> = [] }
+
+pub fn TabInsertionIndicators.find(
+    indicators: TabInsertionIndicators,list: bevy.ecs.Entity,pointer: bevy.picking.PointerId
+) -> Option<bevy.ecs.Entity> {
+    for item in indicators.entries {
+        if item.list == list && item.pointer_id == pointer { return .Some(item.id) }
+    }
+    .None
+}
+
+priv fn indicator_style(vertical: bool,at_end: bool,empty: bool) -> bevy.ui.NodeStyle {
+    let edge = bevy.ui.Val.Px(if empty { 0.0 } else { -1.0 })
+    let style = bevy.ui.NodeStyle { position_type: .Absolute }
+    if vertical {
+        style.height.preferred = .Px(2.0)
+        style.inset.left = .Px(0.0)
+        style.inset.right = .Px(0.0)
+        if at_end { style.inset.bottom = edge } else { style.inset.top = edge }
+    } else {
+        style.width.preferred = .Px(2.0)
+        style.inset.top = .Px(0.0)
+        style.inset.bottom = .Px(0.0)
+        if at_end { style.inset.right = edge } else { style.inset.left = edge }
+    }
+    move style
+}
+
+priv fn indicator_active(w: bevy.ecs.World<bevy.ui.UiNode>,item: FeathersTabInsertionIndicator) -> bool {
+    if !w.contains(item.id) || !w.matches_default_filters(item.list) { return false }
+    let .Ok(strip) = try w.get(item.list) else { return false }
+    if strip.tab_fillets.is_none() || strip.tab_list.is_none() { return false }
+    for entry in strip.tab_preview {
+        if entry.pointer_id == item.pointer_id { return true }
+    }
+    false
+}
+
+pub fn TabInsertionIndicators.update(
+    mut indicators: TabInsertionIndicators,mut w: bevy.ecs.World<bevy.ui.UiNode>
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let keep: Vec<FeathersTabInsertionIndicator> = []
+    for item in indicators.entries {
+        if indicator_active(w,item) { keep.push(item) }
+        else { let _ = w.despawn(item.id) }
+    }
+    indicators.entries = move keep
+    let strips: Vec<bevy.ecs.Entity> = []
+    w.inspect(.Default,{ move id,n =>
+        if n.tab_fillets.is_some() && n.tab_list.is_some() && !n.tab_preview.is_empty() { strips.push(id) }
+    })
+    for list in strips {
+        let strip = w.get(list)?
+        let .Some(state) = strip.tab_list else { continue }
+        let previews = strip.tab_preview.clone()
+        let tabs: Vec<bevy.ecs.Entity> = []
+        for id in w.children(list) {
+            if (try w.get(id)) is .Ok(n) && n.tab.is_some() { tabs.push(id) }
+        }
+        for preview in previews {
+            let at_end = !tabs.is_empty() && preview.slot >= tabs.len()
+            let host = if tabs.is_empty() { list } else if at_end { tabs[tabs.len()-1] } else { tabs[preview.slot] }
+            let style = indicator_style(state.orientation == .Vertical,at_end,tabs.is_empty())
+            if indicators.find(list,preview.pointer_id) is .Some(id) {
+                if w.parent(id) != .Some(host) { w.add_child(host,id)? }
+                if !(w.get(id)?.layout_style is .Some(old) && old == style) {
+                    let _ = w.modify(id,{ mut n,_ => n.layout_style = .Some(style.clone()) })
+                }
+            } else {
+                let id = child(mut w,host,move style,.Px(0.0))?
+                errdefer { let _ = w.despawn(id) }
+                let _ = w.modify(id,{ mut n,_ => n.theme.background = .Some(bevy.feathers.tokens.TAB_INSERTION_INDICATOR.clone()) })
+                w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])?
+                indicators.entries.push(FeathersTabInsertionIndicator { id,list,pointer_id: preview.pointer_id })
+            }
+        }
+    }
+}

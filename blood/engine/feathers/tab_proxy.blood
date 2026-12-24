@@ -1,0 +1,77 @@
+namespace bevy.feathers
+
+priv fn clone_tab_caption(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,caption: bevy.ecs.Entity,proxy: bevy.ecs.Entity
+) fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let pending: Vec<(bevy.ecs.Entity,bevy.ecs.Entity)> = []
+    // A direct text caption is its own leaf. Otherwise unwrap the
+    // clipping container and retain each of its children in order.
+    let label = w.get(caption)?
+    if label.text.is_none() && label.text_spans.is_empty() {
+        for id in w.children(caption) {
+            if id != proxy { pending.push((id,proxy)) }
+        }
+    }
+    if pending.is_empty() { pending.push((caption,proxy)) }
+    let index = 0u64
+    while index < pending.len() {
+        let (source,parent) = pending[index]
+        index += 1
+        let node = w.get(source)?.to_owned()
+        node.theme.focus_indicator = false
+        node.theme.focus_within_indicator = false
+        if move node.layout_style.take() is .Some(style) {
+            style.shrink = 0.0
+            node.layout_style = .Some(move style)
+        }
+        let id = w.spawn(move node)?
+        errdefer { let _ = w.despawn(id) }
+        w.add_child(parent,id)?
+        w.insert_spatial(id,[.Visibility(.Inherited)])?
+        w.insert_picking(id,[.Pickable(bevy.picking.IGNORE)])?
+        for child_id in w.children(source) {
+            if child_id != proxy { pending.push((child_id,id)) }
+        }
+    }
+}
+
+pub fn FeathersTab.spawn_drag_proxy(
+    tab: FeathersTab,mut w: bevy.ecs.World<bevy.ui.UiNode>,mut input: bevy.ui_widgets.UiInput,
+    theme: ThemeProps,scale: f32
+) -> Option<bevy.ecs.Entity> needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.HierarchyError,bevy.ecs.ComponentError } {
+    let node = w.get(tab.id)?
+    let .Some(pointer) = node.tab_dragging else { return .None }
+    let .Some(source) = input.drag_source(w,tab.id,pointer) else { return .None }
+    let height = node.computed.size.y*node.computed.inverse_scale_factor
+    let radius = node.style.radius.clone()
+    let font = node.theme.font.clone()
+    let border = if node.layout_style is .Some(style) { style.border.clone() } else { bevy.ui.UiRect {} }
+    let proxy = child(mut w,source,bevy.ui.NodeStyle {
+        position_type: .Absolute,inset: bevy.ui.UiRect.new(.Px(0.0),.Auto,.Px(0.0),.Auto),
+        height: bevy.ui.AxisStyle { min: .Px(24.0),preferred: if height > 0.0 { .Px(height) } else { .Auto } },
+        align_items: .Center,padding: bevy.ui.UiRect.horizontal(.Px(10.0)),gap: bevy.ui.Val2.px(6.0,0.0),border
+    },.Px(0.0))?
+    errdefer { let _ = w.despawn(proxy) }
+    let outline = theme.color(bevy.feathers.tokens.TAB_DRAG_PROXY_OUTLINE)
+    let color = outline.to_linear()
+    let _ = w.modify(proxy,{ mut n,_ =>
+        n.global_z_index = .Some(200)
+        n.drag_proxy = .Some(bevy.ui_widgets.DragProxy { pointer_id: pointer,offset: bevy.math.Vec2.splat(10.0) })
+        n.style.radius = radius.clone()
+        n.style.outline = .Some(bevy.ui.Outline { color: outline })
+        n.paint.outline_color = color
+        n.box_shadow = [bevy.ui.ShadowStyle {
+            color: bevy.color.LinearRgba { red: 0.0,green: 0.0,blue: 0.0,alpha: 0.6 },
+            x_offset: .Px(0.0),y_offset: .Px(2.0),blur_radius: .Px(6.0)
+        }]
+        n.theme = ThemeBinding {
+            font: font.clone(),background: .Some(bevy.feathers.tokens.TAB_DRAG_PROXY_BG.clone()),
+            border: .Some(bevy.feathers.tokens.TAB_DRAG_PROXY_BORDER.clone()),
+            inherited_text: .Some(bevy.feathers.tokens.TAB_DRAG_PROXY_TEXT.clone())
+        }
+    })
+    clone_tab_caption(mut w,tab.caption,proxy)?
+    input.follow_drag_proxies(mut w,scale)?
+    .Some(proxy)
+}

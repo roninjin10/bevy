@@ -1,0 +1,67 @@
+namespace bevy.feathers
+
+@derive(Copy)
+priv enum TabEdge { Left,Right,Top,Bottom }
+
+priv fn place_fillet(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,edge: TabEdge,visible: bool,theme: ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError } {
+    let auto = bevy.ui.Val.Auto
+    let at = bevy.ui.Val.Px(0.0)
+    let offset = bevy.ui.Val.Px(-8.0)
+    let inset = match edge {
+        .Left => bevy.ui.UiRect.new(offset,auto,auto,at),
+        .Right => bevy.ui.UiRect.new(auto,offset,auto,at),
+        .Top => bevy.ui.UiRect.new(auto,at,offset,auto),
+        .Bottom => bevy.ui.UiRect.new(auto,at,auto,offset)
+    }
+    let corners: RoundedCorners = match edge {
+        .Left | .Top => .BottomRight,.Right => .BottomLeft,.Bottom => .TopRight
+    }
+    let size = bevy.ui.AxisStyle { preferred: .Px(8.0) }
+    let style = bevy.ui.NodeStyle {
+        position_type: .Absolute,display: if visible { .Flex } else { .None },
+        width: size.clone(),height: move size,inset
+    }
+    let node = w.get(id)?
+    let outer = theme.context_color(bevy.feathers.tokens.TAB_BG_SELECTED,node.theme_context).to_linear()
+    let radius = corners.to_border_radius(8.0)
+    if node.paint.outer_color == outer && node.style.radius == radius && node.layout_style is .Some(s) && s == style { return }
+    let _ = w.modify(id,{ mut n,_ =>
+        n.layout_style = .Some(style.clone())
+        n.style.radius = radius.clone()
+        n.paint.outer_color = outer
+    })
+}
+
+/// A selected tab flares into the panel along both neighboring edges.
+/// Absolute overlays and hidden siblings don't reserve flex space.
+pub fn FeathersTab.update_fillets(
+    tab: FeathersTab,mut w: bevy.ecs.World<bevy.ui.UiNode>,theme: ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError } {
+    let .Some(parent) = w.parent(tab.id) else { return }
+    let strip = w.get(parent)?
+    let .Some(list) = strip.tab_list else { return }
+    let .Some(layout) = strip.layout_style else { return }
+    let options = strip.tab_fillets ?? TabFillets {}
+    let node = w.get(tab.id)?
+    let selected = list.selected == .Some(tab.id) && node.tab_dragging.is_none() && node.tab is .Some(item) && !item.disabled
+    let before = false
+    let after = false
+    if selected && (!options.start || !options.end) && w.children_view(parent) is .Some(children) {
+        let found = false
+        for sibling in children[..] {
+            let .Ok(other) = try w.get(sibling) else { continue }
+            if other.display_none() || !(other.layout_style is .Some(s) && s.position_type != .Absolute) { continue }
+            if sibling == tab.id { found = true }
+            else if found { after = true; break }
+            else { before = true }
+        }
+        if !found { before = false }
+    }
+    if layout.direction.reverse() { std.mem.swap(mut before,mut after) }
+    let start: TabEdge = if !layout.direction.row() { .Top } else if layout.rtl { .Right } else { .Left }
+    let end: TabEdge = if !layout.direction.row() { .Bottom } else if layout.rtl { .Left } else { .Right }
+    place_fillet(mut w,tab.start,start,selected && (before || options.start),theme)?
+    place_fillet(mut w,tab.end,end,selected && (after || options.end),theme)?
+}

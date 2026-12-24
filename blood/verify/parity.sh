@@ -172,6 +172,7 @@ split_src=../crates/bevy_ui_widgets/src/split_pane.rs
     sed -n '/^    fn proposed_sizes(/,/^}/p' "$split_src"
 } > .blood/reference/split.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin split > .blood/reference/split.bin
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin pane_layout > .blood/reference/pane_layout.bin
 cursor_src=../crates/bevy_winit/src/cursor/custom_cursor.rs
 sed -n '/^pub(crate) fn calculate_effective_rect(/,/^}/p; /^pub(crate) fn extract_rgba_pixels(/,/^}/p; /^pub(crate) fn extract_and_transform_rgba_pixels(/,/^}/p; /^pub(crate) fn transform_hotspot(/,/^}/p' "$cursor_src" | sed 's/bytemuck::cast_ref::<\[u8; 4\], f32>(chunk)/f32::from_ne_bytes(*chunk)/;s/ops::round/f32::round/' > .blood/reference/cursor_image.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin cursor_image > .blood/reference/cursor_image.bin
