@@ -108,6 +108,39 @@ cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir ver
     sed -n '/^pub enum BlurSetting {/,/^}/p; /^impl BlurSetting {/,/^}/p; /^fn bokeh_normalization(/,/^}/p; /^struct ComputedBlurRegion {/,/^}/p; /^impl ComputedBlurRegion {/,/^}/p; /^pub struct BlurRegionCamera</,/^}/p; /^impl<const N: usize> BlurRegionCamera<N> {/,/^}/p' ../crates/bevy_ui_render/src/blur.rs
 } > .blood/reference/blur.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin blur > .blood/reference/blur.bin
+slider=../crates/bevy_ui_widgets/src/slider.rs
+{
+    echo '#[derive(Clone, Copy, Default)]'
+    sed -n '/^pub enum SliderOrientation {/,/^}/p; /^impl SliderOrientation {/,/^}/p' "$slider"
+    echo '#[derive(Clone, Copy, Default)]'
+    sed -n '/^pub enum TrackClick {/,/^}/p; /^pub struct Slider {/,/^}/p; /^pub struct SliderRange {/,/^}/p; /^impl SliderRange {/,/^}/p; /^pub struct SliderPrecision(/p; /^impl SliderPrecision {/,/^}/p; /^pub struct SliderDragState {/,/^}/p' "$slider"
+    echo 'impl UiGlobalTransform {'
+    sed -n '/^    pub fn try_inverse(/,/^    }/p' ../crates/bevy_ui/src/ui_transform.rs
+    echo '} impl ComputedNode {'
+    sed -n '/^    pub fn normalize_point(/,/^    }/p' ../crates/bevy_ui/src/ui_node.rs
+    echo '} macro_rules! press_value { ($slider:ident,$node:ident,$transform:ident,$press:ident,$node_target:ident,$ui_scale:ident,$range:ident,$precision:ident,$thumb_size:ident,$value:ident,$step:ident,$out:ident) => {{'
+    echo 'let (slider,node,transform,press,node_target,ui_scale,range,precision,thumb_size,value,step) = ($slider,$node,$transform,$press,$node_target,$ui_scale,$range,$precision,$thumb_size,$value,$step);'
+    sed -n '/^        let is_vertical = slider.orientation/p; /^        let Some(normalized_pos)/,/^        });/p' "$slider"
+    echo '*$out = new_value; }}; }'
+    echo 'macro_rules! drag_value { ($slider:ident,$node:ident,$transform:ident,$ui_scale:ident,$range:ident,$precision:ident,$thumb_size:ident,$drag:ident,$distance:ident) => {{'
+    echo 'let (slider,node,transform,ui_scale,range,precision,thumb_size,drag,distance) = ($slider,$node,$transform,$ui_scale,$range,$precision,$thumb_size,$drag,$distance);'
+    sed -n '/^    let is_vertical = slider.orientation/,/^    let distance = transform.transform_vector2/p; /^    let slider_size = if is_vertical/,/^    );/p' "$slider"
+    echo 'rounded_value }}; }'
+} > .blood/reference/slider.rs
+widget_dir=../crates/bevy_ui_widgets/src
+{
+    echo 'fn radio(key: &Key, radio_buttons: &[(u8,bool)], selected: &mut u8) { let event = key;'
+    sed -n '/^fn radio_group_on_key_input(/,/^}/p' "$widget_dir/radio.rs" |
+        sed -n '/^        if event.state/,/^            let key_code =/p; /^            if radio_buttons.is_empty()/,/^            let (next_id, _) =/p'
+    echo '*selected = next_id; } }'
+    echo 'fn button(input_event: &Key, disabled: bool) -> u8 { if !disabled {'
+    sed -n '/^fn button_on_key_event(/,/^}/p' "$widget_dir/button.rs" | sed -n '/^        if !input_event.repeat/,/^        {$/p'
+    echo 'return 1; } } 0 }'
+    echo 'fn checkbox(event: &Key, is_checked: bool) -> u8 {'
+    sed -n '/^fn checkbox_on_key_input(/,/^}/p' "$widget_dir/checkbox.rs" | sed -n '/^        if event.state/,/^        {$/p; s/^                value: \(.*\),$/return (\1) as u8;/p'
+    echo '} 255 }'
+} > .blood/reference/control_keys.rs
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin slider > .blood/reference/slider.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi

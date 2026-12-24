@@ -1,0 +1,178 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct Activate { pub entity: bevy.ecs.Entity }
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct SetChecked { pub entity: bevy.ecs.Entity, pub checked: bool }
+
+@derive(Copy, Eq, bevy.reflect.TypePath, bevy.ecs.EntityEvent)
+pub struct ToggleChecked { pub entity: bevy.ecs.Entity }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub enum ControlKind { Button, Checkbox, RadioButton, RadioGroup }
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct Control {
+    pub kind: ControlKind
+    pub checked: bool = false
+    pub disabled: bool = false
+    pub pressed: bool = false
+    pub activate_on_press: bool = false
+}
+
+pub fn attach_control(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, control: Control, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let _ = world.get(id)?
+    if control.kind != .RadioButton && !world.has_component(id, bevy.ecs.FOCUSABLE) {
+        world.insert_focus(id, [.Focusable], mut focus)?
+    }
+    let _ = world.modify(id, { mut node, _ => node.control = .Some(control) })
+}
+
+priv fn checked_change(id: bevy.ecs.Entity, value: bool) -> ValueChange<bool> {
+    ValueChange { source: id, value, is_final: true }
+}
+
+priv fn activate_control(
+    c: Control, id: bevy.ecs.Entity, world: bevy.ecs.World<bevy.ui.UiNode>
+) -> WidgetResponse {
+    if c.disabled { return WidgetResponse.Consume }
+    match c.kind {
+        .Button => .Activate(Activate { entity: id }),
+        .Checkbox => .Checkbox(checked_change(id, !c.checked)),
+        .RadioButton => {
+            if c.checked { return WidgetResponse.Consume }
+            let cursor = world.parent(id)
+            while cursor is .Some(parent) {
+                if world.matches_default_filters(parent) && (try world.get(parent)) is .Ok(n) &&
+                    n.control is .Some(group) && group.kind == .RadioGroup { break }
+                cursor = world.parent(parent)
+            }
+            .Radio(id, cursor)
+        },
+        .RadioGroup => .Propagate
+    }
+}
+
+priv fn control_pointer(
+    mut c: Control, event: bevy.picking.PointerEvent, world: bevy.ecs.World<bevy.ui.UiNode>,
+    mut focus: bevy.input_focus.InputFocus, mut visible: bevy.input_focus.InputFocusVisible
+) -> WidgetResponse {
+    if c.kind == .RadioGroup { return .Propagate }
+    let id = event.entity
+    match event.kind {
+        .Press { button, .. } => {
+            if button != .Primary { return .Propagate }
+            if c.kind == .Checkbox {
+                focus.set(id, .Pressed)
+                visible.value = false
+            }
+            if !c.disabled && !c.pressed {
+                c.pressed = true
+                if c.activate_on_press { return activate_control(c, id, world) }
+            }
+        },
+        .Click { button, .. } => {
+            if button != .Primary || (c.kind != .Button && c.activate_on_press) { return .Propagate }
+            if !c.activate_on_press && (c.kind != .Button || c.pressed) { return activate_control(c, id, world) }
+        },
+        .Release { button, .. } => {
+            if button != .Primary { return .Propagate }
+            if !c.disabled { c.pressed = false }
+        },
+        .DragEnd { .. } | .Cancel(_) => { if !c.disabled { c.pressed = false } },
+        _ => return .Propagate
+    }
+    WidgetResponse.Consume
+}
+
+priv fn control_key(
+    c: Control, id: bevy.ecs.Entity, key: bevy.input.KeyboardInput, world: bevy.ecs.World<bevy.ui.UiNode>
+) -> WidgetResponse {
+    if key.repeat || key.state != .Pressed { return .Propagate }
+    let code = key.key_code
+    if c.kind != .RadioGroup {
+        if c.disabled && c.kind != .RadioButton { return .Propagate }
+        if code == .Enter || code == .NumpadEnter || code == .Space { return activate_control(c, id, world) }
+        return .Propagate
+    }
+    if code != .ArrowUp && code != .ArrowDown && code != .ArrowLeft && code != .ArrowRight && code != .Home && code != .End {
+        return .Propagate
+    }
+    let enabled: Vec<bevy.ecs.Entity> = []
+    let current: Option<u64> = .None
+    descendants(world, id, { child, node =>
+        if node.control is .Some(r) && r.kind == .RadioButton && !r.disabled {
+            if r.checked && current.is_none() { current = .Some(enabled.len()) }
+            enabled.push(child)
+        }
+        true
+    })
+    if enabled.is_empty() { return WidgetResponse.Consume }
+    let index = current ?? enabled.len()
+    let last = enabled.len() - 1
+    let next = match code {
+        .Home => 0u64,
+        .End => last,
+        .ArrowUp | .ArrowLeft => if index == 0 || index > last { last } else { index - 1 },
+        _ => if index >= last { 0u64 } else { index + 1 }
+    }
+    if index == next { return WidgetResponse.Consume }
+    .Radio(enabled[next], .Some(id))
+}
+
+priv fn change_checked(
+    world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, requested: Option<bool>
+) -> Option<ValueChange<bool>> {
+    if !world.matches_default_filters(id) { return .None }
+    let .Ok(node) = try world.get(id) else { return .None }
+    let c = node.control?
+    if c.kind != .Checkbox || c.disabled || requested == .Some(c.checked) { return .None }
+    .Some(checked_change(id, !c.checked))
+}
+
+pub fn UiWidgets.set_checked(
+    plugin: UiWidgets, world: bevy.ecs.World<bevy.ui.UiNode>, request: SetChecked
+) -> Option<ValueChange<bool>> {
+    let result: Option<ValueChange<bool>> = .None
+    let event = request
+    world.trigger_entity(mut event, { mut on, mut e =>
+        if on.observer() == plugin.check_observer { result = change_checked(world, e.entity, .Some(e.checked)) }
+    })
+    result
+}
+
+pub fn UiWidgets.toggle_checked(
+    plugin: UiWidgets, world: bevy.ecs.World<bevy.ui.UiNode>, request: ToggleChecked
+) -> Option<ValueChange<bool>> {
+    let result: Option<ValueChange<bool>> = .None
+    let event = request
+    world.trigger_entity(mut event, { mut on, mut e =>
+        if on.observer() == plugin.toggle_observer { result = change_checked(world, e.entity, .None) }
+    })
+    result
+}
+
+priv fn update_check(mut world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, kind: ControlKind, checked: bool) {
+    let .Ok(node) = try world.get(id) else { return }
+    let .Some(c) = node.control else { return }
+    if c.kind != kind || c.checked == checked { return }
+    c.checked = checked
+    let _ = world.modify(id, { mut n, _ => n.control = .Some(c) })
+}
+
+/// Opt-in self-update. Like Bevy, group navigation visits descendants
+/// while the stock update observer changes only direct radio children.
+pub fn WidgetResponse.self_update(r: WidgetResponse, mut world: bevy.ecs.World<bevy.ui.UiNode>) {
+    if r is .Slider(e) { let _ = slider_self_update(mut world, e) }
+    if r is .Checkbox(e) { update_check(mut world, e.source, .Checkbox, e.value) }
+    if r.selected() is .Some(e) {
+        let .Ok(node) = try world.get(e.source) else { return }
+        let .Some(group) = node.control else { return }
+        if group.kind != .RadioGroup { return }
+        let children = world.children(e.source)
+        for child in children { update_check(mut world, child, .RadioButton, child == e.value) }
+    }
+}

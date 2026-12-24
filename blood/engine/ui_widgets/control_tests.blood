@@ -1,0 +1,163 @@
+namespace bevy.ui_widgets
+
+priv fn control_event(id: bevy.ecs.Entity, click: bool) -> bevy.picking.PointerEvent from {} {
+    let hit = bevy.picking.HitData { camera: id, depth: 0.0 }
+    slider_pointer(id, if click {
+        .Click { button: .Primary, hit, count: 1, duration: bevy.time.Duration {} }
+    } else { .Press { button: .Primary, hit, count: 1 } })
+}
+
+test "UI control button requires press, activates once on press and clears after drag or cancel" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut world)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let visible = bevy.input_focus.InputFocusVisible { value: true }
+    let captures = bevy.picking.PointerCaptureMap.new()
+    let id = world.spawn(bevy.ui.UiNode {})?
+    attach_control(mut world, id, Control { kind: .Button }, mut focus)?
+    let click = control_event(id, true)
+    let down = control_event(id, false)
+    assert widgets.pointer(mut world, click, mut captures, mut focus, mut visible, 1.0) == .Consume
+    assert widgets.pointer(mut world, down, mut captures, mut focus, mut visible, 1.0) == .Consume
+    assert widgets.pointer(mut world, click, mut captures, mut focus, mut visible, 1.0) == .Activate(Activate { entity: id })
+    let end = slider_pointer(id, .DragEnd { button: .Secondary, distance: bevy.math.Vec2.splat(0.0) })
+    assert widgets.pointer(mut world, end, mut captures, mut focus, mut visible, 1.0) == .Consume
+    assert world.get(id)?.control is .Some(up) && !up.pressed
+    attach_control(mut world, id, Control { kind: .Button, activate_on_press: true }, mut focus)?
+    assert widgets.pointer(mut world, down, mut captures, mut focus, mut visible, 1.0) is .Activate(_)
+    assert widgets.pointer(mut world, down, mut captures, mut focus, mut visible, 1.0) == .Consume
+    assert widgets.pointer(mut world, click, mut captures, mut focus, mut visible, 1.0) == .Consume
+    end.kind = .Cancel(bevy.picking.HitData { camera: id, depth: 1.0 })
+    let _ = widgets.pointer(mut world, end, mut captures, mut focus, mut visible, 1.0)
+    assert world.get(id)?.control is .Some(after) && !after.pressed
+}
+
+test "UI control checkbox bubbles child press, focuses and updates only on request" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut world)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let visible = bevy.input_focus.InputFocusVisible { value: true }
+    let captures = bevy.picking.PointerCaptureMap.new()
+    let id = world.spawn(bevy.ui.UiNode {})?
+    let icon = world.spawn(bevy.ui.UiNode {})?
+    world.add_child(id, icon)?
+    attach_control(mut world, id, Control { kind: .Checkbox }, mut focus)?
+    let _ = widgets.pointer(mut world, control_event(icon, false), mut captures, mut focus, mut visible, 1.0)
+    assert focus.is_focused(id) && !visible.value
+    let result = widgets.pointer(mut world, control_event(icon, true), mut captures, mut focus, mut visible, 1.0)
+    assert result.checked() == .Some(ValueChange { source: id, value: true, is_final: true })
+    assert world.get(id)?.control is .Some(before) && !before.checked
+    result.self_update(mut world)
+    assert world.get(id)?.control is .Some(after) && after.checked
+    assert widgets.set_checked(world, SetChecked { entity: id, checked: true }).is_none()
+    assert widgets.toggle_checked(world, ToggleChecked { entity: id }) is .Some(toggle) && !toggle.value
+    assert widgets.set_checked(world, SetChecked { entity: id, checked: false }) == widgets.toggle_checked(world, ToggleChecked { entity: id })
+    let keys = bevy.input.KeyboardMessages.new()
+    let reader = keys.keys.cursor()
+    let key = keystroke(.NumpadEnter, .Enter, .None)
+    let _ = keys.keys.write(key.clone())
+    key.repeat = true
+    let _ = keys.keys.write(move key)
+    let events = widgets.keyboard(world, mut focus, keys.keys, mut reader)
+    assert events.len() == 1 && events[0].checked() is .Some(uncheck) && !uncheck.value
+    attach_control(mut world, id, Control { kind: .Checkbox, disabled: true }, mut focus)?
+    assert widgets.toggle_checked(world, ToggleChecked { entity: id }).is_none()
+    assert widgets.pointer(mut world, control_event(icon, true), mut captures, mut focus, mut visible, 1.0).checked().is_none()
+}
+
+test "UI control radio group sends paired changes and cycles enabled buttons in descendant order" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut world)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let visible = bevy.input_focus.InputFocusVisible {}
+    let captures = bevy.picking.PointerCaptureMap.new()
+    let group = world.spawn(bevy.ui.UiNode {})?
+    attach_control(mut world, group, Control { kind: .RadioGroup }, mut focus)?
+    let ids: Vec<bevy.ecs.Entity> = []
+    for i in 0..4 {
+        let child = world.spawn(bevy.ui.UiNode {})?
+        world.add_child(group, child)?
+        attach_control(mut world, child, Control { kind: .RadioButton, disabled: i == 1 }, mut focus)?
+        ids.push(child)
+    }
+    let result = widgets.pointer(mut world, control_event(ids[2], true), mut captures, mut focus, mut visible, 1.0)
+    assert result.checked() == .Some(ValueChange { source: ids[2], value: true, is_final: true })
+    assert result.selected() == .Some(ValueChange { source: group, value: ids[2], is_final: true })
+    result.self_update(mut world)
+    assert widgets.pointer(mut world, control_event(ids[2], true), mut captures, mut focus, mut visible, 1.0).selected().is_none()
+    focus.set(ids[2], .Navigated)
+    let keys = bevy.input.KeyboardMessages.new()
+    let reader = keys.keys.cursor()
+    let codes: Vec<bevy.input.KeyCode> = [.ArrowLeft, .ArrowUp, .Home, .ArrowRight, .End, .ArrowDown]
+    let expected = [0u64, 3, 0, 2, 3, 0]
+    for i in 0..codes.len() {
+        let _ = keys.keys.write(keystroke(codes[i], .Enter, .None))
+        let changes = widgets.keyboard(world, mut focus, keys.keys, mut reader)
+        assert changes.len() == 1 && changes[0].selected() is .Some(e) && e.value == ids[expected[i]]
+        changes[0].self_update(mut world)
+        for j in 0..ids.len() {
+            assert world.get(ids[j])?.control is .Some(radio) && radio.checked == (expected[i] == j)
+        }
+    }
+    let _ = keys.keys.write(keystroke(.Space, .Space, .None))
+    assert widgets.keyboard(world, mut focus, keys.keys, mut reader)[0].selected() is .Some(r) && r.value == ids[2]
+}
+
+test "UI control radio emits the child change before the group selection and keeps nested group scope" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut world)?
+    let focus = bevy.input_focus.InputFocus.new()
+    let visible = bevy.input_focus.InputFocusVisible {}
+    let captures = bevy.picking.PointerCaptureMap.new()
+    let outer = world.spawn(bevy.ui.UiNode { control: .Some(Control { kind: .RadioGroup }) })?
+    let group = world.spawn(bevy.ui.UiNode { control: .Some(Control { kind: .RadioGroup }) })?
+    let id = world.spawn(bevy.ui.UiNode { control: .Some(Control { kind: .RadioButton, activate_on_press: true }) })?
+    world.add_child(outer, group)?
+    world.add_child(group, id)?
+    let choice = world.observe(bevy.reflect.TypeId.of<ValueChange<bool>>(), [id])?
+    let selection = world.observe(bevy.reflect.TypeId.of<ValueChange<bevy.ecs.Entity>>(), [group])?
+    let _ = world.observe(bevy.reflect.TypeId.of<ValueChange<bevy.ecs.Entity>>(), [outer])?
+    let result = widgets.pointer(mut world, control_event(id, false), mut captures, mut focus, mut visible, 1.0)
+    let count = 0u64
+    result.emit(world, { mut on, event =>
+        if count == 0 {
+            assert on.observer() == choice && event is .Checked(c) && c.value && c.source == id
+        } else {
+            assert on.observer() == selection && event is .Selected(s) && s.value == id && s.source == group
+        }
+        count += 1
+    })
+    assert count == 2
+    result.self_update(mut world)
+    assert world.get(id)?.control is .Some(c) && c.checked
+    let second = widgets.pointer(mut world, control_event(id, true), mut captures, mut focus, mut visible, 1.0)
+    assert second == .Propagate
+}
+
+test "UI control dispatch distinguishes button activation and scalar changes" {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = UiWidgets.install(mut world)?
+    let button = world.spawn(bevy.ui.UiNode { control: .Some(Control { kind: .Button }) })?
+    let slider = world.spawn(bevy.ui.UiNode { slider: .Some(Slider {}) })?
+    let focus = bevy.input_focus.InputFocus.from_entity(button)
+    let button_id = world.observe(bevy.reflect.TypeId.of<Activate>(), [button])?
+    let scalar_id = world.observe(bevy.reflect.TypeId.of<ValueChange<f32>>(), [slider])?
+    let keys = bevy.input.KeyboardMessages.new()
+    let reader = keys.keys.cursor()
+    let _ = keys.keys.write(keystroke(.Space, .Space, .None))
+    let result = widgets.keyboard(world, mut focus, keys.keys, mut reader)
+    let count = 0u64
+    result[0].emit(world, { mut on, e =>
+        assert on.observer() == button_id && e is .Activate(a) && a.entity == button
+        count += 1
+    })
+    focus.set(slider, .Navigated)
+    let _ = keys.keys.write(keystroke(.ArrowRight, .ArrowRight, .None))
+    let responses = widgets.keyboard(world, mut focus, keys.keys, mut reader)
+    responses[0].emit(world, { mut on, e =>
+        assert on.observer() == scalar_id && e is .Slider(s) && s.value == 1.0
+        count += 1
+    })
+    responses[0].self_update(mut world)
+    assert count == 2 && world.get(slider)?.slider is .Some(s) && s.value == 1.0
+}

@@ -1,0 +1,96 @@
+namespace bevy.ui_widgets
+
+@derive(Copy, Eq, bevy.reflect.TypePath)
+pub struct SliderDragState { pub dragging: bool = false, priv offset: f32 = 0.0 }
+
+pub struct SliderGeometry {
+    pub node: bevy.ui.ComputedNode
+    pub transform: bevy.math.Affine2 = bevy.math.Affine2 {}
+    pub target_scale: f32 = 1.0
+    pub ui_scale: f32 = 1.0
+    pub thumb_size: bevy.math.Vec2 = bevy.math.Vec2 { x: 0.0, y: 0.0 }
+}
+
+priv fn axis_size(vertical: bool, size: bevy.math.Vec2) -> f32 { if vertical { size.y } else { size.x } }
+
+priv fn rounded(s: Slider, v: f32) -> f32 {
+    if s.precision is .Some(p) { p.round(v) } else { v }
+}
+
+pub fn Slider.click_value(s: Slider, geo: SliderGeometry, point: bevy.math.Vec2) -> Option<f32> {
+    if geo.ui_scale <= 0.0 || geo.target_scale <= 0.0 { return .None }
+    let p = point.scale(geo.target_scale).div(bevy.math.Vec2.splat(geo.ui_scale))
+    let local = geo.node.normalize_point(geo.transform, p)?
+    let vertical = s.orientation.is_vertical(geo.node)
+    let size = axis_size(vertical, geo.node.size)
+    let thumb = axis_size(vertical, geo.thumb_size)
+    let track = size - thumb
+    let t = if vertical { 0.5f32 - local.y } else { local.x + 0.5 }
+    let value = if track > 0.0 { (t * size - thumb * 0.5) * s.range.span() / track + s.range.start }
+        else { s.range.center() }
+    let result = match s.track_click {
+        .Drag => return .None,
+        .Step => {
+            let step = s.step?
+            if value < s.value { s.value - step } else { s.value + step }
+        },
+        .Snap => rounded(s, value)
+    }
+    .Some(s.range.clamp(result))
+}
+
+pub fn Slider.drag_value(s: Slider, geo: SliderGeometry, distance: bevy.math.Vec2) -> f32 {
+    let vertical = s.orientation.is_vertical(geo.node)
+    let delta = bevy.math.Vec2.new(distance.x / geo.ui_scale, -distance.y / geo.ui_scale)
+    let offset = axis_size(vertical, geo.transform.transform_vector(delta))
+    let track = axis_size(vertical, geo.node.size) - axis_size(vertical, geo.thumb_size)
+    let size = (track * geo.node.inverse_scale_factor).max(1.0)
+    let span = s.range.span()
+    let value = if span > 0.0 { s.drag.offset + offset * span / size } else { s.range.start + span * 0.5 }
+    s.range.clamp(rounded(s, value))
+}
+
+pub fn Slider.pointer(
+    mut s: Slider, geo: SliderGeometry, event: bevy.picking.PointerEvent, mut capture: bevy.picking.PointerCaptureMap
+) -> WidgetResponse {
+    let source = event.entity
+    let response: WidgetResponse = .Consume
+    match event.kind {
+        .Press { button, .. } => {
+            if button != .Primary || s.step.is_none() { return .Propagate }
+            if !s.disabled {
+                s.pressed = true
+                if s.click_value(geo, event.location.position) is .Some(value) {
+                    response = .Slider(ValueChange { source, value, is_final: false })
+                }
+            }
+        },
+        .DragStart { button, hit } => {
+            if button != .Primary { return .Propagate }
+            if !s.disabled {
+                s.drag = SliderDragState { dragging: true, offset: s.value }
+                capture.capture(event.pointer_id, source, hit)
+            }
+        },
+        .Drag { distance, .. } | .DragEnd { distance, .. } => {
+            let is_final = event.kind is .DragEnd { .. }
+            if s.drag.dragging {
+                if !s.disabled && geo.ui_scale > 0.0 {
+                    response = .Slider(ValueChange { source, value: s.drag_value(geo, distance), is_final })
+                }
+                if is_final {
+                    s.pressed = false
+                    s.drag.dragging = false
+                    let _ = capture.release(event.pointer_id)
+                }
+            }
+        },
+        .Release { button, .. } => {
+            if button != .Primary { return .Propagate }
+            if !s.disabled { s.pressed = false }
+        },
+        .Cancel(_) => { if !s.disabled { s.pressed = false } },
+        _ => return .Propagate
+    }
+    response
+}

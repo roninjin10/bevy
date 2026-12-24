@@ -1,0 +1,148 @@
+namespace bevy.ui_widgets
+
+/// Entity observers for the UI world. Applications decide how to apply
+/// each change, so a controlled slider can validate it before committing.
+@derive(Copy)
+pub struct UiWidgets {
+    priv pointer_observer: bevy.ecs.Entity
+    priv keyboard_observer: bevy.ecs.Entity
+    priv check_observer: bevy.ecs.Entity
+    priv toggle_observer: bevy.ecs.Entity
+    priv set_observer: bevy.ecs.Entity
+}
+
+pub fn UiWidgets.install(mut world: bevy.ecs.World<bevy.ui.UiNode>) -> UiWidgets fails { bevy.ecs.EntityError } {
+    let pointer_observer = world.add_observer(bevy.reflect.TypeId.of<bevy.picking.PointerEvent>())?
+    errdefer { let _ = world.despawn(pointer_observer) }
+    let keyboard_observer = world.add_observer(bevy.reflect.TypeId.of<bevy.input_focus.FocusedInput<bevy.input.KeyboardInput>>())?
+    errdefer { let _ = world.despawn(keyboard_observer) }
+    let set_observer = world.add_observer(bevy.reflect.TypeId.of<SetSliderValue>())?
+    errdefer { let _ = world.despawn(set_observer) }
+    let check_observer = world.add_observer(bevy.reflect.TypeId.of<SetChecked>())?
+    errdefer { let _ = world.despawn(check_observer) }
+    let toggle_observer = world.add_observer(bevy.reflect.TypeId.of<ToggleChecked>())?
+    UiWidgets { pointer_observer, keyboard_observer, set_observer, check_observer, toggle_observer }
+}
+
+pub fn attach_slider(
+    mut world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, slider: Slider, mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError, bevy.ecs.ComponentError } {
+    let _ = world.get(id)?
+    if !world.has_component(id, bevy.ecs.FOCUSABLE) { world.insert_focus(id, [.Focusable], mut focus)? }
+    let _ = world.modify(id, { mut node, _ => node.slider = .Some(slider) })
+}
+
+pub fn slider_self_update(mut world: bevy.ecs.World<bevy.ui.UiNode>, event: ValueChange<f32>) -> bool {
+    let .Ok(node) = try world.get(event.source) else { return false }
+    let .Some(slider) = node.slider else { return false }
+    slider.self_update(event)
+    world.modify(event.source, { mut n, _ => n.slider = .Some(slider) })
+}
+
+priv fn descendants(
+    world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity, visit: (bevy.ecs.Entity, bevy.ui.UiNode) -> bool
+) {
+    let pending = world.children(id)
+    let i = 0u64
+    while i < pending.len() {
+        let child = pending[i]
+        i += 1
+        if !world.matches_default_filters(child) { continue }
+        if (try world.get(child)) is .Ok(node) && !visit(child, node) { return }
+        if world.children_view(child) is .Some(more) {
+            for j in 0..more.len() { pending.push(more[j]) }
+        }
+    }
+}
+
+priv fn slider_thumb_size(world: bevy.ecs.World<bevy.ui.UiNode>, id: bevy.ecs.Entity) -> bevy.math.Vec2 {
+    let size = bevy.math.Vec2.splat(0.0)
+    descendants(world, id, { _, node =>
+        if !node.slider_thumb { return true }
+        size = node.computed.size
+        false
+    })
+    size
+}
+
+pub fn UiWidgets.pointer(
+    plugin: UiWidgets, mut world: bevy.ecs.World<bevy.ui.UiNode>, event: bevy.picking.PointerEvent,
+    mut captures: bevy.picking.PointerCaptureMap, mut focus: bevy.input_focus.InputFocus,
+    mut visible: bevy.input_focus.InputFocusVisible, ui_scale: f32
+) -> WidgetResponse {
+    let result: WidgetResponse = .Propagate
+    let update: Option<(bevy.ecs.Entity, Slider)> = .None
+    let pressed: Option<(bevy.ecs.Entity, Control)> = .None
+    event.trigger(world, { mut on, mut e =>
+        if on.observer() != plugin.pointer_observer || !world.matches_default_filters(e.entity) { return }
+        let .Ok(node) = try world.get(e.entity) else { return }
+        if node.slider_thumb && e.kind is .Press { button: .Primary, .. } {
+            result = .Consume
+            on.propagate(false)
+            return
+        }
+        if node.control is .Some(c) {
+            result = control_pointer(mut c, e, world, mut focus, mut visible)
+            if result != .Propagate { on.propagate(false) }
+            if node.control != .Some(c) { pressed = .Some((e.entity, c)) }
+            return
+        }
+        let .Some(s) = node.slider else { return }
+        let geo = SliderGeometry {
+            node: node.computed.clone(), transform: node.global.affine, ui_scale,
+            target_scale: 1.0 / node.computed.inverse_scale_factor, thumb_size: slider_thumb_size(world, e.entity)
+        }
+        result = s.pointer(geo, e, mut captures)
+        if result != .Propagate { on.propagate(false) }
+        if node.slider != .Some(s) { update = .Some((e.entity, s)) }
+    })
+    if pressed is .Some((id, control)) {
+        let _ = world.modify(id, { mut node, _ => node.control = .Some(control) })
+    }
+    if update is .Some((id, slider)) {
+        let _ = world.modify(id, { mut node, _ => node.slider = .Some(slider) })
+    }
+    result
+}
+
+pub fn UiWidgets.set_value(
+    plugin: UiWidgets, world: bevy.ecs.World<bevy.ui.UiNode>, event: SetSliderValue
+) -> Option<ValueChange<f32>> {
+    let change: Option<ValueChange<f32>> = .None
+    let request = event
+    world.trigger_entity(mut request, { mut on, mut e =>
+        if on.observer() != plugin.set_observer || !world.matches_default_filters(e.entity) { return }
+        let .Ok(node) = try world.get(e.entity) else { return }
+        if node.slider is .Some(s) { change = s.set_value(e) }
+    })
+    change
+}
+
+pub fn UiWidgets.keyboard(
+    plugin: UiWidgets, world: bevy.ecs.World<bevy.ui.UiNode>, mut focus: bevy.input_focus.InputFocus,
+    keys: bevy.ecs.Messages<bevy.input.KeyboardInput>, mut reader: bevy.ecs.MessageCursor<bevy.input.KeyboardInput>
+) -> Vec<WidgetResponse> from {} {
+    let changes: Vec<WidgetResponse> = []
+    let events = bevy.input_focus.dispatch_windowed_focused_input(world, mut focus, keys, mut reader)
+    for event in move events {
+        event.trigger(world, { mut on, mut e =>
+            let id = e.focused_entity
+            if on.observer() != plugin.keyboard_observer || !world.matches_default_filters(id) { return }
+            let .Ok(node) = try world.get(id) else { return }
+            if node.control is .Some(c) {
+                let response = control_key(c, id, e.input, world)
+                if response != .Propagate {
+                    on.propagate(false)
+                    if response != .Consume { changes.push(response) }
+                }
+                return
+            }
+            let .Some(s) = node.slider else { return }
+            if s.key(id, e.input.key_code, e.input.state) is .Some(change) {
+                changes.push(.Slider(change))
+                on.propagate(false)
+            }
+        })
+    }
+    move changes
+}

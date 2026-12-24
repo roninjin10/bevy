@@ -1,0 +1,131 @@
+namespace parity
+
+priv fn ui_slider(data: [u8]) needs { std.sys.Stdio } fails { VerificationError, std.sys.IoError } {
+    if data.len() != 96256 { fail .UiSliderMismatch }
+    let at = 0u64
+    let id = bevy.ecs.PLACEHOLDER
+    let captures = bevy.picking.PointerCaptureMap.new()
+    let start = bevy.picking.PointerEvent {
+        entity: id, pointer_id: .Mouse, location: bevy.picking.Location {
+            target: .Window(id), position: bevy.math.Vec2.splat(0.0)
+        }, kind: .DragStart { button: .Primary, hit: bevy.picking.HitData { camera: id, depth: 0.0 } }
+    }
+    for i in 0..8192 {
+        let s = bevy.ui_widgets.Slider {
+            track_click: match i % 3 { 0 => .Drag, 1 => .Step, _ => .Snap },
+            orientation: match i / 3 % 3 { 0 => .Auto, 1 => .Horizontal, _ => .Vertical },
+            value: (i % 45).to_f32() - 3.0, step: .Some(1.25),
+            range: bevy.ui_widgets.SliderRange.new(-12.0, -12.0 + (i % 127).to_f32()),
+            precision: if i % 7 == 0 { .None } else { .Some(bevy.ui_widgets.SliderPrecision { digits: (i % 6).to_i32() - 2 }) }
+        }
+        let scale = (1 + i / 5 % 4).to_f32() * 0.5
+        let geo = bevy.ui_widgets.SliderGeometry {
+            node: bevy.ui.ComputedNode { size: bevy.math.Vec2.new((i % 113).to_f32(), (i % 79).to_f32()), inverse_scale_factor: 1.0 / scale },
+            transform: bevy.math.Affine2 { x: bevy.math.Vec2.new((i % 4).to_f32(), 0.0),
+                y: bevy.math.Vec2.new(0.25, 1.0), translation: bevy.math.Vec2.new(40.0, 20.0) },
+            target_scale: scale, ui_scale: (1 + i % 5).to_f32() * 0.5, thumb_size: bevy.math.Vec2.splat((i % 17).to_f32())
+        }
+        let point = bevy.math.Vec2.new((i % 97).to_f32(), (i % 59).to_f32())
+        let distance = bevy.math.Vec2.new((i % 19).to_f32() - 10.0, (i % 13).to_f32() - 6.0)
+        let click = s.click_value(geo, point) ?? -999.0
+        let _ = s.pointer(geo, start, mut captures)
+        for actual in [click, s.drag_value(geo, distance)] {
+            let expected = std.f32.from_bits(std.bytes.load_u32_le(data, at))
+            if expected != actual {
+                std.sys.Stdio.write_out("Slider $i byte $at expected $expected got $actual\n")?
+                fail .UiSliderMismatch
+            }
+            at += 4
+        }
+    }
+    let compared: Option<()> = try compare_controls(data[at..])
+    if compared.is_none() { fail .UiSliderMismatch }
+}
+
+priv fn compare_controls(data: [u8]) needs { std.sys.Stdio } fails {
+    VerificationError, std.sys.IoError, bevy.ecs.EntityError, bevy.ecs.HierarchyError
+} {
+    let world = bevy.ecs.World.new<bevy.ui.UiNode>()?
+    let widgets = bevy.ui_widgets.UiWidgets.install(mut world)?
+    let window = world.spawn_empty()?
+    let group = world.spawn(bevy.ui.UiNode { control: .Some(bevy.ui_widgets.Control { kind: .RadioGroup }) })?
+    let radio: Vec<bevy.ecs.Entity> = []
+    for _ in 0..4 {
+        let id = world.spawn(bevy.ui.UiNode {})?
+        world.add_child(group, id)?
+        radio.push(id)
+    }
+    let button = world.spawn(bevy.ui.UiNode {})?
+    let checkbox = world.spawn(bevy.ui.UiNode {})?
+    let keys = bevy.input.KeyboardMessages.new()
+    let reader = keys.keys.cursor()
+    let codes: Vec<bevy.input.KeyCode> = [.ArrowLeft, .ArrowUp, .ArrowRight, .ArrowDown, .Home, .End, .Space, .Enter, .NumpadEnter, .Tab]
+    for i in 0..10240 {
+        for j in 0..4 {
+            let bit = 1u64 << j
+            let c = bevy.ui_widgets.Control {
+                kind: .RadioButton, disabled: (i & bit) == 0, checked: ((i / 16) & bit) != 0
+            }
+            let _ = world.modify(radio[j], { mut n, _ => n.control = .Some(c) })
+        }
+        let key = bevy.input.KeyboardInput {
+            key_code: codes[i / 256 % 10], logical_key: .Enter, text: .None,
+            repeat: i / 2560 % 2 != 0, state: if i < 5120 { .Pressed } else { .Released }, window
+        }
+        let actual = [255u8, 0, 255]
+        let targets = [group, button, checkbox]
+        for k in 0..3 {
+            if k > 0 {
+                let c = bevy.ui_widgets.Control {
+                    kind: if k == 1 { .Button } else { .Checkbox }, disabled: i % 2 == 0, checked: i / 16 % 2 != 0
+                }
+                let _ = world.modify(targets[k], { mut n, _ => n.control = .Some(c) })
+            }
+            let focus = bevy.input_focus.InputFocus.from_entity(targets[k])
+            let _ = keys.keys.write(key.clone())
+            let events = widgets.keyboard(world, mut focus, keys.keys, mut reader)
+            keys.keys.clear()
+            if events.is_empty() { continue }
+            if events.len() != 1 {
+                std.sys.Stdio.write_out("Unexpected event for control $k at key case $i (events.len())\n")?
+                fail .UiSliderMismatch
+            }
+            let e = events[0]
+            if k == 0 {
+                let .Some(selected) = e.selected() else {
+                    std.sys.Stdio.write_out("Unexpected event for control $k at key case $i (.Some(selected))\n")?
+                    fail .UiSliderMismatch
+                }
+                if selected.source != group || !selected.is_final {
+                    std.sys.Stdio.write_out("Unexpected event for control $k at key case $i (selected.source)\n")?
+                    fail .UiSliderMismatch
+                }
+                actual[0] = 254
+                for j in 0..4 { if radio[j] == selected.value { actual[0] = j.to_u8() } }
+            } else if k == 1 {
+                if e is .Activate(a) && a.entity == button { actual[1] = 1 } else {
+                    std.sys.Stdio.write_out("Unexpected event for control $k at key case $i (e.activate)\n")?
+                    fail .UiSliderMismatch
+                }
+            } else {
+                let .Some(change) = e.checked() else {
+                    std.sys.Stdio.write_out("Unexpected event for control $k at key case $i (.Some(change))\n")?
+                    fail .UiSliderMismatch
+                }
+                if change.source != checkbox || !change.is_final {
+                    std.sys.Stdio.write_out("Unexpected event for control $k at key case $i (change.source)\n")?
+                    fail .UiSliderMismatch
+                }
+                actual[2] = if change.value { 1 } else { 0 }
+            }
+        }
+        for k in 0..3 {
+            let expected = data[3*i+k]
+            if expected != actual[k] {
+                let got = actual[k]
+                std.sys.Stdio.write_out("Control $k key case $i expected $expected got $got\n")?
+                fail .UiSliderMismatch
+            }
+        }
+    }
+}
