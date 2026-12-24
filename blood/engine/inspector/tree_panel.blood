@@ -1,0 +1,155 @@
+namespace bevy.inspector
+
+/// The UI has a separate entity allocator. A scene ID and a row ID with
+/// the same bits still belong to different worlds.
+pub struct EntityTreePanel {
+    pub id: bevy.ecs.Entity
+    pub search: bevy.feathers.FeathersTextInput
+    pub note: bevy.ecs.Entity
+    pub tree: bevy.feathers.FeathersTreeView
+    pub header: bevy.feathers.FeathersTreeItem
+    priv decorations: Map<bevy.ecs.Entity,TreeDecoration>
+    priv heading: TreeDecoration
+    priv rows: Map<bevy.ecs.Entity,bevy.feathers.FeathersTreeItem>
+    priv eyes: Map<bevy.ecs.Entity,bevy.ecs.Entity>
+    priv eye_targets: Map<bevy.ecs.Entity,bevy.ecs.Entity>
+    priv targets: Map<bevy.ecs.Entity,bevy.ecs.Entity>
+}
+
+pub fn EntityTreePanel.spawn(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) -> EntityTreePanel from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = subpane(mut ui,parent,"Entities",280.0)?
+    errdefer { let _ = ui.despawn(id) }
+    let frame = filter_body(mut ui,id,mut focus,"Filter...","Filter entities")?
+    let body = frame.body
+    let search = move frame.search
+    let note = row_label(mut ui,body,"")?
+    bevy.feathers.show_flex(mut ui,note,false)?
+    let tree = scrolling_tree(mut ui,body)?
+    let header = bevy.feathers.FeathersTreeItem.spawn(mut ui,tree.inner,
+        bevy.ui_widgets.TreeItem { expandable: true,expanded: true },mut focus)?
+    let heading_style = decorate(mut ui,header)?
+    bevy.feathers.show_flex(mut ui,heading_style.dot,false)?
+    caption_node(mut ui,header.caption,"Local")
+    let _ = ui.modify(header.id,{ mut node,_ => node.accessible_label = .Some("Local") })
+    EntityTreePanel {
+        id,search: move search,note,tree,header,heading: heading_style,
+        rows: Map.new(),targets: Map.new(),eyes: Map.new(),eye_targets: Map.new(),decorations: Map.new()
+    }
+}
+
+pub fn EntityTreePanel.decoration(panel: EntityTreePanel,id: bevy.ecs.Entity) -> Option<TreeDecoration> {
+    panel.decorations.lookup(id)
+}
+
+pub fn EntityTreePanel.row(panel: EntityTreePanel,id: bevy.ecs.Entity) -> Option<bevy.feathers.FeathersTreeItem> {
+    panel.rows.lookup(id)
+}
+
+pub fn EntityTreePanel.respond(
+    panel: EntityTreePanel,mut tree: EntityTree,response: bevy.ui_widgets.WidgetResponse
+) -> Option<bevy.ecs.Entity> {
+    match response {
+        .Tree(change) if change.tree == panel.tree.id => {
+            if change.selection is .Some(row) { return panel.targets.lookup(row) }
+        },
+        .TreeExpand(change) if change.tree == panel.tree.id => {
+            if panel.targets.lookup(change.item) is .Some(id) { tree.set_expanded(id,change.expanded) }
+        },
+        _ => {},
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct RowContainer { id: bevy.ecs.Entity,index: u64 = 1 }
+
+priv fn update_branch(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,branch: bevy.feathers.FeathersTreeItem,row: EntityRow
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    let .Some(item) = ui.get(branch.id)?.tree_item else { fail .MissingComponent }
+    if item.expandable != row.expandable || item.expanded != row.expanded {
+        item.expandable = row.expandable
+        item.expanded = row.expanded
+        let _ = ui.modify(branch.id,{ mut node,_ => node.tree_item = .Some(item) })
+    }
+    if !(ui.get(branch.id)?.accessible_label is .Some(label) && label == row.label) {
+        let _ = ui.modify(branch.id,{ mut node,_ => node.accessible_label = .Some(row.label.clone()) })
+        caption_node(mut ui,branch.caption,row.label)
+    }
+    let token = if row.hidden { bevy.feathers.tokens.LISTROW_TEXT_DISABLED } else { bevy.feathers.tokens.LISTROW_TEXT }
+    if !(ui.get(branch.caption)?.theme.inherited_text is .Some(old) && old == token) {
+        let _ = ui.modify(branch.caption,{ mut node,_ => node.theme.inherited_text = .Some(token.clone()) })
+    }
+}
+
+pub fn EntityTreePanel.sync(
+    mut panel: EntityTreePanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,tree: EntityTree,
+    selection: Option<bevy.ecs.Entity>,mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let note = tree.note()
+    bevy.feathers.show_flex(mut ui,panel.note,note.is_some())?
+    if note is .Some(text) { update_caption(mut ui,panel.note,text)? }
+    let parents: Vec<RowContainer> = [RowContainer { id: panel.header.children }]
+    let kept = Set.new<bevy.ecs.Entity>()
+    let selected: Option<bevy.ecs.Entity> = .None
+    for row in tree.rows {
+        let container = parents[row.depth]
+        let branch = match panel.row(row.entity) {
+            .Some(existing) => existing,
+            .None => {
+                let added = bevy.feathers.FeathersTreeItem.spawn(mut ui,container.id,bevy.ui_widgets.TreeItem {},mut focus)?
+                errdefer { let _ = ui.despawn(added.id) }
+                panel.decorations.insert(row.entity,decorate(mut ui,added)?)
+                panel.rows.insert(row.entity,added)
+                panel.targets.insert(added.id,row.entity)
+                added
+            },
+        }
+        let _ = kept.insert(row.entity)
+        if selection == .Some(row.entity) { selected = .Some(branch.id) }
+        update_branch(mut ui,branch,row)?
+        sync_eye(mut panel,mut ui,row,branch.header,mut focus)?
+        let .Some(style) = panel.decoration(row.entity) else { fail .MissingComponent }
+        bevy.feathers.show_flex(mut ui,style.dot,!row.expandable)?
+        if !(ui.children_view(container.id) is .Some(items) && container.index < items.len() && items[container.index] == branch.id) {
+            ui.insert_child(container.id,container.index,branch.id)?
+        }
+        parents[row.depth].index += 1
+        let next = RowContainer { id: branch.children }
+        if parents.len() == row.depth+1 { parents.push(next) }
+        else { parents[row.depth+1] = next }
+    }
+    // Reparent survivors before recursively despawning any former ancestor.
+    for id in panel.rows.keys() {
+        if kept.contains(id) { continue }
+        let .Some(old) = panel.rows.remove(id) else { continue }
+        forget_eye(mut panel,mut ui,id,mut focus)
+        let _ = panel.decorations.remove(id)
+        let _ = panel.targets.remove(old.id)
+        if focus.is_focused(old.id) { focus.clear() }
+        let _ = ui.despawn(old.id)
+    }
+    bevy.ui_widgets.tree_view_self_update(mut ui,bevy.ui_widgets.ValueChange {
+        source: panel.tree.id,value: selected,is_final: true
+    })
+    bevy.ui_widgets.update_tree_views(mut ui,mut focus)?
+}
+
+pub fn EntityTreePanel.refresh(
+    panel: EntityTreePanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    panel.tree.bar.refresh(mut ui,input.hovered(ui,panel.tree.bar.thumb))?
+    panel.header.refresh(mut ui,input.hovered(ui,panel.header.header),theme,input.focus,input.visible)?
+    let .Some(view) = ui.get(panel.tree.id)?.tree_view else { fail .MissingComponent }
+    let parent: Option<bevy.ecs.Entity> = match view.selected { .Some(id) => ui.parent(id),.None => .None }
+    guide_style(mut ui,panel.header,panel.heading,parent)?
+    for id in panel.rows.keys_view() {
+        let .Some(row) = panel.row(id) else { fail .MissingComponent }
+        let .Some(style) = panel.decoration(id) else { fail .MissingComponent }
+        row.refresh(mut ui,input.hovered(ui,row.header),theme,input.focus,input.visible)?
+        guide_style(mut ui,row,style,parent)?
+    }
+}

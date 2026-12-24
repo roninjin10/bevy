@@ -1,0 +1,136 @@
+namespace bevy.image
+
+@derive(Copy)
+priv struct PathSpan {
+    first: bool
+    a: bevy.math.Vec2
+    d: bevy.math.Vec2
+    controls: Option<(bevy.math.Vec2,bevy.math.Vec2)> = .None
+}
+
+@derive(Copy)
+priv struct Intercept { y: i64,x: i64,winding: i32 }
+
+priv fn add_edge(mut crossings: Vec<Intercept>,x0: i64,y0: i64,x1: i64,y1: i64,limit: i64) fails { SvgError } {
+    if y0 == y1 { return }
+    let forward = y1 > y0
+    let low = if forward { y0 } else { y1 }
+    let left = if forward { x0 } else { x1 }
+    let top = (low+32) >> 6
+    let bottom = std.num.min((std.num.max(y0,y1)+32) >> 6,limit)
+    if bottom <= top || bottom <= 0 { return }
+    let slope = ((x1-x0)*65536)/(y1-y0)
+    let first = (left+((slope*(top*64+32-low)) >> 16))*1024
+    let row = std.num.max(0i64,top)
+    while row < bottom {
+        if crossings.len() >= 4194304 { fail .Allocation }
+        crossings.push(Intercept {
+            y: row,x: (first+(row-top)*slope+32768) >> 16,winding: if forward { 1 } else { -1 }
+        })
+        row += 1
+    }
+}
+
+priv fn path_axis(a: f32,b: f32,c: f32,d: f32) -> CubicAxis {
+    CubicAxis { a: (a*256.0).to_i64(),b: (b*256.0).to_i64(),c: (c*256.0).to_i64(),d: (d*256.0).to_i64() }
+}
+
+priv fn emit_span(
+    mut events: Vec<Intercept>,a: bevy.math.Vec2,d: bevy.math.Vec2,
+    controls: Option<(bevy.math.Vec2,bevy.math.Vec2)>,limit: i64
+) fails { SvgError } {
+    let .Some((b,c)) = controls else {
+        add_edge(mut events,(a.x*256.0).to_i64(),(a.y*256.0).to_i64(),(d.x*256.0).to_i64(),(d.y*256.0).to_i64(),limit)?
+        return
+    }
+    let x = path_axis(a.x,b.x,c.x,d.x)
+    let y = path_axis(a.y,b.y,c.y,d.y)
+    let steps = cubic_steps(x,y)
+    let last_x = x.a
+    let last_y = y.a
+    for k in 1..steps.to_u64()+1 {
+        let next_x = cubic_at(x,k.to_i64(),steps)
+        let next_y = cubic_at(y,k.to_i64(),steps)
+        add_edge(mut events,last_x,last_y,next_x,next_y,limit)?
+        last_x = next_x
+        last_y = next_y
+    }
+}
+
+priv fn fixed_point(p: bevy.math.Vec2) -> bool {
+    p.x.abs() <= 1048576.0 && p.y.abs() <= 1048576.0
+}
+
+/// Sort edge crossings in quarter-pixel rows and accumulate nonzero winding.
+/// The last full subrow contributes 63 so full coverage is exactly 255.
+priv fn scan_path(
+    mut data: Vec<u8>,layout: SvgRasterLayout,path: FilledPath,color: [u8;4]
+) -> bool fails { SvgError } {
+    let events: Vec<Intercept> = []
+    let limit = layout.height.to_i64()*4
+    let t = layout.transform
+    let start = bevy.math.Vec2.splat(0.0)
+    let previous = start
+    for span in path.spans {
+        let a = t.transform_point(span.a)
+        let d = t.transform_point(span.d)
+        if !fixed_point(a) || !fixed_point(d) { return false }
+        if span.first {
+            emit_span(mut events,previous,start,.None,limit)?
+            start = a
+        }
+        let controls: Option<(bevy.math.Vec2,bevy.math.Vec2)> = .None
+        if span.controls is .Some((p,q)) {
+            let b = t.transform_point(p)
+            let c = t.transform_point(q)
+            if !fixed_point(b) || !fixed_point(c) { return false }
+            controls = .Some((b,c))
+        }
+        emit_span(mut events,a,d,controls,limit)?
+        previous = d
+    }
+    emit_span(mut events,previous,start,.None,limit)?
+    scan_events(mut data,layout,move events,color)
+    true
+}
+
+priv fn scan_events(mut data: Vec<u8>,layout: SvgRasterLayout,move events: Vec<Intercept>,color: [u8;4]) {
+    events.sort_by({ a,b => if a.y == b.y { a.x.cmp(b.x) } else { a.y.cmp(b.y) } })
+    let width = layout.width.to_u64()
+    let coverage_row = Vec.zeroed_u8(width)
+    let i = 0u64
+    while i < events.len() {
+        let row = events[i].y/4
+        let lo = width
+        let hi = 0u64
+        while i < events.len() && events[i].y/4 == row {
+            let y = events[i].y
+            let winding = 0i32
+            let left = 0i64
+            while i < events.len() && events[i].y == y {
+                let right = std.num.min(width.to_i64()*4,std.num.max(0i64,events[i].x))
+                if winding != 0 && right > left {
+                    let first = left.to_u64()/4
+                    let end = (right.to_u64()+3)/4
+                    lo = std.num.min(lo,first)
+                    hi = std.num.max(hi,end)
+                    for x in first..end {
+                        let l = x.to_i64()*4
+                        let n = std.num.min(l+4,right)-std.num.max(l,left)
+                        let weight = if n == 4 && y%4 == 3 { 63u8 } else { (n*16).to_u8() }
+                        coverage_row[x] = coverage_row[x].saturating_add(weight)
+                    }
+                }
+                winding += events[i].winding
+                left = right
+                i += 1
+            }
+        }
+        if lo < hi {
+            for x in lo..hi {
+                over_pixel(mut data,(row.to_u64()*width+x)*4,color,coverage_row[x].to_f32()/255.0)
+                coverage_row[x] = 0
+            }
+        }
+    }
+}

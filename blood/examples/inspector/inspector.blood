@@ -1,7 +1,7 @@
 namespace inspector
 
-priv const WIDTH: u32 = 640
-priv const HEIGHT: u32 = 1024
+priv const WIDTH: u32 = 1200
+priv const HEIGHT: u32 = 1440
 priv const SCALE: f32 = 2.0
 
 @derive(Copy)
@@ -33,6 +33,10 @@ priv struct Inspector {
     world: bevy.ecs.World<Component>
     registry: bevy.ecs.ComponentRegistry<Component>
     id: bevy.ecs.Entity
+    fill: bevy.ecs.Entity
+    tree: bevy.inspector.EntityTree
+    browser: Option<bevy.inspector.EntityTreePanel> = .None
+    priorities: bevy.dev_tools.LabelResolutionRegistry
     theme: bevy.feathers.ThemeProps
     sources: bevy.inspector.InspectorSources
     panel: Option<bevy.inspector.DetailsPanel> = .None
@@ -40,7 +44,7 @@ priv struct Inspector {
     labels: Map<bevy.ecs.Entity,str>
 }
 
-priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
     let world = bevy.ecs.World.new<Component>()?
     let id = world.spawn_typed([
         .Lamp(Lamp { tint: bevy.color.Srgba.rgba_u8(255,191,102,255) }),
@@ -49,8 +53,26 @@ priv fn demo() -> Inspector needs { bevy.color.ColorMath } fails { bevy.ecs.Enti
             aim: Coordinates { x: 0.0,y: 0.0,z: 0.0 }
         })
     ])?
+    let rig = world.spawn_empty()?
+    world.insert_input(rig,[.Name("Studio lights")])?
+    world.add_child(rig,id)?
+    let fill = world.spawn_typed([.Lamp(Lamp {
+        name: "Fill light",intensity: 240.0,beam: .Wide,tint: bevy.color.Srgba.rgba_u8(143,193,255,255)
+    })])?
+    world.insert_input(fill,[.Name("Fill light")])?
+    world.add_child(rig,fill)?
+    let rim = world.spawn_typed([.Lamp(Lamp {
+        name: "Rim light",intensity: 400.0,beam: .Point,tint: bevy.color.Srgba.rgba_u8(246,183,251,255)
+    })])?
+    world.insert_input(rim,[.Name("Rim light")])?
+    world.add_child(rig,rim)?
+    for light in [rig,id,fill,rim] { world.insert_spatial(light,[.Visibility(.Inherited)])? }
+    let tree = bevy.inspector.EntityTree.new()
+    tree.set_expanded(rig,true)
+    let priorities = bevy.dev_tools.LabelResolutionRegistry.defaults()
+    priorities.register(bevy.reflect.TypeId.of<Lamp>(),bevy.dev_tools.USER)
     Inspector {
-        world: move world,id,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
+        world: move world,id,fill,tree: move tree,priorities: move priorities,registry: bevy.ecs.ComponentRegistry.new<Component>()?,
         theme: bevy.feathers.create_dark_theme(),sources: bevy.inspector.InspectorSources.local(),labels: Map.new()
     }
 }
@@ -61,6 +83,12 @@ impl ui_example.Scene for Example {
             title: "Inspector",path: ".blood/inspector.png",interactive: true,width: WIDTH,height: HEIGHT,scale: SCALE,
             icons: [ui_example.SvgDocument {
                 id: bevy.asset.AssetId.default_id<bevy.image.Svg>(),path: "../crates/bevy_feathers/src/assets/icons/chevron-right.svg"
+            },ui_example.SvgDocument {
+                id: bevy.inspector.FILTER_ICON,path: "../crates/bevy_inspector/src/assets/icons/filter.svg"
+            },ui_example.SvgDocument {
+                id: bevy.inspector.EYE,path: "../crates/bevy_inspector/src/assets/icons/eye.svg"
+            },ui_example.SvgDocument {
+                id: bevy.inspector.EYE_CLOSED,path: "../crates/bevy_inspector/src/assets/icons/eye-closed.svg"
             }]
         }
     }
@@ -96,6 +124,7 @@ priv fn update(
             width: bevy.ui.AxisStyle { preferred: .Percent(100.0) },height: bevy.ui.AxisStyle { preferred: .Percent(100.0) }
         }) })?
         w.insert_spatial(root,[.Visibility(.Inherited)])?
+        state.browser = .Some(bevy.inspector.EntityTreePanel.spawn(mut w,root,mut input.focus)?)
         state.panel = .Some(bevy.inspector.DetailsPanel.spawn(mut w,root,bevy.asset.AssetId.default_id<bevy.image.Svg>())?)
     }
     let .Some(panel) = move state.panel.take() else { fail .MissingComponent }
@@ -108,6 +137,16 @@ priv fn update(
     let edits = panel.input(mut w,mut input,state.theme,SCALE,events)?
     for edit in edits {
         if (try panel.index.apply_edit(mut state.world,state.registry,state.sources,edit)) is .Err(_) { fail .MissingComponent }
+    }
+    if move state.browser.take() is .Some(browser) {
+        for event in events {
+            if browser.toggle_eye(mut state.world,event) { continue }
+            if browser.respond(mut state.tree,event) is .Some(target) { state.id = target }
+        }
+        state.tree.sync(state.world,state.registry.types,state.priorities,[],browser.search.field.input.value(),.Some(state.id))
+        browser.sync(mut w,state.tree,.Some(state.id),mut input.focus)?
+        browser.refresh(mut w,input,state.theme)?
+        state.browser = .Some(move browser)
     }
     let selected = bevy.inspector.InspectableEntity { entity: state.id }
     panel.refresh(mut w,state.world,state.registry,.Some(selected),state.clock,mut input.focus)?
@@ -127,6 +166,10 @@ priv fn update(
 
 impl ui_example.FrameSystem for Inspector {
     fn visit_fields(mut state: Self,visit: (mut bevy.feathers.FeathersTextInput,bevy.feathers.ThemeProps) -> ()) {
+        if move state.browser.take() is .Some(browser) {
+            visit(mut browser.search,state.theme)
+            state.browser = .Some(move browser)
+        }
         if move state.panel.take() is .Some(panel) {
             panel.visit_fields(state.theme,visit)
             state.panel = .Some(move panel)

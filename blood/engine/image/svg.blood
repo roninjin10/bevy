@@ -2,7 +2,7 @@ namespace bevy.image
 
 pub enum SvgSelector { Document, ElementById(str) }
 
-priv enum SvgGeometry { Rectangle, Circle, Stroke(RoundStroke) }
+priv enum SvgGeometry { Rectangle, Circle, Ring(f32,bevy.math.Vec2,f32,f32), Path(FilledPath), Stroke(RoundStroke) }
 
 priv struct SvgShape {
     id: str
@@ -68,6 +68,10 @@ priv fn svg_root(tag: SvgTag) -> Svg fails { SvgError } {
 priv struct SvgPaint {
     color: [u8;4] = [0,0,0,255]
     fill: [u8;4] = [0,0,0,255]
+    stroke: [u8;4] = [0,0,0,0]
+    width: f32 = 1.0
+    round_cap: bool = false
+    round_join: bool = false
     hidden: bool = false
 }
 
@@ -79,12 +83,16 @@ priv fn tag_paint(tag: SvgTag,parent: SvgPaint) -> SvgPaint fails { SvgError } {
     if tag.attrs.contains("transform") { fail .Unsupported }
     if tag.attrs.get_view("color") is .Some(value) { paint.color = svg_color(value,parent.color)? }
     if tag.attrs.get_view("fill") is .Some(value) { paint.fill = svg_color(value,paint.color)? }
+    if tag.attrs.get_view("stroke") is .Some(value) { paint.stroke = svg_color(value,paint.color)? }
+    if tag.attrs.get_view("stroke-linecap") is .Some(value) { paint.round_cap = value == "round" }
+    if tag.attrs.get_view("stroke-linejoin") is .Some(value) { paint.round_join = value == "round" }
+    paint.width = attribute_number(tag,"stroke-width",paint.width)?
     paint
 }
 
 priv fn svg_draw(mut svg: Svg,tag: SvgTag,paint: SvgPaint) fails { SvgError } {
     if paint.hidden || tag.name == "g" { return }
-    if tag.name == "path" { stroke_path(mut svg,tag,paint)?; return }
+    if tag.name == "path" { draw_path(mut svg,tag,paint)?; return }
     let geometry = SvgGeometry.Rectangle
     let start = bevy.math.Vec2.splat(0.0)
     let size = bevy.math.Vec2.splat(0.0)
@@ -101,11 +109,20 @@ priv fn svg_draw(mut svg: Svg,tag: SvgTag,paint: SvgPaint) fails { SvgError } {
         },
         _ => { fail .Unsupported }
     }
-    if size.x <= 0.0 || size.y <= 0.0 || paint.fill[3] == 0 { return }
+    if size.x <= 0.0 || size.y <= 0.0 { return }
     let min = svg.viewport.transform_point(start)
     let max = svg.viewport.transform_point(start.add(size))
     let id = tag.attrs.lookup("id") ?? ""
-    svg.shapes.push(SvgShape { id: move id,geometry: move geometry,bounds: bevy.math.Rect { min,max },color: paint.fill })
+    let bounds = bevy.math.Rect { min,max }
+    let ring = geometry is .Circle && paint.stroke[3] != 0 && paint.width > 0.0
+    if paint.fill[3] != 0 {
+        svg.shapes.push(SvgShape { id: id.clone(),geometry: move geometry,bounds,color: paint.fill })
+    }
+    if ring {
+        let width = paint.width*svg.viewport.x.x
+        let inner = ((bounds.width()-width)*0.5).max(0.0)
+        svg.shapes.push(SvgShape { id: move id,geometry: .Ring(inner,start.add(size.scale(0.5)),size.x*0.5,paint.width*0.5),bounds: bounds.inflate(width*0.5),color: paint.stroke })
+    }
 }
 
 pub fn Svg.parse(bytes: [u8]) -> Svg from {} fails { SvgError } {

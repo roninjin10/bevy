@@ -1,0 +1,114 @@
+namespace bevy.inspector
+
+pub struct QueryPanel {
+    pub id: bevy.ecs.Entity
+    pub search: bevy.feathers.FeathersTextInput
+    pub status: bevy.ecs.Entity
+    pub note: bevy.ecs.Entity
+    pub tree: bevy.feathers.FeathersTreeView
+    priv rows: Map<bevy.ecs.Entity,bevy.feathers.FeathersTreeItem>
+    priv targets: Map<bevy.ecs.Entity,bevy.ecs.Entity>
+}
+
+priv fn status_line(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = row_label(mut ui,parent,"")?
+    let _ = ui.modify(id,{ mut node,_ =>
+        node.theme.font = .Some(bevy.feathers.InheritableFont.sans(13.0))
+        node.theme.inherited_text = .Some(bevy.feathers.tokens.LISTROW_TEXT_DISABLED.clone())
+        if move node.layout_style.take() is .Some(style) {
+            style.padding = bevy.ui.UiRect.axes(.Px(8.0),.Px(2.0))
+            node.layout_style = .Some(move style)
+        }
+    })
+    bevy.feathers.show_flex(mut ui,id,false)?
+    id
+}
+
+priv fn show_line(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,text: Option<str>
+) fails { bevy.ecs.EntityError } {
+    bevy.feathers.show_flex(mut ui,id,text.is_some())?
+    if text is .Some(content) { update_caption(mut ui,id,content)? }
+}
+
+pub fn QueryPanel.spawn(
+    mut ui: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,mut focus: bevy.input_focus.InputFocus
+) -> QueryPanel from {} fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = subpane(mut ui,parent,"Query",280.0)?
+    errdefer { let _ = ui.despawn(id) }
+    let frame = filter_body(mut ui,id,mut focus,"Components...","Query components")?
+    let body = frame.body
+    let search = move frame.search
+    let status = status_line(mut ui,body)?
+    let note = status_line(mut ui,body)?
+    let tree = scrolling_tree(mut ui,body)?
+    QueryPanel { id,search: move search,note,status,tree,rows: Map.new(),targets: Map.new() }
+}
+
+pub fn QueryPanel.row(panel: QueryPanel,id: bevy.ecs.Entity) -> Option<bevy.feathers.FeathersTreeItem> {
+    panel.rows.lookup(id)
+}
+
+/// The outer option identifies events handled here. The inner one can
+/// explicitly clear the shared selection.
+pub fn QueryPanel.respond(panel: QueryPanel,response: bevy.ui_widgets.WidgetResponse) -> Option<Option<bevy.ecs.Entity>> {
+    if response is .Tree(change) && change.tree == panel.tree.id {
+        if change.selection is .Some(row) { return .Some(panel.targets.lookup(row)) }
+        return .Some(.None)
+    }
+    .None
+}
+
+pub fn QueryPanel.sync(
+    mut panel: QueryPanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,list: InspectorQueryList,
+    selection: Option<bevy.ecs.Entity>,mut focus: bevy.input_focus.InputFocus
+) fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    show_line(mut ui,panel.status,list.status)?
+    show_line(mut ui,panel.note,list.note)?
+    let kept = Set.new<bevy.ecs.Entity>()
+    let selected: Option<bevy.ecs.Entity> = .None
+    for index in 0..list.rows.len() {
+        let item = list.rows[index]
+        let row = match panel.row(item.entity) {
+            .Some(existing) => existing,
+            .None => {
+                let added = bevy.feathers.FeathersTreeItem.spawn(mut ui,panel.tree.inner,bevy.ui_widgets.TreeItem {},mut focus)?
+                panel.rows.insert(item.entity,added)
+                panel.targets.insert(added.id,item.entity)
+                added
+            },
+        }
+        let _ = kept.insert(item.entity)
+        if selection == .Some(item.entity) { selected = .Some(row.id) }
+        if !(ui.get(row.id)?.accessible_label is .Some(old) && old == item.label) {
+            let _ = ui.modify(row.id,{ mut n,_ => n.accessible_label = .Some(item.label.clone()) })
+            caption_node(mut ui,row.caption,item.label)
+        }
+        if !(ui.children_view(panel.tree.inner) is .Some(children) && index < children.len() && children[index] == row.id) {
+            ui.insert_child(panel.tree.inner,index,row.id)?
+        }
+    }
+    for id in panel.rows.keys() {
+        if kept.contains(id) { continue }
+        let .Some(old) = panel.rows.remove(id) else { continue }
+        let _ = panel.targets.remove(old.id)
+        if focus.is_focused(old.id) { focus.clear() }
+        let _ = ui.despawn(old.id)
+    }
+    bevy.ui_widgets.tree_view_self_update(mut ui,bevy.ui_widgets.ValueChange {
+        source: panel.tree.id,value: selected,is_final: true
+    })
+    bevy.ui_widgets.update_tree_views(mut ui,mut focus)?
+}
+
+pub fn QueryPanel.refresh(
+    panel: QueryPanel,mut ui: bevy.ecs.World<bevy.ui.UiNode>,input: bevy.ui_widgets.UiInput,
+    theme: bevy.feathers.ThemeProps
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError } {
+    panel.tree.bar.refresh(mut ui,input.hovered(ui,panel.tree.bar.thumb))?
+    for row in panel.rows.values_view() {
+        row.refresh(mut ui,input.hovered(ui,row.header),theme,input.focus,input.visible)?
+    }
+}

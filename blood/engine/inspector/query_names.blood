@@ -1,0 +1,104 @@
+namespace bevy.inspector
+
+@derive(Copy,Eq,Hash)
+pub enum QueryComponent {
+    Column(bevy.ecs.ComponentId)
+    Resource
+    Observer
+}
+
+@derive(Eq)
+pub struct QueryComponents {
+    pub required: Vec<QueryComponent> = []
+    pub excluded: Vec<QueryComponent> = []
+}
+
+priv struct NamedComponent { key: QueryComponent,path: str,name: QueryType }
+
+pub struct ComponentNames { priv entries: Vec<NamedComponent> = [] }
+
+priv fn register_name(mut names: ComponentNames,key: QueryComponent,move path: str) {
+    let .Some(name) = parse_query_type(path) else { return }
+    names.entries.push(NamedComponent { key,path: move path,name: move name })
+}
+
+pub fn ComponentNames.read<B>(
+    w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry
+) -> ComponentNames from {} {
+    let names = ComponentNames {}
+    register_name(mut names,.Resource,"bevy.ecs.IsResource")
+    register_name(mut names,.Observer,"bevy.ecs.Observer")
+    for key in w.queryable_columns() {
+        if w.component_type_id(key) is .Some(ty) {
+            if types.get(ty) is .Some(entry) { register_name(mut names,.Column(key),entry.paths.path.clone()) }
+        } else {
+            let info = w.untyped_layout(key)
+            register_name(mut names,.Column(key),move info.path)
+        }
+    }
+    move names
+}
+
+priv fn ambiguity(found: [u64],names: ComponentNames) -> str from {} {
+    let paths: Vec<str> = []
+    for i in found {
+        let short = bevy.reflect.shorten(std.text.replace(names.entries[i].path,"::","."))
+        if paths.contains(short) {
+            paths.clear()
+            for j in found {
+                let path = names.entries[j].path
+                if !paths.contains(path) { paths.push(path.clone()) }
+            }
+            break
+        }
+        paths.push(move short)
+    }
+    paths.sort()
+    std.text.join(paths,", ")
+}
+
+priv fn find_name(names: ComponentNames,text: str) -> Result<QueryComponent,str> from {} {
+    let .Some(typed) = parse_query_type(text) else { return .Err("no component") }
+    let scopes: [QueryScope;3] = [.Full,.Tail,.Base]
+    for scope in scopes {
+        for fold in [false,true] {
+            let found: Vec<u64> = []
+            for i in 0..names.entries.len() {
+                if matches_type(typed,names.entries[i].name,scope,fold) { found.push(i) }
+            }
+            if found.len() == 1 { return .Ok(names.entries[found[0]].key) }
+            if !found.is_empty() { return .Err(ambiguity(found,names)) }
+        }
+    }
+    .Err("no component")
+}
+
+priv fn problem(mut lines: Vec<str>,move line: str) {
+    if !lines.contains(line) { lines.push(move line) }
+}
+
+pub fn ComponentNames.parse(names: ComponentNames,text: str) -> Result<QueryComponents,Vec<str>> from {} {
+    let required: Vec<(QueryComponent,str)> = []
+    let yes = Set.new<QueryComponent>()
+    let no = Set.new<QueryComponent>()
+    let problems: Vec<str> = []
+    for word in move query_words(text) {
+        let excluded = word.starts_with("!")
+        let name = if excluded { word[1..word.len()].clone() } else { word.clone() }
+        match find_name(names,name) {
+            .Err(reason) => problem(mut problems,"\"$word\" matches $reason"),
+            .Ok(id) if excluded => { let _ = no.insert(id) },
+            .Ok(id) => { let _ = yes.insert(id); required.push((id,move word)) },
+        }
+    }
+    for (id,word) in required {
+        if no.contains(id) { problem(mut problems,"\"$word\" is both required and excluded") }
+    }
+    if !problems.is_empty() { return .Err(move problems) }
+    let query = QueryComponents {}
+    for entry in names.entries {
+        if yes.contains(entry.key) { query.required.push(entry.key) }
+        if no.contains(entry.key) { query.excluded.push(entry.key) }
+    }
+    .Ok(move query)
+}

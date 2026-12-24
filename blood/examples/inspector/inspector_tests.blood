@@ -2,6 +2,11 @@ namespace inspector
 
 priv struct Probe {
     state: Inspector
+    eye_hover: bool = false
+    eye_clicked: u64 = 0
+    eye: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    fill: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    filter: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
     check: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
 }
 
@@ -13,6 +18,17 @@ impl ui_example.FrameSystem for Probe {
         mut bindings: ui_example.Bindings,events: [bevy.ui_widgets.WidgetResponse])
         fails { bevy.ecs.HierarchyError,bevy.ecs.ComponentError,bevy.ecs.EntityError } {
         probe.state.on_widgets(mut w,mut input,mut bindings,events)?
+        if probe.state.browser is .Some(browser) {
+            if browser.row(probe.state.fill) is .Some(item) { probe.fill = w.get(item.caption)?.global.affine.translation }
+            if browser.eye(probe.state.fill) is .Some(id) {
+                probe.eye = w.get(id)?.global.affine.translation
+                if input.hovered(w,id) { probe.eye_hover = true }
+                for event in events {
+                    if event is .Activate(click) && click.entity == id { probe.eye_clicked += 1 }
+                }
+            }
+            probe.filter = w.get(browser.search.id)?.global.affine.translation
+        }
         if probe.state.panel is .Some(panel) {
             for card in panel.cards {
                 if card.rows.widget("enabled") is .Some(id) { probe.check = w.get(id)?.global.affine.translation }
@@ -62,6 +78,10 @@ test "Inspector first draw fits the name, intensity and hex code inside their fi
         state.visit_fields({ mut field,_ =>
             let size = field.field.input.viewport.size
             assert size.y >= 24.0 && size.x > 0.0
+            if field.field.input.value().is_empty() {
+                assert !field.field.layout.info.placeholder_glyphs.is_empty()
+                return
+            }
             assert !field.field.layout.info.glyphs.is_empty()
             let geo = field.field.geometry
             let start = geo.transform.transform_point(geo.content.min)
@@ -75,5 +95,41 @@ test "Inspector first draw fits the name, intensity and hex code inside their fi
             }
         })
         assert tested == 3
+    }
+}
+
+test "Inspector sample selects a different light from the hierarchy and filters it from the keyboard" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let initial = Probe { state: demo()? }
+        // Widget callbacks run before drawing. Read the first rendered layout on the next callback.
+        let _ = ui_example.capture_with(Example {},mut initial,.Headless,[.Move(0.0,0.0),.Move(0.0,0.0)])?
+        assert initial.fill.x > 0.0 && initial.fill.y > 0.0 && initial.filter.y > 0.0
+        let state = Probe { state: demo()? }
+        let _ = ui_example.capture_with(Example {},mut state,.Headless,[
+            .Move(0.0,0.0),.Move(initial.fill.x.to_f64(),initial.fill.y.to_f64()),.Press,.Release,
+            .Move(initial.filter.x.to_f64(),initial.filter.y.to_f64()),.Press,.Release,.Text("fill"),.Move(0.0,0.0)
+        ])?
+        assert state.state.id == state.state.fill
+        assert state.state.panel is .Some(p) && p.index.selection is .Some(s) && s.entity == state.state.fill
+        assert state.state.tree.total == 1 && state.state.tree.visible_count == 2
+    }
+}
+
+test "Inspector sample toggling the eye changes visibility without selecting the light" {
+    provide { std.sys.Host,bevy_metal.Metal,bevy_metal.AppKit,bevy.color.PortableMath } {
+        let initial = Probe { state: demo()? }
+        // Widget callbacks run before drawing. Read the first rendered layout on the next callback.
+        let _ = ui_example.capture_with(Example {},mut initial,.Headless,[.Move(0.0,0.0),.Move(0.0,0.0)])?
+        assert initial.eye.x > initial.fill.x && initial.eye.y > 0.0
+        let state = Probe { state: demo()? }
+        let _ = ui_example.capture_with(Example {},mut state,.Headless,[
+            .Move(0.0,0.0),.Move(initial.eye.x.to_f64(),initial.eye.y.to_f64()),.Press,.Release,.Move(0.0,0.0)
+        ])?
+        if !state.eye_hover || state.eye_clicked != 1 {
+            std.sys.Stdio.write_out("Eye at ${initial.eye.x},${initial.eye.y} moved to ${state.eye.x},${state.eye.y}, hovered ${state.eye_hover}, activations ${state.eye_clicked}\n")?
+        }
+        assert state.eye_hover && state.eye_clicked == 1
+        assert state.state.world.visibility(state.state.fill) == .Some(.Hidden)
+        assert state.state.id == initial.state.id && state.state.id != state.state.fill
     }
 }

@@ -4,8 +4,10 @@ namespace bevy.image
 priv struct StrokeSegment { first: bool, start: bevy.math.Vec2, delta: bevy.math.Vec2, length_squared: f32 }
 
 priv struct RoundStroke {
+    spans: Vec<PathSpan>
     segments: Vec<StrokeSegment> = []
     radius: f32
+    source_radius: f32
 }
 
 /// A round-joined polyline is the union of its round-capped segments.
@@ -20,41 +22,208 @@ priv fn stroke_contains(stroke: RoundStroke,p: bevy.math.Vec2) -> bool {
     false
 }
 
-priv fn stroke_path(mut svg: Svg,tag: SvgTag,paint: SvgPaint) fails { SvgError } {
-    if paint.fill[3] != 0 || tag.attrs.lookup("stroke-linecap") != .Some("round") ||
-        tag.attrs.lookup("stroke-linejoin") != .Some("round") { fail .Unsupported }
-    let .Some(s) = tag.attrs.get_view("d") else { fail .Parse }
-    let .Some(ink) = tag.attrs.get_view("stroke") else { return }
-    let color = svg_color(ink,paint.color)?
-    let radius = attribute_number(tag,"stroke-width",1.0)?*svg.viewport.x.x*0.5
-    if radius <= 0.0 || color[3] == 0 { return }
-    let stroke = RoundStroke { radius }
-    let bounds: Option<bevy.math.Rect> = .None
+priv struct FilledPath {
+    spans: Vec<PathSpan>
+    edges: Vec<StrokeSegment>
+}
+
+priv struct PathPen {
+    spans: Vec<PathSpan> = []
+    flattening: bool = false
+    start: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    point: bevy.math.Vec2 = bevy.math.Vec2.splat(0.0)
+    first: bool = true
+    bounds: Option<bevy.math.Rect> = .None
+    edges: Vec<StrokeSegment> = []
+    viewport: bevy.math.Affine2
+}
+
+priv fn draw_line(mut pen: PathPen,to: bevy.math.Vec2) fails { SvgError } {
+    let start = pen.viewport.transform_point(pen.point)
+    let end = pen.viewport.transform_point(to)
+    let delta = end.sub(start)
+    if !delta.length_squared().is_finite() { fail .Parse }
+    if pen.edges.len() >= 1048576 { fail .Allocation }
+    if !pen.flattening { pen.spans.push(PathSpan { first: pen.first,a: start,d: end }) }
+    pen.edges.push(StrokeSegment { first: pen.first,start,delta,length_squared: delta.length_squared() })
+    let rect = bevy.math.Rect.from_corners(start,end)
+    pen.bounds = if pen.bounds is .Some(old) { .Some(old.union(rect)) } else { .Some(rect) }
+    pen.first = false
+    pen.point = to
+}
+
+priv fn path_point(s: str,mut i: u64,base: bevy.math.Vec2) -> bevy.math.Vec2 fails { SvgError } {
+    let x = svg_number(s,mut i)?
+    let y = svg_number(s,mut i)?
+    base.add(bevy.math.Vec2.new(x,y))
+}
+
+/// Endpoint arcs become a line when a radius is zero. Work in a unit
+/// circle so the center and sweep also handle rotated ellipses.
+priv fn draw_arc(
+    mut pen: PathPen,radii: bevy.math.Vec2,angle: f32,large: bool,sweep: bool,to: bevy.math.Vec2
+) fails { SvgError } {
+    if pen.point == to { return }
+    if radii.x == 0.0 || radii.y == 0.0 { draw_line(mut pen,to)?; return }
+    let rot = bevy.math.Rot2.degrees(angle)
+    let r = bevy.math.Vec2.new(radii.x.abs(),radii.y.abs())
+    let half = rot.inverse().apply(pen.point.sub(to).scale(0.5))
+    let unit = half.div(r)
+    let d = unit.length_squared()
+    if !d.is_finite() || d == 0.0 { fail .Parse }
+    if d > 1.0 {
+        r = r.scale(d.sqrt())
+        unit = half.div(r)
+    }
+    let factor = (1.0/d-1.0).max(0.0).sqrt()
+    let offset = unit.perp().scale(if large == sweep { factor } else { -factor })
+    let center = pen.point.add(to).scale(0.5).add(rot.apply(offset.mul(r)))
+    let a = unit.sub(offset)
+    let b = unit.scale(-1.0).sub(offset)
+    let start = a.y.atan2(a.x)
+    let span = a.perp().dot(b).atan2(a.dot(b))
+    if sweep && span < 0.0 { span += std.f32.TAU }
+    if !sweep && span > 0.0 { span -= std.f32.TAU }
+    let divisions = (r.x.max(r.y)*11.163).pow(1.0/6.0).max(3.999999)
+    let steps = (divisions*span.abs()/std.f32.TAU).ceil().max(1.0).min(4096.0).to_u64()
+    let angle_step = span/steps.to_f32()
+    let arm = (angle_step*0.25).tan()*(4.0/3.0)
+    let tangent = rot.apply(a.perp().mul(r)).scale(arm)
+    for n in 1..steps+1 {
+        let phase = bevy.math.Rot2.radians(start+angle_step*n.to_f32())
+        let unit_end = bevy.math.Vec2.new(phase.cos,phase.sin)
+        let endpoint = if n == steps { to } else { center.add(rot.apply(unit_end.mul(r))) }
+        let end_tangent = rot.apply(unit_end.perp().mul(r)).scale(arm)
+        let c1 = pen.point.add(tangent)
+        draw_cubic(mut pen,c1,endpoint.sub(end_tangent),endpoint)?
+        tangent = end_tangent
+    }
+}
+
+priv fn arc_flag(s: str,mut i: u64) -> bool fails { SvgError } {
+    spaces(s,mut i)
+    if i < s.len() && s.byte(i) == ',' { i += 1; spaces(s,mut i) }
+    if i >= s.len() || (s.byte(i) != '0' && s.byte(i) != '1') { fail .Parse }
+    i += 1
+    s.byte(i-1) == '1'
+}
+
+priv fn draw_cubic(mut pen: PathPen,p: bevy.math.Vec2,q: bevy.math.Vec2,to: bevy.math.Vec2) fails { SvgError } {
+    let start = pen.point
+    let t = pen.viewport
+    pen.spans.push(PathSpan {
+        first: pen.first,a: t.transform_point(start),d: t.transform_point(to),
+        controls: .Some((t.transform_point(p),t.transform_point(q)))
+    })
+    pen.flattening = true
+    defer { pen.flattening = false }
+    let second = start.sub(p.scale(2.0)).add(q).length().max(p.sub(q.scale(2.0)).add(to).length())
+    let steps = (second*pen.viewport.x.x*24.0).sqrt().ceil().max(1.0).min(4096.0).to_u64()
+    for n in 1..steps {
+        let t = n.to_f32()/steps.to_f32()
+        let u = 1.0-t
+        let point = start.scale(u*u*u).add(p.scale(3.0*u*u*t)).add(q.scale(3.0*u*t*t)).add(to.scale(t*t*t))
+        draw_line(mut pen,point)?
+    }
+    draw_line(mut pen,to)?
+}
+
+priv fn read_path(s: str,viewport: bevy.math.Affine2) -> PathPen from {} fails { SvgError } {
+    let pen = PathPen { viewport }
     let i = 0u64
-    let first = true
-    let previous: Option<bevy.math.Vec2> = .None
+    let command = 0u8
+    let moved = false
     loop {
         spaces(s,mut i)
         if i == s.len() { break }
-        let command = s.byte(i)
-        if command == 77 { previous = .None; first = true; i += 1 }
-        else if previous.is_none() { fail .Parse }
-        else if command == 76 { i += 1 }
-        else if std.text.is_ascii_alpha(command) { fail .Unsupported }
-        let x = svg_number(s,mut i)?
-        let y = svg_number(s,mut i)?
-        let point = svg.viewport.transform_point(bevy.math.Vec2.new(x,y))
-        if previous is .Some(start) {
-            let delta = point.sub(start)
-            stroke.segments.push(StrokeSegment { first,start,delta,length_squared: delta.length_squared() })
-            first = false
-            let rect = bevy.math.Rect.from_corners(start,point)
-            bounds = if bounds is .Some(before) { .Some(before.union(rect)) } else { .Some(rect) }
+        if std.text.is_ascii_alpha(s.byte(i)) { command = s.byte(i); i += 1 }
+        let relative = std.text.is_ascii_lower(command)
+        let op = std.text.ascii_upper(command)
+        if !moved && op != 'M' { fail .Parse }
+        let base = if relative { pen.point } else { bevy.math.Vec2.splat(0.0) }
+        match op {
+            'M' => {
+                pen.point = path_point(s,mut i,base)?
+                pen.start = pen.point
+                pen.first = true
+                moved = true
+                command = if relative { 'l' } else { 'L' }
+            },
+            'L' => draw_line(mut pen,path_point(s,mut i,base)?)?,
+            'H' => {
+                let target = bevy.math.Vec2.new(base.x+svg_number(s,mut i)?,pen.point.y)
+                draw_line(mut pen,target)?
+            },
+            'V' => {
+                let target = bevy.math.Vec2.new(pen.point.x,base.y+svg_number(s,mut i)?)
+                draw_line(mut pen,target)?
+            },
+            'C' => {
+                let p = path_point(s,mut i,base)?
+                let q = path_point(s,mut i,base)?
+                let target = path_point(s,mut i,base)?
+                draw_cubic(mut pen,p,q,target)?
+            },
+            'A' => {
+                let radii = path_point(s,mut i,bevy.math.Vec2.splat(0.0))?
+                let angle = svg_number(s,mut i)?
+                let large = arc_flag(s,mut i)?
+                let sweep = arc_flag(s,mut i)?
+                let target = path_point(s,mut i,base)?
+                draw_arc(mut pen,radii,angle,large,sweep,target)?
+            },
+            'Z' => {
+                let target = pen.start
+                if pen.point != target { draw_line(mut pen,target)? }
+                pen.first = true
+                command = 0
+            },
+            0 => fail .Parse,
+            _ => fail .Unsupported,
         }
-        previous = .Some(point)
     }
-    let .Some(rect) = bounds else { return }
-    svg.shapes.push(SvgShape {
-        id: tag.attrs.lookup("id") ?? "",geometry: .Stroke(move stroke),bounds: rect.inflate(radius),color
-    })
+    move pen
+}
+
+priv fn crossing(a: bevy.math.Vec2,b: bevy.math.Vec2,p: bevy.math.Vec2) -> i32 {
+    if (a.y > p.y) == (b.y > p.y) { return 0 }
+    let side = b.sub(a).perp().dot(p.sub(a))
+    if b.y > a.y && side > 0.0 { return 1 }
+    if b.y < a.y && side < 0.0 { return -1 }
+    0
+}
+
+/// The fill implicitly closes every open contour. The stroke stays open.
+priv fn path_contains(edges: [StrokeSegment],p: bevy.math.Vec2) -> bool {
+    let winding = 0i32
+    let start = bevy.math.Vec2.splat(0.0)
+    let last = start
+    for edge in edges {
+        if edge.first {
+            winding += crossing(last,start,p)
+            start = edge.start
+        }
+        last = edge.start.add(edge.delta)
+        winding += crossing(edge.start,last,p)
+    }
+    winding+crossing(last,start,p) != 0
+}
+
+priv fn draw_path(mut svg: Svg,tag: SvgTag,paint: SvgPaint) fails { SvgError } {
+    let .Some(s) = tag.attrs.get_view("d") else { fail .Parse }
+    let pen = read_path(s,svg.viewport)?
+    let .Some(bounds) = pen.bounds else { return }
+    let id = tag.attrs.lookup("id") ?? ""
+    let radius = paint.width*svg.viewport.x.x*0.5
+    let outline = radius > 0.0 && paint.stroke[3] != 0
+    if paint.fill[3] != 0 {
+        let spans = if outline { pen.spans.clone() } else { std.mem.replace(mut pen.spans,[]) }
+        let edges = if outline { pen.edges.clone() } else { std.mem.replace(mut pen.edges,[]) }
+        svg.shapes.push(SvgShape { id: id.clone(),geometry: .Path(FilledPath { spans: move spans,edges: move edges }),bounds,color: paint.fill })
+    }
+    if outline {
+        if !paint.round_cap || !paint.round_join { fail .Unsupported }
+        let stroke = RoundStroke { radius,source_radius: paint.width*0.5,spans: move pen.spans,segments: move pen.edges }
+        svg.shapes.push(SvgShape { id: move id,geometry: .Stroke(move stroke),bounds: bounds.inflate(radius),color: paint.stroke })
+    }
 }

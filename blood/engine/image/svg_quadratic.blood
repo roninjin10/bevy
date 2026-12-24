@@ -1,0 +1,199 @@
+namespace bevy.image
+
+@derive(Copy)
+priv struct Quadratic { a: bevy.math.Vec2,b: bevy.math.Vec2,c: bevy.math.Vec2 }
+
+priv fn mix_point(a: bevy.math.Vec2,b: bevy.math.Vec2,t: f32) -> bevy.math.Vec2 {
+    a.add(b.sub(a).scale(t))
+}
+
+priv fn quad_edge(mut events: Vec<Intercept>,q: Quadratic,limit: i64) fails { SvgError } {
+    let x0 = (q.a.x*256.0).to_i64()
+    let y0 = (q.a.y*256.0).to_i64()
+    let x1 = (q.b.x*256.0).to_i64()
+    let y1 = (q.b.y*256.0).to_i64()
+    let x2 = (q.c.x*256.0).to_i64()
+    let y2 = (q.c.y*256.0).to_i64()
+    let dx = ((2*x1-x0-x2) >> 2).abs()
+    let dy = ((2*y1-y0-y2) >> 2).abs()
+    let dist = (std.num.max(dx,dy)+std.num.min(dx,dy)/2+16)/32
+    let n = 1i64
+    while dist >= 2 && n < 64 { dist /= 4; n *= 2 }
+    if n == 1 { n = 2 }
+    let old_x = x0
+    let old_y = y0
+    for step in 1..n.to_u64()+1 {
+        let j = step.to_i64()
+        let i = n-j
+        let x = (i*i*x0+2*i*j*x1+j*j*x2).div_floor(n*n)
+        let y = (i*i*y0+2*i*j*y1+j*j*y2).div_floor(n*n)
+        add_edge(mut events,old_x,old_y,x,y,limit)?
+        old_x = x
+        old_y = y
+    }
+}
+
+/// Split at the vertical extremum before walking fixed-point edges.
+priv fn monotone_quads(mut events: Vec<Intercept>,q: Quadratic,limit: i64) fails { SvgError } {
+    if q.b.y > q.a.y.max(q.c.y) || q.b.y < q.a.y.min(q.c.y) {
+        let t = (q.a.y-q.b.y)/(q.a.y-2.0*q.b.y+q.c.y)
+        let p = mix_point(q.a,q.b,t)
+        let r = mix_point(q.b,q.c,t)
+        let mid = mix_point(p,r,t)
+        p.y = mid.y
+        r.y = mid.y
+        quad_edge(mut events,Quadratic { a: q.a,b: p,c: mid },limit)?
+        quad_edge(mut events,Quadratic { a: mid,b: r,c: q.c },limit)?
+    } else { quad_edge(mut events,q,limit)? }
+}
+
+priv fn round_end(
+    mut events: Vec<Intercept>,center: bevy.math.Vec2,normal: bevy.math.Vec2,source_radius: f32,limit: i64
+) fails { SvgError } {
+    // Split each quarter into rational arcs with at most a quarter
+    // pixel of conic approximation error.
+    let n = 2u64
+    let error = source_radius*0.06066017
+    while error > 0.25 && n < 64 { n *= 2; error *= 0.25 }
+    let step = std.f32.PI/n.to_f32()
+    let tangent = (step*0.5).tan()
+    let start = normal
+    for k in 1..n+1 {
+        let end = bevy.math.Rot2.radians(step*k.to_f32()).apply(normal)
+        monotone_quads(mut events,Quadratic {
+            a: center.add(start),b: center.add(start.add(start.perp().scale(tangent))),c: center.add(end)
+        },limit)?
+        start = end
+    }
+}
+
+@derive(Copy)
+priv struct Bezier { a: bevy.math.Vec2,b: bevy.math.Vec2,c: bevy.math.Vec2,d: bevy.math.Vec2 }
+
+priv fn offset_quads(
+    mut events: Vec<Intercept>,curve: Bezier,radius: f32,limit: i64,depth: u32
+) -> bool fails { SvgError } {
+    let a = curve.a
+    let b = curve.b
+    let c = curve.c
+    let d = curve.d
+    let .Some(first) = b.sub(a).try_normalize() else { return false }
+    let .Some(last) = d.sub(c).try_normalize() else { return false }
+    let start = a.sub(first.perp().scale(radius))
+    let end = d.sub(last.perp().scale(radius))
+    let left = a.add(b).scale(0.5)
+    let right = c.add(d).scale(0.5)
+    let center = b.add(c).scale(0.5)
+    let p = left.add(center).scale(0.5)
+    let q = right.add(center).scale(0.5)
+    let mid = p.add(q).scale(0.5)
+    let .Some(tangent) = q.sub(p).try_normalize() else { return false }
+    let expected = mid.sub(tangent.perp().scale(radius))
+    let denom = first.perp().dot(last)
+    if denom.abs() > 0.000001 {
+        let control = start.add(first.scale(end.sub(start).perp().dot(last)/denom))
+        let error = start.add(control.scale(2.0)).add(end).scale(0.25).sub(expected)
+        if error.length_squared() <= 0.0625 && control.sub(start).dot(control.sub(end)) <= 0.0 {
+            monotone_quads(mut events,Quadratic { a: start,b: control,c: end },limit)?
+            return true
+        }
+    }
+    if depth >= 10 || start.sub(end).length_squared() < 0.0001 {
+        emit_span(mut events,start,end,.None,limit)?
+        return true
+    }
+    let first_half = Bezier { a,b: left,c: p,d: mid }
+    let last_half = Bezier { a: mid,b: q,c: right,d }
+    if !offset_quads(mut events,first_half,radius,limit,depth+1)? { return false }
+    offset_quads(mut events,last_half,radius,limit,depth+1)?
+}
+
+priv fn stroke_curves(
+    mut data: Vec<u8>,layout: SvgRasterLayout,spans: [PathSpan],radius: f32,source_radius: f32,color: [u8;4],closed: bool
+) -> bool fails { SvgError } {
+    let t = layout.transform
+    if t.x.y != 0.0 || t.y.x != 0.0 || t.x.x != t.y.y || t.x.x <= 0.0 { return false }
+    let limit = layout.height.to_i64()*4
+    let events: Vec<Intercept> = []
+    let r = radius*t.x.x
+    if r > 8192.0 { return false }
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let .Some((p,q)) = span.controls else { return false }
+        let a = t.transform_point(span.a)
+        let b = t.transform_point(p)
+        let c = t.transform_point(q)
+        let d = t.transform_point(span.d)
+        if !fixed_point(a) || !fixed_point(b) || !fixed_point(c) || !fixed_point(d) { return false }
+        if !offset_quads(mut events,Bezier { a,b,c,d },r,limit,0)? { return false }
+        if !offset_quads(mut events,Bezier { a: d,b: c,c: b,d: a },r,limit,0)? { return false }
+        if !closed && span.first {
+            let .Some(dir) = b.sub(a).try_normalize() else { return false }
+            round_end(mut events,a,dir.perp().scale(r),source_radius,limit)?
+        }
+        if !closed && (i+1 == spans.len() || spans[i+1].first) {
+            let .Some(dir) = d.sub(c).try_normalize() else { return false }
+            round_end(mut events,d,dir.perp().scale(-r),source_radius,limit)?
+        }
+    }
+    scan_events(mut data,layout,move events,color)
+    true
+}
+
+/// Match the path stroker's subdivision in SVG coordinates. In particular,
+/// evaluate the end tangent from the cubic polynomial before any scaling.
+priv fn ring_stroke(
+    mut data: Vec<u8>,layout: SvgRasterLayout,t: bevy.math.Affine2,center: bevy.math.Vec2,
+    radius: f32,weight: f32,color: [u8;4]
+) -> bool fails { SvgError } {
+    if t.x.y != 0.0 || t.y.x != 0.0 || t.x.x != t.y.y || t.x.x <= 0.0 { return false }
+    let spans = circle_spans(center,radius)
+    let limit = layout.height.to_i64()*4
+    let events: Vec<Intercept> = []
+    for span in spans {
+        let .Some((p,q)) = span.controls else { return false }
+        let a = span.a
+        let d = span.d
+        let cubic = d.add(p.sub(q).scale(3.0)).sub(a)
+        let quadratic = q.sub(p.scale(2.0)).add(a)
+        let linear = p.sub(a)
+        let endpoint = cubic.add(quadratic.scale(3.0)).add(linear.scale(3.0)).add(a)
+        let .Some(dir_a) = linear.try_normalize() else { return false }
+        let .Some(dir_d) = cubic.add(quadratic.scale(2.0)).add(linear).try_normalize() else { return false }
+        for side in [weight,-weight] {
+            let start = a.sub(dir_a.perp().scale(side))
+            let end = endpoint.sub(dir_d.perp().scale(side))
+            let ray = start.add(dir_a.scale(weight))
+            let last = end.add(dir_d.scale(weight))
+            let divisor = ray.sub(start).perp().dot(last.sub(end))
+            if divisor == 0.0 { return false }
+            let ratio = last.sub(end).perp().dot(start.sub(end))/divisor
+            let control = start.scale(1.0-ratio).add(ray.scale(ratio))
+            let outer = t.transform_point(start)
+            let inner = t.transform_point(end)
+            if !fixed_point(outer) || !fixed_point(inner) { return false }
+            let sharp = control.sub(start).dot(control.sub(end)) > 0.0
+            let r = (radius+side)*t.x.x
+            if sharp || r*(0.75*1.41421356-1.0) > 0.25 {
+                let left = t.transform_point(a.add(p).scale(0.5))
+                let right = t.transform_point(d.add(q).scale(0.5))
+                let middle = t.transform_point(p.add(q).scale(0.5))
+                let u = left.add(middle).scale(0.5)
+                let v = right.add(middle).scale(0.5)
+                let mid = u.add(v).scale(0.5)
+                let first = Bezier { a: t.transform_point(a),b: left,c: u,d: mid }
+                let second = Bezier { a: mid,b: v,c: right,d: t.transform_point(d) }
+                for part in [first,second] {
+                    let curve = if side > 0.0 { part } else { Bezier { a: part.d,b: part.c,c: part.b,d: part.a } }
+                    if !offset_quads(mut events,curve,weight*t.x.x,limit,0)? { return false }
+                }
+            } else {
+                let begin = if side > 0.0 { outer } else { inner }
+                let finish = if side > 0.0 { inner } else { outer }
+                monotone_quads(mut events,Quadratic { a: begin,b: t.transform_point(control),c: finish },limit)?
+            }
+        }
+    }
+    scan_events(mut data,layout,move events,color)
+    true
+}

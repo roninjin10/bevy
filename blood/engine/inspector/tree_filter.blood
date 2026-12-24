@@ -1,0 +1,83 @@
+namespace bevy.inspector
+
+pub const MAX_FILTER_RESULTS: u64 = 500
+
+priv struct TreeFilter {
+    active: bool
+    kept: Set<bevy.ecs.Entity>
+    parents: Set<bevy.ecs.Entity>
+    highlights: Map<bevy.ecs.Entity,Vec<u64>>
+    total: u64 = 0
+}
+
+priv fn keeps(filter: TreeFilter,id: bevy.ecs.Entity) -> bool {
+    !filter.active || filter.kept.contains(id)
+}
+
+priv fn entity_match<B>(
+    w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,labels: bevy.dev_tools.LabelResolutionRegistry,
+    id: bevy.ecs.Entity,pattern: bevy.fuzzy.FuzzyPattern,mut cache: Map<bevy.ecs.ComponentId,bool>
+) -> Option<Vec<u64>> from {} {
+    if pattern.match_str(labels.label(w,types,id).label) is .Some(hit) { return .Some(move hit.indices) }
+    let .Some(loc) = w.location(id) else { return .None }
+    for key in w.archetype_components(loc.archetype) {
+        if key == bevy.ecs.NAME { continue }
+        if cache.lookup(key) is .Some(found) {
+            if found { return .Some([]) }
+            continue
+        }
+        let found = false
+        if w.component_type_id(key) is .Some(ty) {
+            if types.get(ty) is .Some(entry) { found = pattern.score(entry.paths.short_path).is_some() }
+        } else {
+            let info = w.untyped_layout(key)
+            if !info.path.starts_with("ComponentId(") {
+                found = pattern.score(bevy.reflect.shorten(std.text.replace(info.path,"::","."))).is_some()
+            }
+        }
+        cache.insert(key,found)
+        if found { return .Some([]) }
+    }
+    .None
+}
+
+priv fn filter_tree<B>(
+    w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,labels: bevy.dev_tools.LabelResolutionRegistry,
+    ui: [bevy.ecs.Entity],roots: Vec<Branch>,query: str
+) -> TreeFilter from {} {
+    let pattern = bevy.fuzzy.FuzzyPattern.new(query)
+    let result = TreeFilter {
+        active: !pattern.is_empty(),kept: Set.new(),parents: Set.new(),highlights: Map.new()
+    }
+    if !result.active { return move result }
+    let cache = Map.new<bevy.ecs.ComponentId,bool>()
+    let stack = roots.clone()
+    while stack.try_pop() is .Some(branch) {
+        let id = branch.id
+        if entity_match(w,types,labels,id,pattern,mut cache) is .Some(indices) {
+            result.total += 1
+            if result.total <= MAX_FILTER_RESULTS {
+                if !indices.is_empty() { result.highlights.insert(id,move indices) }
+                let _ = result.kept.insert(id)
+                let cursor = w.parent(id)
+                while cursor is .Some(parent) {
+                    let _ = result.parents.insert(parent)
+                    if !result.kept.insert(parent) { break }
+                    cursor = w.parent(parent)
+                }
+            }
+        }
+        if w.children_view(id) is .Some(children) {
+            for i in 0..children.len() {
+                let child = children[children.len()-1-i]
+                if !excluded(w,ui,child) { stack.push(Branch { id: child }) }
+            }
+        }
+    }
+    move result
+}
+
+pub fn EntityTree.note(tree: EntityTree) -> Option<str> from {} {
+    if tree.total <= MAX_FILTER_RESULTS { return .None }
+    .Some("Showing $MAX_FILTER_RESULTS of ${tree.total} matches")
+}

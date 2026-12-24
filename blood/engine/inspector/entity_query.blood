@@ -1,0 +1,77 @@
+namespace bevy.inspector
+
+pub struct EntityMatches {
+    pub entities: Vec<bevy.ecs.Entity> = []
+    pub total: u64 = 0
+}
+
+pub struct EntityQuery {
+    priv query: bevy.ecs.Query
+    priv resources: bool
+    priv observers: bool
+}
+
+pub fn QueryComponents.build(components: QueryComponents) -> EntityQuery from {} {
+    let filters: Vec<bevy.ecs.Filter> = []
+    for key in components.required {
+        if key is .Column(id) { filters.push(.With(id)) }
+    }
+    for key in components.excluded {
+        if key is .Column(id) { filters.push(.Without(id)) }
+    }
+    EntityQuery {
+        query: bevy.ecs.Query { filter: .All(move filters),visibility: .AllowDisabled },
+        resources: components.required.contains(.Resource),
+        observers: components.required.contains(.Observer)
+    }
+}
+
+/// Cache ancestors only for this scan. Reparenting can move a subtree in
+/// or out of the inspector without changing a single component filter.
+priv fn in_panel<B>(
+    w: bevy.ecs.World<B>,id: bevy.ecs.Entity,mut ancestors: Map<bevy.ecs.Entity,bool>
+) -> bool {
+    if ancestors.is_empty() { return false }
+    if ancestors.lookup(id) is .Some(known) { return known }
+    let path: Vec<bevy.ecs.Entity> = []
+    let parent = w.parent(id)
+    let hidden = false
+    while parent is .Some(node) {
+        if ancestors.lookup(node) is .Some(known) { hidden = known; break }
+        path.push(node)
+        parent = w.parent(node)
+    }
+    for node in path { ancestors.insert(node,hidden) }
+    hidden
+}
+
+@derive(Copy,Eq)
+priv struct ByIndex { id: bevy.ecs.Entity }
+
+impl std.Ord for ByIndex {
+    fn unordered(_: ByIndex) -> bool { false }
+    fn cmp(a: ByIndex,b: ByIndex) -> Ordering { a.id.index_u32().cmp(b.id.index_u32()) }
+}
+
+/// Entity's ordinary ordering is by its packed bits. The inspector orders
+/// by index, including when a newly allocated generation reuses a low slot.
+pub fn EntityQuery.matches<B>(
+    query: EntityQuery,w: bevy.ecs.World<B>,ui_roots: [bevy.ecs.Entity],limit: u64
+) -> EntityMatches from {} {
+    let matches = EntityMatches {}
+    let ancestors = Map.new<bevy.ecs.Entity,bool>()
+    for root in ui_roots { ancestors.insert(root,true) }
+    let lowest = std.BinaryHeap.new<ByIndex>()
+    w.visit(query.query,{ move id =>
+        if w.is_resource_entity(id) != query.resources || w.is_observer(id) != query.observers ||
+            in_panel(w,id,mut ancestors) { return true }
+        matches.total += 1
+        if lowest.len() < limit { lowest.push(ByIndex { id }) }
+        else if lowest.peek_cloned() is .Some(high) && id.index_u32() < high.id.index_u32() {
+            let _ = lowest.replace_top(ByIndex { id })
+        }
+        true
+    })
+    for item in move std.BinaryHeap.into_sorted_vec(move lowest) { matches.entities.push(item.id) }
+    move matches
+}

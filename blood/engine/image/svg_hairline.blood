@@ -40,7 +40,14 @@ priv fn hair_segment(
             let weight = ((if j == 0 { 255-alpha } else { alpha })*length) >> 6
             let sample = color
             sample[3] = ((color[3].to_u32()*weight.to_u32()+255) >> 8).to_u8()
+            let previous = data[offset*4+3].to_u32()
             over_pixel(mut data,offset*4,sample,1.0)
+            // Opaque source coverage is interpolated before rounding.
+            // Translucent strokes already include the width in their source alpha.
+            if color[3] == 255 {
+                let src = sample[3].to_u32()
+                data[offset*4+3] = ((src*255+previous*(255-src)+255) >> 8).to_u8()
+            }
         }
     }
 }
@@ -58,16 +65,64 @@ priv fn hairline(
         let alpha = (255*((width*256.0).to_u32())) >> 8
         color[3] = ((alpha*ink[3].to_u32()+127)/255).to_u8()
     }
-    let size = bevy.math.UVec2.new(layout.width,layout.height)
-    for i in 0..stroke.segments.len() {
-        let segment = stroke.segments[i]
-        let a = t.transform_point(segment.start)
-        let b = t.transform_point(segment.start.add(segment.delta))
-        // A semicircle of radius 0.5 covers pi/8 square pixels.
-        let cap = (b.sub(a).try_normalize() ?? bevy.math.Vec2.new(1.0,0.0)).scale(std.f32.PI/8.0)
-        if segment.first { a = a.sub(cap) }
-        if i+1 == stroke.segments.len() || stroke.segments[i+1].first { b = b.add(cap) }
-        hair_segment(mut data,size,a,b,color)
-    }
+    hair_spans(mut data,layout,stroke.spans,color,false)
     true
+}
+
+priv fn control_error(p: bevy.math.Vec2) -> f32 { p.x.abs().max(p.y.abs()) }
+
+priv fn hair_spans(
+    mut data: Vec<u8>,layout: SvgRasterLayout,spans: [PathSpan],color: [u8;4],closed: bool
+) {
+    let size = bevy.math.UVec2.new(layout.width,layout.height)
+    let t = layout.transform
+    let beginning = bevy.math.Vec2.splat(0.0)
+    for i in 0..spans.len() {
+        let span = spans[i]
+        let a = t.transform_point(span.a)
+        let d = t.transform_point(span.d)
+        let b = d
+        let c = a
+        if span.controls is .Some((p,q)) { b = t.transform_point(p); c = t.transform_point(q) }
+        let unit = bevy.math.Vec2.new(1.0,0.0)
+        if span.first {
+            a = a.sub((b.sub(a).try_normalize() ?? unit).scale(std.f32.PI/8.0))
+        }
+        if span.first { beginning = a }
+        let end = i+1 == spans.len() || spans[i+1].first
+        if end {
+            d = d.add((d.sub(c).try_normalize() ?? unit).scale(std.f32.PI/8.0))
+        }
+        if span.controls.is_none() { hair_segment(mut data,size,a,d,color); continue }
+        let diff = control_error(b.sub(d.add(a.scale(2.0)).scale(1.0/3.0))).max(
+            control_error(c.sub(a.add(d.scale(2.0)).scale(1.0/3.0))))
+        let steps = 1u64
+        let tolerance = 0.125f32
+        while steps < 512 && diff >= tolerance { steps *= 2; tolerance *= 4.0 }
+        let last = a
+        for j in 1..steps {
+            let v = j.to_f32()/steps.to_f32()
+            let u = 1.0-v
+            let point = a.scale(u*u*u).add(b.scale(3.0*v*u*u)).add(c.scale(3.0*v*v*u)).add(d.scale(v*v*v))
+            hair_segment(mut data,size,last,point,color)
+            last = point
+        }
+        hair_segment(mut data,size,last,d,color)
+        if closed && end { hair_segment(mut data,size,t.transform_point(span.d),beginning,color) }
+    }
+}
+
+priv fn circle_spans(center: bevy.math.Vec2,radius: f32) -> Vec<PathSpan> {
+    let spans: Vec<PathSpan> = []
+    let current = bevy.math.Vec2.new(radius,0.0)
+    for i in 0..4 {
+        let next = current.perp()
+        let a = center.add(current)
+        let d = center.add(next)
+        spans.push(PathSpan {
+            first: i == 0,a,d,controls: .Some((a.add(next.scale(0.55228475)),d.add(current.scale(0.55228475))))
+        })
+        current = next
+    }
+    move spans
 }

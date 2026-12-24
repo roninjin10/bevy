@@ -38,5 +38,12 @@ fn main() -> io::Result<()> {
             output.write_all(&svg.rasterize(&layout).unwrap().data)?;
         }
     }
+    for name in ["filter", "eye", "eye-closed"] {
+        let svg = parse(&std::fs::read(format!("../crates/bevy_inspector/src/assets/icons/{name}.svg"))?);
+        for height in [16, 28, 32, 64] {
+            let layout = svg.raster_layout(&SvgSelector::Document, SvgRasterSize::Height(height)).unwrap();
+            output.write_all(&svg.rasterize(&layout).unwrap().data)?;
+        }
+    }
     Ok(())
 }

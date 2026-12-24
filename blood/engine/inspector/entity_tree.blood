@@ -1,0 +1,136 @@
+namespace bevy.inspector
+
+pub struct EntityRow {
+    pub entity: bevy.ecs.Entity
+    pub depth: u64
+    pub label: str
+    pub expandable: bool
+    pub expanded: bool
+    pub shown: bool
+    pub hidden: bool
+    pub matched: Vec<u64> = []
+    pub eye: Option<bool>
+}
+
+pub struct EntityTree {
+    /// Populated rows stay alive under collapsed ancestors. Only shown rows participate in navigation.
+    pub visible_count: u64 = 0
+    pub rows: Vec<EntityRow> = []
+    pub total: u64 = 0
+    priv applied: str = ""
+    priv populated: Set<bevy.ecs.Entity>
+    priv before: Set<bevy.ecs.Entity>
+    priv collapsed: Set<bevy.ecs.Entity>
+    priv expanded: Set<bevy.ecs.Entity>
+}
+
+pub fn EntityTree.new() -> EntityTree {
+    EntityTree { expanded: Set.new(),before: Set.new(),populated: Set.new(),collapsed: Set.new() }
+}
+
+pub fn EntityTree.set_expanded(mut tree: EntityTree,id: bevy.ecs.Entity,expanded: bool) {
+    if !tree.applied.is_empty() {
+        if expanded {
+            let _ = tree.collapsed.remove(id)
+            let _ = tree.before.insert(id)
+        } else {
+            let _ = tree.collapsed.insert(id)
+            let _ = tree.before.remove(id)
+        }
+    }
+    if expanded { let _ = tree.expanded.insert(id) }
+    else { let _ = tree.expanded.remove(id) }
+}
+
+priv fn excluded<B>(w: bevy.ecs.World<B>,ui: [bevy.ecs.Entity],id: bevy.ecs.Entity) -> bool {
+    for root in ui { if root == id { return true } }
+    !w.contains(id) || w.is_resource_entity(id) || w.is_observer(id)
+}
+
+pub fn EntityTree.reveal<B>(
+    mut tree: EntityTree,w: bevy.ecs.World<B>,ui: [bevy.ecs.Entity],id: bevy.ecs.Entity
+) -> bool {
+    if excluded(w,ui,id) { return false }
+    let ancestors: Vec<bevy.ecs.Entity> = []
+    let cursor = w.parent(id)
+    while cursor is .Some(parent) {
+        if excluded(w,ui,parent) { return false }
+        ancestors.push(parent)
+        cursor = w.parent(parent)
+    }
+    for parent in ancestors { tree.set_expanded(parent,true) }
+    true
+}
+
+@derive(Copy)
+priv struct Branch { id: bevy.ecs.Entity,depth: u64 = 0,shown: bool = true,hidden: bool = false }
+
+priv fn root_stack<B>(w: bevy.ecs.World<B>,ui: [bevy.ecs.Entity]) -> Vec<Branch> from {} {
+    let roots: Vec<Branch> = []
+    w.visit(bevy.ecs.Query { visibility: .AllowDisabled },{ move id =>
+        if w.parent(id).is_none() && !excluded(w,ui,id) { roots.push(Branch { id }) }
+        true
+    })
+    roots.sort_by({ a,b => b.id.index_u32().cmp(a.id.index_u32()) })
+    move roots
+}
+
+pub fn EntityTree.sync<B>(
+    mut tree: EntityTree,w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,
+    labels: bevy.dev_tools.LabelResolutionRegistry,ui: [bevy.ecs.Entity],
+    query: str,selection: Option<bevy.ecs.Entity>
+) {
+    let trimmed = std.text.trim(query)
+    if trimmed != tree.applied {
+        tree.collapsed.clear()
+        if tree.applied.is_empty() { tree.before = tree.expanded.clone() }
+        tree.applied = move trimmed
+        if tree.applied.is_empty() {
+            tree.expanded = std.mem.replace(mut tree.before,Set.new())
+            if selection is .Some(id) { let _ = tree.reveal(w,ui,id) }
+        }
+    }
+    tree.rows.clear()
+    tree.expanded.retain { id => w.contains(id) }
+    let stack = root_stack(w,ui)
+    let filter = filter_tree(w,types,labels,ui,stack,tree.applied)
+    tree.total = filter.total
+    tree.visible_count = 0
+    tree.populated.retain { id => w.contains(id) && keeps(filter,id) }
+    if filter.active {
+        tree.expanded.retain { id => filter.kept.contains(id) }
+        for id in filter.parents.items_view() {
+            if !tree.collapsed.contains(id) { let _ = tree.expanded.insert(id) }
+        }
+    }
+    while stack.try_pop() is .Some(branch) {
+        let id = branch.id
+        if !keeps(filter,id) { continue }
+        let eye: Option<bool> = .None
+        let hidden = branch.hidden
+        if w.visibility(id) is .Some(value) {
+            eye = .Some(value == .Hidden)
+            if value != .Inherited { hidden = value == .Hidden }
+        }
+        let expand = tree.expanded.contains(id)
+        if expand { let _ = tree.populated.insert(id) }
+        let populated = tree.populated.contains(id)
+        let expandable = false
+        if w.children_view(id) is .Some(children) {
+            for i in 0..children.len() {
+                let child = children[children.len()-1-i]
+                if excluded(w,ui,child) || !keeps(filter,child) { continue }
+                expandable = true
+                if !populated { break }
+                stack.push(Branch { id: child,depth: branch.depth+1,shown: branch.shown && expand,hidden })
+            }
+        }
+        if branch.shown { tree.visible_count += 1 }
+        tree.rows.push(EntityRow {
+            shown: branch.shown,
+            entity: id,depth: branch.depth,label: labels.label(w,types,id).label,
+            matched: filter.highlights.remove(id) ?? [],
+            expandable,expanded: expand && expandable,hidden,eye
+        })
+    }
+}

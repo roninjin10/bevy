@@ -1,0 +1,58 @@
+namespace bevy.inspector
+
+test "Inspector entity matches include disabled rows, follow new archetypes and count beyond the bounded prefix" {
+    let w = bevy.ecs.World.new<u32>()?
+    let health = w.register_component("game.Health",.Table)?
+    let armor = w.register_component("game.Armor",.SparseSet)?
+    let names = ComponentNames.read(w,bevy.reflect.TypeRegistry.empty())
+    let .Ok(all) = names.parse("Health") else { assert false; return }
+    let .Ok(active) = names.parse("Health !Disabled") else { assert false; return }
+    let .Ok(both) = names.parse("Disabled Health Armor") else { assert false; return }
+    let .Ok(fragile) = names.parse("Health !Armor") else { assert false; return }
+    let query = all.build()
+    assert query.matches(w,[],10).total == 0
+    let ids: Vec<bevy.ecs.Entity> = []
+    for i in 0..20 {
+        let id = w.spawn_empty()?
+        let _ = w.insert_component(id,health,4)?
+        if i%2 == 1 { let _ = w.insert_component(id,armor,7)? }
+        if i == 1 { assert w.set_disabled(id,true) }
+        ids.push(id)
+    }
+    assert w.despawn(ids[3])
+    let late = w.spawn_empty()?
+    let _ = w.insert_component(late,health,2)?
+    let _ = w.insert_component(late,armor,2)?
+    assert query.matches(w,[],0).total == 20 && query.matches(w,[],0).entities.is_empty()
+    let result = query.matches(w,[],5)
+    let expected = [ids[0],ids[1],ids[2],if late.index_u32() < ids[4].index_u32() { late } else { ids[4] }]
+    assert result.total == 20 && result.entities.len() == 5
+    for i in 0..4 { assert result.entities[i] == expected[i] }
+    assert active.build().matches(w,[],100).total == 19
+    assert both.build().matches(w,[],5).entities == [ids[1]]
+    assert fragile.build().matches(w,[],3).entities == [ids[0],ids[2],ids[4]]
+}
+
+test "Inspector entity queries hide UI subtrees and internal entities while allowing named resources and observers" {
+    let w = bevy.ecs.World.new<Data>()?
+    let registry = bevy.ecs.ComponentRegistry.new<Data>()?
+    let plain = w.spawn_typed([.Locked(true)])?
+    let panel = w.spawn_empty()?
+    let row = w.spawn_typed([.Locked(false)])?
+    let grandchild = w.spawn_typed([.Locked(true)])?
+    w.add_child(panel,row)?
+    w.add_child(row,grandchild)?
+    let score = w.insert_resource("Score",.Locked(true))?
+    let observer = w.add_observer(bevy.reflect.TypeId.of<bool>())?
+    let names = ComponentNames.read(w,registry.types)
+    let .Ok(all) = names.parse("") else { assert false; return }
+    let .Ok(typed) = names.parse("bool") else { assert false; return }
+    let .Ok(resources) = names.parse("IsResource") else { assert false; return }
+    let .Ok(observers) = names.parse("Observer") else { assert false; return }
+    assert all.build().matches(w,[panel],100).entities == [plain]
+    assert typed.build().matches(w,[panel],100).entities == [plain]
+    assert resources.build().matches(w,[panel],100).entities.contains(score)
+    assert observers.build().matches(w,[panel],100).entities == [observer]
+    assert w.detach_child(panel,row)
+    assert typed.build().matches(w,[panel],100).entities == [plain,row,grandchild]
+}

@@ -15,6 +15,24 @@ case "$batch_size" in
 esac
 
 mkdir -p .blood/reference
+# Run Bevy's parser verbatim with a table of component paths in place of the ECS registry.
+query=../crates/bevy_inspector/src/entity_query.rs
+{
+    printf '%s\n' '#[derive(Default)]'
+    sed -n '/^pub(crate) struct QueryComponents {$/,/^    pub(crate) fn build(/p' "$query" | sed '$d'
+    printf '%s\n' '}'
+    sed -n '/^fn words(/,/^    fn read(world:/p' "$query" | sed '$d'
+    cat <<'RS'
+    fn read(world: &World) -> Self {
+        Self(world.iter().enumerate().map(|(id, path)| NamedComponent {
+            id, path: path.to_string(), name: TypeName::parse(path).unwrap()
+        }).collect())
+    }
+RS
+    sed -n '/^    fn find(&self, name:/,/^fn display_names(/p' "$query"
+    sed -n '/^fn display_names(/,/^}$/p' "$query" | sed '1d'
+} > .blood/reference/entity_query.rs
+cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin entity_query > .blood/reference/entity_query.bin
 # Extract the pinned Tick and TickLog algorithms without the surrounding ECS systems.
 change=../crates/bevy_ecs/src/change_detection
 {

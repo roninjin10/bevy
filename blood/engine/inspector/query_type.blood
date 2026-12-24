@@ -1,0 +1,87 @@
+namespace bevy.inspector
+
+priv fn query_words(text: str) -> Vec<str> from {} {
+    let result: Vec<str> = []
+    let depth = 0u64
+    let word = ""
+    for code in text.chars() {
+        if code == 60 { depth += 1 }
+        if code == 62 && depth > 0 { depth -= 1 }
+        if depth == 0 && std.text.is_whitespace(std.text.Char(code)) {
+            if !word.is_empty() { result.push(std.mem.replace(mut word,"")) }
+        } else { std.text.push_scalar(mut word,code) }
+    }
+    if !word.is_empty() { result.push(move word) }
+    move result
+}
+
+@derive(Copy,Eq)
+priv enum QueryScope { Full,Tail,Base }
+
+priv struct QueryType {
+    segments: Vec<str>
+    args: Vec<QueryType> = []
+}
+
+priv fn parse_query_type(text: str) -> Option<QueryType> from {} {
+    let compact = ""
+    for code in text.chars() {
+        if !std.text.is_whitespace(std.text.Char(code)) { std.text.push_scalar(mut compact,code) }
+    }
+    parse_compact(compact)
+}
+
+priv fn path_character(code: u32) -> bool {
+    code == 95 || code == 58 || code == 46 || std.text.is_alphanumeric(std.text.Char(code))
+}
+
+priv fn parse_compact(text: str) -> Option<QueryType> from {} {
+    if text.is_empty() { return .None }
+    let first = std.text.scalar_at(text,0)
+    if !path_character(first) || first == 58 {
+        return .Some(QueryType { segments: [text.clone()] })
+    }
+    let open = text.find("<") catch { NotFound { .. } => text.len() }
+    let base = text[..open].clone()
+    for code in base.chars() { if !path_character(code) { return .None } }
+    let normalized = std.text.replace(base,"::",".")
+    let segments: Vec<str> = []
+    for segment in normalized.split(".") {
+        if segment.is_empty() { return .None }
+        segments.push(segment.clone())
+    }
+    let parsed = QueryType { segments: move segments }
+    if open == text.len() { return .Some(move parsed) }
+    if !text.ends_with(">") { return .None }
+    let start = open+1
+    let depth = 0u64
+    let end = text.len()-1
+    for i in start..end {
+        let c = text.byte(i)
+        if c == '<' || c == '(' || c == '[' { depth += 1 }
+        if (c == '>' || c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 {
+            parsed.args.push(parse_compact(text[start..i].clone())?)
+            start = i+1
+        }
+    }
+    parsed.args.push(parse_compact(text[start..end].clone())?)
+    .Some(move parsed)
+}
+
+priv fn matches_type(typed: QueryType,full: QueryType,scope: QueryScope,fold: bool) -> bool {
+    if full.segments.len() < typed.segments.len() { return false }
+    let skip = full.segments.len()-typed.segments.len()
+    if scope == .Full && skip != 0 { return false }
+    for i in 0..typed.segments.len() {
+        let a = typed.segments[i]
+        let b = full.segments[skip+i]
+        if a != b && !(fold && std.text.eq_ignore_ascii_case(a,b)) { return false }
+    }
+    if scope == .Base { return typed.args.is_empty() && !full.args.is_empty() }
+    if typed.args.len() != full.args.len() { return false }
+    for i in 0..typed.args.len() {
+        if !matches_type(typed.args[i],full.args[i],scope,fold) { return false }
+    }
+    true
+}

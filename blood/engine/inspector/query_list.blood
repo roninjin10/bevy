@@ -1,0 +1,60 @@
+namespace bevy.inspector
+
+pub struct InspectorQueryRow { pub entity: bevy.ecs.Entity,pub label: str }
+
+pub struct InspectorQueryList {
+    pub max_rows: u64 = 500
+    pub rows: Vec<InspectorQueryRow> = []
+    pub status: Option<str> = .None
+    pub note: Option<str> = .None
+    priv text: Option<str> = .None
+    priv columns: u64 = 0
+    priv reflected: u64 = 0
+    priv plan: Option<Result<EntityQuery,str>> = .None
+}
+
+priv fn count_line(matches: EntityMatches) -> str from {} {
+    let total = matches.total
+    let shown = matches.entities.len()
+    let line = if total == 1 { "1 entity matches" } else { "$total entities match" }
+    if shown < total { "$line, the first $shown shown" } else { move line }
+}
+
+/// Keep the plan across archetype and visibility changes. AllowDisabled is
+/// fixed by the query builder and does not consult the world's default filters.
+pub fn InspectorQueryList.sync<B>(
+    mut list: InspectorQueryList,w: bevy.ecs.World<B>,types: bevy.reflect.TypeRegistry,
+    labels: bevy.dev_tools.LabelResolutionRegistry,ui: [bevy.ecs.Entity],text: str,
+    sources: InspectorSources,selection: Option<InspectableEntity>
+) {
+    let columns = w.registered_component_count()
+    if !(list.text is .Some(previous) && previous == text) || columns != list.columns || types.len() != list.reflected {
+        list.text = .Some(text.clone())
+        list.columns = columns
+        list.reflected = types.len()
+        list.plan = if query_words(text).is_empty() { .None } else {
+            match move ComponentNames.read(w,types).parse(text) {
+                .Ok(parsed) => .Some(.Ok(parsed.build())),
+                .Err(problems) => .Some(.Err(std.text.join(problems,"\n"))),
+            }
+        }
+    }
+    list.rows.clear()
+    let local = sources.sources.contains(.Local)
+    let remote_selected = selection is .Some(target) && target.source != .Local
+    list.note = if !local || remote_selected { .Some("Entities are queried in the local world only") } else { .None }
+    if !local { list.status = .None; return }
+    let .Some(plan) = list.plan else {
+        list.status = .Some("Type component names, with ! before one an entity must not have, as in Transform !Camera3d")
+        return
+    }
+    if plan is .Err(problem) { list.status = .Some(problem.clone()); return }
+    let .Ok(query) = plan else { return }
+    let matches = query.matches(w,ui,list.max_rows)
+    list.status = .Some(count_line(matches))
+    for entity in matches.entities {
+        let name = labels.label(w,types,entity)
+        let label = if name.origin == .Fallback { move name.label } else { "${name.label} (${entity.display()})" }
+        list.rows.push(InspectorQueryRow { entity,label: move label })
+    }
+}

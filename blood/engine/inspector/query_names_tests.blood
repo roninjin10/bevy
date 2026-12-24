@@ -1,0 +1,33 @@
+namespace bevy.inspector
+
+test "Inspector query resolution prefers exact paths and case, then suffixes, then generic base names" {
+    let w = bevy.ecs.World.new<u32>()?
+    let paths = ["tests.Health","tests.other.Health","game.HPBar","game.HpBar",
+        "game.Wrap<probe.Inner>","game.Wrap<u8>","game.Tagged<u8, u32>","game.Armor"]
+    let ids: Vec<bevy.ecs.ComponentId> = []
+    for path in paths { ids.push(w.register_component(path,.Table)?) }
+    let types = bevy.reflect.TypeRegistry.empty()
+    let names = ComponentNames.read(w,types)
+    assert names.parse("hpBarMissing") is .Err(_)
+    assert names.parse("health") is .Err(p) && p == ["\"health\" matches tests.Health, tests.other.Health"]
+    assert names.parse("hpbar") is .Err(p) && p == ["\"hpbar\" matches HPBar, HpBar"]
+    assert names.parse("Wrap") is .Err(p) && p == ["\"Wrap\" matches Wrap<Inner>, Wrap<u8>"]
+    assert names.parse("Wrap<Inner> wrap<U8> Tagged<u8,u32>") is .Ok(generic) &&
+            generic.required == [.Column(ids[4]),.Column(ids[5]),.Column(ids[6])]
+    assert names.parse("other::Health !armor tests.Health HPBar HPBar") is .Ok(found) &&
+            found.required == [.Column(ids[0]),.Column(ids[1]),.Column(ids[2])] && found.excluded == [.Column(ids[7])]
+    assert names.parse("HpBar") is .Ok(mixed) && mixed.required == [.Column(ids[3])]
+    assert names.parse("") is .Ok(all) && all.required.is_empty() && all.excluded.is_empty()
+}
+
+test "Inspector query problems are deduplicated in input order followed by contradictions" {
+    let w = bevy.ecs.World.new<u32>()?
+    let _ = w.register_component("game.Health",.Table)?
+    let _ = w.insert_resource("Score",2)?
+    let names = ComponentNames.read(w,bevy.reflect.TypeRegistry.empty())
+    let .Err(problems) = names.parse("Health !Zebra Score !Zebra ! !health") else { assert false; return }
+    assert problems == [
+        "\"!Zebra\" matches no component","\"Score\" matches no component",
+        "\"!\" matches no component","\"Health\" is both required and excluded",
+    ]
+}
