@@ -1,0 +1,84 @@
+namespace bevy.feathers
+
+priv const PICKER_HALF: f32 = 5.0
+
+@derive(Copy,Eq)
+pub enum PickerValue {
+    Plane(bevy.math.Vec3)
+    Wheel(ColorWheelValue,bevy.ecs.Entity)
+}
+
+@derive(Copy,Eq)
+pub struct ColorPickerState {
+    pub value: PickerValue
+    pub dragging: bool = false
+    pub disabled: bool = false
+    pub segment: Option<ColorWheelSegment> = .None
+}
+
+priv fn picker_thumb(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,inner: bevy.ecs.Entity
+) -> bevy.ecs.Entity needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let thumb = child(mut w,inner,bevy.ui.NodeStyle {
+        position_type: .Absolute,inset: bevy.ui.UiRect.new(.Percent(0.0),.Auto,.Percent(0.0),.Auto),
+        width: bevy.ui.AxisStyle { preferred: .Px(2.0*PICKER_HALF) },height: bevy.ui.AxisStyle { preferred: .Px(2.0*PICKER_HALF) },
+        border: bevy.ui.UiRect.all(.Px(1.0))
+    },.Percent(50.0))?
+    w.insert_picking(thumb,[.Pickable(bevy.picking.IGNORE)])?
+    let white = bevy.feathers.palette.WHITE.to_linear()
+    let black = bevy.feathers.palette.BLACK.to_linear()
+    let _ = w.modify(thumb,{ mut n,_ =>
+        n.color_thumb_owner = .Some(id)
+        n.paint.border_color = [white,white,white,white]
+        n.paint.outline_color = black
+        n.style.outline = .Some(bevy.ui.Outline { color: bevy.feathers.palette.BLACK })
+        n.style.transform.translation = bevy.ui.Val2.percent(-50.0,-50.0)
+    })
+    thumb
+}
+
+priv fn disable_picker(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,disabled: bool) fails { bevy.ecs.EntityError } {
+    let .Some(state) = w.get(id)?.color_picker else { return }
+    if state.disabled == disabled { return }
+    state.disabled = disabled
+    let _ = w.modify(id,{ mut n,_ => n.color_picker = .Some(state) })
+}
+
+pub fn ColorPickerState.pointer(
+    mut state: ColorPickerState,source: bevy.ecs.Entity,inner: bevy.ui.UiNode,event: bevy.picking.PointerEvent,
+    mut captures: bevy.picking.PointerCaptureMap,scale: f32
+) -> bevy.ui_widgets.WidgetResponse {
+    if event.kind is .DragStart { hit,.. } {
+        if !state.disabled {
+            state.dragging = true
+            captures.capture(event.pointer_id,event.entity,hit)
+        }
+        return .Consume
+    }
+    let segment = state.segment
+    let active = state.dragging
+    let end = event.kind is .DragEnd { .. }
+    if end || event.kind is .Cancel(_) {
+        state.segment = .None
+        state.dragging = false
+        let _ = captures.release(event.pointer_id)
+    }
+    let press = event.kind is .Press { .. }
+    if !press && !end && !(event.kind is .Drag { .. }) { return .Propagate }
+    if state.disabled || (!press && !active) || scale <= 0.0 || inner.computed.inverse_scale_factor <= 0.0 { return .Consume }
+    let point = event.location.position.scale(1.0/inner.computed.inverse_scale_factor).div(bevy.math.Vec2.splat(scale))
+    if state.value is .Wheel(value,_) {
+        if press { state.segment = .None }
+        if !press && segment.is_none() { return .Consume }
+        let .Some(inverse) = inner.global.affine.try_inverse() else { return .Consume }
+        let factor = inner.computed.inverse_scale_factor
+        let local = inverse.transform_point(point).scale(factor)
+        let size = inner.computed.size
+        let .Some((part,new_value)) = value.pick(local,size.x.min(size.y)*factor,if press { .None } else { segment }) else { return .Consume }
+        if press { state.segment = .Some(part) }
+        return .ColorWheel(bevy.ui_widgets.ValueChange { source,value: new_value,is_final: end })
+    }
+    let .Some(local) = inner.computed.normalize_point(inner.global.affine,point) else { return .Consume }
+    let value = bevy.math.Vec2.new((local.x+0.5).clamp(0.0,1.0),1.0-(local.y+0.5).clamp(0.0,1.0))
+    .ColorPlane(bevy.ui_widgets.ValueChange { source,value,is_final: end })
+}

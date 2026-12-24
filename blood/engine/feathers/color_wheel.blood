@@ -1,0 +1,92 @@
+namespace bevy.feathers
+
+pub const WHEEL_RING_WIDTH: f32 = 12.0
+pub const WHEEL_SPACING: f32 = 4.0
+pub const WHEEL_MIN_DIAMETER: f32 = 92.0
+
+@derive(Copy,Eq)
+pub enum ColorWheelSegment { Ring,Triangle }
+
+@derive(Copy,Eq,bevy.reflect.TypePath)
+pub struct ColorWheelValue {
+    pub hue: f32 = 0.0
+    pub whiteness: f32 = 0.0
+    pub blackness: f32 = 0.0
+}
+
+pub fn ColorWheelValue.from_hwba(c: bevy.color.Hwba) -> ColorWheelValue {
+    ColorWheelValue { hue: c.hue,whiteness: c.whiteness,blackness: c.blackness }
+}
+
+pub fn ColorWheelValue.from_hsla(c: bevy.color.Hsla) -> ColorWheelValue { ColorWheelValue.from_hwba(c.to_hwba()) }
+pub fn ColorWheelValue.from_hsva(c: bevy.color.Hsva) -> ColorWheelValue { ColorWheelValue.from_hwba(c.to_hwba()) }
+pub fn ColorWheelValue.to_hwba(v: ColorWheelValue) -> bevy.color.Hwba {
+    bevy.color.Hwba { hue: v.hue,whiteness: v.whiteness,blackness: v.blackness }
+}
+pub fn ColorWheelValue.to_hsla(v: ColorWheelValue) -> bevy.color.Hsla { v.to_hwba().to_hsla() }
+pub fn ColorWheelValue.to_hsva(v: ColorWheelValue) -> bevy.color.Hsva { v.to_hwba().to_hsva() }
+
+priv fn wheel_point(angle: f32,radius: f32) -> bevy.math.Vec2 {
+    let (s,c) = angle.sin_cos()
+    bevy.math.Vec2.new(c,s).scale(radius)
+}
+
+@derive(Copy)
+priv struct WheelTriangle {
+    origin: bevy.math.Vec2
+    white: bevy.math.Vec2
+    black: bevy.math.Vec2
+}
+
+priv fn wheel_triangle(angle: f32,radius: f32) -> WheelTriangle {
+    let origin = wheel_point(angle,radius)
+    WheelTriangle {
+        origin,white: wheel_point(angle+std.f32.TAU/3.0,radius).sub(origin),
+        black: wheel_point(angle-std.f32.TAU/3.0,radius).sub(origin)
+    }
+}
+
+pub fn ColorWheelValue.thumb_center(
+    v: ColorWheelValue,size: bevy.math.Vec2,segment: ColorWheelSegment
+) -> bevy.math.Vec2 {
+    let diameter = size.x.min(size.y).max(WHEEL_MIN_DIAMETER)
+    let center = size.scale(0.5)
+    let angle = v.hue*(std.f32.PI/180.0)
+    if segment == .Ring { return center.add(wheel_point(angle,1.0).scale(diameter-WHEEL_RING_WIDTH).scale(0.5)) }
+    let t = wheel_triangle(angle,diameter*0.5-(WHEEL_RING_WIDTH+2.0*WHEEL_SPACING))
+    center.add(t.origin.add(t.white.scale(v.whiteness)).add(t.black.scale(v.blackness)))
+}
+
+/// Local coordinates are logical pixels relative to the inner node center.
+/// A captured segment stays active outside the wheel until the drag ends.
+pub fn ColorWheelValue.pick(
+    v: ColorWheelValue,local: bevy.math.Vec2,side: f32,captured: Option<ColorWheelSegment>
+) -> Option<(ColorWheelSegment,ColorWheelValue)> {
+    if side <= 0.0 { return .None }
+    let diameter = side.max(WHEEL_MIN_DIAMETER)
+    let pos = local.div(bevy.math.Vec2.splat(diameter))
+    let radial = pos.length()
+    let radius = 0.5f32-(WHEEL_RING_WIDTH+2.0*WHEEL_SPACING)/diameter
+    let spacing = WHEEL_SPACING/diameter
+    let segment: ColorWheelSegment = if captured is .Some(s) { s }
+        else if radial <= radius+spacing { .Triangle }
+        else if radial <= 0.5+spacing { .Ring }
+        else { return .None }
+    let result = v
+    if segment == .Ring {
+        if radial > 0.0 {
+            let angle = pos.y.atan2(pos.x)
+            result.hue = (if angle < 0.0 { angle+std.f32.TAU } else { angle })*(180.0/std.f32.PI)
+        }
+    } else {
+        let t = wheel_triangle(v.hue*(std.f32.PI/180.0),radius)
+        let delta = pos.sub(t.origin)
+        let area = t.white.perp().dot(t.black)
+        let white = (delta.perp().dot(t.black)/area).clamp(0.0,1.0)
+        let black = (t.white.perp().dot(delta)/area).clamp(0.0,1.0)
+        let total = (white+black).max(1.0)
+        result.whiteness = white/total
+        result.blackness = black/total
+    }
+    .Some((segment,result))
+}

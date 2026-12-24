@@ -1,0 +1,138 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq,bevy.reflect.TypePath)
+pub enum ColorInputMode { Wheel,RGPlane,HSPlane }
+
+pub struct ColorInputSettings {
+    pub mode: ColorInputMode = .Wheel
+    pub recent_colors: Vec<bevy.color.Color> = []
+}
+
+/// Retain native color space and alpha when checking for a duplicate.
+pub fn ColorInputSettings.add_recent_color(mut settings: ColorInputSettings,color: bevy.color.Color) {
+    let next = color
+    for entry in mut settings.recent_colors {
+        let previous = entry
+        entry = next
+        if previous == color { return }
+        next = previous
+    }
+    if settings.recent_colors.len() < 24 { settings.recent_colors.push(next) }
+}
+
+@derive(Copy,Eq)
+pub struct ColorInputState {
+    pub mode: ColorInputMode = .RGPlane
+    pub rgb: bevy.color.Srgba = bevy.color.Srgba {}
+    pub hsl: bevy.color.Hsla = bevy.color.Hsla {}
+}
+
+pub fn ColorInputState.to_color(state: ColorInputState) -> bevy.color.Color {
+    if state.mode == .RGPlane { .Srgba(state.rgb) } else { .Hsla(state.hsl) }
+}
+
+pub fn ColorInputState.open(mut state: ColorInputState,mode: ColorInputMode,color: bevy.color.Color)
+    needs { bevy.color.ColorMath } {
+    state.mode = mode
+    state.sync(color)
+}
+
+/// White and black leave saturation undetermined. A neutral RGB color
+/// also cannot tell us the hue. HSV and HWB still carry explicit hues.
+priv fn adopt_hsl(mut state: ColorInputState,hsl: bevy.color.Hsla,explicit_hue: bool) {
+    let has_saturation = hsl.lightness > 0.000001 && hsl.lightness < 1.0-0.000001
+    state.hsl.lightness = hsl.lightness
+    state.hsl.alpha = hsl.alpha
+    if has_saturation { state.hsl.saturation = hsl.saturation }
+    if explicit_hue || (has_saturation && hsl.saturation > 0.000001) { state.hsl.hue = hsl.hue }
+}
+
+pub fn ColorInputState.sync(mut state: ColorInputState,color: bevy.color.Color) needs { bevy.color.ColorMath } {
+    if state.mode == .RGPlane { state.rgb = color.to_srgba(); return }
+    if color is .Hsla(c) { state.hsl = c; return }
+    adopt_hsl(mut state,color.to_hsla(),color is .Hsva(_) || color is .Hwba(_))
+}
+
+pub fn ColorInputState.change_mode(mut state: ColorInputState,mode: ColorInputMode) {
+    if mode == state.mode { return }
+    if mode == .RGPlane { state.rgb = state.hsl.to_srgba() }
+    else if state.mode == .RGPlane {
+        let color = state.rgb.to_hsla()
+        adopt_hsl(mut state,color,false)
+    }
+    state.mode = mode
+}
+
+pub fn ColorInputState.wheel(mut state: ColorInputState,value: ColorWheelValue) -> bevy.color.Color {
+    let c = value.to_hsla()
+    c.alpha = state.hsl.alpha
+    adopt_hsl(mut state,c,true)
+    .Hsla(state.hsl)
+}
+
+pub fn ColorInputState.plane(mut state: ColorInputState,value: bevy.math.Vec2) -> bevy.color.Color {
+    if state.mode == .RGPlane {
+        state.rgb.red = value.x
+        state.rgb.green = value.y
+    } else {
+        state.hsl.hue = value.x*360.0
+        state.hsl.saturation = value.y
+    }
+    state.to_color()
+}
+
+pub fn ColorInputState.hex_edit(mut state: ColorInputState,text: [u8]) -> Option<bevy.color.Color> {
+    let .Ok(rgb) = try bevy.color.Srgba.from_hex(text) else { return .None }
+    if rgb == state.rgb { return .None }
+    state.rgb = rgb
+    .Some(.Srgba(rgb))
+}
+
+priv fn display_scale(channel: ColorChannel) -> Option<f32> {
+    match channel {
+        .Red | .Green | .Blue | .Alpha => .Some(255.0),
+        .HslSaturation | .HslLightness => .Some(100.0),
+        .HslHue => .Some(1.0),
+        _ => .None
+    }
+}
+
+pub fn ColorInputState.channel_value(state: ColorInputState,channel: ColorChannel) -> Option<f32> {
+    match channel {
+        .Red => .Some(state.rgb.red),
+        .Green => .Some(state.rgb.green),
+        .Blue => .Some(state.rgb.blue),
+        .HslHue => .Some(state.hsl.hue),
+        .HslSaturation => .Some(state.hsl.saturation),
+        .HslLightness => .Some(state.hsl.lightness),
+        .Alpha => .Some(state.to_color().alpha()),
+        _ => .None
+    }
+}
+
+pub fn ColorInputState.number(state: ColorInputState,channel: ColorChannel) -> Option<f32> {
+    let scale = display_scale(channel)?
+    let value = state.channel_value(channel)?
+    .Some((value*scale*10.0).round()/10.0)
+}
+
+pub fn ColorInputState.number_edit(mut state: ColorInputState,channel: ColorChannel,value: f32) -> Option<bevy.color.Color> {
+    let scale = display_scale(channel)?
+    state.set_channel(channel,value/scale)
+}
+
+pub fn ColorInputState.set_channel(mut state: ColorInputState,channel: ColorChannel,value: f32) -> Option<bevy.color.Color> {
+    let rgb = channel == .Red || channel == .Green || channel == .Blue || (channel == .Alpha && state.mode == .RGPlane)
+    if display_scale(channel).is_none() { return .None }
+    let index = channel_index(channel)
+    if rgb {
+        let c = state.rgb.to_f32_array()
+        c[index] = value
+        state.rgb = bevy.color.Srgba.from_f32_array(c)
+        return .Some(.Srgba(state.rgb))
+    }
+    let c = state.hsl.to_f32_array()
+    c[index] = value
+    state.hsl = bevy.color.Hsla.from_f32_array(c)
+    .Some(.Hsla(state.hsl))
+}

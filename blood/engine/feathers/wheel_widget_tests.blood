@@ -1,0 +1,92 @@
+namespace bevy.feathers
+
+test "Feathers color wheel draws two independent thumbs scaled to a square, with picking ignored" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let parent = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+            direction: .Column,width: bevy.ui.AxisStyle { preferred: .Px(150.0) }
+        }) })?
+        let wheel = FeathersColorWheel.spawn(mut w,parent,ColorWheelValue {})?
+        let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.new(300.0,200.0),scale_factor: 2.0 }
+        let _ = bevy.ui.compute_ui_layout(mut w,ctx,{ _,mut _ => 0.0 })
+        let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _,mut _ => 0.0 })
+        assert w.get(wheel.inner)?.computed.size == bevy.math.Vec2.splat(184.0)
+        assert w.get(wheel.ring)?.global.affine.translation == bevy.math.Vec2.new(180.0,100.0)
+        assert w.get(wheel.triangle)?.global.affine.translation == bevy.math.Vec2.new(152.0,100.0)
+        for id in [wheel.ring,wheel.triangle] {
+            assert w.pickable(id) == .Some(bevy.picking.IGNORE)
+            assert w.get(id)?.computed.size == bevy.math.Vec2.splat(20.0)
+        }
+        let value = ColorWheelValue { hue: 90.0,whiteness: 0.5,blackness: 0.5 }
+        wheel.set(mut w,value)?
+        let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _,mut _ => 0.0 })
+        assert w.get(wheel.ring)?.global.affine.translation.sub(bevy.math.Vec2.new(100.0,180.0)).length() < 0.0001
+        assert w.get(wheel.triangle)?.global.affine.translation.sub(bevy.math.Vec2.new(100.0,74.0)).length() < 0.0001
+        w.clear_trackers()
+        wheel.set(mut w,value)?
+        let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _,mut _ => 0.0 })
+        for id in [wheel.id,wheel.inner,wheel.ring,wheel.triangle] { assert !w.bundle_changed(id) }
+        wheel.set(mut w,ColorWheelValue { hue: 90.0,whiteness: 0.2 })?
+        assert w.bundle_changed(wheel.id) && !w.bundle_changed(wheel.inner)
+    }
+}
+
+test "Feathers color wheel captures the segment at press, including empty corners and cancellation" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let widgets = bevy.ui_widgets.UiWidgets.install(mut w)?
+        let parent = w.spawn(bevy.ui.UiNode { layout_style: .Some(bevy.ui.NodeStyle {
+            direction: .Column,width: bevy.ui.AxisStyle { preferred: .Px(100.0) }
+        }) })?
+        let wheel = FeathersColorWheel.spawn(mut w,parent,ColorWheelValue { whiteness: 0.25 })?
+        let ctx = bevy.ui.ValContext { physical_size: bevy.math.Vec2.splat(200.0),scale_factor: 2.0 }
+        let _ = bevy.ui.compute_ui_layout(mut w,ctx,{ _,mut _ => 0.0 })
+        let _ = bevy.ui.update_computed_nodes(mut w,ctx,{ _,mut _ => 0.0 })
+        let captures = bevy.picking.PointerCaptureMap.new()
+        let focus = bevy.input_focus.InputFocus.new()
+        let visible = bevy.input_focus.InputFocusVisible {}
+        let hit = bevy.picking.HitData { camera: parent,depth: 0.0 }
+        let observer = w.observe(bevy.reflect.TypeId.of<bevy.ui_widgets.ValueChange<ColorWheelValue>>(),[wheel.id])?
+        let distance = bevy.math.Vec2.splat(0.0)
+        for i in 0..5 {
+            if i == 4 { wheel.set_disabled(mut w,true)? }
+            let event = bevy.picking.PointerEvent {
+                entity: wheel.inner,pointer_id: .Mouse,location: bevy.picking.Location {
+                    target: .Window(parent),position: if i == 0 { bevy.math.Vec2.new(135.0,75.0) }
+                        else if i == 2 { bevy.math.Vec2.splat(9.0) } else { bevy.math.Vec2.splat(75.0) }
+                },kind: .Press { button: .Primary,hit,count: 1 }
+            }
+            let press = widgets.pointer(mut w,event,mut captures,mut focus,mut visible,1.5)
+            if i == 2 || i == 4 { assert press == .Consume }
+            else { assert press is .ColorWheel(c) && !c.is_final && c.source == wheel.id }
+            event.kind = .DragStart { button: .Primary,hit }
+            assert widgets.pointer(mut w,event,mut captures,mut focus,mut visible,1.5) == .Consume
+            assert captures.is_captured(.Mouse) == (i != 4)
+            event.location.position = bevy.math.Vec2.new(75.0,60.0)
+            event.kind = .Drag { button: .Primary,delta: distance,distance }
+            let drag = widgets.pointer(mut w,event,mut captures,mut focus,mut visible,1.5)
+            if i == 0 { assert drag is .ColorWheel(c) && c.value.hue == 270.0 && c.value.whiteness == 0.25 }
+            if i == 1 { assert drag is .ColorWheel(c) && c.value.hue == 0.0 && c.value.blackness > 0.33 }
+            if i == 3 {
+                event.kind = .Cancel(hit)
+                assert widgets.pointer(mut w,event,mut captures,mut focus,mut visible,1.5) == .Propagate
+                assert !captures.is_captured(.Mouse)
+            }
+            event.location.position = bevy.math.Vec2.new(-100.0,75.0)
+            event.kind = .DragEnd { button: .Primary,distance }
+            let end = widgets.pointer(mut w,event,mut captures,mut focus,mut visible,1.5)
+            if i == 0 {
+                let seen = false
+                end.emit(w,{ mut on,e =>
+                    assert on.observer() == observer
+                    assert e is .ColorWheel(c) && c.is_final && c.value.hue == 180.0 && c.value.whiteness == 0.25
+                    seen = true
+                })
+                assert seen
+            } else if i == 1 {
+                assert end is .ColorWheel(c) && c.is_final && c.value == ColorWheelValue { whiteness: 0.5,blackness: 0.5 }
+            } else { assert end == .Consume }
+            assert !captures.is_captured(.Mouse)
+        }
+    }
+}

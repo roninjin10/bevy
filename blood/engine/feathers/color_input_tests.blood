@@ -1,0 +1,88 @@
+namespace bevy.feathers
+
+test "Feathers color input preserves undefined channels while accepting explicit hues at white and black" {
+    provide { bevy.color.PortableMath } {
+        let initial = bevy.color.Hsla { hue: 180.0,saturation: 0.75,lightness: 0.5 }
+        let state = ColorInputState {}
+        state.open(.Wheel,.Hsla(initial))
+        state.sync(.Srgba(bevy.color.Srgba { alpha: 0.5 }))
+        assert state.hsl == bevy.color.Hsla { hue: 180.0,saturation: 0.75,lightness: 1.0,alpha: 0.5 }
+        state.sync(.LinearRgba(bevy.color.LinearRgba {}))
+        assert state.hsl.hue == 180.0 && state.hsl.saturation == 0.75 && state.hsl.alpha == 1.0
+        state.sync(.Srgba(bevy.color.Srgba.from_hex("000")?))
+        assert state.hsl.lightness == 0.0 && state.hsl.hue == 180.0 && state.hsl.saturation == 0.75
+        state.sync(.Srgba(bevy.color.Srgba { red: 0.5,green: 0.5,blue: 0.5 }))
+        assert state.hsl.hue == 180.0 && state.hsl.saturation == 0.0 && state.hsl.lightness == 0.5
+        state.sync(.Hsla(bevy.color.Hsla {}))
+        assert state.hsl == bevy.color.Hsla {}
+        state.sync(.Hsla(initial))
+        state.sync(.Hwba(bevy.color.Hwba { hue: 240.0,whiteness: 1.0,blackness: 0.0 }))
+        assert state.hsl.hue == 240.0 && state.hsl.saturation == 0.75 && state.hsl.lightness == 1.0
+        state.sync(.Hsva(bevy.color.Hsva { hue: 120.0,value: 0.0,alpha: 0.2 }))
+        assert state.hsl.hue == 120.0 && state.hsl.saturation == 0.75 && state.hsl.lightness == 0.0
+        assert state.hsl.alpha == 0.2
+        state.sync(.Srgba(bevy.color.Srgba.from_hex("f00")?))
+        assert state.hsl == bevy.color.Hsla { saturation: 1.0,lightness: 0.5 }
+    }
+}
+
+test "Feathers color input keeps wheel edits through achromatic RGB feedback and mode changes" {
+    provide { bevy.color.PortableMath } {
+        let state = ColorInputState {}
+        for black in [0.0f32,1.0] {
+            state.open(.Wheel,.Hsla(bevy.color.Hsla { saturation: 0.6,lightness: 1.0-black,alpha: 0.4 }))
+            for hue in [60.0f32,120.0,200.0,300.0] {
+                let result = state.wheel(ColorWheelValue { hue,whiteness: 1.0-black,blackness: black })
+                state.sync(.Srgba(result.to_srgba()))
+                assert state.hsl.hue == hue && state.hsl.saturation == 0.6 && state.hsl.alpha == 0.4
+                state.change_mode(.RGPlane)
+                assert state.to_color().space() == .Srgba
+                state.change_mode(.HSPlane)
+                assert state.hsl.hue == hue && state.hsl.saturation == 0.6
+            }
+        }
+        let hs = state.plane(bevy.math.Vec2.new(0.75,0.6))
+        assert hs == .Hsla(bevy.color.Hsla { hue: 270.0,saturation: 0.6,lightness: 0.0,alpha: 0.4 })
+        state.change_mode(.RGPlane)
+        let rg = state.plane(bevy.math.Vec2.new(0.25,0.75))
+        assert rg == .Srgba(bevy.color.Srgba { red: 0.25,green: 0.75,blue: 0.0,alpha: 0.4 })
+    }
+}
+
+test "Feathers color input numbers use display units and hex changes reject invalid or repeated values" {
+    provide { bevy.color.PortableMath } {
+        let state = ColorInputState {}
+        state.open(.RGPlane,.Srgba(bevy.color.Srgba {}))
+        assert state.hex_edit("bad hex").is_none() && state.hex_edit("#fff").is_none()
+        let rgb = bevy.color.Srgba.from_hex("#1234")?
+        assert state.hex_edit("1234") == .Some(.Srgba(rgb)) && state.hex_edit("#11223344").is_none()
+        assert state.number(.Red) == .Some(17.0) && state.number(.Alpha) == .Some(68.0)
+        let _ = state.number_edit(.Blue,127.5)
+        assert state.rgb.blue == 0.5
+        let _ = state.set_channel(.Green,0.3456)
+        assert state.number(.Green) == .Some(88.1)
+        state.change_mode(.HSPlane)
+        let _ = state.number_edit(.HslHue,179.25)
+        let _ = state.number_edit(.HslSaturation,53.0)
+        let _ = state.number_edit(.HslLightness,32.0)
+        let _ = state.number_edit(.Alpha,51.0)
+        assert state.hsl == bevy.color.Hsla { hue: 179.25,saturation: 0.53,lightness: 0.32,alpha: 0.2 }
+        assert state.number(.HslHue) == .Some(179.3)
+        assert state.number_edit(.OkhslHue,50.0).is_none() && state.number(.OkhslLightness).is_none()
+    }
+}
+
+test "Feathers color input stores at most 24 recent colors, newest first with exact duplicates moved to front" {
+    let settings = ColorInputSettings {}
+    assert settings.mode == .Wheel
+    settings.mode = .HSPlane
+    for i in 0..30 { settings.add_recent_color(.Hsla(bevy.color.Hsla { hue: i.to_f32() })) }
+    assert settings.recent_colors.len() == 24
+    for i in 0..24 { assert settings.recent_colors[i] == .Hsla(bevy.color.Hsla { hue: 29.0-i.to_f32() }) }
+    let old = settings.recent_colors[10]
+    settings.add_recent_color(old)
+    assert settings.recent_colors.len() == 24 && settings.recent_colors[0] == old
+    assert settings.recent_colors[10] == .Hsla(bevy.color.Hsla { hue: 20.0 })
+    settings.add_recent_color(.Srgba(bevy.color.Srgba {}))
+    assert settings.mode == .HSPlane && settings.recent_colors[1] == old && settings.recent_colors.len() == 24
+}

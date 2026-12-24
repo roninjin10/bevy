@@ -1,0 +1,101 @@
+namespace bevy.feathers
+
+pub struct FeathersColorInput {
+    pub menu: FeathersMenu
+    pub swatch: FeathersColorSwatch
+    pub value: bevy.color.Color
+    pub state: ColorInputState = ColorInputState {}
+    pub popup: Option<ColorInputPopup> = .None
+}
+
+pub fn FeathersColorInput.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,value: bevy.color.Color,opaque_percentage: f32,
+    mut focus: bevy.input_focus.InputFocus
+) -> FeathersColorInput needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let menu = FeathersMenu.spawn(mut w,parent,FeathersMenuProps { lazy: true,tool: true },mut focus)?
+    let id = menu.id
+    errdefer { let _ = w.despawn(id) }
+    let swatch = FeathersColorSwatch.spawn(mut w,menu.button.caption,value,FeathersColorSwatchProps {
+        corners: .None,opaque_color_percentage: opaque_percentage
+    })?
+    picker_size(mut w,swatch.id,18.0)
+    FeathersColorInput { menu,swatch,value }
+}
+
+priv fn refresh_picker(
+    mut input: FeathersColorInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,settings: ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let .Some(p) = move input.popup.take() else { return }
+    defer { input.popup = .Some(move p) }
+    sync_picker_controls(mut p,mut w,input.state,settings,input.value,mut focus)?
+}
+
+pub fn FeathersColorInput.set_value(
+    mut input: FeathersColorInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,color: bevy.color.Color,
+    settings: ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    input.swatch.set_color(mut w,color)?
+    input.value = color
+    input.state.sync(color)
+    refresh_picker(mut input,mut w,settings,mut focus)?
+}
+
+priv fn picker_event(
+    popup: ColorInputPopup,mut state: ColorInputState,source: bevy.ecs.Entity,response: bevy.ui_widgets.WidgetResponse
+) -> Option<bevy.ui_widgets.ValueChange<bevy.color.Color>> {
+    if response is .ColorWheel(c) && c.source == popup.wheel.id {
+        return .Some(bevy.ui_widgets.ValueChange { source,value: state.wheel(c.value),is_final: c.is_final })
+    }
+    if response is .ColorPlane(c) && (c.source == popup.rg.id || c.source == popup.hs.id) {
+        return .Some(bevy.ui_widgets.ValueChange { source,value: state.plane(c.value),is_final: c.is_final })
+    }
+    if response is .Slider(c) {
+        for slider in popup.sliders {
+            if c.source != slider.id { continue }
+            let value = state.set_channel(slider.channel,c.value)?
+            return .Some(bevy.ui_widgets.ValueChange { source,value,is_final: c.is_final })
+        }
+    }
+    let recent = popup.recent.value_change(response)?
+    .Some(bevy.ui_widgets.ValueChange { source,value: recent.value,is_final: true })
+}
+
+/// The application owns the value. Accept a proposal with set_value, or
+/// transform it first to keep the native color space of the edited property.
+pub fn FeathersColorInput.respond(
+    mut input: FeathersColorInput,mut w: bevy.ecs.World<bevy.ui.UiNode>,response: bevy.ui_widgets.WidgetResponse,
+    mut settings: ColorInputSettings,mut focus: bevy.input_focus.InputFocus
+) -> Option<bevy.ui_widgets.ValueChange<bevy.color.Color>> needs { bevy.color.ColorMath }
+    fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let transition = input.menu.respond(mut w,response,mut focus)?
+    if transition == .Closed {
+        input.popup = .None
+        if w.contains(input.menu.id) { settings.add_recent_color(input.value) }
+        return .None
+    }
+    if transition == .Opened {
+        let .Some(id) = input.menu.popup else { fail .MissingComponent }
+        input.state.open(settings.mode,input.value)
+        if input.popup.is_none() {
+            errdefer {
+                let _ = w.despawn(id)
+                input.menu.popup = .None
+            }
+            input.popup = .Some(build_picker(mut w,id,input.state,mut focus)?)
+        }
+        refresh_picker(mut input,mut w,settings,mut focus)?
+        return .None
+    }
+    let .Some(p) = input.popup else { return .None }
+    if response is .Activate(a) {
+        for i in 0..p.modes.len() {
+            if a.entity == p.modes[i].id { settings.mode = PICKER_MODES[i]; break }
+        }
+    }
+    if settings.mode != input.state.mode {
+        input.state.change_mode(settings.mode)
+        refresh_picker(mut input,mut w,settings,mut focus)?
+        return .None
+    }
+    picker_event(p,mut input.state,input.menu.id,response)
+}

@@ -1,0 +1,129 @@
+namespace bevy.feathers
+
+priv const PICKER_MODES: [ColorInputMode;3] = [.Wheel,.RGPlane,.HSPlane]
+
+pub struct ColorInputPopup {
+    pub id: bevy.ecs.Entity
+    pub modes: Vec<FeathersButton> = []
+    pub wheel: FeathersColorWheel
+    pub rg: FeathersColorPlane
+    pub hs: FeathersColorPlane
+    pub rows: Vec<bevy.ecs.Entity> = []
+    pub sliders: Vec<FeathersColorSlider> = []
+    pub swatch: FeathersColorSwatch
+    pub recent: FeathersColorSwatchGrid
+}
+
+priv fn picker_placement(side: bevy.ui_widgets.PopoverSide,align: bevy.ui_widgets.PopoverAlign) -> bevy.ui_widgets.PopoverPlacement {
+    bevy.ui_widgets.PopoverPlacement { side,align,gap: 2.0 }
+}
+
+priv fn configure_picker(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity) {
+    let _ = w.modify(id,{ mut n,_ =>
+        n.popover = .Some(bevy.ui_widgets.Popover {
+            positions: [
+                picker_placement(.Bottom,.End),picker_placement(.Bottom,.Start),
+                picker_placement(.Right,.Center),picker_placement(.Left,.Center),
+                picker_placement(.Top,.End),picker_placement(.Top,.Start)
+            ],window_margin: 10.0
+        })
+        if move n.layout_style.take() is .Some(style) {
+            style.width.preferred = .Px(274.0)
+            style.gap.y = .Px(4.0)
+            style.padding = bevy.ui.UiRect.all(.Px(4.0))
+            n.layout_style = .Some(move style)
+        }
+    })
+}
+
+priv fn picker_size(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,size: f32) {
+    let _ = w.modify(id,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(style) {
+            style.width = bevy.ui.AxisStyle { min: .Px(size),preferred: .Px(size) }
+            style.height.preferred = .Px(size)
+            style.shrink = 0.0
+            n.layout_style = .Some(move style)
+        }
+    })
+}
+
+priv fn build_picker(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,state: ColorInputState,mut focus: bevy.input_focus.InputFocus
+) -> ColorInputPopup needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    configure_picker(mut w,id)
+    let bar = child(mut w,id,bevy.ui.NodeStyle { gap: bevy.ui.Val2.px(1.0,0.0) },.Px(0.0))?
+    let buttons: Vec<FeathersButton> = []
+    let captions = ["Wheel","RGB","HSL"]
+    let corners = [RoundedCorners.Left,.None,.Right]
+    for i in 0..3 {
+        let button = FeathersButton.spawn(mut w,bar,FeathersButtonProps { corners: corners[i] },mut focus)?
+        let _ = w.modify(button.caption,{ mut n,_ => n.text_spans = [captions[i].clone()] })
+        let _ = w.modify(button.id,{ mut n,_ =>
+            n.accessible_label = .Some(captions[i].clone())
+            if move n.layout_style.take() is .Some(style) {
+                style.basis = .Px(0.0)
+                style.grow = 1.0
+                n.layout_style = .Some(move style)
+            }
+        })
+        buttons.push(button)
+    }
+    let wheel = FeathersColorWheel.spawn(mut w,id,ColorWheelValue.from_hsla(state.hsl))?
+    let rg = FeathersColorPlane.spawn(mut w,id,.RedGreen,bevy.math.Vec3.new(state.rgb.red,state.rgb.green,state.rgb.blue))?
+    let hs = FeathersColorPlane.spawn(mut w,id,.HueSaturation,bevy.math.Vec3.new(state.hsl.hue/360.0,state.hsl.saturation,0.5))?
+    for entity in [wheel.id,rg.id,hs.id] { picker_size(mut w,entity,264.0) }
+    let rows: Vec<bevy.ecs.Entity> = []
+    let sliders: Vec<FeathersColorSlider> = []
+    let names = ["Red","Green","Blue","Hue","Saturation","Lightness","Alpha"]
+    for channel in [ColorChannel.Red,.Green,.Blue,.HslHue,.HslSaturation,.HslLightness,.Alpha] {
+        let row = child(mut w,id,bevy.ui.NodeStyle {
+            height: bevy.ui.AxisStyle { preferred: .Px(24.0) },align_items: .Center,gap: bevy.ui.Val2.px(4.0,0.0)
+        },.Px(0.0))?
+        let slider = FeathersColorSlider.spawn(mut w,row,FeathersColorSliderProps {
+            channel,value: state.channel_value(channel) ?? 0.0
+        },mut focus)?
+        let _ = w.modify(slider.id,{ mut n,_ => n.accessible_label = .Some(names[rows.len()].clone()) })
+        rows.push(row)
+        sliders.push(slider)
+    }
+    let swatch = FeathersColorSwatch.spawn(mut w,id,state.to_color(),FeathersColorSwatchProps {})?
+    let recent = FeathersColorSwatchGrid.spawn(mut w,id,bevy.math.UVec2.new(12,2),0.0,mut focus)?
+    ColorInputPopup { id,modes: move buttons,wheel,rg,hs,rows: move rows,sliders: move sliders,swatch,recent: move recent }
+}
+
+priv fn picker_visible(mut w: bevy.ecs.World<bevy.ui.UiNode>,id: bevy.ecs.Entity,visible: bool) fails { bevy.ecs.EntityError } {
+    if w.get(id)?.display_none() != visible { return }
+    let _ = w.modify(id,{ mut n,_ =>
+        if move n.layout_style.take() is .Some(style) {
+            style.display = if visible { .Flex } else { .None }
+            n.layout_style = .Some(move style)
+        }
+    })
+}
+
+priv fn sync_picker_controls(
+    mut p: ColorInputPopup,mut w: bevy.ecs.World<bevy.ui.UiNode>,state: ColorInputState,settings: ColorInputSettings,
+    selected: bevy.color.Color,mut focus: bevy.input_focus.InputFocus
+) needs { bevy.color.ColorMath } fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let panels = [p.wheel.id,p.rg.id,p.hs.id]
+    for i in 0..3 {
+        let active = state.mode == PICKER_MODES[i]
+        picker_visible(mut w,panels[i],active)?
+        p.modes[i].variant = ButtonVariant.selected(active)
+        p.modes[i].refresh(mut w,false)?
+    }
+    p.wheel.set(mut w,ColorWheelValue.from_hsla(state.hsl))?
+    p.rg.set(mut w,.RedGreen,bevy.math.Vec3.new(state.rgb.red,state.rgb.green,state.rgb.blue))?
+    p.hs.set(mut w,.HueSaturation,bevy.math.Vec3.new(state.hsl.hue/360.0,state.hsl.saturation,0.5))?
+    for i in 0..p.sliders.len() {
+        let slider = p.sliders[i]
+        picker_visible(mut w,p.rows[i],i == 6 || ((i < 3) == (state.mode == .RGPlane)))?
+        let .Some(value) = state.channel_value(slider.channel) else { continue }
+        if w.get(slider.id)?.slider is .Some(s) && s.value != value {
+            let _ = bevy.ui_widgets.slider_self_update(mut w,bevy.ui_widgets.ValueChange { source: slider.id,value,is_final: true })
+        }
+        slider.set_base(mut w,state.to_color())?
+    }
+    p.swatch.set_color(mut w,state.to_color())?
+    p.recent.update(mut w,settings.recent_colors,.Some(selected),mut focus)?
+}

@@ -1,0 +1,58 @@
+namespace bevy.feathers
+
+test "Feathers color picker changes mode, forwards controlled edits and remembers selections across popup lifetimes" {
+    provide { bevy.color.PortableMath } {
+        let w = bevy.ecs.World.new<bevy.ui.UiNode>()?
+        let focus = bevy.input_focus.InputFocus.new()
+        let settings = ColorInputSettings {}
+        let root = w.spawn(bevy.ui.UiNode {})?
+        let original = bevy.color.Color.Srgba(bevy.color.Srgba.from_hex("#ff008080")?)
+        let input = FeathersColorInput.spawn(mut w,root,original,30.0,mut focus)?
+        let other = FeathersColorInput.spawn(mut w,root,.Srgba(bevy.color.Srgba {}),0.0,mut focus)?
+        let toggle = bevy.ui_widgets.WidgetResponse.MenuToggle(input.menu.button.id)
+        assert input.popup.is_none() && input.swatch.opaque.is_some()
+        assert input.respond(mut w,toggle,mut settings,mut focus)?.is_none()
+        let .Some(p) = input.popup else { assert false; return }
+        let popup = p.id
+        assert w.get(popup)?.popover is .Some(positions) && positions.positions.len() == 6
+        assert !w.get(p.wheel.id)?.display_none() && w.get(p.rg.id)?.display_none() && w.get(p.hs.id)?.display_none()
+        assert p.recent.cells.len() == 24 && p.sliders.len() == 7
+        let rgb = p.modes[1].id
+        let hs = p.modes[2].id
+        let plane = p.rg.id
+        let alpha = p.sliders[6].id
+        let wheel = p.wheel.id
+        let event = bevy.ui_widgets.WidgetResponse.ColorWheel(bevy.ui_widgets.ValueChange {
+            source: wheel,value: ColorWheelValue { hue: 180.0 },is_final: false
+        })
+        let .Some(change) = input.respond(mut w,event,mut settings,mut focus)? else { assert false; return }
+        assert change.source == input.menu.id && !change.is_final && change.value.space() == .Hsla
+        assert change.value.alpha() == original.alpha() && input.value == original
+        input.set_value(mut w,change.value,settings,mut focus)?
+        assert input.respond(mut w,.Activate(bevy.ui_widgets.Activate { entity: rgb }),mut settings,mut focus)?.is_none()
+        assert settings.mode == .RGPlane && w.get(wheel)?.display_none() && !w.get(plane)?.display_none()
+        let edit = bevy.ui_widgets.WidgetResponse.ColorPlane(bevy.ui_widgets.ValueChange {
+            source: plane,value: bevy.math.Vec2.new(0.2,0.4),is_final: true
+        })
+        let .Some(color) = input.respond(mut w,edit,mut settings,mut focus)? else { assert false; return }
+        assert color.value == .Srgba(bevy.color.Srgba { red: 0.2,green: 0.4,blue: 1.0,alpha: original.alpha() })
+        input.set_value(mut w,color.value,settings,mut focus)?
+        let slider = bevy.ui_widgets.WidgetResponse.Slider(bevy.ui_widgets.ValueChange { source: alpha,value: 0.75,is_final: true })
+        let .Some(updated) = input.respond(mut w,slider,mut settings,mut focus)? else { assert false; return }
+        assert updated.value == color.value.with_alpha(0.75)
+        input.set_value(mut w,updated.value,settings,mut focus)?
+        assert w.get(alpha)?.slider is .Some(s) && s.value == 0.75
+        let _ = input.respond(mut w,.Activate(bevy.ui_widgets.Activate { entity: hs }),mut settings,mut focus)?
+        assert settings.mode == .HSPlane
+        let _ = input.respond(mut w,toggle,mut settings,mut focus)?
+        assert !w.contains(popup) && !w.contains(plane) && input.popup.is_none()
+        assert settings.recent_colors == [updated.value]
+        let _ = other.respond(mut w,.MenuToggle(other.menu.button.id),mut settings,mut focus)?
+        let .Some(q) = other.popup else { assert false; return }
+        assert !w.get(q.hs.id)?.display_none() && w.get(q.rg.id)?.display_none()
+        let recent = bevy.ui_widgets.WidgetResponse.Radio(q.recent.cells[0].id,.Some(q.recent.id))
+        let .Some(selected) = other.respond(mut w,recent,mut settings,mut focus)? else { assert false; return }
+        assert selected.source == other.menu.id && selected.value == updated.value && selected.is_final
+        assert other.respond(mut w,edit,mut settings,mut focus)?.is_none()
+    }
+}

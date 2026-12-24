@@ -304,6 +304,7 @@ svg=../crates/bevy_image/src/svg.rs
         /^fn to_pixels(/,/^}/p; /^fn bleed_edges</,/^}/p; /^fn find_node</,/^}/p' "$svg"
 } > .blood/reference/svg.rs
 cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin svg > .blood/reference/svg.bin
+cargo run --quiet --locked --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target --bin aspect > .blood/reference/aspect.bin
 if [ "$clean_target" = 1 ]; then
     cargo clean --quiet --manifest-path verify/ui/Cargo.toml --target-dir verify/ui/target
 fi
@@ -529,6 +530,17 @@ slider=../crates/bevy_feathers/src/controls/color_slider.rs
     printf '%s\n' '}'
 } > .blood/reference/channel_types.rs
 
+input=../crates/bevy_feathers/src/controls/color_input.rs
+{
+    printf '%s\n' '#[derive(Copy,Clone,Default)] #[allow(dead_code)]'
+    sed -n '/^pub enum ColorChannel {/,/^}/p' "$slider"
+    printf '%s\n' '#[derive(Copy,Clone,Default,PartialEq)]'
+    sed -n '/^enum SourceColorSpace {/,/^}/p; /^struct ColorInputState {/,/^}/p; /^impl ColorInputState {/,/^}/p; /^fn display_scale(/,/^}/p' "$input"
+    printf '%s\n' 'fn display(channel: ColorChannel, native: f32) -> f32 {'
+    sed -n '/^    fn scaled_number_input_value(/,/^    }$/p' "$input" | sed '1d; $d; s/NumericValue::F32(\(.*\))/\1/'
+    printf '%s\n' '}'
+} > .blood/reference/picker_types.rs
+
 run_reference_batch() {
     [ "$#" -gt 0 ] || return 0
     cargo build --quiet --jobs "${CARGO_BUILD_JOBS:-2}" --manifest-path verify/ecs/Cargo.toml \
@@ -551,7 +563,7 @@ fi
 
 set --
 for suite in \
-    world app messages input geometry transform hierarchy state dependent color spaces models channels \
+    world app messages input geometry transform hierarchy state dependent color spaces models channels picker \
     curves easing splines nurbs storage queries schedule access commands executor ticks \
     running sub_apps registry runner paths assets loaders dependencies readers memory metadata \
     meta_loads meta_write labels path_policy reload folders folder_waits pending settings \

@@ -1,0 +1,108 @@
+namespace bevy.feathers
+
+@derive(Copy,Eq)
+pub enum MenuTransition { Ignored,Opened,Closed,Focused }
+
+@derive(Copy,Eq)
+pub struct FeathersMenuProps {
+    pub lazy: bool = false
+    pub tool: bool = false
+}
+
+@derive(Copy,Eq)
+pub struct FeathersMenu {
+    pub id: bevy.ecs.Entity
+    pub button: FeathersButton
+    pub popup: Option<bevy.ecs.Entity> = .None
+    pub lazy: bool
+}
+
+priv fn spawn_menu_popup(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity
+) -> bevy.ecs.Entity fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let popup = child(mut w,parent,bevy.ui.NodeStyle {
+        position_type: .Absolute,direction: .Column,justify: .Stretch,align_items: .Stretch,
+        border: bevy.ui.UiRect.all(.Px(1.0)),padding: bevy.ui.UiRect.vertical(.Px(4.0))
+    },.Px(4.0))?
+    errdefer { let _ = w.despawn(popup) }
+    w.insert_spatial(popup,[.Visibility(.Hidden)])?
+    let _ = w.modify(popup,{ mut n,_ =>
+        n.menu_popup = .Some(bevy.ui_widgets.MenuPopup {})
+        n.theme.surface = .Some(.Floating)
+        n.theme.background = .Some(bevy.feathers.tokens.MENU_BG.clone())
+        n.theme.border = .Some(bevy.feathers.tokens.MENU_BORDER.clone())
+        n.global_z_index = .Some(100)
+        n.box_shadow = [bevy.ui.ShadowStyle {
+            x_offset: .Px(0.0),y_offset: .Px(0.0),spread_radius: .Px(1.0),blur_radius: .Px(4.0),
+            color: bevy.color.LinearRgba { red: 0.0,green: 0.0,blue: 0.0,alpha: 0.9 }
+        }]
+        n.popover = .Some(bevy.ui_widgets.Popover {
+            positions: [bevy.ui_widgets.PopoverPlacement { gap: 2.0 },bevy.ui_widgets.PopoverPlacement { side: .Top,gap: 2.0 }],
+            window_margin: 10.0
+        })
+    })
+    popup
+}
+
+pub fn FeathersMenu.spawn(
+    mut w: bevy.ecs.World<bevy.ui.UiNode>,parent: bevy.ecs.Entity,props: FeathersMenuProps,mut focus: bevy.input_focus.InputFocus
+) -> FeathersMenu fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let id = child(mut w,parent,bevy.ui.NodeStyle {
+        height: bevy.ui.AxisStyle { preferred: .Px(24.0) },justify: .Stretch,align_items: .Stretch
+    },.Px(0.0))?
+    errdefer { let _ = w.despawn(id) }
+    let button = FeathersButton.spawn(mut w,id,FeathersButtonProps { tool: props.tool },mut focus)?
+    let _ = w.modify(button.id,{ mut n,_ =>
+        n.menu_button = true
+        if n.control is .Some(c) { c.activate_on_press = true; n.control = .Some(c) }
+    })
+    let menu = FeathersMenu { id,button,lazy: props.lazy }
+    if !props.lazy { menu.popup = .Some(spawn_menu_popup(mut w,id)?) }
+    menu
+}
+
+pub fn FeathersMenu.close(mut menu: FeathersMenu,mut w: bevy.ecs.World<bevy.ui.UiNode>) fails { bevy.ecs.ComponentError } {
+    let .Some(id) = menu.popup else { return }
+    if menu.lazy || !w.contains(id) {
+        let _ = w.despawn(id)
+        menu.popup = .None
+    } else {
+        w.insert_spatial(id,[.Visibility(.Hidden)])?
+        let _ = w.modify(id,{ mut n,_ =>
+            if n.menu_popup is .Some(p) { p.focus = .Closed; n.menu_popup = .Some(p) }
+        })
+    }
+}
+
+/// A lazy caller builds its contents on Opened. A persistent caller can
+/// populate the hidden popup once, immediately after spawning the menu.
+pub fn FeathersMenu.respond(
+    mut menu: FeathersMenu,mut w: bevy.ecs.World<bevy.ui.UiNode>,response: bevy.ui_widgets.WidgetResponse,
+    mut focus: bevy.input_focus.InputFocus
+) -> MenuTransition fails { bevy.ecs.EntityError,bevy.ecs.ComponentError,bevy.ecs.HierarchyError } {
+    let action: bevy.ui_widgets.MenuAction = match response {
+        .MenuToggle(id) if id == menu.button.id => .Toggle,
+        .Menu(event) if event.source == menu.id || bevy.input_focus.InputFocus.from_entity(event.source).is_focus_within(w,menu.id) => event.action,
+        .MenuDismiss(id) if bevy.input_focus.InputFocus.from_entity(id).is_focus_within(w,menu.id) => .CloseAll,
+        .MenuChoice(id,_) if bevy.input_focus.InputFocus.from_entity(id).is_focus_within(w,menu.id) => .CloseAll,
+        _ => return .Ignored
+    }
+    if action == .FocusRoot {
+        focus.set(menu.button.id,.Navigated)
+        return .Focused
+    }
+    let visible = menu.popup is .Some(id) && w.visibility(id) == .Some(.Visible)
+    if action == .CloseAll || action == .CloseSubmenu || (action == .Toggle && visible) {
+        if !visible { return .Ignored }
+        menu.close(mut w)?
+        return .Closed
+    }
+    let nav: bevy.input_focus.NavAction = if action is .Open(direction) { direction } else { .First }
+    let id = if menu.popup is .Some(p) && w.contains(p) { p } else { spawn_menu_popup(mut w,menu.id)? }
+    menu.popup = .Some(id)
+    w.insert_spatial(id,[.Visibility(.Visible)])?
+    let _ = w.modify(id,{ mut n,_ =>
+        if n.menu_popup is .Some(p) { p.focus = .Opening(nav); n.menu_popup = .Some(p) }
+    })
+    .Opened
+}
