@@ -1,0 +1,96 @@
+namespace save_game
+
+/// Ticks in a whole shift.
+priv const TICKS: u64 = 40
+priv const DEMO_SAVE: str = ".blood/save_game.scn.ron"
+
+/// Play a courier shift and keep it in a save file.
+@derive(cli.Command)
+@cli.Command(name: "save_game.main --")
+pub struct Options {
+    @cli.Command(value_name: "FILE", help: "Resume this save instead of starting a new shift")
+    load: Option<str>
+    @cli.Command(value_name: "FILE", help: "Save here after playing")
+    save: Option<str>
+    @cli.Command(value_name: "N", default: "0", help: "Ticks to play, four per second of game time")
+    ticks: u64
+    @cli.Command(help: "Load without the component types this build does not define")
+    drop_unknown: bool
+}
+
+/// What ends the program early, already worded for the player.
+priv struct Stop { message: str }
+
+priv fn start(move world: bevy.ecs.World<Part>) -> Game fails { Stop } {
+    let game: Option<Game> = try Game.start(move world)
+    let .Some(ready) = move game else { fail Stop { message: "the engine refused the schedule" } }
+    move ready
+}
+
+priv fn begin() -> Game fails { Stop } {
+    let world: Option<bevy.ecs.World<Part>> = try new_shift()
+    let .Some(ready) = move world else { fail Stop { message: "the engine could not build a new shift" } }
+    start(move ready)?
+}
+
+priv fn resume(path: str, unknown: UnknownTypes) -> Game needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let loaded = match (try load(path, unknown)) {
+        .Ok(loaded) => move loaded,
+        .Err(e) => fail Stop { message: e.explain(path) },
+    }
+    for name in loaded.dropped { std.sys.Stdio.eprintln("dropped $name") }
+    start(move loaded.world)?
+}
+
+priv fn play(mut game: Game, ticks: u64) fails { Stop } {
+    let done: Option<()> = try game.play(ticks)
+    if done.is_none() { fail Stop { message: "a system failed during play" } }
+}
+
+priv fn store(game: Game, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let bytes = try { save(game.world(), path)? } catch {
+        std.sys.IoError { kind, path: file } => fail Stop { message: "cannot write $file: ${kind.message()}" },
+        _ => fail Stop { message: "the engine could not encode the shift" },
+    }
+    std.sys.Stdio.write_out("saved $path ($bytes bytes)\n")?
+}
+
+/// Stop a shift halfway, continue it from disk in a new world and check that it
+/// ends like a shift that never stopped.
+priv fn demo() needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let half = TICKS / 2
+    let whole = begin()?
+    play(mut whole, TICKS)?
+    let first = begin()?
+    play(mut first, half)?
+    std.sys.Stdio.write_out("${summary(first.world())}\n")?
+    store(first, DEMO_SAVE)?
+    let second = resume(DEMO_SAVE, .Refuse)?
+    play(mut second, TICKS - half)?
+    let result = summary(second.world())
+    std.sys.Stdio.write_out("$result\n")?
+    if result != summary(whole.world()) { fail Stop { message: "the resumed shift ended differently" } }
+    std.sys.Stdio.write_out("the resumed shift matches one that never stopped\n")?
+}
+
+priv fn run(options: Options) needs { std.sys.Fs, std.sys.Stdio } fails { Stop, std.sys.IoError } {
+    let unknown = if options.drop_unknown { UnknownTypes.Drop } else { UnknownTypes.Refuse }
+    let game = if options.load is .Some(path) { resume(path, unknown)? } else { begin()? }
+    play(mut game, options.ticks)?
+    std.sys.Stdio.write_out("${summary(game.world())}\n")?
+    if options.save is .Some(path) { store(game, path)? }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            if args.is_empty() { demo()? } else { run(cli.parse<Options>(args)?)? }
+            0
+        } catch {
+            Stop { message } => { std.sys.Stdio.eprintln(message); 1 },
+            std.sys.IoError { .. } => 1,
+            u => cli.report(u),
+        }
+    }
+}

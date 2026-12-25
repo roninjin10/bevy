@@ -1,0 +1,133 @@
+namespace save_game
+
+/// Write every saved component to `path` as RON and return the byte count.
+/// The file is replaced in one step, so a crash leaves the previous save.
+pub fn save(w: bevy.ecs.World<Part>, path: str) -> u64 needs { std.sys.Fs }
+    fails { bevy.ecs.ComponentError, bevy.ecs.ReflectComponentError, bevy.reflect.SerializeError, std.sys.IoError } {
+    let registry = bevy.ecs.ComponentRegistry.new<Part>()?
+    let builder = bevy.world_serialization.DynamicWorldBuilder.from_world(w, registry)
+    builder.component_filter.deny<Trail>()
+    for i in 0..w.archetype_count() { builder.extract_entities(w.archetype_entities(i))? }
+    builder.extract_resources()?
+    let text = builder.build().serialize(registry.types)?
+    std.sys.Fs.write_atomic(path, text)?
+    text.len()
+}
+
+/// What to do with component types that this build does not define.
+@derive(Copy, Eq)
+pub enum UnknownTypes { Refuse, Drop }
+
+pub struct Loaded { pub world: bevy.ecs.World<Part>, pub dropped: Vec<str> }
+
+pub enum LoadError {
+    Read(std.sys.IoKind)
+    NotText
+    Unknown(Vec<str>)
+    Decode(bevy.reflect.DeserializeError)
+    Import(bevy.world_serialization.WorldInstanceSpawnError)
+    MissingShift
+    BrokenRoute(str)
+    Setup
+}
+
+/// Build a separate world from the file. An import can fail after it has
+/// spawned entities, so callers replace the world in play only on success.
+pub fn load(path: str, unknown: UnknownTypes) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Read(kind),
+        std.Malformed { .. } => fail .NotText,
+    }
+    let .Ok(registry) = try bevy.ecs.ComponentRegistry.new<Part>() else { fail .Setup }
+    let .Ok(w) = try bevy.ecs.World.new<Part>() else { fail .Setup }
+    let names = Set.new<str>()
+    let known = match (try bevy.ron.Value.parse(text.clone())) {
+        .Ok(document) => keep_known(move document, registry, mut names),
+        .Err(e) => fail .Decode(.Syntax(e)),
+    }
+    let dropped = names.items_view().to_vec()
+    dropped.sort()
+    if !dropped.is_empty() {
+        if unknown == .Refuse { fail .Unknown(move dropped) }
+        let .Ok(rest) = try known.pretty_with_indent("  ") else { fail .Setup }
+        text = move rest
+    }
+    let scene = match (try bevy.world_serialization.DynamicWorld.deserialize(move text, registry.types)) {
+        .Ok(scene) => move scene,
+        .Err(e) => fail .Decode(e),
+    }
+    let ids = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    if (try scene.write_to_world_with(mut w, mut ids, registry)) is .Err(e) { fail .Import(e.clone()) }
+    check_shift(w)?
+    Loaded { world: move w, dropped: move dropped }
+}
+
+/// The engine maps a reference to an unsaved entity to a dead ID. Find those
+/// here instead of partway through the shift.
+priv fn check_shift(w: bevy.ecs.World<Part>) fails { LoadError } {
+    if shift(w).is_none() { fail .MissingShift }
+    let stops = depots(w)
+    for id in roster(w) {
+        let .Some(r) = route(w, id) else { fail .BrokenRoute(label(w, id)) }
+        if !stops.contains(r.pickup) || !stops.contains(r.dropoff) { fail .BrokenRoute(label(w, id)) }
+    }
+}
+
+/// Take out component and resource entries whose type is not in `registry` and
+/// collect all of their names. The engine's own reader stops at the first one.
+priv fn keep_known(
+    move value: bevy.ron.Value, registry: bevy.ecs.ComponentRegistry<Part>, mut names: Set<str>
+) -> bevy.ron.Value {
+    match move value {
+        .Record(name, fields) => {
+            let kept = Map.new<str, bevy.ron.Value>()
+            for pair in move fields.into_entries() {
+                let (key, child) = move pair
+                let typed = key == "resources" || key == "components"
+                kept.insert(move key, if typed { known_entries(move child, registry, mut names) }
+                    else { keep_known(move child, registry, mut names) })
+            }
+            .Record(move name, move kept)
+        },
+        .Entries(pairs) => .Entries([(move pair.0, keep_known(move pair.1, registry, mut names)) for pair in move pairs]),
+        other => move other,
+    }
+}
+
+priv fn known_entries(
+    move value: bevy.ron.Value, registry: bevy.ecs.ComponentRegistry<Part>, mut names: Set<str>
+) -> bevy.ron.Value {
+    let kept: Vec<(bevy.ron.Value, bevy.ron.Value)> = []
+    match move value {
+        .Entries(pairs) => {
+            for pair in move pairs {
+                if pair.0 is .Text(path) && registry.by_path(path.replace("::", ".")).is_none() {
+                    let _ = names.insert(path.clone())
+                    continue
+                }
+                kept.push(move pair)
+            }
+            .Entries(move kept)
+        },
+        other => move other,
+    }
+}
+
+/// Say what is wrong with the file and what the player can do about it.
+pub fn LoadError.explain(e: LoadError, path: str) -> str {
+    match e {
+        .Read(kind) => "cannot read $path: ${kind.message()}",
+        .NotText => "$path is not UTF-8 text, so it is not a save",
+        .Unknown(names) => "$path uses types this build does not define:\n  ${std.text.join(names, "\n  ")}\nLoad it with the build that wrote it. To continue without them, add --drop-unknown and save to a different file.",
+        .Decode(.Syntax(.Syntax(at) | .DuplicateField(at) | .DepthLimit(at))) =>
+            "$path stops being a valid save at byte $at. It was cut short or edited. Load an older copy.",
+        .Decode(.UnknownField(name)) => "$path has a field this build does not define: $name",
+        .Decode(.TypeMismatch(ty) | .OutOfRange(ty)) => "$path has a value that does not fit $ty",
+        .Decode(_) => "$path does not have the layout of a save",
+        .Import(.Write(.Construction(.MissingField(name)))) => "$path has a component without its field $name",
+        .Import(_) => "$path has a component this build cannot construct",
+        .MissingShift => "$path has no save_game::Shift resource, so it is not a save from this game",
+        .BrokenRoute(name) => "$path has no depot at one end of the route of $name",
+        .Setup => "the engine could not prepare a world for $path",
+    }
+}
