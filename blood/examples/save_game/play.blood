@@ -1,0 +1,140 @@
+namespace save_game
+
+@derive(Copy)
+priv enum System { Drive, Exchange, Trace }
+
+pub struct Game { priv app: bevy.app.RunningApp<System, Part> }
+
+/// Attach a new or loaded world to the shift's systems.
+///
+/// Bevy's virtual clock advances at most 250 ms per frame, so one fixed step
+/// per update needs a rate of at least 4 Hz. Slower steps would leave a
+/// remainder in the clock, which is not saved. The first frame only sets the
+/// time origin, so it runs here and `play` advances exactly one tick per frame.
+pub fn Game.start(move world: bevy.ecs.World<Part>) -> Game fails { bevy.app.AppError, bevy.time.TimeError } {
+    let app = bevy.app.App.new<System>()
+    app.add_time()?
+    app.fixed.context.set_hz(4.0)?
+    app.chain_in_set(.FixedUpdate, "shift", [.Drive, .Exchange, .Trace])?
+    let game = Game { app: bevy.app.RunningApp.new(move app, move world)? }
+    game.frame(0)?
+    move game
+}
+
+pub fn Game.world(game: Game) -> view bevy.ecs.World<Part> from { game } { game.app.world }
+
+pub fn Game.play(mut game: Game, ticks: u64) fails { bevy.app.AppError, bevy.time.TimeError } {
+    for _ in 0..ticks { game.frame(1)? }
+}
+
+priv fn Game.frame(mut game: Game, steps: u32) fails { bevy.app.AppError, bevy.time.TimeError } {
+    game.app.update(.FixedTimesteps(steps), { _, _ => .Ok(true) }, { call, mut w, mut _ =>
+        let done: Option<()> = match call.system {
+            .Drive => try drive(mut w, call.time.delta.seconds_f64()),
+            .Exchange => try exchange(mut w),
+            .Trace => try trace(mut w),
+        }
+        if done.is_none() { return .Err(.DispatchFailed(call.node)) }
+        .Ok(())
+    })?
+}
+
+/// Couriers act in name order. A load changes entity IDs and storage order, so
+/// two couriers competing for the last crates need an order that is saved.
+pub fn roster(w: bevy.ecs.World<Part>) -> Vec<bevy.ecs.Entity> { by_name(w, bevy.reflect.TypeId.of<Courier>()) }
+
+pub fn depots(w: bevy.ecs.World<Part>) -> Vec<bevy.ecs.Entity> { by_name(w, bevy.reflect.TypeId.of<Depot>()) }
+
+priv fn by_name(w: bevy.ecs.World<Part>, ty: bevy.reflect.TypeId) -> Vec<bevy.ecs.Entity> {
+    let .Some(key) = w.typed_id(ty) else { return [] }
+    let rows = [(label(w, id), id) for id in w.query(bevy.ecs.Query { filter: .With(key) })]
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    [row.1 for row in rows]
+}
+
+pub fn label(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) -> str {
+    if w.get_typed(id, bevy.reflect.TypeId.of<Courier>()) is .Some(.Courier(c)) { return c.name.clone() }
+    if w.get_typed(id, bevy.reflect.TypeId.of<Depot>()) is .Some(.Depot(d)) { return d.name.clone() }
+    "nowhere"
+}
+
+pub fn route(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) -> Option<Route> {
+    if w.get_typed(id, bevy.reflect.TypeId.of<Route>()) is .Some(.Route(r)) { return .Some(r) }
+    .None
+}
+
+pub fn position(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) -> f64 {
+    if w.get_typed(id, bevy.reflect.TypeId.of<Position>()) is .Some(.Position(p)) { p.x } else { 0.0 }
+}
+
+pub fn crates(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) -> u64 {
+    if w.get_typed(id, bevy.reflect.TypeId.of<Crates>()) is .Some(.Crates(c)) { c.count } else { 0 }
+}
+
+pub fn shift(w: bevy.ecs.World<Part>) -> Option<Shift> {
+    if w.get_typed_resource(bevy.reflect.TypeId.of<Shift>()) is .Some(.Shift(s)) { return .Some(s) }
+    .None
+}
+
+priv fn goal(w: bevy.ecs.World<Part>, courier: bevy.ecs.Entity) -> bevy.ecs.Entity fails { bevy.ecs.ComponentError } {
+    let .Some(stops) = route(w, courier) else { fail .MissingComponent }
+    if crates(w, courier) == 0 { stops.pickup } else { stops.dropoff }
+}
+
+priv fn drive(mut w: bevy.ecs.World<Part>, seconds: f64) fails { bevy.ecs.ComponentError } {
+    for id in roster(w) {
+        let speed = match w.get_typed(id, bevy.reflect.TypeId.of<Courier>()) {
+            .Some(.Courier(c)) => c.speed,
+            _ => fail .MissingComponent,
+        }
+        let here = position(w, id)
+        let there = position(w, goal(w, id)?)
+        let step = speed * seconds
+        let next = if there > here { std.num.min(here + step, there) } else { std.num.max(here - step, there) }
+        let _ = w.insert_typed(id, .Position(Position { x: next }))?
+    }
+}
+
+priv fn exchange(mut w: bevy.ecs.World<Part>) fails { bevy.ecs.ComponentError, bevy.ecs.EntityError } {
+    let .Some(now) = shift(w) else { fail bevy.ecs.ComponentError.NotResource }
+    now.tick += 1
+    for id in roster(w) {
+        let stop = goal(w, id)?
+        if position(w, id) != position(w, stop) { continue }
+        let load = crates(w, id)
+        let stock = crates(w, stop)
+        if load > 0 {
+            let _ = w.insert_typed(stop, .Crates(Crates { count: stock + load }))?
+            let _ = w.insert_typed(id, .Crates(Crates { count: 0 }))?
+            now.delivered += load
+            now.last_courier = .Some(id)
+        } else {
+            let capacity = match w.get_typed(id, bevy.reflect.TypeId.of<Courier>()) {
+                .Some(.Courier(c)) => c.capacity,
+                _ => 0,
+            }
+            let taken = std.num.min(capacity, stock)
+            let _ = w.insert_typed(stop, .Crates(Crates { count: stock - taken }))?
+            let _ = w.insert_typed(id, .Crates(Crates { count: taken }))?
+        }
+    }
+    let _ = w.insert_typed_resource(.Shift(now))?
+}
+
+priv fn trace(mut w: bevy.ecs.World<Part>) fails { bevy.ecs.ComponentError } {
+    for id in roster(w) {
+        let points = if w.get_typed(id, bevy.reflect.TypeId.of<Trail>()) is .Some(.Trail(t)) { t.x.clone() } else { [] }
+        points.push(position(w, id))
+        let _ = w.insert_typed(id, .Trail(Trail { x: move points }))?
+    }
+}
+
+/// Everything a player could notice, without entity IDs.
+pub fn summary(w: bevy.ecs.World<Part>) -> str {
+    let now = shift(w) ?? Shift {}
+    let last = if now.last_courier is .Some(id) { label(w, id) } else { "nobody" }
+    let lines: Vec<str> = ["tick ${now.tick}: ${now.delivered} crates delivered, last by $last"]
+    for id in depots(w) { lines.push("  ${label(w, id)} holds ${crates(w, id)}") }
+    for id in roster(w) { lines.push("  ${label(w, id)} at ${position(w, id)} carries ${crates(w, id)}") }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,98 @@
+namespace save_game
+
+priv const SAVE: str = "shift.scn.ron"
+priv const ADDON_SAVE: str = "examples/save_game/saves/raincoat_addon.scn.ron"
+
+test "a shift resumed after any tick ends like an uninterrupted one" {
+    let whole = Game.start(new_shift()?)?
+    whole.play(TICKS)?
+    let expected = summary(whole.world())
+    let .Some(end) = shift(whole.world()) else { assert false; return }
+    assert end.tick == TICKS && end.delivered == 23
+    for saved_at in 0..=TICKS {
+        provide { std.sys.MemFs } {
+            let first = Game.start(new_shift()?)?
+            first.play(saved_at)?
+            let _ = save(first.world(), SAVE)?
+            let loaded = load(SAVE, .Refuse)?
+            let second = Game.start(move loaded.world)?
+            second.play(TICKS - saved_at)?
+            assert summary(second.world()) == expected
+        }
+    }
+}
+
+test "a save keeps routes and leaves runtime trails out" {
+    provide { std.sys.MemFs } {
+        let game = Game.start(new_shift()?)?
+        game.play(3)?
+        let before = roster(game.world())
+        assert game.world().get_typed(before[0], bevy.reflect.TypeId.of<Trail>()).is_some()
+        let _ = save(game.world(), SAVE)?
+        assert !std.sys.Fs.read_text(SAVE)?.contains("Trail")
+
+        let loaded = load(SAVE, .Refuse)?.world
+        let after = roster(loaded)
+        assert after.len() == 3
+        let moved = false
+        for i in 0..after.len() {
+            if after[i] != before[i] { moved = true }
+            assert loaded.get_typed(after[i], bevy.reflect.TypeId.of<Trail>()).is_none()
+            let .Some(old) = route(game.world(), before[i]) else { assert false; return }
+            let .Some(new) = route(loaded, after[i]) else { assert false; return }
+            assert label(loaded, new.pickup) == label(game.world(), old.pickup)
+            assert label(loaded, new.dropoff) == label(game.world(), old.dropoff)
+        }
+        assert moved
+    }
+}
+
+test "an add-on type this build lacks stops the load and is named" {
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read_text(ADDON_SAVE)?
+        let result = try load(ADDON_SAVE, .Refuse)
+        let .Err(reason) = result else { assert false; return }
+        assert reason is .Unknown(names) && names == ["weather::Forecast", "weather::Raincoat"]
+        let text = reason.explain(ADDON_SAVE)
+        assert text.contains("weather::Raincoat") && text.contains("--drop-unknown")
+        assert std.sys.Fs.read_text(ADDON_SAVE)? == before
+    }
+}
+
+test "dropping add-on types keeps the rest of the shift" {
+    provide { std.sys.Host } {
+        let loaded = load(ADDON_SAVE, .Drop)?
+        assert loaded.dropped == ["weather::Forecast", "weather::Raincoat"]
+        let resumed = Game.start(move loaded.world)?
+        resumed.play(TICKS - 20)?
+        let whole = Game.start(new_shift()?)?
+        whole.play(TICKS)?
+        assert summary(resumed.world()) == summary(whole.world())
+    }
+}
+
+test "a save cut short reports where parsing stopped" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        let _ = save(world, SAVE)?
+        let text = std.sys.Fs.read_text(SAVE)?
+        std.sys.write_text(SAVE, text[0..400])?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        let .Decode(.Syntax(.Syntax(at))) = reason else { assert false; return }
+        assert at <= 400 && reason.explain(SAVE).contains("at byte $at.")
+        let .Err(missing) = try load("nowhere.scn.ron", .Drop) else { assert false; return }
+        assert missing is .Read(.NotFound) && missing.explain("nowhere.scn.ron").contains("nowhere.scn.ron")
+    }
+}
+
+test "a courier whose depot is gone is refused before play" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        let ada = roster(world)[0]
+        let .Some(route) = route(world, ada) else { assert false; return }
+        assert world.despawn(route.dropoff)
+        let _ = save(world, SAVE)?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        assert reason is .BrokenRoute("Ada")
+    }
+}

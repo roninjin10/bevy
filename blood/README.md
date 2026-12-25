@@ -658,6 +658,22 @@ For the VM or a build without native bindings, use `provide { bevy.color.Portabl
 
 Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6. Each update joins a dense position with a sparse velocity. The example tests check that a stationary entity and a disabled entity keep their initial positions and that the observer counts all three initial positions once and detects four frames of movement.
 
+Run `blood run save_game.main` to stop a [courier shift](examples/save_game/shift.blood) halfway, save it to `.blood/save_game.scn.ron` and finish it in a new world. It needs no GPU. The last line reports whether the resumed shift ended exactly like one that never stopped. A [save](examples/save_game/save.blood) replaces the file atomically and leaves out trails, which play rebuilds. Loading assigns new entity IDs and changes query order. The routes are remapped, and the [systems](examples/save_game/play.blood) visit couriers by name.
+
+Keep a shift in your own file with these commands:
+
+```sh
+blood run save_game.main -- --ticks 20 --save .blood/shift.scn.ron
+blood run save_game.main -- --load .blood/shift.scn.ron --ticks 20
+```
+
+A load builds a separate world, so a rejected file cannot damage the one in play. The [sample save](examples/save_game/saves/raincoat_addon.scn.ron) contains two types from an add-on that this build lacks. The first command below lists both and exits with status 1. The second drops them, finishes the shift and writes a new file.
+
+```sh
+blood run save_game.main -- --load examples/save_game/saves/raincoat_addon.scn.ron --ticks 20
+blood run save_game.main -- --load examples/save_game/saves/raincoat_addon.scn.ron --ticks 20 --drop-unknown --save .blood/without_addon.scn.ron
+```
+
 Run `blood run inspector.main` on macOS to render the [inspector](examples/inspector/inspector.blood) to `.blood/inspector.png`. Add `-- --window` to edit the [3D studio](examples/inspector/studio.blood). Click a mesh to edit its tint, roughness or metallic value. Select a light to change its beam and intensity. Try `Lamp !Pose` in Query to find the fill and rim lights. Pause with F9 or step the moon's orbit with F10. Preview mode disables scene selection and outlines. The example uses an app-local clipboard and a single selection.
 
 Run `blood run gizmo_scene.main` on macOS to render the [wireframe scene](examples/gizmo_scene/scene.blood) to `.blood/gizmo_scene.png`. Add `-- --window` to orbit with a left drag and zoom with the scroll wheel. Escape closes the window. Use `-- --hidden` to exercise the same Metal presentation path without showing the window.
