@@ -1,0 +1,58 @@
+namespace bevy.scene
+
+test "Scene queue rejects an invalid nested path before reserving an entity or requesting earlier dependencies" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let parent = world.spawn_empty()?
+    let count = world.entity_count()
+    let valid = bevy.asset.AssetPath.parse("ok.bsn")?
+    let single = bevy.bsn.parse_bsn(":\"ok.bsn\" Children[#A -- :\"bad#\"]")?
+    let reserved: Option<bevy.ecs.Entity> = try queue.queue_spawn_scene(mut world,mut assets,move single)
+    assert reserved.is_none() && world.entity_count() == count
+    let text = "[:\"ok.bsn\" -- #A Children[:\"bad#\"]]"
+    assert (try queue.queue_spawn_scene_list(mut assets,bevy.bsn.parse_list(text.clone())?)) is .Err(_)
+    assert (try queue.queue_spawn_related_scenes(parent,mut assets,bevy.bsn.parse_list(text.clone())?)) is .Err(_)
+    assert queue.len() == 0 && queue.take_requests().is_empty()
+    assert assets.id_for_path(valid).is_none()
+    let next = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn("#Recovered")?)?
+    let reports = queue.spawn_queued(mut world,assets,reg)
+    assert reports.len() == 1 && reports[0].target == .Single(next) && reports[0].outcome is .Applied
+    assert world.name(next) == .Some("Recovered") && world.children(parent).is_empty()
+}
+
+test "Scene queue reports a failed dependency while an earlier sibling loads and keeps the shared load for others" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let parent = world.spawn_empty()?
+    let single = queue.queue_spawn_scene(mut world,mut assets,bevy.bsn.parse_bsn("#Never Children[:\"slow\" -- :\"broken\"]")?)?
+    queue.queue_spawn_related_scenes(parent,mut assets,bevy.bsn.parse_list("[:\"slow\" -- :\"broken\"]")?)?
+    queue.queue_spawn_scene_list(mut assets,bevy.bsn.parse_list("[:\"slow\"]")?)?
+    let ids = queue.take_requests()
+    assert ids.len() == 2 && assets.fail_load(ids[1],"missing")
+    assets.update(bevy.ecs.Tick { value: 1 })
+    let .Failed(expected) = assets.load_state(ids[1]) else { assert false; return }
+    let count = world.entity_count()
+    let reports = queue.spawn_queued(mut world,assets,reg)
+    assert reports.len() == 2 && queue.len() == 1
+    assert reports[0].target == .Single(single) && reports[1].target == .Related(parent)
+    for report in reports {
+        assert report.outcome is .LoadFailed(cause) && cause == expected
+        assert report.roots.is_empty()
+    }
+    assert world.entity_count() == count && world.contains(single) && world.name(single).is_none()
+    assert world.children(single).is_empty() && world.children(parent).is_empty()
+    assert assets.complete(ids[0],named("Slow"),[])
+    assets.update(bevy.ecs.Tick { value: 2 })
+    let ready = queue.spawn_queued(mut world,assets,reg)
+    assert ready.len() == 1 && ready[0].target == .Independent && ready[0].outcome is .Applied
+    assert ready[0].roots.len() == 1 && world.name(ready[0].roots[0]) == .Some("Slow")
+    assert queue.len() == 0
+}

@@ -1,0 +1,245 @@
+namespace bevy.ecs
+
+// Drives one world and a deliberately naive model through the same edits.
+// The model has no archetypes, tables or rows: each entity owns its cells
+// and a 64-bit clock that never wraps.
+@derive(ComponentSet, Eq)
+priv enum Payload {
+    Health(i32)
+    @ComponentSet(sparse)
+    Target(i64)
+    Name(str)
+    @ComponentSet(sparse)
+    Mark(u32)
+    Score(u64)
+}
+
+priv const KINDS: u64 = 5
+
+priv fn payload(kind: u64, n: u64) -> Payload {
+    match kind {
+        0 => .Health(n.to_i32()),
+        1 => .Target(n.to_i64()),
+        2 => .Name("name $n"),
+        3 => .Mark(n.to_u32()),
+        _ => .Score(n),
+    }
+}
+
+priv fn payload_type(kind: u64) -> bevy.reflect.TypeId {
+    match kind {
+        0 => bevy.reflect.TypeId.of<i32>(),
+        1 => bevy.reflect.TypeId.of<i64>(),
+        2 => bevy.reflect.TypeId.of<str>(),
+        3 => bevy.reflect.TypeId.of<u32>(),
+        _ => bevy.reflect.TypeId.of<u64>(),
+    }
+}
+
+@derive(Copy)
+priv struct ModelCell { n: u64, added: u64, changed: u64 }
+
+priv struct ModelEntity {
+    id: Entity
+    disabled: bool = false
+    cells: Vec<Option<ModelCell>>
+}
+
+priv fn model_entity(id: Entity) -> ModelEntity {
+    ModelEntity { id, cells: [.None, .None, .None, .None, .None] }
+}
+
+priv struct Model {
+    rows: Vec<ModelEntity>
+    removed: Vec<Vec<Entity>>
+    now: u64
+    cleared: u64
+}
+
+priv fn Model.put(mut m: Model, row: u64, kind: u64, n: u64) {
+    let added = m.now
+    if m.rows[row].cells[kind] is .Some(old) { added = old.added }
+    m.rows[row].cells[kind] = .Some(ModelCell { n, added, changed: m.now })
+}
+
+priv fn Model.drop_cell(mut m: Model, row: u64, kind: u64) {
+    if m.rows[row].cells[kind].is_none() { return }
+    m.rows[row].cells[kind] = .None
+    m.removed[kind].push(m.rows[row].id)
+}
+
+priv fn Model.has(m: Model, row: u64, kind: u64) -> bool { m.rows[row].cells[kind].is_some() }
+
+priv fn Model.fresh(m: Model, row: u64, kind: u64, added: bool) -> bool {
+    let .Some(cell) = m.rows[row].cells[kind] else { return false }
+    let at = if added { cell.added } else { cell.changed }
+    at > m.cleared
+}
+
+priv fn check_rows(w: World<Payload>, m: Model, keys: [ComponentId]) fails { ComponentError } {
+    for row in m.rows {
+        assert w.contains(row.id)
+        assert w.is_disabled(row.id) == row.disabled
+        let .Some(loc) = w.location(row.id) else { assert false; return }
+        assert w.archetype_entities(loc.archetype)[loc.archetype_row] == row.id
+        let expected: u64 = if row.disabled { 1 } else { 0 }
+        for kind in 0..KINDS {
+            assert w.has_component(row.id, keys[kind]) == row.cells[kind].is_some()
+            let .Some(cell) = row.cells[kind] else {
+                assert w.find_component(row.id, keys[kind]).is_none()
+                continue
+            }
+            expected += 1
+            let stored: view Stored<Payload> = w.component(row.id, keys[kind])?
+            assert stored.value == payload(kind, cell.n)
+            assert stored.added.value.to_u64() == cell.added % 4294967296
+            assert stored.changed.value.to_u64() == cell.changed % 4294967296
+        }
+        assert w.archetype_components(loc.archetype).len() == expected
+    }
+    // The default query filters resource occupies the only unmodeled row.
+    assert w.entity_count() == m.rows.len() + 1
+    for kind in 0..KINDS { assert w.removed(keys[kind]) == m.removed[kind] }
+}
+
+priv fn check_query(w: World<Payload>, m: Model, q: Query, expected: (Model, u64) -> bool from {}) {
+    let found = w.query(q)
+    let count: u64 = 0
+    for i in 0..m.rows.len() {
+        let visible = match q.visibility {
+            .Default => !m.rows[i].disabled,
+            .OnlyDisabled => m.rows[i].disabled,
+            .AllowDisabled => true,
+        }
+        let keep = visible && expected(m, i)
+        assert found.contains(m.rows[i].id) == keep
+        if keep { count += 1 }
+    }
+    // Equal counts rule out duplicates and entities unknown to the model.
+    assert found.len() == count
+}
+
+priv fn check_queries(w: World<Payload>, m: Model, k: [ComponentId]) {
+    check_query(w, m, Query { filter: .All([.With(k[0]), .Without(k[2])]) }, { m, i => m.has(i, 0) && !m.has(i, 2) })
+    check_query(w, m, Query { filter: .All([.With(k[4]), .Without(k[1])]) }, { m, i => m.has(i, 4) && !m.has(i, 1) })
+    check_query(w, m, Query { filter: .Changed(k[2]) }, { m, i => m.fresh(i, 2, false) })
+    check_query(w, m, Query { filter: .Added(k[3]), visibility: .OnlyDisabled }, { m, i => m.fresh(i, 3, true) })
+    check_query(w, m, Query { filter: .Or([.Added(k[0]), .All([.Changed(k[1]), .With(k[4])])]), visibility: .AllowDisabled }, { m, i =>
+        m.fresh(i, 0, true) || (m.fresh(i, 1, false) && m.has(i, 4))
+    })
+}
+
+priv fn draw(mut state: u64, bound: u64) -> u64 {
+    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (state >> 33) % bound
+}
+
+// Distinct kinds in a rotated order, so requests rarely match storage order.
+priv fn draw_kinds(mut state: u64) -> Vec<u64> {
+    let mask = draw(mut state, 31) + 1
+    let start = draw(mut state, KINDS)
+    let kinds: Vec<u64> = []
+    for i in 0..KINDS {
+        let kind = (start + i) % KINDS
+        if (mask >> kind) & 1 == 1 { kinds.push(kind) }
+    }
+    kinds
+}
+
+test "bundle, removal, visibility and despawn edits agree with a table-free model across tick wrap" {
+    for seed in 1..9 {
+        let state: u64 = seed
+        let w = World.new<Payload>()?
+        w.register_components()?
+        let keys: Vec<ComponentId> = []
+        for kind in 0..KINDS { keys.push(w.typed_id(payload_type(kind)).get()?) }
+        // The world clock wraps partway through every run.
+        w.tick = Tick { value: std.u32.MAX - 100 }
+        w.clear_trackers()
+        let m = Model { rows: [], removed: [[], [], [], [], []], now: 4294967196, cleared: 4294967195 }
+        assert w.tick.value.to_u64() == m.now
+        for _ in 0..12 { m.rows.push(model_entity(w.spawn_empty()?)) }
+        // Each outcome that needs a particular prior state must really occur.
+        let taken: u64 = 0
+        let refused: u64 = 0
+        let joined: u64 = 0
+        for step in 0..300 {
+            let row = draw(mut state, m.rows.len())
+            let id = m.rows[row].id
+            match draw(mut state, 12) {
+                0 | 1 | 2 | 3 => {
+                    let bundle: Vec<Payload> = []
+                    for kind in draw_kinds(mut state) {
+                        bundle.push(payload(kind, step * 10 + kind))
+                        m.put(row, kind, step * 10 + kind)
+                    }
+                    w.insert_bundle(id, move bundle)?
+                },
+                4 | 5 => {
+                    let kinds = draw_kinds(mut state)
+                    let types: Vec<bevy.reflect.TypeId> = []
+                    let expected: Vec<Payload> = []
+                    for kind in kinds {
+                        types.push(payload_type(kind))
+                        if m.rows[row].cells[kind] is .Some(cell) { expected.push(payload(kind, cell.n)) }
+                    }
+                    let result = w.take_bundle(id, types)?
+                    if expected.len() == kinds.len() {
+                        let .Some(values) = move result else { assert false; return }
+                        assert values == expected
+                        for kind in kinds { m.drop_cell(row, kind) }
+                        taken += 1
+                    } else {
+                        assert result.is_none()
+                        refused += 1
+                    }
+                },
+                6 => {
+                    let types: Vec<bevy.reflect.TypeId> = []
+                    for kind in draw_kinds(mut state) {
+                        types.push(payload_type(kind))
+                        m.drop_cell(row, kind)
+                    }
+                    w.remove_bundle(id, types)?
+                },
+                7 => {
+                    m.rows[row].disabled = !m.rows[row].disabled
+                    assert w.set_disabled(id, m.rows[row].disabled)
+                },
+                8 => {
+                    for kind in 0..KINDS { m.drop_cell(row, kind) }
+                    assert w.despawn(id)
+                    assert !w.contains(id) && w.location(id).is_none()
+                    m.rows[row] = model_entity(w.spawn_empty()?)
+                },
+                9 => {
+                    // Replace every enabled Health that also has a sparse Mark.
+                    w.join_mut(Query {}, keys[0], keys[3], { move _, left, right =>
+                        let .Health(a) = left else { assert false; return Payload.Health(0) }
+                        let .Mark(b) = right else { assert false; return Payload.Health(0) }
+                        Payload.Health((a + b.to_i32()) % 10007)
+                    })?
+                    for i in 0..m.rows.len() {
+                        if m.rows[i].disabled { continue }
+                        let .Some(a) = m.rows[i].cells[0] else { continue }
+                        let .Some(b) = m.rows[i].cells[3] else { continue }
+                        m.put(i, 0, (a.n + b.n) % 10007)
+                        joined += 1
+                    }
+                },
+                _ => {
+                    w.clear_trackers()
+                    m.cleared = m.now
+                    m.now += 1
+                    for kind in 0..KINDS { m.removed[kind].clear() }
+                },
+            }
+            check_rows(w, m, keys)?
+            check_queries(w, m, keys)
+            let _ = w.advance_tick()
+            m.now += 1
+        }
+        assert taken > 0 && refused > 0 && joined > 0
+        assert m.now > 4294967296
+    }
+}

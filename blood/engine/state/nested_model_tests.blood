@@ -1,0 +1,142 @@
+namespace bevy.state
+
+// Exhaustive check of a substate that exists while its parent is in state 1.
+// Every reachable pair of machines runs a frame for each pair of requests, over
+// three parent and two child values. Hooks must balance and nest, so a child is
+// only entered or exited while its parent is entered.
+
+@derive(Copy, Eq)
+priv enum NestedHook { Parent(Step<u8>), Child(Step<u8>) }
+
+@derive(Copy, Eq)
+priv struct NestedInput { parent: NextState<u8>, child: NextState<u8> }
+
+@derive(Copy, Eq)
+priv struct NestedKey { parent: Option<u8>, left: Option<u8>, child: Option<u8>, dropped: Option<u8> }
+
+/// The entered values follow the hooks alone, independently of State.
+priv struct Nested {
+    parent: State<u8>
+    child: State<u8>
+    entered_parent: Option<u8> = .None
+    entered_child: Option<u8> = .None
+}
+
+priv struct NestedSearch { states: u64, edges: u64, trace: Option<Vec<NestedInput>> }
+
+priv fn nested_inputs() -> Vec<NestedInput> {
+    let inputs: Vec<NestedInput> = []
+    let parents: Vec<NextState<u8>> = [
+        .Unchanged, .Pending(0), .Pending(1), .Pending(2),
+        .PendingIfDifferent(0), .PendingIfDifferent(1), .PendingIfDifferent(2)
+    ]
+    let children: Vec<NextState<u8>> = [
+        .Unchanged, .Pending(0), .Pending(1), .PendingIfDifferent(0), .PendingIfDifferent(1)
+    ]
+    for parent in parents {
+        for child in children { inputs.push(NestedInput { parent, child }) }
+    }
+    inputs
+}
+
+priv fn Nested.key(n: Nested) -> NestedKey {
+    NestedKey { parent: n.parent.current, left: n.parent.previous, child: n.child.current, dropped: n.child.previous }
+}
+
+/// Run one hook. Cleanup has to follow the hook it belongs to.
+priv fn follow(mut entered: Option<u8>, step: Step<u8>) -> bool {
+    match step {
+        .Run(.Exit(value)) => {
+            if entered != .Some(value) { return false }
+            entered = .None
+        },
+        .Run(.Enter(value)) => {
+            if entered.is_some() { return false }
+            entered = .Some(value)
+        },
+        .Cleanup(.Exit(_)) => { return entered.is_none() },
+        .Cleanup(.Enter(value)) => { return entered == .Some(value) },
+        _ => {},
+    }
+    true
+}
+
+priv fn Nested.accept(mut n: Nested, hook: NestedHook) -> bool {
+    match hook {
+        .Parent(step) => follow(mut n.entered_parent, step),
+        .Child(step) => {
+            let hooked = step is .Run(.Exit(_)) | .Run(.Enter(_))
+            if hooked && n.entered_parent != .Some(1) { return false }
+            follow(mut n.entered_child, step)
+        },
+    }
+}
+
+priv fn Nested.frame(mut n: Nested, input: NestedInput, parent_first: bool) -> bool {
+    let before = n.key()
+    n.parent.next = input.parent
+    n.child.next = input.child
+    let parent = n.parent.apply()
+    let child = n.child.apply_substate(derive(parent, { value =>
+        if value == .Some(1) { return .Some(0) }
+        .None
+    }))
+    let plan = TransitionPlan.new<NestedHook>()
+    if parent_first { plan.add(parent, { step => NestedHook.Parent(step) }) }
+    plan.add(child, { step => NestedHook.Child(step) })
+    if !parent_first { plan.add(parent, { step => NestedHook.Parent(step) }) }
+    for hook in plan.drain() { if !n.accept(hook) { return false } }
+    n.parent.update_messages()
+    n.child.update_messages()
+    let target = requested(input.parent) ?? (before.parent ?? 0)
+    let nested: Option<u8> = .None
+    if target == 1 { nested = .Some(requested(input.child) ?? (before.child ?? 0)) }
+    n.parent.current == .Some(target) && n.child.current == nested
+        && n.entered_parent == .Some(target) && n.entered_child == nested
+        && !n.parent.next.pending() && !n.child.next.pending()
+}
+
+/// Run the startup frame, then search breadth first for a shortest failure.
+priv fn explore_nested(root: u8, parent_first: bool) -> NestedSearch {
+    let inputs = nested_inputs()
+    let seen: Vec<NestedKey> = []
+    let paths: Vec<Vec<NestedInput>> = [[inputs[0]]]
+    let edges: u64 = 0
+    let next: u64 = 0
+    while next < paths.len() {
+        let path = paths[next].clone()
+        next += 1
+        for input in inputs {
+            let n = Nested { parent: State.new<u8>(root), child: State.dependent<u8>(false) }
+            for earlier in path { assert n.frame(earlier, parent_first) }
+            if seen.is_empty() { seen.push(n.key()) }
+            let extended = path.clone()
+            extended.push(input)
+            edges += 1
+            if !n.frame(input, parent_first) {
+                return NestedSearch { states: seen.len(), edges, trace: .Some(move extended) }
+            }
+            if seen.contains(n.key()) { continue }
+            seen.push(n.key())
+            paths.push(move extended)
+        }
+    }
+    NestedSearch { states: seen.len(), edges, trace: .None }
+}
+
+test "every reachable substate frame nests hooks inside its parent" {
+    let states: u64 = 0
+    for root in [0u8, 1u8, 2u8] {
+        let search = explore_nested(root, true)
+        assert search.trace.is_none()
+        assert search.edges == search.states * nested_inputs().len()
+        states += search.states
+    }
+    assert states == 99
+}
+
+test "substate search refutes registering a child before its parent" {
+    let idle = NestedInput { parent: .Unchanged, child: .Unchanged }
+    let failing = NestedInput { parent: .Pending(1), child: .Unchanged }
+    assert explore_nested(0, false).trace == .Some([idle, failing])
+}

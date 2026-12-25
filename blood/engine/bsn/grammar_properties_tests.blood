@@ -1,0 +1,282 @@
+namespace bevy.bsn
+
+// Generators write source text and the expected tree side by side, so
+// expectations never come from the parser under test. From blood/:
+//   blood test engine/bsn -k "BSN property" --seeds 0:512
+//   blood test engine/bsn -k "BSN property" --fuzz 30s
+// Failures print a shrunken bt1_ token for blood test --replay TOKEN.
+
+priv fn draw_gap(mut t: std.Tape,mut out: str,required: bool) {
+    let blanks = [" ","\n","\t","\r"]
+    let n = t.pick(4)
+    if required && n == 0 { n = 1 }
+    for _ in 0..n { out.push(blanks[t.pick(4)]) }
+}
+
+priv fn draw_name(mut t: std.Tape,mut out: str) -> str from {} {
+    // Near misses for true and false, which split off even in "trueFoo".
+    let words = ["a","True","tru","fals","t1","f_","_true","e1","x0","_"]
+    let name = words[t.pick(10)].clone()
+    out.push(name)
+    move name
+}
+
+priv fn draw_word(mut t: std.Tape) -> u64 {
+    let edges = [0u64,1,9,10,0xffffffff,0x100000000,0x7fffffffffffffff,0x8000000000000000,0xffffffffffffffff]
+    if t.pick(2) == 0 { edges[t.pick(9)] } else { t.draw<u64>() }
+}
+
+/// Long division over 32-bit limbs, the inverse of the lexer's accumulation.
+priv fn decimal_spelling(n: Int) -> str from {} {
+    let limbs: Vec<u64> = [n.high >> 32,n.high & 0xffffffff,n.low >> 32,n.low & 0xffffffff]
+    let digits = ""
+    loop {
+        let rest = 0u64
+        let more = false
+        for i in 0..4 {
+            let part = (rest << 32) | limbs[i]
+            limbs[i] = part/10
+            rest = part%10
+            if limbs[i] != 0 { more = true }
+        }
+        digits = "${rest}${digits}"
+        if !more { break }
+    }
+    move digits
+}
+
+priv fn hex_digit(mut t: std.Tape,mut out: str,digit: u64) {
+    let digits = "0123456789abcdef0123456789ABCDEF"
+    let at = digit+16*t.pick(2)
+    out.push(digits[at..at+1])
+}
+
+priv fn draw_radix(mut t: std.Tape,mut out: str,n: Int) {
+    if t.pick(2) == 0 { out.push(decimal_spelling(n)); return }
+    out.push(if t.pick(2) == 0 { "0x" } else { "0X" })
+    for i in 0..32 {
+        let word = if i < 16 { n.high } else { n.low }
+        hex_digit(mut t,mut out,(word >> (60-4*(i%16))) & 15)
+    }
+}
+
+/// Eighths are exact in binary and in three decimal places, so each
+/// spelling denotes the same f64 without a tolerance.
+priv fn draw_float(mut t: std.Tape,mut out: str) -> f64 {
+    let eighths = t.pick(1073741824)
+    let digits = "${1000000000000+eighths*125}"
+    match t.pick(3) {
+        0 => { out.push("${eighths/8}."); out.push(digits[10..13]) },
+        1 => out.push("+${eighths*125}.e-3"),
+        _ => { out.push("."); out.push(digits[1..13]); out.push("E+9") },
+    }
+    eighths.to_f64()/8.0
+}
+
+priv fn draw_quoted(mut t: std.Tape,mut out: str) -> str from {} {
+    // Unknown and incomplete escapes keep their backslash.
+    let raw = ["a","\n","é","🦀","--","]","\\q","\\x4z","\\\n","\\n","\\r","\\t","\\0","\\\"","\\\\"]
+    let codes = [10u32,13,9,0,34,92]
+    let value = ""
+    out.push("\"")
+    let n = t.pick(7)
+    for _ in 0..n {
+        let i = t.pick(20)
+        if i < 15 {
+            out.push(raw[i])
+            if i < 9 { value.push(raw[i]) } else { std.text.push_scalar(mut value,codes[i-9]) }
+        } else {
+            let c = t.pick(256)
+            out.push("\\x")
+            hex_digit(mut t,mut out,c/16)
+            hex_digit(mut t,mut out,c%16)
+            std.text.push_scalar(mut value,c.to_u32())
+        }
+    }
+    out.push("\"")
+    move value
+}
+
+priv fn draw_path(mut t: std.Tape,mut out: str,may_lead: bool) -> Path from {} {
+    let leading_colon = may_lead && t.pick(3) == 1
+    if leading_colon { out.push("::"); draw_gap(mut t,mut out,false) }
+    let segments: Vec<str> = [draw_name(mut t,mut out)]
+    let n = t.pick(3)
+    for _ in 0..n {
+        draw_gap(mut t,mut out,false)
+        out.push("::")
+        draw_gap(mut t,mut out,false)
+        segments.push(draw_name(mut t,mut out))
+    }
+    Path { leading_colon,segments: move segments }
+}
+
+priv fn draw_value(mut t: std.Tape,mut out: str,fuel: u64) -> BsnValue from {} {
+    match t.pick(if fuel == 0 { 4 } else { 6 }) {
+        0 => { let b = t.pick(2) == 1; out.push(if b { "true" } else { "false" }); .Bool(b) },
+        1 => .String(draw_quoted(mut t,mut out)),
+        2 => {
+            let n = Int { high: draw_word(mut t) & 0x7fffffffffffffff,low: draw_word(mut t) }
+            draw_radix(mut t,mut out,n)
+            .Int(n)
+        },
+        3 => .Float(draw_float(mut t,mut out)),
+        _ => {
+            let path = draw_path(mut t,mut out,false)
+            .Type(BsnType { path: move path,fields: draw_fields(mut t,mut out,fuel-1) })
+        },
+    }
+}
+
+priv fn draw_fields(mut t: std.Tape,mut out: str,fuel: u64) -> BsnFields from {} {
+    let kind = t.pick(3)
+    if kind == 0 { return .Unit }
+    draw_gap(mut t,mut out,false)
+    out.push(if kind == 1 { "{" } else { "(" })
+    let names: Vec<str> = []
+    let values: Vec<BsnValue> = []
+    let n = t.pick(4)
+    for i in 0..n {
+        draw_gap(mut t,mut out,false)
+        if kind == 1 { names.push(draw_name(mut t,mut out)); draw_gap(mut t,mut out,false); out.push(":"); draw_gap(mut t,mut out,false) }
+        values.push(draw_value(mut t,mut out,fuel))
+        draw_gap(mut t,mut out,false)
+        // The comma after the last field is optional.
+        if i+1 < n || t.pick(2) == 1 { out.push(",") }
+    }
+    draw_gap(mut t,mut out,false)
+    if kind == 2 { out.push(")"); return .UnnamedFields(move values) }
+    out.push("}")
+    .NamedFields([BsnNamedField { name: names[i].clone(),value: values[i].clone() } for i in 0..n])
+}
+
+priv fn draw_scene(mut t: std.Tape,mut out: str,fuel: u64) -> Bsn from {} {
+    let scene = Bsn {}
+    // A bare type followed by "::B" would extend its path instead.
+    let bare = false
+    let n = t.pick(4)
+    for _ in 0..n {
+        draw_gap(mut t,mut out,true)
+        let kind = t.pick(if fuel == 0 { 3 } else { 5 })
+        let lead = !bare
+        bare = false
+        if kind == 0 { out.push("#"); draw_gap(mut t,mut out,false); scene.entries.push(.Name(draw_name(mut t,mut out))); continue }
+        if kind == 1 { out.push(":"); draw_gap(mut t,mut out,false); scene.entries.push(.CachedScene(.Asset(draw_quoted(mut t,mut out)))); continue }
+        let path = draw_path(mut t,mut out,lead)
+        if kind == 2 {
+            let fields = draw_fields(mut t,mut out,fuel)
+            bare = fields is .Unit
+            scene.entries.push(.FromTemplatePatch(BsnType { path: move path,fields: move fields }))
+        } else {
+            draw_gap(mut t,mut out,false)
+            let list = draw_list(mut t,mut out,fuel-1)
+            scene.entries.push(.RelatedSceneList { relationship_target_path: move path,scene_list: move list })
+        }
+    }
+    move scene
+}
+
+priv fn draw_list(mut t: std.Tape,mut out: str,fuel: u64) -> Vec<Bsn> from {} {
+    let scenes: Vec<Bsn> = []
+    out.push("[")
+    let n = t.pick(4)
+    for i in 0..n {
+        let scene = draw_scene(mut t,mut out,fuel)
+        draw_gap(mut t,mut out,false)
+        // An empty final scene only exists when a separator follows it.
+        if i+1 < n || scene.entries.is_empty() || t.pick(2) == 1 { out.push("--") }
+        draw_gap(mut t,mut out,false)
+        scenes.push(move scene)
+    }
+    out.push("]")
+    move scenes
+}
+
+test "BSN property: scene lists parse to the tree that wrote them and no proper prefix parses" (seed: u64,mut t: std.Tape) {
+    let source = ""
+    let expected = draw_list(mut t,mut source,2)
+    let .Ok(actual) = try parse_list(source.clone()) else { assert false; return }
+    assert actual.items == expected
+    for _ in 0..8 {
+        let cut = source.floor_char_boundary(t.pick(source.len()))
+        let input = ParseStream.new(source[0..cut].clone())
+        assert (try input.parse<BsnSceneList>()).is_err()
+        assert input.depth == 0
+    }
+}
+
+test "BSN property: both radixes agree through 127 bits and reject the 128th" (seed: u64,mut t: std.Tape) {
+    for _ in 0..16 {
+        let n = Int { high: draw_word(mut t),low: draw_word(mut t) }
+        let text = ""
+        draw_radix(mut t,mut text,n)
+        let lexer = Lexer.new("$text ")
+        let result = try lexer.next()
+        if n.high <= 0x7fffffffffffffff {
+            assert result is .Ok(.Some(got)) && got.token == .Int(n) && got.span.fragment == text
+        } else {
+            assert result is .Err(.UnexpectedChar(c)) && c == text.byte(0).to_u32() && lexer.offset() == 0
+        }
+    }
+}
+
+priv fn newlines(s: str) -> u32 {
+    let n = 0u32
+    for i in 0..s.len() { if s.byte(i) == 10 { n += 1 } }
+    n
+}
+
+test "BSN property: arbitrary fragments keep the cursor exact and peeking invisible" (seed: u64,mut t: std.Tape) {
+    let pieces = ["a","true","0","0x","0X1f","1.","e3",".","+","-",":","\"","\\","\n"," ","\r\t","é","λ",
+        "{","]","@","?","\"\\\n\"","\"b\n\"","170141183460469231731687303715884105727"]
+    let source = ""
+    let n = t.pick(24)
+    for _ in 0..n { source.push(pieces[t.pick(25)]) }
+    let lexer = Lexer.new(source.clone())
+    let stream = ParseStream.new(source.clone())
+    let end = 0u64
+    loop {
+        let peeks = t.pick(3)
+        for _ in 0..peeks { let _ = stream.peek(.Comma) }
+        let result = try lexer.next()
+        let parsed = try stream.next_token()
+        let at = lexer.offset()
+        assert lexer.line() == newlines(source[0..at])
+        match result {
+            .Ok(.Some(item)) => {
+                assert parsed is .Ok(.Some(same)) && same == item
+                let quote = if item.token is .StringLit(_) { 1u64 } else { 0 }
+                let start = item.span.offset-quote
+                assert start >= end && at > start && source[end..start].trim().is_empty()
+                assert item.span.line == newlines(source[0..start])
+                assert item.span.fragment == source[start+quote..at-quote]
+                end = at
+            },
+            .Ok(.None) => {
+                assert parsed is .Ok(.None)
+                assert at == source.len() && source[end..].trim().is_empty()
+                break
+            },
+            .Err(.UnexpectedChar(c)) => {
+                assert parsed is .Err(.LexError(.UnexpectedChar(same))) && same == c
+                assert source[end..at].trim().is_empty() && c == std.text.scalar_at(source,at)
+                assert (try lexer.next()) is .Err(.UnexpectedChar(again)) && again == c
+                break
+            },
+        }
+    }
+}
+
+// Reduced from a fault that ignored newlines behind a backslash.
+test "BSN escaped newlines still advance the line for later tokens" {
+    let input = Lexer.new("\"\\\n\" a")
+    assert input.next()? is .Some(text) && text.token == .StringLit("\\\n") && text.span.line == 0
+    assert input.next()? is .Some(name) && name.token == .Ident("a") && name.span.line == 1
+}
+
+// Reduced from a fault that checked only the first digit of an escape.
+test "BSN hex escapes with a single digit stay literal" {
+    let input = Lexer.new("\"\\x4z\\x4\"")
+    assert input.next()? is .Some(text) && text.token == .StringLit("\\x4z\\x4")
+    assert input.next()?.is_none()
+}
