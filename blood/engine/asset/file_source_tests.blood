@@ -1,0 +1,249 @@
+namespace bevy.asset
+
+priv fn disk_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+// Linear handles cannot cross a failure, so report it as a value.
+priv fn synced(mut files: FileAssetSource, mut source: MemorySource) -> FileSyncReport needs { std.sys.Fs } {
+    match (try files.sync(mut source)) {
+        .Ok(report) => move report,
+        .Err(error) => FileSyncReport { problems: [FileProblem { path: "", error: move error }] },
+    }
+}
+
+priv fn copied(source: MemorySource, path: str) -> str {
+    let .Ok(bytes) = try source.bytes(path, .Asset) else { return "<none>" }
+    std.text.from_utf8_slice(bytes) ?? "<invalid>"
+}
+
+priv fn wrote(path: str, text: str) -> bool needs { std.sys.Fs } { (try disk_text(path, text)) is .Ok(_) }
+
+priv fn text_app(move source: MemorySource) -> MemoryAssetServer<str, u8, ()> {
+    let app = MemoryAssetServer.new<str, u8>(move source)
+    let _ = app.loaders.register("text", ["txt"], 1)
+    move app
+}
+
+priv fn text_tick(mut app: MemoryAssetServer<str, u8, ()>, step: u32) {
+    app.update(bevy.ecs.Tick { value: step }, { _, _, bytes =>
+        let text = std.text.from_utf8_slice(bytes) ?? "bad"
+        if text == "bad" { return .Err("rejected") }
+        .Ok(LoadedAsset { value: move text })
+    })
+}
+
+priv fn shown(app: MemoryAssetServer<str, u8, ()>, id: AssetId<str>) -> str {
+    let .Some(text) = app.server.get(id) else { return "<none>" }
+    text.clone()
+}
+
+test "an edited file on the host disk reloads its live handle and keeps the last good value" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assets")?
+        defer dir.close()?
+        std.sys.Fs.make_dir_all(dir.join("levels")?)?
+        let name = dir.join("levels/a.txt")?
+        disk_text(name, "one")?
+        let files = FileAssetSource.new(dir.path())
+        let source = MemorySource.new()
+        assert files.sync(mut source)?.read == 1
+        source.watch(.Automatic)
+        let app = text_app(move source)
+        let h = app.load(AssetPath { path: "levels/a.txt" })
+        text_tick(mut app, 1)
+        let first = shown(app, h.id())
+        let edited = wrote(name, "two")
+        let waiting = synced(mut files, mut app.source)
+        let settled = synced(mut files, mut app.source)
+        text_tick(mut app, 2)
+        text_tick(mut app, 3)
+        let second = shown(app, h.id())
+        edited = edited && wrote(name, "bad")
+        let _ = synced(mut files, mut app.source)
+        let _ = synced(mut files, mut app.source)
+        text_tick(mut app, 4)
+        text_tick(mut app, 5)
+        let third = shown(app, h.id())
+        // The server also retries a rejected file as an untyped load.
+        let failures = app.server.failures.drain()
+        let owned = !failures.is_empty() && failures[0].id == h.id() && failures[0].error is .AssetLoaderError(_)
+        let idle = synced(mut files, mut app.source)
+        h.release()
+        app.deinit()
+        assert edited && first == "one" && second == "two" && third == "two"
+        assert waiting.waiting == 1 && waiting.read == 0
+        assert settled.waiting == 0 && settled.read == 1
+        assert owned
+        assert idle.read == 0 && idle.waiting == 0 && idle.removed == 0
+    }
+}
+
+test "a file that keeps changing is not read until two calls see the same version" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game")?
+        disk_text("/game/a.txt", "1")?
+        let files = FileAssetSource.new("/game")
+        let source = MemorySource.new()
+        let _ = files.sync(mut source)?
+        disk_text("/game/a.txt", "12")?
+        assert files.sync(mut source)?.waiting == 1
+        disk_text("/game/a.txt", "123")?
+        assert files.sync(mut source)?.waiting == 1
+        assert copied(source, "a.txt") == "1"
+        assert files.sync(mut source)?.read == 1
+        assert copied(source, "a.txt") == "123"
+    }
+}
+
+test "additions, removals and replaced directories match the disk and notify watchers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game/tiles/north")?
+        disk_text("/game/tiles/north/a.txt", "a")?
+        disk_text("/game/tiles/b.txt", "b")?
+        disk_text("/game/.cache", "hidden")?
+        let files = FileAssetSource.new("/game")
+        let source = MemorySource.new()
+        assert files.sync(mut source)?.read == 2
+        assert copied(source, ".cache") == "<none>"
+        source.watch(.Automatic)
+        let app = text_app(move source)
+        let folder = app.load_folder(AssetPath { path: "tiles" })
+        text_tick(mut app, 1)
+        let edited = wrote("/game/tiles/north/c.txt", "c")
+        edited = edited && (try std.sys.Fs.remove("/game/tiles/b.txt")) is .Ok(_)
+        let report = synced(mut files, mut app.source)
+        let after = synced(mut files, mut app.source)
+        text_tick(mut app, 2)
+        text_tick(mut app, 3)
+        let members: u64 = 0
+        if app.folders.get(folder.id()) is .Some(found) { members = found.ids.len() }
+        let kept = copied(app.source, "tiles/north/c.txt")
+        edited = edited && (try std.sys.Fs.remove_tree("/game/tiles/north")) is .Ok(_)
+        edited = edited && wrote("/game/tiles/north", "file")
+        let _ = synced(mut files, mut app.source)
+        let _ = synced(mut files, mut app.source)
+        let directory = app.source.is_directory("tiles/north")
+        let replaced = copied(app.source, "tiles/north")
+        folder.release()
+        app.deinit()
+        assert edited && report.removed == 1 && report.waiting == 1 && after.read == 1
+        assert members == 2 && kept == "c"
+        assert !directory && replaced == "file"
+    }
+}
+
+test "metadata files select loaders and are not assets themselves" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game")?
+        disk_text("/game/a.txt", "a")?
+        disk_text("/game/a.txt.meta", "(asset:Ignore)")?
+        let files = FileAssetSource.new("/game")
+        let source = MemorySource.new()
+        assert files.sync(mut source)?.read == 2
+        assert source.list("")? == ["a.txt"]
+        let app = text_app(move source)
+        let h = app.load(AssetPath { path: "a.txt" })
+        text_tick(mut app, 1)
+        let failures = app.server.failures.drain()
+        h.release()
+        app.deinit()
+        assert failures.len() == 1 && failures[0].error is .CannotLoadIgnoredAsset
+    }
+}
+
+test "oversized files are reported and a missing root changes nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game")?
+        disk_text("/game/a.txt", "small")?
+        disk_text("/game/b.txt", "too large")?
+        let files = FileAssetSource { max_file_bytes: 5, ..FileAssetSource.new("/game") }
+        let source = MemorySource.new()
+        let report = files.sync(mut source)?
+        assert report.read == 1 && report.problems.len() == 1
+        assert report.problems[0].path == "b.txt" && report.problems[0].error.kind == .Invalid
+        std.sys.Fs.remove_tree("/game")?
+        assert (try files.sync(mut source)) is .Err(_)
+        assert copied(source, "a.txt") == "small"
+    }
+}
+
+test "linked directories are followed without entering a cycle" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assets")?
+        defer dir.close()?
+        std.sys.Fs.make_dir_all(dir.join("game/maps")?)?
+        std.sys.Fs.make_dir_all(dir.join("shared")?)?
+        disk_text(dir.join("shared/a.txt")?, "a")?
+        std.sys.Fs.symlink("../shared", dir.join("game/shared")?)?
+        std.sys.Fs.symlink("..", dir.join("game/maps/up")?)?
+        std.sys.Fs.symlink("nowhere", dir.join("game/broken.txt")?)?
+        let files = FileAssetSource.new(dir.join("game")?)
+        let source = MemorySource.new()
+        let report = files.sync(mut source)?
+        assert report.read == 1 && report.problems.is_empty()
+        assert copied(source, "shared/a.txt") == "a"
+        assert source.is_directory("maps") && !source.is_directory("maps/up")
+    }
+}
+
+test "random edits settle to the exact files on disk" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for folder in ["/game/a", "/game/b", "/game/a/c"] { std.sys.Fs.make_dir_all(folder)? }
+        let paths = ["a/x.txt", "a/y.txt", "b/x.txt", "a/c/z.txt", "root.txt"]
+        let files = FileAssetSource.new("/game")
+        let source = MemorySource.new()
+        let _ = files.sync(mut source)?
+        let state = seed + 1
+        for step in 0..48 {
+            state = (state * 1103515245 + 12345) % 2147483648
+            let path = paths[(state / 65536) % paths.len()]
+            let full = "/game/$path"
+            if (state / 1024) % 3 == 0 {
+                if std.sys.Fs.exists(full)? { std.sys.Fs.remove(full)? }
+            } else { disk_text(full, "$step")? }
+            if step % 4 != 3 { continue }
+            let _ = files.sync(mut source)?
+            let _ = files.sync(mut source)?
+            for name in paths {
+                let disk = "/game/$name"
+                let want = if std.sys.Fs.exists(disk)? { std.sys.Fs.read_text(disk)? } else { "<none>" }
+                assert copied(source, name) == want
+            }
+            let last = files.sync(mut source)?
+            assert last.read == 0 && last.removed == 0 && last.waiting == 0
+        }
+    }
+}
+
+priv layer SealedFolder: std.sys.Fs needs { std.sys.Fs } {
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        if dir.ends_with("/sealed") { fail std.sys.IoError { kind: .Denied, path: dir.clone() } }
+        std.sys.Fs.list_lossless(dir)?
+    }
+    ..
+}
+
+test "an unreadable directory keeps its copies until it can be listed again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/game/sealed/deep")?
+        disk_text("/game/sealed/deep/a.txt", "a")?
+        disk_text("/game/b.txt", "b")?
+        let files = FileAssetSource.new("/game")
+        let source = MemorySource.new()
+        assert files.sync(mut source)?.read == 2
+        std.sys.Fs.remove("/game/b.txt")?
+        std.sys.Fs.remove("/game/sealed/deep/a.txt")?
+        provide { SealedFolder } {
+            let report = files.sync(mut source)?
+            assert report.removed == 1 && report.problems.len() == 1
+            assert report.problems[0].path == "sealed" && report.problems[0].error.kind == .Denied
+        }
+        assert copied(source, "b.txt") == "<none>" && copied(source, "sealed/deep/a.txt") == "a"
+        assert files.sync(mut source)?.removed == 1
+        assert source.is_directory("sealed/deep")
+        std.sys.Fs.remove_tree("/game/sealed")?
+        let _ = files.sync(mut source)?
+        assert !source.is_directory("sealed/deep") && !source.is_directory("sealed")
+    }
+}
