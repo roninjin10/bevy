@@ -1,0 +1,60 @@
+namespace bevy_smithers.simulation
+
+test "a checkpoint inside a fixed step resumes to the uninterrupted world" {
+    provide { smithers.keys.Digest.Native } {
+        let start = arena()?
+        let whole = advance(start, 40)?
+        for cut in [0u64, 1, 7, 13, 39, 40] {
+            let resumed = advance(advance(start, cut)?, 40 - cut)?
+            assert resumed == whole
+            compare(whole, resumed)?
+        }
+    }
+}
+
+test "loading and saving an idle world keeps its text and entity numbering" {
+    provide { smithers.keys.Digest.Native } {
+        let start = arena()?
+        assert advance(start, 0)? == start
+        let later = advance(start, 11)?
+        assert advance(later, 0)? == later
+    }
+}
+
+test "altered and foreign checkpoints are refused with a reason" {
+    provide { smithers.keys.Digest.Native } {
+        let start = arena()?
+        let unsealed = Checkpoint { ron: start.ron.replace("8.0", "9.0"), sha256: start.sha256.clone() }
+        assert (try advance(unsealed, 1)) is .Err(.Rejected { reason }) && reason == "digest_mismatch"
+        let cases = [
+            ("arena::Velocity", "arena::Thrust", "unregistered_type arena::Thrust"),
+            ("steps: 0", "steps: 1", "invalid_clock"),
+            ("steps: 0", "ticks: 0", "unknown_field ticks"),
+            ("8.0", "\"far\"", "type_mismatch f64"),
+            ("resources", "resource", "unknown_field resource"),
+            ("entities: {", "entities: [", "syntax"),
+        ]
+        for case in cases {
+            let edited = seal(start.ron.replace(case.0, case.1))?
+            let outcome = try advance(edited, 1)
+            let .Err(.Rejected { reason }) = outcome else { assert false; return }
+            assert reason == case.2
+        }
+    }
+}
+
+test "comparison names the first component that differs" {
+    provide { smithers.keys.Digest.Native } {
+        let start = arena()?
+        let shifted = seal(start.ron.replace("8.0", "8.5"))?
+        assert (try compare(start, shifted)) is .Err(.Diverged { at }) && at == "3v0 arena.Position"
+        assert (try compare(start, advance(start, 1)?)) is .Err(.Diverged { at }) && at == "resources arena.Clock"
+    }
+}
+
+test "the release recorded in this file matches the engine" {
+    provide { smithers.keys.Digest.Native } {
+        // If a deliberate engine change lands here, record the new version.
+        assert bevy_smithers.version()? == "1+scene.85713b9f663f372e"
+    }
+}

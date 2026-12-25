@@ -1,0 +1,189 @@
+namespace bevy_smithers.simulation
+
+/// Simulated time per rendered frame, and the fixed-update rate. A quarter
+/// second step means most frame boundaries fall inside a fixed step.
+const frame_ns: u64 = 100000000
+const step_ns: u64 = 250000000
+const fixed_hz: f64 = 4.0
+pub const max_frames: u64 = 10000
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "arena", name: "Position")
+priv struct Position { x: f64 }
+
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "arena", name: "Velocity")
+priv struct Velocity { x: f64 }
+
+@derive(bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "arena", name: "Name")
+priv struct Name { text: str }
+
+/// The app clock is not part of a Bevy scene, so a checkpoint has to carry it.
+@derive(Copy, bevy.reflect.TypePath, bevy.reflect.GetTypeRegistration, bevy.reflect.FromReflect, bevy.reflect.Apply)
+@bevy.reflect.TypePath(module: "arena", name: "Clock")
+priv struct Clock { frames: u64, steps: u64 }
+
+@derive(bevy.ecs.ComponentSet, bevy.ecs.ReflectComponents)
+priv enum Part {
+    PositionPart(Position)
+    VelocityPart(Velocity)
+    NamePart(Name)
+    @bevy.ecs.ComponentSet(resource)
+    ClockPart(Clock)
+}
+
+@derive(Copy)
+priv enum System { Integrate }
+
+/// The value a workflow step returns and the next step reads back.
+@derive(Eq, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Checkpoint {
+    pub ron: str
+    pub sha256: str
+}
+
+pub enum SimulationError {
+    /// The checkpoint is not a scene this build can load.
+    Rejected { reason: str }
+    /// Two valid checkpoints describe different worlds.
+    Diverged { at: str }
+    /// The engine refused an operation that valid input should allow.
+    Engine { stage: str }
+}
+
+pub fn seal(move ron: str) -> Checkpoint needs { smithers.keys.Digest } fails { SimulationError } {
+    let sha256 = try { smithers.keys.sha256_hex(ron)? } catch { _ => fail .Engine { stage: "digest" } }
+    Checkpoint { ron: move ron, sha256: move sha256 }
+}
+
+priv fn components() -> bevy.ecs.ComponentRegistry<Part> fails { SimulationError } {
+    try { bevy.ecs.ComponentRegistry.new<Part>()? } catch { _ => fail .Engine { stage: "registry" } }
+}
+
+/// Refuse altered text before parsing, then unknown types and bad fields.
+priv fn open(checkpoint: Checkpoint, registry: bevy.ecs.ComponentRegistry<Part>)
+    -> bevy.world_serialization.DynamicWorld from {} needs { smithers.keys.Digest } fails { SimulationError } {
+    if seal(checkpoint.ron.clone())?.sha256 != checkpoint.sha256 { fail .Rejected { reason: "digest_mismatch" } }
+    try { bevy.world_serialization.DynamicWorld.deserialize(checkpoint.ron.clone(), registry.types)? } catch {
+        error => fail .Rejected { reason: describe(error) },
+    }
+}
+
+priv fn describe(error: bevy.reflect.DeserializeError) -> str {
+    match error {
+        .Syntax(_) => "syntax",
+        .Unregistered(path) => "unregistered_type $path",
+        .TypeMismatch(name) => "type_mismatch $name",
+        .OutOfRange(name) => "out_of_range $name",
+        .UnknownField(name) => "unknown_field $name",
+        .MissingField(name) => "missing_field $name",
+        .UnknownVariant(name) => "unknown_variant $name",
+        .InvalidEntity(name) => "invalid_entity $name",
+        .DuplicateType(path) => "duplicate_type $path",
+        .DepthLimit => "depth_limit",
+    }
+}
+
+/// A synthetic world. The velocities have no exact binary form, so carrying
+/// them through text exercises float formatting on every checkpoint.
+pub fn arena() -> Checkpoint needs { smithers.keys.Digest } fails { SimulationError } {
+    let registry = components()?
+    let bodies: [(str, f64, Option<f64>); 3] = [("runner", 0.0, .Some(0.1)), ("雪🚀 \"drifter\"\n", 1.5, .Some(-0.7)), ("post", 8.0, .None)]
+    let ron = try {
+        let world = bevy.ecs.World.new<Part>()?
+        for body in bodies {
+            let parts: Vec<Part> = [.NamePart(Name { text: body.0.clone() }), .PositionPart(Position { x: body.1 })]
+            if body.2 is .Some(x) { parts.push(.VelocityPart(Velocity { x })) }
+            let _ = world.spawn_typed(move parts)?
+        }
+        let _ = world.insert_typed_resource(.ClockPart(Clock { frames: 0, steps: 0 }))?
+        bevy.world_serialization.DynamicWorld.from_world_with(world, registry)?.serialize(registry.types)?
+    } catch { _ => fail .Engine { stage: "arena" } }
+    seal(move ron)?
+}
+
+priv fn moved(position: Part, velocity: Part, dt: f64) -> Part {
+    if position is .PositionPart(at) && velocity is .VelocityPart(speed) {
+        return .PositionPart(Position { x: at.x + speed.x * dt })
+    }
+    position.clone()
+}
+
+/// Load a checkpoint into a fresh app, run frames and save the world again.
+/// The port does not write the disabled marker to a scene, so a world with
+/// disabled entities would come back with them enabled. The arena has none.
+pub fn advance(checkpoint: Checkpoint, frames: u64) -> Checkpoint
+    needs { smithers.keys.Digest } fails { SimulationError } {
+    let registry = components()?
+    let scene = open(checkpoint, registry)?
+    // Bevy saves entities from the highest ID down, but loading allocates IDs
+    // in list order. Load the lowest first or each checkpoint renumbers them.
+    scene.entities.sort_by { a, b => a.entity.index_u32().cmp(b.entity.index_u32()) }
+    let world = try { bevy.ecs.World.new<Part>()? } catch { _ => fail .Engine { stage: "world" } }
+    let table = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    try {
+        world.register_components()?
+        scene.write_to_world_with(mut world, mut table, registry)?
+    } catch { _ => fail .Engine { stage: "import" } }
+
+    let clock_id = bevy.reflect.TypeId.of<Clock>()
+    let .Some(.ClockPart(clock)) = world.get_typed_resource(clock_id) else { fail .Rejected { reason: "missing_clock" } }
+    if clock.frames > max_frames || frames > max_frames || clock.steps != clock.frames * frame_ns / step_ns {
+        fail .Rejected { reason: "invalid_clock" }
+    }
+    let now = Clock { frames: clock.frames, steps: clock.steps }
+    let .Some(position) = world.typed_id(bevy.reflect.TypeId.of<Position>()) else { fail .Engine { stage: "import" } }
+    let .Some(velocity) = world.typed_id(bevy.reflect.TypeId.of<Velocity>()) else { fail .Engine { stage: "import" } }
+
+    let ron = try {
+        let app = bevy.app.App.new<System>()
+        app.add_time()?
+        app.fixed.context.set_hz(fixed_hz)?
+        app.fixed.context.accumulate(bevy.time.Duration.from_nanos(now.frames * frame_ns - now.steps * step_ns))?
+        app.add_system(.FixedUpdate, .Integrate)
+        let game = bevy.app.RunningApp.new(move app, move world)?
+        // Bevy's real clock takes its first sample as the origin.
+        for frame in 0..frames + 1 {
+            let delta = if frame == 0 { 0 } else { frame_ns }
+            game.update(.Duration(bevy.time.Duration.from_nanos(delta)), { _, _ => .Ok(true) }, { call, mut w, mut _ =>
+                let dt = call.time.delta.seconds_f64()
+                w.join_mut(bevy.ecs.Query {}, position, velocity, { move _, at, speed => moved(at, speed, dt) }) catch {
+                    _ => { return .Err(.DispatchFailed(call.node)) },
+                }
+                now.steps += 1
+                .Ok(())
+            })?
+        }
+        now.frames += frames
+        let _ = game.world.insert_typed_resource(.ClockPart(now))?
+        bevy.world_serialization.DynamicWorld.from_world_with(game.world, registry)?.serialize(registry.types)?
+    } catch { _ => fail .Engine { stage: "run" } }
+    seal(move ron)?
+}
+
+/// Compare reflected values so a mismatch names the entity and component.
+pub fn compare(expected: Checkpoint, actual: Checkpoint) needs { smithers.keys.Digest } fails { SimulationError } {
+    let registry = components()?
+    let left = open(expected, registry)?
+    let right = open(actual, registry)?
+    if left.entities.len() != right.entities.len() { fail .Diverged { at: "entities" } }
+    same_values("resources", left.resources, right.resources)?
+    for index in 0..left.entities.len() {
+        let entity = left.entities[index].entity
+        if entity != right.entities[index].entity { fail .Diverged { at: "entities" } }
+        same_values(entity.display(), left.entities[index].components, right.entities[index].components)?
+    }
+    if expected.sha256 != actual.sha256 { fail .Diverged { at: "text" } }
+}
+
+priv fn same_values(owner: str, left: [bevy.reflect.DynamicValue], right: [bevy.reflect.DynamicValue])
+    fails { SimulationError } {
+    if left.len() != right.len() { fail .Diverged { at: "$owner" } }
+    for index in 0..left.len() {
+        if left[index].reflect_partial_eq(right[index]) == .Some(true) { continue }
+        let .Some(ty) = left[index].represented_type() else { fail .Diverged { at: "$owner" } }
+        fail .Diverged { at: "$owner ${ty.paths.path}" }
+    }
+}

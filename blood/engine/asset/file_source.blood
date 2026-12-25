@@ -1,0 +1,219 @@
+namespace bevy.asset
+
+/// Copy a directory of asset files into a memory source and keep the copy
+/// current. Call `sync` once before loading, then between frames. A source
+/// watching with `.Automatic` turns each difference into a reload.
+///
+/// Every file is held in memory. Paths are relative to the root.
+pub struct FileAssetSource {
+    priv root: str
+    /// Files above this size are reported and not read.
+    pub max_file_bytes: u64 = 268435456
+    /// Copy names that start with a dot. Folder loads then include them.
+    pub hidden: bool = false
+    priv files: Map<str, DiskFile>
+    priv folders: Vec<str> = []
+    priv opened: bool = false
+}
+
+@derive(Eq)
+pub struct FileProblem { pub path: str, pub error: std.sys.IoError }
+
+/// What one `sync` did. `waiting` counts files that changed since the last
+/// call and are read once their size and times stay the same between calls.
+pub struct FileSyncReport {
+    pub read: u64 = 0
+    pub removed: u64 = 0
+    pub waiting: u64 = 0
+    pub problems: Vec<FileProblem> = []
+}
+
+@derive(Copy, Eq)
+priv struct DiskStamp { len: u64, modified: i64, changed: i64, id: DiskId }
+
+@derive(Copy, Eq)
+priv struct DiskId { dev: u64, inode: u64, inode_hi: u64 }
+
+priv struct DiskFile { seen: DiskStamp, copied: Option<DiskStamp> = .None }
+
+priv struct DiskScan {
+    files: Map<str, DiskStamp>
+    folders: Set<str>
+    // Directories that could not be read keep whatever was copied before.
+    blocked: Vec<str> = []
+}
+
+priv struct DiskFolder { path: str, parents: Vec<DiskId> }
+
+pub fn FileAssetSource.new(move root: str) -> FileAssetSource {
+    FileAssetSource { root: move root, files: Map.new() }
+}
+
+pub fn FileAssetSource.root(files: FileAssetSource) -> view str from { files } { files.root }
+
+priv fn disk_id(stat: std.sys.Stat) -> DiskId {
+    DiskId { dev: stat.dev, inode: stat.inode, inode_hi: stat.inode_hi }
+}
+
+priv fn disk_stamp(stat: std.sys.Stat) -> DiskStamp {
+    DiskStamp { len: stat.len, modified: stat.modified.ns, changed: stat.changed.ns, id: disk_id(stat) }
+}
+
+priv fn disk_stat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn full_path(files: FileAssetSource, path: str) -> str {
+    if path.is_empty() { files.root.clone() } else { std.path.join(files.root, path) }
+}
+
+priv fn within(path: str, folder: str) -> bool {
+    path == folder || (path.starts_with(folder) && path.byte(folder.len()) == '/')
+}
+
+priv fn missing(error: std.sys.IoError) -> bool { error.kind == .NotFound }
+
+/// Bring `source` up to date with the disk. The first call reads every file.
+/// Later calls list each directory and stat each file, so limit how often you
+/// call this for a large tree. An unreadable root fails without changing
+/// `source`. Problems below the root are reported and keep the last good copy.
+pub fn FileAssetSource.sync(mut files: FileAssetSource, mut source: MemorySource) -> FileSyncReport
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = FileSyncReport {}
+    let scan = scan_disk(files, mut report)?
+    remove_absent(mut files, mut source, scan, mut report)
+    for folder in scan.folders.items_view() { source.create_directory(folder) }
+    for i in 0..scan.files.len() {
+        copy_file(mut files, mut source, scan.files.keys_view()[i], scan.files.values_view()[i], mut report)
+    }
+    let kept = std.mem.take(mut files.folders)
+    for folder in scan.folders.items_view() { files.folders.push(folder.clone()) }
+    for folder in move kept {
+        if is_blocked(scan, folder) && !scan.folders.contains(folder) { files.folders.push(move folder) }
+    }
+    files.opened = true
+    move report
+}
+
+priv fn scan_disk(files: FileAssetSource, mut report: FileSyncReport) -> DiskScan
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let scan = DiskScan { files: Map.new(), folders: Set.new() }
+    let root = disk_stat(files.root)?
+    let stack: Vec<DiskFolder> = [DiskFolder { path: "", parents: [disk_id(root)] }]
+    while stack.try_pop() is .Some(folder) {
+        let full = full_path(files, folder.path)
+        let listing = match (try std.sys.Fs.list_lossless(full)) {
+            .Ok(found) => move found,
+            .Err(error) => {
+                if folder.path.is_empty() { fail move error }
+                if !missing(error) {
+                    scan.blocked.push(folder.path.clone())
+                    report.problems.push(FileProblem { path: folder.path.clone(), error: move error })
+                }
+                continue
+            },
+        }
+        if !folder.path.is_empty() { let _ = scan.folders.insert(folder.path.clone()) }
+        if !listing.invalid.is_empty() {
+            report.problems.push(FileProblem { path: folder.path.clone(), error: std.sys.IoError { kind: .Invalid, path: move full } })
+        }
+        listing.entries.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => a.name.cmp(b.name) })
+        for entry in listing.entries {
+            if entry.name.starts_with(".") && !files.hidden { continue }
+            let path = join_name(folder.path, entry.name)
+            let stat = match (try disk_stat(full_path(files, path))) {
+                .Ok(found) => found,
+                .Err(error) => {
+                    if !missing(error) {
+                        scan.blocked.push(path.clone())
+                        report.problems.push(FileProblem { path: move path, error: move error })
+                    }
+                    continue
+                },
+            }
+            match stat.kind {
+                .File => scan.files.insert(move path, disk_stamp(stat)),
+                .Dir => {
+                    // A link can lead back to a directory that contains it.
+                    let id = disk_id(stat)
+                    if entry.kind == .Symlink && folder.parents.contains(id) { continue }
+                    let parents = folder.parents.clone()
+                    parents.push(id)
+                    stack.push(DiskFolder { path: move path, parents: move parents })
+                },
+                _ => {},
+            }
+        }
+    }
+    move scan
+}
+
+priv fn is_blocked(scan: DiskScan, path: str) -> bool {
+    for folder in scan.blocked { if within(path, folder) { return true } }
+    false
+}
+
+priv fn asset_name(path: str) -> (view str, FileKind) from { path } {
+    if path.ends_with(".meta") { return (path[0..path.len() - 5], .Metadata) }
+    (path, .Asset)
+}
+
+priv fn remove_absent(mut files: FileAssetSource, mut source: MemorySource, scan: DiskScan, mut report: FileSyncReport) {
+    let gone: Vec<str> = []
+    for path in files.files.keys_view() {
+        if !scan.files.contains(path) && !is_blocked(scan, path) { gone.push(path.clone()) }
+    }
+    for path in gone {
+        let .Some(file) = files.files.shift_remove(path) else { continue }
+        if file.copied.is_none() { continue }
+        let (name, kind) = asset_name(path)
+        if (try source.remove(name, kind)) is .Ok(_) { report.removed += 1 }
+    }
+    // Parents precede their children in the list.
+    for i in 0..files.folders.len() {
+        let folder = files.folders[files.folders.len() - 1 - i]
+        if scan.folders.contains(folder) || is_blocked(scan, folder) { continue }
+        if (try source.remove_directory(folder)) is .Err(_) {
+            report.problems.push(FileProblem { path: folder.clone(), error: std.sys.IoError { kind: .NotFound, path: folder.clone() } })
+        }
+    }
+}
+
+priv fn copy_file(
+    mut files: FileAssetSource, mut source: MemorySource, path: str, stamp: DiskStamp, mut report: FileSyncReport
+) needs { std.sys.Fs } {
+    let file = files.files.lookup(path) ?? DiskFile { seen: stamp }
+    if file.copied == .Some(stamp) { return }
+    // A writer may still be busy. Wait for two calls that see the same file.
+    let known = files.files.contains(path)
+    if files.opened && !(known && file.seen == stamp) {
+        report.waiting += 1
+        files.files.insert(path.clone(), DiskFile { seen: stamp, copied: file.copied })
+        return
+    }
+    let full = full_path(files, path)
+    let result = try {
+        let bytes = std.sys.Fs.read_regular_bounded(full, files.max_file_bytes)?.into_vec()
+        (move bytes, disk_stamp(disk_stat(full)?))
+    }
+    match move result {
+        .Err(error) => {
+            files.files.insert(path.clone(), DiskFile { seen: stamp, copied: file.copied })
+            if !missing(error) { report.problems.push(FileProblem { path: path.clone(), error: move error }) }
+        },
+        .Ok((bytes, after)) => {
+            if after != stamp {
+                report.waiting += 1
+                files.files.insert(path.clone(), DiskFile { seen: after, copied: file.copied })
+                return
+            }
+            let (name, kind) = asset_name(path)
+            if (try source.insert(name, kind, move bytes)) is .Err(_) {
+                report.problems.push(FileProblem { path: path.clone(), error: std.sys.IoError { kind: .Invalid, path: move full } })
+                return
+            }
+            report.read += 1
+            files.files.insert(path.clone(), DiskFile { seen: stamp, copied: .Some(stamp) })
+        },
+    }
+}
