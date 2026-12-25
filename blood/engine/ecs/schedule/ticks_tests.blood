@@ -93,3 +93,65 @@ test "inactive systems clamp ancient ticks before checking a later change" {
         })?
     }
 }
+
+test "a schedule idle past tick wraparound sees only changes made since its last run" {
+    // Another schedule runs once per check interval while the first one idles.
+    for idle in 1..20 {
+        for age in 0..7 {
+            if age >= idle { continue }
+            let w = World.new<u8>()?
+            let id = w.spawn_empty()?
+            let key = w.register_component("T", .Table)?
+            let _ = w.insert_component(id, key, 1)?
+            let s = Schedule.new<u8>()
+            let a = s.add_system(1)
+            s.run_if(a, 2)?
+            let sleeper = Executor.new<u8, u8>(move s)?
+            let other = Schedule.new<u8>()
+            let _ = other.add_system(3)
+            let busy = Executor.new<u8, u8>(move other)?
+            sleeper.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut _, mut _ => .Ok(()) })?
+            // Age 0 leaves the component alone, so nothing may be reported.
+            for step in 1..=idle {
+                w.tick.value = w.tick.value.wrapping_add(CHECK_THRESHOLD)
+                busy.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut _, mut _ => .Ok(()) })?
+                if age > 0 && step + age == idle { let _ = w.insert_component(id, key, 2)? }
+            }
+            let checks: Vec<bool> = []
+            let systems: Vec<bool> = []
+            sleeper.run(mut w, { _, _, world =>
+                checks.push(world.is_changed(id, key))
+                .Ok(true)
+            }, { _, _, mut world, mut _ =>
+                systems.push(world.is_changed(id, key))
+                .Ok(())
+            })?
+            assert checks == [age > 0]
+            assert systems == [age > 0]
+        }
+    }
+}
+
+test "world checks during a long exclusive run do not age its finishing tick" {
+    let w = World.new<u8>()?
+    let id = w.spawn_empty()?
+    let key = w.register_component("T", .Table)?
+    let s = Schedule.new<u8>()
+    let _ = s.add_exclusive_system(1)
+    let outer = Executor.new<u8, u8>(move s)?
+    let other = Schedule.new<u8>()
+    let _ = other.add_system(2)
+    let inner = Executor.new<u8, u8>(move other)?
+    outer.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut world, mut _ =>
+        for _ in 0..10 {
+            world.tick.value = world.tick.value.wrapping_add(CHECK_THRESHOLD)
+            assert (try inner.run(mut world, { _, _, _ => .Ok(true) }, { _, _, mut _, mut _ => .Ok(()) })) is .Ok(_)
+        }
+        assert (try world.insert_component(id, key, 1)) is .Ok(_)
+        .Ok(())
+    })?
+    outer.run(mut w, { _, _, _ => .Ok(true) }, { _, _, mut world, mut _ =>
+        assert !world.is_changed(id, key)
+        .Ok(())
+    })?
+}

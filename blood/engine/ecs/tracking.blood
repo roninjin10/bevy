@@ -93,9 +93,24 @@ priv fn Stored.check_ticks<B>(mut cell: Stored<B>, now: Tick) {
     let _ = cell.changed.clamp_age(now)
 }
 
+priv fn wrap_tick(time: u64) -> Tick { Tick { value: (time & 0xffff_ffff).to_u32() } }
+
+/// The current tick without wraparound. World checks run far more often than
+/// once per 2^32 ticks, so the distance from the last check is unambiguous.
+priv fn unwrapped_tick<B>(w: World<B>) -> u64 {
+    w.last_check + w.tick.value.wrapping_sub(wrap_tick(w.last_check).value).to_u64()
+}
+
+// Bevy clamps every stored schedule during a world check. An executor lives
+// outside the world, so it applies the latest check when it reads a last run.
+priv fn last_run<B>(w: World<B>, time: u64) -> Tick {
+    wrap_tick(std.num.max(time, w.last_check - MAX_AGE.to_u64()))
+}
+
 pub fn World.check_change_ticks<B>(mut w: World<B>) -> Option<Tick> {
     let now = w.tick
-    if now.value.wrapping_sub(w.last_check_tick.value) < CHECK_THRESHOLD { return .None }
+    let time = unwrapped_tick(w)
+    if time - w.last_check < CHECK_THRESHOLD.to_u64() { return .None }
     for slot in mut w.entities.slots {
         if slot.last_event is .Some(tick) {
             let event = tick
@@ -127,7 +142,7 @@ pub fn World.check_change_ticks<B>(mut w: World<B>) -> Option<Tick> {
     clamp_windows(mut w.storage.builtins.windows, now)
     let markers = w.storage.resource_markers.values_view_mut()
     for marker in mut markers { marker.check_ticks(now) }
-    w.last_check_tick = now
+    w.last_check = time
     .Some(now)
 }
 

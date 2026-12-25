@@ -32,3 +32,43 @@ test "BRP HTTP chunked replies reject mixed framing, malformed chunk sizes, miss
     rx.buffer.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\nF\r\n")
     assert (try rx.response(false)) is .Err(.TooLarge)
 }
+
+priv fn chunked_reader(request: bool) -> HttpReader from {} {
+    let rx = HttpReader { request }
+    rx.buffer.push_str(if request { "POST / HTTP/1.1\r\nHost: localhost\r\n" } else { "HTTP/1.1 200 OK\r\n" })
+    rx.buffer.push_str("Transfer-Encoding: chunked\r\n\r\n")
+    move rx
+}
+
+test "BRP HTTP chunk framing does not count towards the metadata limit in requests or replies" {
+    for request in [false,true] {
+        let rx = chunked_reader(request)
+        for _ in 0..7000 { rx.buffer.push_str("8\r\nabcdefgh\r\n") }
+        rx.buffer.push_str("0\r\n\r\n")
+        let .Some(body) = rx.response(false)? else { assert false; return }
+        assert body.len() == 56000 && body.starts_with("abcdefghabcdefgh")
+    }
+}
+
+test "BRP HTTP chunk extensions, size padding and trailers share a cumulative limit" {
+    let pad = "0".repeat(1010)
+    for request in [false,true] {
+        for line in ["1;$pad","${pad}1"] {
+            let rx = chunked_reader(request)
+            for _ in 0..32 { rx.buffer.push_str("$line\r\nx\r\n") }
+            assert rx.response(false)?.is_none()
+            rx.buffer.push_str("$line\r\nx\r\n")
+            assert (try rx.response(false)) is .Err(.TooLarge)
+        }
+        let rx = chunked_reader(request)
+        rx.buffer.push_str("0\r\n")
+        for _ in 0..32 { rx.buffer.push_str("X: $pad\r\n") }
+        assert rx.response(false)?.is_none()
+        rx.buffer.push_str("X: $pad\r\n")
+        assert (try rx.response(false)) is .Err(.TooLarge)
+        let partial = chunked_reader(request)
+        partial.buffer.push_str("1;")
+        for _ in 0..33 { partial.buffer.push_str(pad) }
+        assert (try partial.response(false)) is .Err(.TooLarge)
+    }
+}

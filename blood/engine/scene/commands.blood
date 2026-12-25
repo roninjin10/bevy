@@ -22,13 +22,31 @@ pub fn SceneCommands.queue_spawn_related_scenes(
     commands.work.push(.Related(parent,move source))
 }
 
+// Reserve the root even when its path is invalid so the report has a target,
+// as for other scenes that fail to resolve.
+priv fn queue_single<B>(
+    mut queue: QueuedScenes<B>,mut world: bevy.ecs.World<B>,mut assets: bevy.asset.AssetServer<ResolvedScene<B>>,
+    move source: bevy.bsn.Bsn,mut reports: Vec<SceneReport>
+) fails { bevy.ecs.EntityError } {
+    let entity = world.spawn_empty()?
+    let patch = ScenePatch.load(mut assets,move source) catch {
+        e => {
+            reports.push(SceneReport { target: .Single(entity),outcome: .ResolveFailed(.InvalidAssetPath(e)) })
+            return
+        }
+    }
+    for id in patch.requested() { queue.requests.push(id) }
+    queue.pending.push_linear(PendingScene { entity,patch: move patch })
+}
+
 /// Observers append commands while the world is borrowed for dispatch.
 /// Drain only newly issued commands. Waiting for an asset never repeats a pass.
+/// An invalid asset path is reported without discarding the remaining commands.
 pub fn QueuedScenes.spawn_queued_observed<B: SceneBundle + bevy.ecs.ComponentSet + bevy.ecs.ReflectComponents + std.Clone + std.Storable>(
     mut queue: QueuedScenes<B>,mut world: bevy.ecs.World<B>,mut assets: bevy.asset.AssetServer<ResolvedScene<B>>,
     reg: bevy.ecs.ComponentRegistry<B>,
     dispatch: (bevy.ecs.World<B>,mut bevy.ecs.On,mut Ready,mut SceneCommands) -> () from {}
-) -> Vec<SceneReport> from {} fails { bevy.ecs.EntityError,bevy.asset.ParseAssetPathError } {
+) -> Vec<SceneReport> from {} fails { bevy.ecs.EntityError } {
     let reports: Vec<SceneReport> = []
     loop {
         let commands = SceneCommands {}
@@ -39,9 +57,13 @@ pub fn QueuedScenes.spawn_queued_observed<B: SceneBundle + bevy.ecs.ComponentSet
         let SceneCommands { work } = move commands
         for item in move work {
             match move item {
-                .Single(scene) => { let _ = queue.queue_spawn_scene(mut world,mut assets,move scene)? },
-                .Independent(list) => queue.queue_spawn_scene_list(mut assets,move list)?,
-                .Related(parent,list) => queue.queue_spawn_related_scenes(parent,mut assets,move list)?,
+                .Single(scene) => queue_single(mut queue,mut world,mut assets,move scene,mut reports)?,
+                .Independent(list) => queue.queue_spawn_scene_list(mut assets,move list) catch {
+                    e => reports.push(SceneReport { target: .Independent,outcome: .ResolveFailed(.InvalidAssetPath(e)) })
+                },
+                .Related(parent,list) => queue.queue_spawn_related_scenes(parent,mut assets,move list) catch {
+                    e => reports.push(SceneReport { target: .Related(parent),outcome: .ResolveFailed(.InvalidAssetPath(e)) })
+                },
             }
         }
     }
