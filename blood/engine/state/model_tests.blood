@@ -1,0 +1,223 @@
+namespace bevy.state
+
+// Exhaustive finite-state check of State over two values. ModelState is an
+// independent specification. The search visits each reachable abstract state,
+// runs every operation on the production State and compares both sides.
+// Message counts, revisions and events already read are abstracted away because
+// State only uses the reader's backlog and whether a revision was seen.
+
+@derive(Copy, Eq)
+priv enum ModelOp {
+    Set(u8), SetIfDifferent(u8), Reset, Insert(u8), Rotate, Check, Apply,
+    Substate(Source<u8>), Recompute(Source<u8>, bool)
+}
+
+@derive(Copy, Eq)
+priv enum ModelOutput { Silent, Event(Option<StateTransitionEvent<u8>>), Changed(bool) }
+
+/// Every rule but Reference is wrong and has to be refuted by the search.
+@derive(Copy, Eq)
+priv enum ModelRule { Reference, SkipConditionalReentry, KeepRequest, InsertExits, NeverExpire }
+
+@derive(Copy, Eq)
+priv struct ModelState {
+    current: Option<u8>
+    previous: Option<u8> = .None
+    request: NextState<u8> = .Unchanged
+    unread: Option<StateTransitionEvent<u8>>
+    aged: bool = false
+    changed: bool = true
+}
+
+priv struct Subject { state: State<u8>, condition: StateChanged<u8> }
+
+priv struct ModelNode { root: u64, path: Vec<ModelOp>, state: ModelState, merged: bool = false }
+
+priv struct ModelSearch { states: u64, edges: u64, trace: Option<Vec<ModelOp>> }
+
+priv fn model_ops() -> Vec<ModelOp> {
+    let ops: Vec<ModelOp> = [
+        .Set(0), .Set(1), .SetIfDifferent(0), .SetIfDifferent(1), .Reset, .Insert(0), .Insert(1),
+        .Rotate, .Check, .Apply
+    ]
+    let sources: Vec<Source<u8>> = [.Unchanged, .Changed(.None), .Changed(.Some(0)), .Changed(.Some(1))]
+    for source in sources {
+        ops.push(.Substate(source))
+        ops.push(.Recompute(source, false))
+        ops.push(.Recompute(source, true))
+    }
+    ops
+}
+
+priv fn Subject.root(root: u64) -> Subject {
+    let state = if root < 2 { State.new<u8>(root.to_u8()) } else { State.dependent<u8>(root == 2) }
+    Subject { state: move state, condition: StateChanged.new<u8>() }
+}
+
+priv fn ModelState.root(root: u64) -> ModelState {
+    let current: Option<u8> = if root < 2 { .Some(root.to_u8()) } else { .None }
+    let event = StateTransitionEvent<u8> { exited: .None, entered: current, allow_same_state_transitions: root != 3 }
+    ModelState { current, unread: .Some(event) }
+}
+
+priv fn Subject.run(mut s: Subject, op: ModelOp) -> ModelOutput {
+    match op {
+        .Set(value) => { s.state.next.set(value) },
+        .SetIfDifferent(value) => { s.state.next.set_if_different(value) },
+        .Reset => { s.state.next.reset() },
+        .Insert(value) => { s.state.insert(value) },
+        .Rotate => { s.state.update_messages() },
+        .Check => { return .Changed(s.condition.check(s.state)) },
+        .Apply => { return .Event(s.state.apply()) },
+        .Substate(source) => { return .Event(s.state.apply_substate(source)) },
+        .Recompute(source, allow) => { return .Event(s.state.recompute(source, allow)) },
+    }
+    .Silent
+}
+
+/// The abstraction function. A backlog of two events has no abstract state.
+priv fn Subject.observe(s: Subject) -> Option<ModelState> {
+    let reader = s.state.reader
+    if reader.unread(s.state.events) > 1 { return .None }
+    let aged = s.state.events.current.is_empty()
+    let unread = reader.read_next(s.state.events)
+    .Some(ModelState {
+        current: s.state.current, previous: s.state.previous, request: s.state.next, unread,
+        aged: aged && unread.is_some(), changed: s.condition.seen != s.state.revision
+    })
+}
+
+priv fn ModelState.deliver(mut m: ModelState, moves: bool, target: Option<u8>, allow: bool) -> ModelOutput {
+    let event = m.unread
+    if moves && (m.current.is_some() || target.is_some()) {
+        event = .Some(StateTransitionEvent { exited: m.current, entered: target, allow_same_state_transitions: allow })
+        m.changed = m.changed || m.current != target
+        m.previous = m.current
+        m.current = target
+    }
+    m.unread = .None
+    m.aged = false
+    .Event(event)
+}
+
+priv fn requested(request: NextState<u8>) -> Option<u8> {
+    match request {
+        .Unchanged => .None,
+        .Pending(value) => .Some(value),
+        .PendingIfDifferent(value) => .Some(value),
+    }
+}
+
+/// A state exists while its parent admits it. Without a parent change only a
+/// request can act, and it cannot create a state that does not exist.
+priv fn ModelState.resolve(mut m: ModelState, source: Source<u8>, rule: ModelRule) -> ModelOutput {
+    let request = m.request
+    if rule != .KeepRequest { m.request = .Unchanged }
+    let wanted = requested(request)
+    let moves = source != .Unchanged || wanted.is_some()
+    if rule == .SkipConditionalReentry && request is .PendingIfDifferent(_) && wanted == m.current { moves = false }
+    let admitted = m.current
+    if source is .Changed(value) { admitted = value }
+    let target: Option<u8> = .None
+    if admitted is .Some(fallback) { target = .Some(wanted ?? (m.current ?? fallback)) }
+    m.deliver(moves, target, request is .Pending(_))
+}
+
+priv fn ModelState.run(mut m: ModelState, op: ModelOp, rule: ModelRule) -> ModelOutput {
+    match op {
+        .Set(value) => { m.request = .Pending(value) },
+        .SetIfDifferent(value) => { if m.request != .Pending(value) { m.request = .PendingIfDifferent(value) } },
+        .Reset => { m.request = .Unchanged },
+        .Insert(value) => {
+            let exited: Option<u8> = if rule == .InsertExits { m.current } else { .None }
+            let event = StateTransitionEvent<u8> { exited, entered: .Some(value), allow_same_state_transitions: true }
+            m = ModelState { current: .Some(value), previous: m.previous, request: m.request, unread: .Some(event) }
+        },
+        // An event stays readable for one rotation.
+        .Rotate => {
+            if m.aged && rule != .NeverExpire { m.unread = .None }
+            m.aged = m.unread.is_some()
+        },
+        .Check => {
+            let changed = m.changed && m.current.is_some()
+            m.changed = false
+            return .Changed(changed)
+        },
+        .Apply => { return m.resolve(.Unchanged, rule) },
+        .Substate(source) => { return m.resolve(source, rule) },
+        .Recompute(source, allow) => {
+            if source is .Changed(target) { return m.deliver(true, target, allow) }
+            return m.deliver(false, .None, allow)
+        },
+    }
+    .Silent
+}
+
+priv fn replay(root: u64, path: Vec<ModelOp>) -> Subject {
+    let subject = Subject.root(root)
+    for op in path { let _ = subject.run(op) }
+    subject
+}
+
+/// Breadth first, so a reported trace is a shortest one. With extend_merged, a
+/// history that reaches a known state is also extended by every operation.
+priv fn explore(rule: ModelRule, extend_merged: bool) -> ModelSearch {
+    let ops = model_ops()
+    let seen: Vec<ModelState> = []
+    let nodes: Vec<ModelNode> = []
+    for root in 0..4 {
+        let state = ModelState.root(root)
+        assert Subject.root(root).observe() == .Some(state)
+        seen.push(state)
+        nodes.push(ModelNode { root, path: [], state })
+    }
+    let edges: u64 = 0
+    let next: u64 = 0
+    while next < nodes.len() {
+        let root = nodes[next].root
+        let before = nodes[next].state
+        let path = nodes[next].path.clone()
+        let merged = nodes[next].merged
+        next += 1
+        for op in ops {
+            let subject = replay(root, path)
+            let after = before
+            let expected = after.run(op, rule)
+            let actual = subject.run(op)
+            let extended = path.clone()
+            extended.push(op)
+            edges += 1
+            if actual != expected || subject.observe() != .Some(after) {
+                return ModelSearch { states: seen.len(), edges, trace: .Some(move extended) }
+            }
+            if merged { continue }
+            let known = seen.contains(after)
+            if !known { seen.push(after) }
+            if known && !extend_merged { continue }
+            nodes.push(ModelNode { root, path: move extended, state: after, merged: known })
+        }
+    }
+    ModelSearch { states: seen.len(), edges, trace: .None }
+}
+
+test "every reachable state refines the transition model" {
+    let search = explore(.Reference, false)
+    assert search.trace.is_none()
+    assert search.states == 250
+    assert search.edges == 250 * 22
+}
+
+// Exceeds the 64 MiB limit of the VM engine. Run it with the native engine.
+test "histories merged by the model behave alike for one more operation" {
+    let search = explore(.Reference, true)
+    assert search.trace.is_none()
+    // Four roots and 22 successors per state, each extended by 22 operations.
+    assert search.edges == (4 + 250 * 22) * 22
+}
+
+test "model search refutes wrong transition rules with shortest traces" {
+    assert explore(.SkipConditionalReentry, false).trace == .Some([.SetIfDifferent(0), .Apply])
+    assert explore(.KeepRequest, false).trace == .Some([.Set(0), .Apply])
+    assert explore(.InsertExits, false).trace == .Some([.Insert(0)])
+    assert explore(.NeverExpire, false).trace == .Some([.Rotate, .Rotate])
+}

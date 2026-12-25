@@ -1,0 +1,102 @@
+namespace bevy.gltf
+
+priv fn heights_tick(mut app: bevy.asset.MemoryAssetServer<Vec<f32>, u8, ()>, step: u32, mut decodes: u64) {
+    app.update_with_context(bevy.ecs.Tick { value: step }, { _, mut context, bytes =>
+        decodes += 1
+        let .Ok(doc) = try Document.parse(bytes) else { return .Err("invalid document") }
+        let loaded = doc.load_buffers(mut context, bytes[0..0]) catch {
+            reason => { return .Err(if reason is .Read(0, .AssetReaderError(.NotFound)) { "buffer 0 is missing" } else { "unexpected buffer error" }) }
+        }
+        let heights = doc.read_floats(0, loaded.view()) catch {
+            reason => { return .Err(if reason is .ShortBuffer(0) { "buffer 0 is short" } else { "unexpected accessor error" }) }
+        }
+        .Ok(bevy.asset.LoadedAsset { value: heights.clone() })
+    })
+}
+
+// A watched change is read on one update and published on the next.
+priv fn settle(mut app: bevy.asset.MemoryAssetServer<Vec<f32>, u8, ()>, mut step: u32, mut decodes: u64) {
+    for _ in 0..2 {
+        step += 1
+        heights_tick(mut app, step, mut decodes)
+    }
+}
+
+priv fn heights_are(
+    app: bevy.asset.MemoryAssetServer<Vec<f32>, u8, ()>, id: bevy.asset.AssetId<Vec<f32>>, expected: [f32]
+) -> bool {
+    let .Some(value) = app.server.get(id) else { return false }
+    value[..] == expected
+}
+
+priv fn only_failed_with(
+    mut app: bevy.asset.MemoryAssetServer<Vec<f32>, u8, ()>, id: bevy.asset.AssetId<Vec<f32>>, message: str
+) -> bool {
+    let failures = app.server.failures.drain()
+    if failures.is_empty() { return false }
+    for failure in failures {
+        if failure.id != id || !(failure.error is .AssetLoaderError(text) && text == message) { return false }
+    }
+    true
+}
+
+test "glTF hot reload survives a half-written or missing external buffer and recovers when only the buffer is repaired" {
+    let root = bevy.asset.AssetPath.parse("levels/main.gltf")?
+    let buffer = "shared/heights.bin"
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":2,\"uri\":\"../shared/heights.bin\"}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":2}],\"accessors\":[{\"bufferView\":0,\"componentType\":5121,\"count\":2,\"type\":\"SCALAR\"}]}"
+    let document: Vec<u8> = []
+    document.push_bytes(json)
+    let source = bevy.asset.MemorySource.new()
+    source.insert(root.path, .Asset, document.clone())?
+    source.insert(buffer, .Asset, [7, 8])?
+    source.watch(.Automatic)
+    let app = bevy.asset.MemoryAssetServer.new<Vec<f32>, u8>(move source)
+    let _ = app.loaders.register("gltf", ["gltf"], 1)
+    let h = app.load(root)
+    let id = h.id()
+    let step = 0u32
+    let decodes = 0u64
+    settle(mut app, mut step, mut decodes)
+    assert heights_are(app, id, [7.0, 8.0]) && app.server.failures.len() == 0
+    let _ = app.server.events.drain()
+
+    // The exporter truncates the file before writing the rest of it.
+    assert (try app.source.insert(buffer, .Asset, [12])) is .Ok(_)
+    settle(mut app, mut step, mut decodes)
+    assert app.server.load_state(id) is .Failed(_)
+    assert only_failed_with(mut app, id, "buffer 0 is short")
+    assert heights_are(app, id, [7.0, 8.0]) && app.server.events.drain().is_empty()
+
+    // Nothing touches the .gltf again, so the buffer has to reach it.
+    assert (try app.source.insert(buffer, .Asset, [12, 30])) is .Ok(_)
+    settle(mut app, mut step, mut decodes)
+    assert app.server.is_loaded_with_dependencies(id) && app.server.failures.len() == 0
+    assert heights_are(app, id, [12.0, 30.0])
+    assert app.server.events.drain() == [bevy.asset.AssetEvent.LoadedWithDependencies(id), .Modified(id)]
+
+    // Replace both files, with the document arriving before its buffer.
+    assert (try app.source.remove(buffer, .Asset)) is .Ok(_)
+    assert (try app.source.insert(root.path, .Asset, move document)) is .Ok(_)
+    settle(mut app, mut step, mut decodes)
+    assert app.server.load_state(id) is .Failed(_)
+    assert only_failed_with(mut app, id, "buffer 0 is missing")
+    assert heights_are(app, id, [12.0, 30.0]) && app.server.events.drain().is_empty()
+    assert (try app.source.insert(buffer, .Asset, [40, 50])) is .Ok(_)
+    settle(mut app, mut step, mut decodes)
+    assert app.server.is_loaded_with_dependencies(id) && app.server.failures.len() == 0
+    assert heights_are(app, id, [40.0, 50.0])
+    assert app.server.events.drain() == [bevy.asset.AssetEvent.LoadedWithDependencies(id), .Modified(id)]
+    assert app.server.id_for_path(root) == .Some(id)
+
+    // Only the referenced file may trigger work, and only while in use.
+    let settled = decodes
+    assert (try app.source.insert("levels/heights.bin", .Asset, [1, 2])) is .Ok(_)
+    settle(mut app, mut step, mut decodes)
+    assert decodes == settled
+    h.release()
+    settle(mut app, mut step, mut decodes)
+    assert (try app.source.insert(buffer, .Asset, [60, 70])) is .Ok(_)
+    settle(mut app, mut step, mut decodes)
+    assert decodes == settled && app.server.id_for_path(root).is_none()
+    app.deinit()
+}

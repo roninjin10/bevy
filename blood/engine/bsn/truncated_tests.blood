@@ -1,0 +1,47 @@
+namespace bevy.bsn
+
+/// Scan delimiters and quotes without using the BSN lexer.
+priv fn has_open_group(text: str) -> bool {
+    let depth = 0u64
+    let in_string = false
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if in_string {
+            if b == 92 { i += 1 } else if b == 34 { in_string = false }
+        } else {
+            match b {
+                34 => in_string = true,
+                40 | 91 | 123 => depth += 1,
+                41 | 93 | 125 => depth -= 1,
+                _ => {},
+            }
+        }
+        i += 1
+    }
+    in_string || depth > 0
+}
+
+test "BSN accepts a truncated document only between complete entries and never changes the earlier ones" {
+    let source = "#Root\n:\"a[b\\\"(\"\nUi::Panel { title: \"Zoë {\", size: Vec2(1.5, 0x1F), on: true }\nChildren [\n #A Tag(\"]\") -- B ]\nEnd"
+    let full = parse_bsn(source.clone())?
+    assert full.entries.len() == 5
+    let accepted = 0u64
+    let rejected = 0u64
+    for end in 0..source.len() {
+        let next = source.byte(end)
+        if next >= 128 && next < 192 { continue }
+        let part = source[0..end].clone()
+        // At the top level only '#', ':' and '::' require another token.
+        let complete = !has_open_group(part) && !part.ends_with("#") && !part.ends_with(":")
+        if (try parse_bsn(move part)) is .Ok(scene) {
+            assert complete
+            accepted += 1
+            for i in 1..scene.entries.len() { assert scene.entries[i-1] == full.entries[i-1] }
+        } else {
+            assert !complete
+            rejected += 1
+        }
+    }
+    assert accepted > 0 && rejected > accepted
+}
