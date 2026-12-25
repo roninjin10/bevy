@@ -1,0 +1,118 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{margin:0;background:#000}canvas{display:block}</style>
+<canvas id="ladder"></canvas>
+<script type="module">
+const query = new URLSearchParams(location.search);
+const L = window.ladder = { frame: 0, cpu: [], done: [], draws: 0, drawsAt: 0, errors: [], adapter: null, api: null };
+window.__ladderParam = (name, fallback) => query.has(name) ? Number(query.get(name)) : fallback;
+
+// Both backends are timed at GPU completion, so work queued faster than it is
+// executed cannot look like throughput.
+let gl = null, device = null, fences = [];
+const poll = () => {
+  while (fences.length) {
+    const [frame, sync] = fences[0];
+    const s = gl.clientWaitSync(sync, 0, 0);
+    if (s !== gl.ALREADY_SIGNALED && s !== gl.CONDITION_SATISFIED) break;
+    gl.deleteSync(sync);
+    fences.shift();
+    L.done.push([frame, performance.now()]);
+  }
+};
+window.__ladderFrame = (frame) => {
+  L.frame = frame;
+  L.drawsPerFrame = L.draws - L.drawsAt;
+  L.drawsAt = L.draws;
+};
+const lastDone = () => { if (gl) poll(); return L.done.at(-1)?.[0] ?? 0; };
+const submitted = (frame) => {
+  if (gl) {
+    fences.push([frame, gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)]);
+    gl.flush();
+  } else if (device) {
+    device.queue.onSubmittedWorkDone().then(() => L.done.push([frame, performance.now()]));
+  }
+};
+setInterval(() => gl && poll(), 1);
+
+const count = (proto, names) => {
+  for (const name of names) {
+    const original = proto?.[name];
+    if (original) proto[name] = function (...args) { L.draws++; return original.apply(this, args); };
+  }
+};
+if (query.has('stats')) {
+  count(window.WebGL2RenderingContext?.prototype, ['drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced']);
+  count(window.GPURenderPassEncoder?.prototype, ['draw', 'drawIndexed', 'drawIndirect', 'drawIndexedIndirect', 'multiDrawIndexedIndirect']);
+}
+
+// Reads the canvas in the same task that rendered it, then stops the loop. Neither API keeps the
+// drawing buffer for later, and a compositor screenshot starves when frames are slow.
+let captured = null;
+window.__ladderCapture = () => new Promise((resolve) => { captured = resolve; });
+
+// Frames are held back while `inflight` earlier ones are unfinished, as a swapchain would do.
+// With the frame limiter off the queue otherwise grows to about a hundred frames.
+const inflight = Number(query.get('inflight') ?? 2);
+const raf = window.requestAnimationFrame.bind(window);
+const cancelled = new Set();
+let ids = 0;
+window.cancelAnimationFrame = (id) => { cancelled.add(id); };
+window.requestAnimationFrame = (callback) => { const id = ++ids; schedule(callback, id); return id; };
+const schedule = (callback, id) => raf((time) => {
+  if (cancelled.delete(id)) return;
+  if (L.api && L.frame > 2 && L.frame - lastDone() >= inflight) return schedule(callback, id);
+  const before = L.frame;
+  const from = performance.now();
+  callback(time);
+  if (L.frame > before) {
+    L.cpu.push(performance.now() - from);
+    submitted(L.frame);
+  }
+  if (!captured || L.frame === before) return;
+  const source = document.getElementById('ladder');
+  const copy = document.createElement('canvas');
+  copy.width = source.width;
+  copy.height = source.height;
+  const context = copy.getContext('2d');
+  context.drawImage(source, 0, 0);
+  const bytes = context.getImageData(0, 0, copy.width, copy.height).data;
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 32768) text += String.fromCharCode(...bytes.subarray(i, i + 32768));
+  window.requestAnimationFrame = () => 0;
+  captured({ rgba: btoa(text), png: copy.toDataURL('image/png').split(',')[1] });
+});
+
+const getContext = HTMLCanvasElement.prototype.getContext;
+HTMLCanvasElement.prototype.getContext = function (type, ...rest) {
+  const context = getContext.call(this, type, ...rest);
+  if (this.id === 'ladder' && type === 'webgl2' && context && !gl) {
+    gl = context;
+    L.api = 'webgl2';
+    const info = gl.getExtension('WEBGL_debug_renderer_info');
+    L.adapter = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+    this.addEventListener('webglcontextlost', () => L.errors.push('webgl context lost'));
+  }
+  return context;
+};
+if (window.GPUAdapter) {
+  const requestDevice = GPUAdapter.prototype.requestDevice;
+  GPUAdapter.prototype.requestDevice = async function (...args) {
+    const d = await requestDevice.apply(this, args);
+    device = d;
+    L.api = 'webgpu';
+    const i = this.info;
+    L.adapter = [i.vendor, i.architecture, i.device, i.description].filter(Boolean).join(' ') + (i.isFallbackAdapter ? ' (fallback adapter)' : '');
+    d.lost.then((e) => L.errors.push('webgpu device lost: ' + e.message));
+    d.addEventListener('uncapturederror', (e) => L.errors.push('webgpu error: ' + e.error.message));
+    return d;
+  };
+}
+
+const { default: init } = await import(`/${query.get('api')}/ladder.js`);
+init().catch((e) => {
+  // winit unwinds out of main with this exception by design.
+  if (!String(e).includes('Using exceptions for control flow')) L.errors.push(String(e));
+});
+</script>
