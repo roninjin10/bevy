@@ -1,0 +1,132 @@
+namespace bsn_live
+
+/// A .bsn file whose root children are read one at a time.
+pub struct LiveScene {
+    priv head: str = ""
+    priv tail: str = ""
+    priv parts: Vec<str> = []
+    priv scenes: Vec<bevy.bsn.Bsn> = []
+    priv broken: Set<u64>
+    priv refused: Option<str> = .None
+}
+
+priv struct Shape { open: u64 = 0,close: u64 = 0,cuts: Vec<u64> = [],depth: u64 = 0 }
+
+/// One pass over quotes and brackets. Finds separators at the given level.
+/// None if the text does not close what it opens.
+priv fn shape(text: str,level: u64) -> Option<Shape> from {} {
+    let s = Shape {}
+    let stack: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 34 {
+            i += 1
+            while i < text.len() && text.byte(i) != 34 {
+                if text.byte(i) == 92 { i += 1 }
+                i += 1
+            }
+            if i >= text.len() { return .None }
+        }
+        if b == 45 && i+1 < text.len() && text.byte(i+1) == 45 {
+            if stack.len() == level && s.close == 0 && (level == 0 || stack[0] == 91) { s.cuts.push(i) }
+            i += 1
+        }
+        if b == 91 || b == 123 || b == 40 {
+            stack.push(b)
+            s.depth = std.num.max(s.depth,stack.len())
+            if b == 91 && stack.len() == level && s.open == 0 { s.open = i+1 }
+        }
+        if b == 93 || b == 125 || b == 41 {
+            let want: u8 = match b { 93 => 91,125 => 123,_ => 40 }
+            if stack.is_empty() || stack[stack.len()-1] != want { return .None }
+            let _ = stack.try_pop()
+            if b == 93 && stack.len()+1 == level && s.close == 0 { s.close = i }
+        }
+        i += 1
+    }
+    if stack.is_empty() { .Some(move s) } else { .None }
+}
+
+/// True if no text outside this scene can change what it means.
+priv fn sealed(text: str) -> bool {
+    let n = text.len()
+    if n > 0 && (text.byte(0) == 45 || text.byte(n-1) == 45) { return false }
+    shape(text,0) is .Some(s) && s.cuts.is_empty() && s.depth < 256
+}
+
+priv fn splice(text: str,start: u64,end: u64,insert: str) -> str from {} {
+    let out = text[..start].clone()
+    out.push(insert)
+    out.push(text[end..])
+    move out
+}
+
+pub fn LiveScene.open(text: str) -> LiveScene from {} {
+    let doc = LiveScene { broken: Set.new() }
+    doc.read(text)
+    move doc
+}
+
+/// True exactly when the engine's parser accepts the whole file.
+pub fn LiveScene.is_valid(doc: LiveScene) -> bool { doc.refused.is_none() && doc.broken.is_empty() }
+
+/// The last good version of each root child.
+pub fn LiveScene.last_good(doc: LiveScene) -> [bevy.bsn.Bsn] from { doc } { doc.scenes }
+
+pub fn LiveScene.text(doc: LiveScene) -> str from {} {
+    if doc.refused is .Some(text) { return text.to_owned() }
+    let out = doc.head.clone()
+    out.push(std.text.join(doc.parts,"--"))
+    out.push(doc.tail)
+    move out
+}
+
+priv fn LiveScene.read(mut doc: LiveScene,text: str) {
+    doc.refused = .Some(text.clone())
+    let .Some(s) = shape(text,1) else { return }
+    let lo = if s.open > 0 { s.open } else { text.len() }
+    let hi = if s.open > 0 { s.close } else { text.len() }
+    if s.depth > 256 || (try bevy.bsn.parse_bsn(splice(text,lo,hi,""))).is_err() { return }
+    let parts: Vec<str> = []
+    let scenes: Vec<bevy.bsn.Bsn> = []
+    let cuts = s.cuts.clone()
+    if s.open > 0 { cuts.push(hi) }
+    let at = lo
+    for cut in cuts {
+        let .Ok(scene) = try bevy.bsn.parse_bsn(text[at..cut].clone()) else { return }
+        parts.push(text[at..cut].clone())
+        scenes.push(move scene)
+        at = cut+2
+    }
+    doc.head = text[..lo].clone()
+    doc.tail = text[hi..].clone()
+    doc.parts = move parts
+    doc.scenes = move scenes
+    doc.broken = Set.new()
+    doc.refused = .None
+}
+
+/// Replace bytes start..end. Returns the one root child that was read, or
+/// None if the whole file was. A broken child keeps its last good version.
+pub fn LiveScene.edit(mut doc: LiveScene,start: u64,end: u64,insert: str) -> Option<u64> {
+    let at = doc.head.len()
+    for i in 0..doc.parts.len() {
+        if doc.refused.is_some() { break }
+        let stop = at+doc.parts[i].len()
+        if start >= at && end <= stop {
+            let part = splice(doc.parts[i],start-at,end-at,insert)
+            if !sealed(part) { break }
+            match (try bevy.bsn.parse_bsn(part.clone())) {
+                .Ok(scene) => { doc.scenes[i] = move scene; let _ = doc.broken.remove(i) },
+                .Err(_) => { let _ = doc.broken.insert(i) },
+            }
+            doc.parts[i] = move part
+            return .Some(i)
+        }
+        at = stop+2
+    }
+    let text = splice(doc.text(),start,end,insert)
+    doc.read(text)
+    .None
+}

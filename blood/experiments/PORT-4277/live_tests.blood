@@ -1,0 +1,63 @@
+namespace bsn_live
+
+test "A broken scene keeps its last good version while others stay editable" {
+    let doc = LiveScene.open("#R Children[#A Foo{x:1} -- #B Foo{y:2}]")
+    let x = doc.text().find("1")?
+    let y = doc.text().find("2")?
+    assert doc.edit(x,x+1,"?") == .Some(0) && !doc.is_valid() && doc.last_good()[0].entries.len() == 2
+    assert doc.edit(y,y+1,"3") == .Some(1) && !doc.is_valid()
+    assert doc.edit(x,x+1,"4") == .Some(0) && doc.is_valid()
+}
+
+priv fn agrees(doc: LiveScene,text: str) -> bool {
+    if doc.text() != text { return false }
+    let .Ok(scene) = try bevy.bsn.parse_bsn(text.clone()) else { return !doc.is_valid() }
+    let mine = doc.last_good()
+    for entry in scene.entries { if entry is .RelatedSceneList { scene_list: list,.. } {
+        // The engine drops the empty scene after a trailing separator.
+        if mine.len() != list.len() && !(mine.len() == list.len()+1 && mine[list.len()].entries.is_empty()) { return false }
+        for i in 0..list.len() { if list[i] != mine[i] { return false } }
+        return doc.is_valid()
+    } }
+    doc.is_valid() && mine.is_empty()
+}
+
+test "Random edits agree with the engine reading the whole file" {
+    let bits = ["\"","[","]","{","}","--","-"," ","#N"," Foo{x:1.5}"," Children[#Z -- ]","\\\"","0","-- #Q --"," B(\"--]\")","] Foo["]
+    let good = "#R Children[#A Foo{x:1} -- #B Bar(2,\"q\\\"--\") Children[ #C -- -- #D ] Tail -- #E] Other[#P -- #Q]"
+    let text = good.clone()
+    let doc = LiveScene.open(text)
+    let r = 7u64
+    let near = 0u64
+    let valid = 0u64
+    for step in 0..1500u64 {
+        r = (r*48271)%2147483647
+        if step%6 == 0 { text = good.clone(); doc = LiveScene.open(text) }
+        let a = r%(text.len()+1)
+        let b = std.num.min(a+(r/512)%4,text.len())
+        let insert = bits[(r/4096)%bits.len()].clone()
+        if doc.edit(a,b,insert).is_some() { near += 1 }
+        text = splice(text,a,b,insert)
+        if !agrees(doc,text) { dbg(text.clone()); assert false }
+        if doc.is_valid() { valid += 1 }
+    }
+    dbg(near)
+    dbg(valid)
+    assert near > 200 && valid > 200
+}
+
+test "Time one edit against one read of the file" {
+    for n in [50u64,200,800] {
+        let text = "#Root Children["
+        for i in 0..n { text.push("#E$i Transform { x: 1.5, y: 2.0 } -- ") }
+        text.push("]")
+        let doc = LiveScene.open(text)
+        let at = text.find("#E${n/2} ")?+20
+        let t0 = std.perf.now_ns()
+        assert (try bevy.bsn.parse_bsn(text.clone())).is_ok()
+        let t1 = std.perf.now_ns()
+        for _ in 0..10 { assert doc.edit(at,at," ") == .Some(n/2) }
+        let t2 = std.perf.now_ns()
+        dbg("scenes $n: file ${(t1-t0)/1000} us, edit ${(t2-t1)/10000} us")
+    }
+}
