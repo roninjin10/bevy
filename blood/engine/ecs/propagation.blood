@@ -11,15 +11,33 @@ priv fn participates<B>(w: World<B>, id: Entity, kind: Propagation) -> bool {
     }
 }
 
-priv fn update_global<B>(mut w: World<B>, id: Entity) -> bool {
-    let .Some(local) = w.transform(id) else { return false }
-    let parent = w.parent(id)
-    let next = if parent is .Some(p) && participates(w, p, .Transform) && w.global_transform(p) is .Some(global) {
-        global.mul_transform(local)
-    } else { local.compute_affine() }
+priv struct GlobalInput {
+    id: Entity
+    local: bevy.transform.Transform
+    parent: Option<bevy.transform.GlobalTransform>
+}
+
+priv fn global_input<B>(w: World<B>,id: Entity) -> Option<GlobalInput> {
+    let .Some(local) = w.transform(id) else { return .None }
+    let parent: Option<bevy.transform.GlobalTransform> = if w.parent(id) is .Some(p) && participates(w,p,.Transform) {
+        w.global_transform(p)
+    } else { .None }
+    .Some(GlobalInput { id,local,parent })
+}
+
+priv fn compute_global(input: GlobalInput) -> bevy.transform.GlobalTransform {
+    if input.parent is .Some(p) { p.mul_transform(input.local) } else { input.local.compute_affine() }
+}
+
+priv fn update_global<B>(mut w: World<B>,id: Entity) -> bool {
+    let .Some(input) = global_input(w,id) else { return false }
+    write_global(mut w,id,compute_global(input))
+}
+
+priv fn write_global<B>(mut w: World<B>,id: Entity,next: bevy.transform.GlobalTransform) -> bool {
     // Bevy's standalone sync writes directly. In a hierarchy it only
     // dirties the computed component when the affine map has changed.
-    let standalone = parent.is_none() && w.children_view(id).is_none()
+    let standalone = w.parent(id).is_none() && w.children_view(id).is_none()
     let .Some(i) = w.storage.builtins.spatial.global.index_of_opt(id) else { return false }
     let cells = w.storage.builtins.spatial.global.values_view_mut()
     if !standalone && cells[i].value == next { return false }
@@ -43,10 +61,7 @@ priv fn update_inherited<B>(mut w: World<B>, id: Entity) -> bool {
     true
 }
 
-// Walk each changed path up to an already visited ancestor. The pending
-// stack then computes parents first. Only a changed result forces traversal
-// of the remaining descendants, even if children were inserted first.
-priv fn propagate<B>(mut w: World<B>, kind: Propagation, since: Tick) {
+priv fn dirty_spatial<B>(w: World<B>,kind: Propagation,since: Tick) -> Set<Entity> from {} {
     let source = if kind == .Transform { TRANSFORM } else { VISIBILITY }
     let target = if kind == .Transform { GLOBAL_TRANSFORM } else { INHERITED_VISIBILITY }
     let dirty = Set.new<Entity>()
@@ -58,6 +73,14 @@ priv fn propagate<B>(mut w: World<B>, kind: Propagation, since: Tick) {
         }
         true
     })
+    move dirty
+}
+
+// Walk each changed path up to an already visited ancestor. The pending
+// stack then computes parents first. Only a changed result forces traversal
+// of the remaining descendants, even if children were inserted first.
+priv fn propagate<B>(mut w: World<B>, kind: Propagation, since: Tick) {
+    let dirty = dirty_spatial(w,kind,since)
     let done = Set.new<Entity>()
     let pending: Vec<(Entity, bool)> = []
     for start in dirty.items_view() {
