@@ -1,0 +1,102 @@
+namespace bevy.shader
+
+priv fn shader_id(id: u64) -> bevy.asset.AssetId<Shader> { .Index(bevy.asset.AssetIndex.from_bits(id)) }
+
+test "Shader cache keys modules by ordered pipeline definitions and evicts changed source" {
+    let cache = ShaderCache.new<Source>()
+    let id = shader_id(1)
+    let calls = 0u64
+    let _ = cache.set_shader(id,Shader.from_wgsl("fn a() {}","a.wgsl"))
+    for i in 0..4 {
+        let defs: Vec<ShaderDefVal> = if i < 2 { [.Bool("A",true)] } else { [.Bool("A",false)] }
+        cache.prepare(i,id,defs.view_of(),{ shader,_,_ =>
+            calls += 1
+            .Ok(shader.source.clone())
+        })?
+        let .Some(module) = cache.get(id,defs.view_of()) else { assert false; return }
+        assert module.value == .Wgsl("fn a() {}")
+    }
+    assert calls == 2
+    let queued = cache.set_shader(id,Shader.from_spirv([0,3,8],"a.spv"))
+    queued.sort()
+    assert queued == [0,1,2,3]
+    cache.prepare(5,id,[],{ shader,_,_ => .Ok(shader.source.clone()) })?
+    let .Some(next) = cache.get(id,[]) else { assert false; return }
+    assert next.value == .SpirV([0,3,8])
+    let _ = cache.remove(id)
+    let result = try cache.prepare(6,id,[],{ shader,_,_ => .Ok(shader.source.clone()) })
+    assert result is .Err(.ShaderNotLoaded(_))
+}
+
+test "Shader cache resolves imports registered late and invalidates transitive cycles once" {
+    let cache = ShaderCache.new<str>()
+    let a = shader_id(1)
+    let b = shader_id(2)
+    let c = shader_id(3)
+    let _ = cache.set_shader(a,Shader.from_wesl("import pkg::b::one;","embedded://pkg/a.wesl"))
+    let _ = cache.set_shader(b,Shader.from_wesl("import pkg::c::two;","embedded://pkg/b.wesl"))
+    let _ = cache.set_shader(c,Shader.from_wesl("import pkg::a::three;","embedded://pkg/c.wesl"))
+    for i in 1..4 {
+        cache.prepare(i,shader_id(i),[],{ shader,_,_ => .Ok(shader.path.clone()) })?
+        let .Some(name) = cache.get(shader_id(i),[]) else { assert false; return }
+        assert !name.value.is_empty()
+    }
+    let queued = cache.set_shader(b,Shader.from_wesl("fn one() {}","embedded://pkg/b.wesl"))
+    queued.sort()
+    assert queued == [1,2,3]
+    assert cache.remove(c) == [3]
+}
+
+test "Shader cache combines imported, pipeline and local definitions in Bevy order" {
+    let cache = ShaderCache.new<str>()
+    let a = shader_id(1)
+    let b = shader_id(2)
+    let root = Shader.from_wesl("import pkg::lib::value;","embedded://pkg/test.wesl")
+    root.shader_defs = [.Int("Z",5),.Bool("SKIN",false)]
+    let lib = Shader.from_wesl("","embedded://pkg/lib.wesl")
+    lib.shader_defs = [.UInt("Z",1),.Int("A",2),.Bool("FOG",true)]
+    let _ = cache.set_shader(a,move root)
+    let _ = cache.set_shader(b,move lib)
+    cache.prepare(1,a,[.Int("Z",4),.Bool("SKIN",true),.Int("A",-3)],{ _,options,library =>
+        assert library.resolve(.Custom("pkg::lib")) == .Some(b)
+        assert options.flags.lookup("SKIN") == .Some(false)
+        assert options.flags.lookup("FOG") == .Some(true)
+        assert options.flags.lookup("A") == .Some(true)
+        .Ok(options.constants_source())
+    })?
+    let .Some(constants) = cache.get(a,[.Int("Z",4),.Bool("SKIN",true),.Int("A",-3)]) else { assert false; return }
+    assert constants.value == "const A = -3;\nconst Z = 5;\n"
+}
+
+test "Shader cache retries failed compilation without retaining an invalid module" {
+    let cache = ShaderCache.new<Source>()
+    let id = shader_id(1)
+    let _ = cache.set_shader(id,Shader.from_wgsl("fn main() {}","main.wgsl"))
+    let result = try cache.prepare(8,id,[],{ _,_,_ => .Err(.ProcessShaderError("device unavailable")) })
+    assert result is .Err(.ProcessShaderError(message)) && message == "device unavailable"
+    cache.prepare(8,id,[],{ shader,_,_ => .Ok(shader.source.clone()) })?
+    let .Some(module) = cache.get(id,[]) else { assert false; return }
+    assert module.value == .Wgsl("fn main() {}")
+    assert cache.remove(id) == [8]
+}
+
+test "Shader cache waits for required asset imports and preserves a replacement after the old asset is removed" {
+    let cache = ShaderCache.new<str>()
+    let id = shader_id(1)
+    let main_shader = Shader.from_wgsl("fn main() {}","main.wgsl")
+    main_shader.imports.push(.AssetPath("lib.wgsl"))
+    let _ = cache.set_shader(id,move main_shader)
+    let missing = try cache.prepare(9,id,[],{ shader,_,_ => .Ok(shader.path.clone()) })
+    assert missing is .Err(.ShaderImportNotYetAvailable)
+    let _ = cache.set_shader(shader_id(2),Shader.from_wgsl("","lib.wgsl"))
+    cache.prepare(9,id,[],{ shader,_,_ => .Ok(shader.path.clone()) })?
+    assert cache.get(id,[]) is .Some(loaded) && loaded.value == "main.wgsl"
+    assert cache.set_shader(shader_id(3),Shader.from_wgsl("","lib.wgsl")) == [9]
+    assert cache.remove(shader_id(2)).is_empty()
+    cache.prepare(9,id,[],{ shader,_,lib =>
+        assert lib.resolve(.AssetPath("lib.wgsl")) == .Some(shader_id(3))
+        .Ok(shader.path.clone())
+    })?
+    let .Some(target) = cache.get(id,[]) else { assert false; return }
+    assert target.value == "main.wgsl"
+}

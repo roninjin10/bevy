@@ -60,6 +60,9 @@ cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin us_
 cargo run --quiet --locked --manifest-path verify/bsn/Cargo.toml --bin bsn > .blood/reference/bsn.bin
 cargo run --quiet --locked --manifest-path verify/scene/Cargo.toml --bin scene > .blood/reference/scene.bin
 cargo run --quiet --locked --manifest-path verify/tasks/Cargo.toml --bin slices > .blood/reference/task_slices.bin
+find ../crates ../assets/shaders -type f -name '*.wesl' | LC_ALL=C sort > .blood/reference/shaders.list
+cargo run --quiet --locked --manifest-path verify/shaders/Cargo.toml --bin shaders < .blood/reference/shaders.list > .blood/reference/shaders.bin
+cargo run --quiet --locked --manifest-path verify/tasks/Cargo.toml --bin batches > .blood/reference/batches.bin
 # Exercise Bevy's real debug stepping resource with all four-frame action sequences.
 cargo run --quiet --locked --manifest-path verify/stepping/Cargo.toml --bin stepping > .blood/reference/stepping.bin
 if [ "$clean_target" = 1 ]; then

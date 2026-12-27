@@ -1,0 +1,49 @@
+namespace bevy.shader
+
+test "Shader loader preserves binary path and bytes and applies definitions only to WESL" {
+    let settings = ShaderSettings { shader_defs: [.Int("LEVEL",3)] }
+    let src = bevy.asset.AssetPath.parse("embedded://shader/main.wesl")?
+    let loaded = ShaderLoader.load(src,[47,47,120],settings)?
+    assert loaded.path == "embedded://shader/main.wesl"
+    assert loaded.shader_defs == settings.shader_defs
+    let wgsl = bevy.asset.AssetPath.parse("pack://alpha.wgsl")?
+    let text = ShaderLoader.load(wgsl,[97,98],settings)?
+    assert text.source == .Wgsl("ab") && text.path == "pack://alpha.wgsl"
+    assert text.shader_defs.is_empty()
+    let spv = bevy.asset.AssetPath.parse("pack://alpha.spv")?
+    let raw = ShaderLoader.load(spv,[255,0],settings)?
+    assert raw.source == .SpirV([255,0]) && raw.path == "alpha.spv"
+    assert raw.shader_defs.is_empty()
+    assert (try ShaderLoader.load(wgsl,[255],settings)) is .Err(.InvalidUtf8)
+    assert (try ShaderLoader.load(src,[192,0],settings)) is .Err(.InvalidUtf8)
+    let other = bevy.asset.AssetPath.parse("noop.dat")?
+    assert (try ShaderLoader.load(other,[],settings)) is .Err(.UnsupportedExtension)
+}
+
+test "Shader loader registers only readable file candidates and tracks edits for reload" {
+    let source = bevy.asset.MemorySource.new()
+    let text = "import super::shared::lighting; import pkg::other::item; import super::unknown::x;"
+    let content: Vec<u8> = []
+    content.push_str(text)
+    source.insert("shaders/a.wesl",.Asset,move content)?
+    source.insert("shaders/shared.wesl",.Asset,[47,47])?
+    source.watch(.Automatic)
+    let app = bevy.asset.MemoryAssetServer.new<Shader,ShaderSettings>(move source)
+    defer { app.deinit() }
+    let _ = ShaderLoader.register(mut app.loaders,ShaderSettings {})
+    let h = app.load(bevy.asset.AssetPath.parse("shaders/a.wesl")?)
+    defer { h.release() }
+    let calls = 0u64
+    for frame in 0..3 {
+        if frame == 1 { app.source.insert("shaders/shared.wesl",.Asset,[47,47,49])? }
+        app.update_with_context(bevy.ecs.Tick { value: frame.to_u32() },{ settings,mut context,bytes =>
+            calls += 1
+            ShaderLoader.decode(settings,mut context,bytes)
+        })
+        let .Some(shader) = app.server.get(h.id()) else { assert false; continue }
+        assert shader.file_dependencies.len() == 1
+        assert shader.file_dependencies[0].path == "shaders/shared.wesl"
+        assert shader.imports.len() == 6
+    }
+    assert calls == 2
+}
