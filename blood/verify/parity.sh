@@ -59,6 +59,7 @@ layout=../crates/bevy_dev_tools/src/synthetic_input/us_layout.rs
 cargo run --quiet --locked --manifest-path verify/inspector/Cargo.toml --bin us_layout > .blood/reference/us_layout.bin
 cargo run --quiet --locked --manifest-path verify/bsn/Cargo.toml --bin bsn > .blood/reference/bsn.bin
 cargo run --quiet --locked --manifest-path verify/scene/Cargo.toml --bin scene > .blood/reference/scene.bin
+cargo run --quiet --locked --manifest-path verify/tasks/Cargo.toml --bin slices > .blood/reference/task_slices.bin
 # Exercise Bevy's real debug stepping resource with all four-frame action sequences.
 cargo run --quiet --locked --manifest-path verify/stepping/Cargo.toml --bin stepping > .blood/reference/stepping.bin
 if [ "$clean_target" = 1 ]; then

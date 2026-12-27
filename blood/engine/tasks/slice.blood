@@ -1,0 +1,98 @@
+namespace bevy.tasks
+
+@derive(Copy,Eq)
+pub enum SliceError { ZeroChunkSize }
+
+@derive(Copy)
+pub struct TaskPool { pub workers: u64 }
+
+/// Bevy uses floor division. A short final chunk can exceed the requested task count.
+pub fn splat_chunk_size(len: u64,threads: u64,max_tasks: Option<u64>) -> u64 {
+    let n = max_tasks ?? threads
+    let limit = if n < threads { n } else { threads }
+    let size = len / (if limit == 0 { 1 } else { limit })
+    if size == 0 { 1 } else { size }
+}
+
+pub trait SliceMapper<T,R> {
+    fn map_chunk(op: Self,index: u64,values: [T]) -> R from {}
+}
+
+priv fn chunk_end(start: u64,size: u64,len: u64) -> u64 {
+    if size >= len-start { len } else { start+size }
+}
+
+priv fn TaskPool.width(pool: TaskPool,count: u64) -> u64 {
+    if pool.workers == 0 { 1 } else if pool.workers > count { count } else { pool.workers }
+}
+
+pub fn TaskPool.par_chunk_map<T: std.Shareable,R: std.Portable,F: SliceMapper<T,R> + std.Shareable>(
+    pool: TaskPool,items: [T],size: u64,op: F
+) -> Vec<R> from {} needs { std.tasks.Tasks } fails { SliceError } {
+    if size == 0 { fail .ZeroChunkSize }
+    if items.is_empty() { return [] }
+    let count = (items.len()-1)/size + 1
+    let workers = pool.width(count)
+    std.tasks.for_n_bounded(count,workers,{ i =>
+        let start = i*size
+        let end = chunk_end(start,size,items.len())
+        op.map_chunk(i,items[start..end])
+    })
+}
+
+pub trait SliceMapperMut<T,R> {
+    fn map_chunk_mut(op: Self,index: u64,mut values: [T]) -> R from {}
+}
+
+pub fn TaskPool.par_chunk_map_mut<T: std.Portable,R: std.Portable + std.Storable,F: SliceMapperMut<T,R> + std.Shareable>(
+    pool: TaskPool,mut items: [T],size: u64,op: F
+) -> Vec<R> from {} needs { std.tasks.Tasks } fails { SliceError } {
+    if size == 0 { fail .ZeroChunkSize }
+    if items.is_empty() { return [] }
+    let count = (items.len()-1)/size + 1
+    let workers = pool.width(count)
+    // Split only at logical chunk boundaries. Each worker publishes one
+    // owned batch, so no shared writes or locks occur inside a user's mapper.
+    let per_worker = (count-1)/workers + 1
+    let width = if per_worker == count { items.len() } else { size*per_worker }
+    let slots: Vec<Option<Vec<R>>> = []
+    for _ in 0..((count-1)/per_worker+1) { slots.push(.None) }
+    let results = std.sync.Channel.new<(u64,Vec<R>)>(slots.len())
+    std.tasks.par_for_chunks_mut(mut items,width,{ worker,mut part =>
+        let batch: Vec<R> = []
+        let start = 0u64
+        while start < part.len() {
+            let end = chunk_end(start,size,part.len())
+            batch.push(op.map_chunk_mut(worker*per_worker+batch.len(),mut part[start..end]))
+            start = end
+        }
+        let sent = results.send((worker,move batch))
+        assert sent is .Ok(_)
+    })
+    let ordered: Vec<R> = []
+    ordered.reserve(count)
+    while results.try_recv() is .Ok(item) {
+        let (index,values) = move item
+        slots[index] = .Some(move values)
+    }
+    results.release()
+    for slot in mut slots {
+        if slot.take() is .Some(values) { ordered.append_move(move values) }
+    }
+    assert ordered.len() == count
+    move ordered
+}
+
+pub fn TaskPool.par_splat_map<T: std.Shareable,R: std.Portable,F: SliceMapper<T,R> + std.Shareable>(
+    pool: TaskPool,items: [T],max_tasks: Option<u64>,op: F
+) -> Vec<R> from {} needs { std.tasks.Tasks } {
+    let size = splat_chunk_size(items.len(),pool.workers,max_tasks)
+    pool.par_chunk_map(items,size,op) catch { SliceError.ZeroChunkSize => [] }
+}
+
+pub fn TaskPool.par_splat_map_mut<T: std.Portable,R: std.Portable + std.Storable,F: SliceMapperMut<T,R> + std.Shareable>(
+    pool: TaskPool,mut items: [T],max_tasks: Option<u64>,op: F
+) -> Vec<R> from {} needs { std.tasks.Tasks } {
+    let size = splat_chunk_size(items.len(),pool.workers,max_tasks)
+    pool.par_chunk_map_mut(mut items,size,op) catch { SliceError.ZeroChunkSize => [] }
+}
