@@ -63,6 +63,20 @@ cargo run --quiet --locked --manifest-path verify/tasks/Cargo.toml --bin slices 
 find ../crates ../assets/shaders -type f -name '*.wesl' | LC_ALL=C sort > .blood/reference/shaders.list
 cargo run --quiet --locked --manifest-path verify/shaders/Cargo.toml --bin shaders < .blood/reference/shaders.list > .blood/reference/shaders.bin
 cargo run --quiet --locked --manifest-path verify/tasks/Cargo.toml --bin batches > .blood/reference/batches.bin
+# Keep the pinned volume implementation and the std math backend it calls.
+{
+    echo 'mod ops {'
+    sed -n '1,200 { /^    pub fn powf(/,/^    }/p; /^    pub fn log10(/,/^    }/p; }' ../crates/bevy_math/src/ops.rs
+    echo '}'
+    echo '#[derive(Clone, Copy, Debug)]'
+    sed -n '/^pub enum Volume {$/,/^#\[cfg(test)\]$/p' ../crates/bevy_audio/src/volume.rs | sed '$d'
+} > .blood/reference/volume.rs
+rustc --edition 2024 verify/volume.rs -o .blood/reference/volume
+.blood/reference/volume > .blood/reference/volume.bin
+cargo run --quiet --locked --manifest-path verify/audio/Cargo.toml --bin spatial > .blood/reference/audio_spatial.bin
+if [ "$clean_target" = 1 ]; then
+    cargo clean --quiet --manifest-path verify/audio/Cargo.toml
+fi
 # Exercise Bevy's real debug stepping resource with all four-frame action sequences.
 cargo run --quiet --locked --manifest-path verify/stepping/Cargo.toml --bin stepping > .blood/reference/stepping.bin
 if [ "$clean_target" = 1 ]; then

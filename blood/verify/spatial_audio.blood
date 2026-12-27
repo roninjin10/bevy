@@ -1,0 +1,35 @@
+namespace parity
+
+priv fn spatial_pair(mut reader: std.bytes.Reader, i: u64) -> bool {
+    let x = (i % 17).to_f32() * 0.25 - 2.0
+    let y = (i % 7).to_f32() * 0.5 - 1.5
+    let z = (i % 5).to_f32()
+    let listener = bevy.audio.SpatialListener.new((i % 9 + 1).to_f32() * 0.5)
+    let settings = bevy.audio.ONCE.with_spatial(true)
+    let points = settings.positions(bevy.audio.DefaultSpatialScale {}, .Some(bevy.math.Vec3.new(x, y, z)),
+        .Some((listener, bevy.transform.GlobalTransform {})))
+    let pcm = if i % 2 == 0 {
+        bevy.audio.Pcm { sample_rate: 8000, channels: 1, samples: [0.5, -1.0] }
+    } else {
+        bevy.audio.Pcm { sample_rate: 8000, channels: 2, samples: [0.5, 0.25, -0.75, 0.5] }
+    }
+    let .Ok(sink) = try bevy.audio.AudioSink.new(move pcm, settings, bevy.audio.GlobalVolume.default()) else { return false }
+    if (try sink.set_positions(points)) is .Err(_) { return false }
+    let output = [0.0f32; 4]
+    if (try sink.mix_stereo(mut output[..], 8000)) != .Ok(2) || !sink.empty() { return false }
+    for sample in output {
+        if reader.u32_le() != .Some(sample.to_bits()) { return false }
+    }
+    true
+}
+
+priv fn spatial_audio_trace(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, VerificationError } {
+    let reader = std.bytes.Reader.new(data)
+    for i in 0..256 {
+        if !spatial_pair(mut reader, i) {
+            std.sys.Stdio.write_out("Spatial playback mismatch in case $i at byte ${reader.pos()}\n")?
+            fail .SpatialAudioMismatch
+        }
+    }
+    if !reader.is_empty() { fail .SpatialAudioMismatch }
+}

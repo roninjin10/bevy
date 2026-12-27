@@ -1,0 +1,48 @@
+namespace parity
+
+priv fn volume_read(mut reader: std.bytes.Reader, v: bevy.audio.Volume) -> bool {
+    let (unit, raw) = match v {
+        .Linear(x) => (0u8, x),
+        .Decibels(x) => (1u8, x)
+    }
+    if reader.u8() != .Some(unit) { return false }
+    let .Some(bits) = reader.u32_le() else { return false }
+    bits == raw.to_bits() || (raw.is_nan() && std.f32.from_bits(bits).is_nan())
+}
+
+priv fn volume_case(mut reader: std.bytes.Reader, a: bevy.audio.Volume, b: bevy.audio.Volume, k: f32) -> bool {
+    let same = if a == b { 1u8 } else { 0u8 }
+    let order = match a.cmp(b) { .Less => 0u8, .Equal => 1u8, .Greater => 2u8 }
+    if reader.u8() != .Some(same) || reader.u8() != .Some(order) { return false }
+    let results = [
+        bevy.audio.Volume.Linear(a.to_linear()), .Decibels(a.to_decibels()), a.mul(b), a.div(b),
+        a.increase_by_percentage(k), a.decrease_by_percentage(k), a.scale_to_factor(k), a.fade_towards(b, k)
+    ]
+    for v in results {
+        if !volume_read(mut reader, v) { return false }
+    }
+    true
+}
+
+priv fn volume_trace(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError, VerificationError } {
+    let reader = std.bytes.Reader.new(data)
+    let inputs = [
+        -100.0f32, -20.0, -2.0, -0.0, 0.0, 0.125, 0.5, 1.0, 1.25, 10.0,
+        20.0, 99.75, 150.0, std.f32.from_bits(0xff800000), std.f32.from_bits(0x7f800000), std.f32.from_bits(0x7fc00000)
+    ]
+    let values: Vec<bevy.audio.Volume> = []
+    for x in inputs {
+        values.push(.Linear(x))
+        values.push(.Decibels(x))
+    }
+    for i in 0..values.len() {
+        for j in 0..values.len() {
+            let k = inputs[(i * 3 + j) % inputs.len()]
+            if !volume_case(mut reader, values[i], values[j], k) {
+                std.sys.Stdio.write_out("Volume mismatch in pair $i,$j at byte ${reader.pos()}\n")?
+                fail .VolumeMismatch
+            }
+        }
+    }
+    if !reader.is_empty() { fail .VolumeMismatch }
+}

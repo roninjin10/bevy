@@ -1,0 +1,98 @@
+namespace bevy.audio
+
+priv fn ramp() -> Pcm {
+    Pcm { sample_rate: 4, channels: 1, samples: [0.0, 0.25, 0.5, 0.75] }
+}
+
+test "Audio sink loops the clipped region across callback boundaries" {
+    let settings = LOOP.with_start_position(bevy.time.Duration.from_nanos(250000000))
+        .with_duration(bevy.time.Duration.from_nanos(500000000))
+    let sink = AudioSink.new(ramp(), settings, GlobalVolume.default())?
+    let buffer = [0.0f32; 10]
+    assert sink.mix_stereo(mut buffer[..6], 4)? == 3
+    assert sink.mix_stereo(mut buffer[6..], 4)? == 2
+    assert buffer == [0.25,0.25,0.5,0.5,0.25,0.25,0.5,0.5,0.25,0.25]
+    assert !sink.empty() && sink.position() == bevy.time.Duration.from_nanos(250000000)
+    sink.stop()
+    assert sink.empty() && sink.mix_stereo(mut buffer[..], 4)? == 0
+}
+
+test "Audio sink preserves muted gain edits and pauses the clock" {
+    let sink = AudioSink.new(ramp(), ONCE.paused().muted().with_volume(.Linear(2.0)), GlobalVolume { volume: .Linear(0.25) })?
+    let buffer = [0.125f32; 4]
+    assert sink.volume() == .Linear(0.5) && sink.is_muted() && sink.is_paused()
+    assert sink.mix_stereo(mut buffer[..], 4)? == 0 && sink.position().is_zero()
+    sink.toggle_playback()
+    sink.set_volume(.Decibels(0.0))?
+    sink.mute()
+    assert sink.volume() is .Decibels(v) && v == 0.0
+    assert sink.mix_stereo(mut buffer[..], 4)? == 2 && buffer == [0.125; 4]
+    sink.toggle_mute()
+    assert !sink.is_muted() && sink.volume() is .Linear(v) && v == 1.0
+    assert sink.mix_stereo(mut buffer[..], 4)? == 2
+    assert buffer == [0.625,0.625,0.875,0.875] && sink.empty()
+    assert sink.position() == bevy.time.Duration { secs: 1 }
+}
+
+test "Audio sink renders stereo channels independently and resamples at fractional speed" {
+    let stereo = wave_fixture(1, 16, 2, [0,128,0,64,0,0,0,192]).decode_wav(4)?
+    let sink = AudioSink.new(move stereo, REMOVE.with_speed(0.5), GlobalVolume.default())?
+    let buffer = [0.0f32; 10]
+    assert sink.mix_stereo(mut buffer[..], 8000)? == 4
+    assert buffer == [-1.0,0.5,-0.5,0.0,0.0,-0.5,0.0,-0.5,0.0,0.0]
+    assert sink.empty() && sink.mode() == .Remove
+    let fast = AudioSink.new(ramp(), DESPAWN, GlobalVolume.default())?
+    fast.set_speed(2.0)?
+    assert fast.speed() == 2.0 && fast.mode() == .Despawn
+    assert fast.mix_stereo(mut buffer[..], 2)? == 1 && fast.empty()
+}
+
+test "Audio sink saturates offsets without looping empty regions and rejects unsafe inputs" {
+    let empty = AudioSink.new(ramp(), LOOP.with_start_position(bevy.time.MAX_DURATION), GlobalVolume.default())?
+    let buffer = [0.0f32; 2]
+    assert empty.empty() && empty.mix_stereo(mut buffer[..], 4)? == 0
+    let zero = AudioSink.new(ramp(), LOOP.with_duration(bevy.time.Duration {}), GlobalVolume.default())?
+    assert zero.empty()
+    let sink = AudioSink.new(ramp(), ONCE.with_duration(bevy.time.MAX_DURATION), GlobalVolume.default())?
+    assert (try sink.mix_stereo(mut buffer[..1], 4)) is .Err(.InvalidOutput)
+    assert (try sink.mix_stereo(mut buffer[..], 0)) is .Err(.InvalidOutput)
+    assert (try sink.set_volume(.Decibels(9999.0))) is .Err(.InvalidVolume)
+    assert (try sink.set_speed(-1.0)) is .Err(.InvalidSpeed)
+    assert (try sink.set_speed(std.f32.from_bits(0x7fc00000))) is .Err(.InvalidSpeed)
+    assert sink.speed() == 1.0 && sink.volume() == .Linear(1.0)
+    assert sink.position().is_zero() && !sink.empty()
+    let bad = Pcm { sample_rate: 4, channels: 2, samples: [1.0] }
+    assert (try AudioSink.new(move bad, ONCE, GlobalVolume.default())) is .Err(.InvalidSource)
+}
+
+test "Audio sink seek is clip relative, frame aligned and saturates at the end" {
+    let s = AudioSink.new(ramp(), ONCE.with_start_position(bevy.time.Duration.from_nanos(250000000)), GlobalVolume.default())?
+    s.pause()
+    s.try_seek(bevy.time.Duration.from_nanos(500000001))?
+    assert s.is_paused() && s.position() == bevy.time.Duration.from_nanos(500000000)
+    s.play()
+    let output = [0.0f32; 2]
+    assert s.mix_stereo(mut output[..], 4)? == 1 && output == [0.75, 0.75]
+    s.try_seek(bevy.time.Duration {})?
+    assert !s.empty() && s.position().is_zero()
+    s.try_seek(bevy.time.MAX_DURATION)?
+    assert s.empty() && s.position() == bevy.time.Duration.from_nanos(750000000)
+    s.stop()
+    assert (try s.try_seek(bevy.time.Duration {})) is .Err(.Stopped)
+    assert s.empty()
+}
+
+test "Audio looping resampling is independent of buffer split and wraps large advances" {
+    for speed in [0.125f32, 1.0, 1.75, 24.0, 10000.0] {
+        let settings = LOOP.with_speed(speed)
+        let all = AudioSink.new(ramp(), settings, GlobalVolume.default())?
+        let split = AudioSink.new(ramp(), settings, GlobalVolume.default())?
+        let expected = [0.0f32; 64]
+        let actual = [0.0f32; 64]
+        assert all.mix_stereo(mut expected[..], 7)? == 32
+        for i in 0..32 {
+            assert split.mix_stereo(mut actual[2*i..2*i+2], 7)? == 1
+        }
+        assert expected == actual && split.position() == all.position()
+    }
+}
