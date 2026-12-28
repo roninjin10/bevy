@@ -1,0 +1,64 @@
+namespace hot_reload
+
+/// Print `message.txt` from a directory whenever it changes, for `frames`
+/// frames of 50 ms. Follows examples/asset/hot_asset_reloading.rs without a window.
+pub fn watch(root: str, frames: u32) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = bevy.asset.FileAssetSource.new(root.clone())
+    let source = bevy.asset.MemorySource.new()
+    let first = files.sync(mut source)?
+    for problem in first.problems { std.sys.Stdio.eprintln("Could not read ${problem.path}") }
+    source.watch(.Automatic)
+    let app = bevy.asset.MemoryAssetServer.new<str, u8>(move source)
+    let _ = app.loaders.register("text", ["txt"], 0)
+    let handle = app.load(bevy.asset.AssetPath { path: "message.txt" })
+    let seen: Vec<str> = []
+    for frame in 0..frames {
+        // A failed scan leaves the loaded assets alone. Try again next frame.
+        match (try files.sync(mut app.source)) {
+            .Ok(report) => for problem in report.problems { std.sys.Stdio.eprintln("Could not read ${problem.path}") },
+            .Err(error) => std.sys.Stdio.eprintln("Could not scan ${error.path}"),
+        }
+        app.update(bevy.ecs.Tick { value: frame + 1 }, { _, _, bytes =>
+            let text = try std.text.from_utf8_slice(bytes)
+            match move text {
+                .Ok(value) => .Ok(bevy.asset.LoadedAsset { value: move value }),
+                .Err(_) => .Err("expected UTF-8 text"),
+            }
+        })
+        for failure in app.server.failures.drain() {
+            if failure.error is .AssetLoaderError(reason) { std.sys.Stdio.eprintln("message.txt: $reason") }
+            else { std.sys.Stdio.eprintln("Could not load message.txt") }
+            // The server retries a rejected reload and reports it again.
+            break
+        }
+        if app.server.get(handle.id()) is .Some(text) {
+            if seen.is_empty() || seen[seen.len() - 1] != text {
+                let line = "frame $frame: ${text.trim()}\n"
+                if (try std.sys.Stdio.write_out(std.bytes.of_str(line))) is .Err(_) { break }
+                seen.push(text.to_owned())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    handle.release()
+    app.deinit()
+    move seen
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: hot_reload DIRECTORY [FRAMES]")
+            return 2
+        }
+        let frames: u32 = 200
+        if args.len() > 1 { frames = (std.num.parse_u64(args[1]) ?? 200).to_u32() }
+        let result = try watch(args[0], frames)
+        if result is .Err(error) {
+            std.sys.Stdio.eprintln("Could not open ${error.path}")
+            return 1
+        }
+        0
+    }
+}
