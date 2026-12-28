@@ -667,7 +667,7 @@ blood run save_game.main -- --ticks 20 --save .blood/shift.scn.ron
 blood run save_game.main -- --load .blood/shift.scn.ron --ticks 20
 ```
 
-A load builds a separate world, so a rejected file cannot damage the one in play. It refuses a shift with missing couriers, depots or components, and values that play cannot use. The [sample save](examples/save_game/saves/raincoat_addon.scn.ron) contains two types from an add-on that this build lacks. The first command below lists both and exits with status 1. The second drops them, finishes the shift and writes a new file.
+A load builds a separate world, so a rejected file cannot damage the one in play. It refuses a shift that lost crates, couriers or components, and values that play cannot use. The [sample save](examples/save_game/saves/raincoat_addon.scn.ron) contains two types from an add-on that this build lacks. The first command below lists both and exits with status 1. The second drops them, finishes the shift and writes a new file.
 
 ```sh
 blood run save_game.main -- --load examples/save_game/saves/raincoat_addon.scn.ron --ticks 20
