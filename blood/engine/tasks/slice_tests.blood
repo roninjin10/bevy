@@ -1,0 +1,66 @@
+namespace bevy.tasks
+
+test "Task slice sizing follows the Bevy floor division and nonzero rules" {
+    assert splat_chunk_size(1000,4,.None) == 250
+    assert splat_chunk_size(1000,0,.None) == 1000
+    assert splat_chunk_size(1000,4,.Some(3)) == 333
+    assert splat_chunk_size(1000,4,.Some(8)) == 250
+    assert splat_chunk_size(1000,4,.Some(0)) == 1000
+    assert splat_chunk_size(0,0,.Some(0)) == 1
+    assert splat_chunk_size(3,4,.None) == 1
+}
+
+@derive(Copy)
+priv struct Sum {}
+
+impl SliceMapper<u64,u64> for Sum {
+    fn map_chunk(_: Self,i: u64,chunk: [u64]) -> u64 {
+        let total = i*100
+        for v in chunk { total += v }
+        total
+    }
+}
+
+test "Task slice mapping returns chunk order with uneven tails, oversized chunks and empty input" {
+    provide { std.tasks.PoolTasks } {
+        let input: Vec<u64> = [1,2,3,4,5,6,7]
+        for workers in [0u64,1,2,4,8,18446744073709551615u64] {
+            let pool = TaskPool { workers }
+            assert pool.par_chunk_map(input.view_of(),3,Sum {})? == [6,115,207]
+            assert pool.par_chunk_map(input.view_of(),18446744073709551615u64,Sum {})? == [28]
+            assert pool.par_chunk_map(input[0..0],1,Sum {})?.is_empty()
+            assert (try pool.par_chunk_map(input.view_of(),0,Sum {})) is .Err(.ZeroChunkSize)
+        }
+    }
+}
+
+impl SliceMapperMut<u64,u64> for Sum {
+    fn map_chunk_mut(op: Self,i: u64,mut chunk: [u64]) -> u64 {
+        for value in mut chunk { value += i+1 }
+        op.map_chunk(i,chunk)
+    }
+}
+
+test "Task slice mutable mapper edits each element once and preserves logical indices" {
+    provide { std.tasks.PoolTasks } {
+        for workers in [0u64,1,2,3,8,18446744073709551615u64] {
+            let input: Vec<u64> = [1,2,3,4,5,6,7]
+            let pool = TaskPool { workers }
+            let v = input.view_of_mut()
+            assert (try pool.par_chunk_map_mut(mut v,0,Sum {})) is .Err(.ZeroChunkSize)
+            assert pool.par_chunk_map_mut(mut v,2,Sum {})? == [5,111,217,311]
+            assert input == [2,3,5,6,8,9,11]
+        }
+    }
+}
+
+test "Task slice splat helpers honor the requested limit for read and write" {
+    provide { std.tasks.PoolTasks } {
+        let input: Vec<u64> = [1,2,3,4,5,6,7]
+        let pool = TaskPool { workers: 4 }
+        assert pool.par_splat_map(input.view_of(),.Some(2),Sum {}) == [6,115,207]
+        let v = input.view_of_mut()
+        assert pool.par_splat_map_mut(mut v,.Some(2),Sum {}) == [9,121,210]
+        assert input == [2,3,4,6,7,8,10]
+    }
+}

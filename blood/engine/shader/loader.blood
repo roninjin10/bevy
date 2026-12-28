@@ -1,0 +1,42 @@
+namespace bevy.shader
+
+@derive(Copy,Eq)
+pub enum ShaderLoaderError { UnsupportedExtension, InvalidUtf8 }
+
+pub struct ShaderSettings { pub shader_defs: Vec<ShaderDefVal> = [] }
+
+@derive(Copy)
+pub struct ShaderLoader {}
+
+pub fn ShaderLoader.register(mut loaders: bevy.asset.AssetLoaders<ShaderSettings>,move settings: ShaderSettings) -> bevy.asset.LoaderId {
+    loaders.register("bevy_shader::shader::ShaderLoader",["spv","wgsl","wesl"],move settings)
+}
+
+pub fn ShaderLoader.load(path: bevy.asset.AssetPath,data: [u8],settings: ShaderSettings) -> Shader from {} fails { ShaderLoaderError } {
+    let .Some(ext) = path.extension() else { fail .UnsupportedExtension }
+    if ext == "spv" { return Shader.from_spirv(data.to_vec(),path.path) }
+    if ext != "wgsl" && ext != "wesl" { fail .UnsupportedExtension }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else { fail .InvalidUtf8 }
+    if ext == "wgsl" { return Shader.from_wgsl(move text,path.display()) }
+    let shader = Shader.from_wesl(move text,path.display())
+    shader.shader_defs = settings.shader_defs.clone()
+    move shader
+}
+
+pub fn ShaderLoader.decode(settings: ShaderSettings,mut context: bevy.asset.LoadContext,bytes: [u8])
+    -> Result<bevy.asset.LoadedAsset<Shader>,str> from {} {
+    let shader = ShaderLoader.load(context.path,bytes,settings) catch {
+        ShaderLoaderError.UnsupportedExtension => { return .Err("Unsupported shader extension") },
+        ShaderLoaderError.InvalidUtf8 => { return .Err("Invalid UTF-8 in shader source") },
+    }
+    // A leaf can name a module or an item. Track only successful reads.
+    for candidate in shader.imports.view_of() {
+        let .AssetPath(name) = candidate else { continue }
+        let start = 0u64
+        while start < name.len() && name.byte(start) == 47 { start += 1 }
+        let stem = name[start..name.len()].clone()
+        let path = bevy.asset.AssetPath { path: "$stem.wesl" }
+        if (try context.read_asset(path)) is .Ok(_) { shader.file_dependencies.push(move path) }
+    }
+    .Ok(bevy.asset.LoadedAsset { value: move shader })
+}

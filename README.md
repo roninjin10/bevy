@@ -1,6 +1,16 @@
 # Bevy in Blood
 
-This fork is porting [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff) to [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The [Blood implementation](blood/) is in progress. The original Rust sources remain available for reference tests. The upstream README follows below.
+This fork is porting [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff) to [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The [Blood implementation](blood/) is in progress. The original Rust sources remain available for reference tests.
+
+On this fork's `main` branch, run `python3 tools/ci/check_examples.py` with
+Python 3.11 or newer before building the Rust examples. It checks registrations,
+source paths, required feature names and example metadata in `Cargo.toml`.
+It exits with an error if a source file is missing. The
+[registration tests](tools/ci/test_check_examples.py) cover those diagnostics
+and run the checker from outside the repository. This check does not compile
+or launch the examples.
+
+The upstream README follows below.
 
 # [![Bevy](https://bevy.org/assets/bevy_logo_light_dark_and_dimmed.svg)](https://bevy.org)
 
@@ -67,8 +77,7 @@ Follow the [Setup guide](https://bevy.org/learn/quick-start/getting-started/setu
 Once set up, you can quickly try out the [examples](https://github.com/bevyengine/bevy/tree/latest/examples) by cloning this repo and running the following commands:
 
 ```sh
-# Switch to the correct version (latest release, default is main development branch)
-git checkout latest
+# Use the current checkout of this fork.
 # Runs the "breakout" example
 cargo run --example breakout
 ```

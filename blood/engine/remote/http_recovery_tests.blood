@@ -1,0 +1,84 @@
+namespace bevy.remote
+
+priv fn raw_client(host: RemoteHttpServer,wire: str) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(host.port),.None)?
+    errdefer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd,std.bytes.of_str(wire))?
+    move fd
+}
+
+priv struct FrameTotals { accepted: u64 = 0,received: u64 = 0,completed: u64 = 0,invalid: u64 = 0,dropped: Vec<u64> = [] }
+
+priv fn echo_frame(mut host: RemoteHttpServer,mut totals: FrameTotals) needs { std.sys.Net } fails { std.sys.IoError } {
+    let stats = host.poll({ _,post => .Some(post.body.clone()) })?
+    totals.accepted += stats.accepted
+    totals.received += stats.received
+    totals.completed += stats.completed
+    totals.invalid += stats.invalid
+    for id in stats.disconnected { totals.dropped.push(id) }
+}
+
+priv fn read_all(fd: std.os.Fd) -> str from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd,mut wire,4096)? > 0 {}
+    let .Ok(text) = try wire.to_str() else { return "not UTF-8" }
+    text.clone()
+}
+
+test "BRP HTTP drops only the malformed client, never dispatches it and keeps answering the rest" {
+    provide { std.sys.Host } {
+        let oversized = 16777217u64
+        let bad = [
+            "GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nHost: localhost\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+            "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: $oversized\r\n\r\n"
+        ]
+        let host = RemoteHttpPlugin { port: 0 }.listen(false)?
+        defer { host.close() }
+        for i in 0..bad.len() {
+            // The neighbour is halfway through its request when the bad one arrives.
+            let good = raw_client(host,"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n[")?
+            defer { std.sys.Net.close_quiet(move good) }
+            let totals = FrameTotals {}
+            let stop = std.sys.Clock.now()+3000000000
+            while totals.accepted < 1 && std.sys.Clock.now() < stop { echo_frame(mut host,mut totals)? }
+            let broken = raw_client(host,bad[i])?
+            defer { std.sys.Net.close_quiet(move broken) }
+            while totals.dropped.is_empty() && std.sys.Clock.now() < stop { echo_frame(mut host,mut totals)? }
+            assert totals.invalid == 1 && totals.received == 0
+            assert totals.dropped == [i*2+1] && host.connections() == 1
+            assert !std.text.contains(read_all(broken)?,"200 OK")
+            std.sys.Net.send(good,std.bytes.of_str("]"))?
+            while totals.completed < 1 && std.sys.Clock.now() < stop { echo_frame(mut host,mut totals)? }
+            assert totals.completed == 1 && totals.received == 1 && totals.invalid == 1
+            assert host.connections() == 0
+            assert read_all(good)?.ends_with("\r\n\r\n[]")
+        }
+    }
+}
+
+test "BRP HTTP serves a queued client once a full server loses the client holding its last slot" {
+    provide { std.sys.Host } {
+        let host = RemoteHttpPlugin { port: 0,max_clients: 1 }.listen(false)?
+        defer { host.close() }
+        let totals = FrameTotals {}
+        let stop = std.sys.Clock.now()+3000000000
+        let queued = {
+            let stalled = raw_client(host,"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n[")?
+            defer { std.sys.Net.close_quiet(move stalled) }
+            while totals.accepted < 1 && std.sys.Clock.now() < stop { echo_frame(mut host,mut totals)? }
+            let waiting = raw_client(host,"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nnext")?
+            for _ in 0..32 { echo_frame(mut host,mut totals) catch { e => { std.sys.Net.close_quiet(move waiting); fail move e } } }
+            move waiting
+        }
+        defer { std.sys.Net.close_quiet(move queued) }
+        assert totals.accepted == 1 && totals.received == 0 && host.connections() == 1
+        while totals.completed < 1 && std.sys.Clock.now() < stop { echo_frame(mut host,mut totals)? }
+        assert totals.dropped == [0] && totals.invalid == 0
+        assert totals.accepted == 2 && totals.received == 1 && totals.completed == 1
+        assert host.connections() == 0
+        assert read_all(queued)?.ends_with("\r\n\r\nnext")
+    }
+}

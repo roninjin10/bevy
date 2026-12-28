@@ -1,0 +1,237 @@
+namespace save_game
+
+priv const SAVE: str = "shift.scn.ron"
+priv const ADDON_SAVE: str = "examples/save_game/saves/raincoat_addon.scn.ron"
+
+test "a shift resumed after any tick ends like an uninterrupted one" {
+    let whole = Game.start(new_shift()?)?
+    whole.play(TICKS)?
+    let expected = summary(whole.world())
+    let .Some(end) = shift(whole.world()) else { assert false; return }
+    assert end.tick == TICKS && end.delivered == 23
+    for saved_at in 0..=TICKS {
+        provide { std.sys.MemFs } {
+            let first = Game.start(new_shift()?)?
+            first.play(saved_at)?
+            let _ = save(first.world(), SAVE)?
+            let loaded = load(SAVE, .Refuse)?
+            let second = Game.start(move loaded.world)?
+            second.play(TICKS - saved_at)?
+            assert summary(second.world()) == expected
+        }
+    }
+}
+
+test "a save keeps routes and leaves runtime trails out" {
+    provide { std.sys.MemFs } {
+        let game = Game.start(new_shift()?)?
+        game.play(3)?
+        let before = roster(game.world())
+        assert game.world().get_typed(before[0], bevy.reflect.TypeId.of<Trail>()).is_some()
+        let _ = save(game.world(), SAVE)?
+        assert !std.sys.Fs.read_text(SAVE)?.contains("Trail")
+
+        let loaded = load(SAVE, .Refuse)?.world
+        let after = roster(loaded)
+        assert after.len() == 3
+        let moved = false
+        for i in 0..after.len() {
+            if after[i] != before[i] { moved = true }
+            assert loaded.get_typed(after[i], bevy.reflect.TypeId.of<Trail>()).is_none()
+            let .Some(old) = route(game.world(), before[i]) else { assert false; return }
+            let .Some(new) = route(loaded, after[i]) else { assert false; return }
+            assert label(loaded, new.pickup) == label(game.world(), old.pickup)
+            assert label(loaded, new.dropoff) == label(game.world(), old.dropoff)
+        }
+        assert moved
+    }
+}
+
+test "an add-on type this build lacks stops the load and is named" {
+    provide { std.sys.Host } {
+        let before = std.sys.Fs.read_text(ADDON_SAVE)?
+        let result = try load(ADDON_SAVE, .Refuse)
+        let .Err(reason) = result else { assert false; return }
+        assert reason is .Unknown(names) && names == ["weather::Forecast", "weather::Raincoat"]
+        let text = reason.explain(ADDON_SAVE)
+        assert text.contains("weather::Raincoat") && text.contains("--drop-unknown")
+        assert std.sys.Fs.read_text(ADDON_SAVE)? == before
+    }
+}
+
+test "dropping add-on types keeps the rest of the shift" {
+    provide { std.sys.Host } {
+        let loaded = load(ADDON_SAVE, .Drop)?
+        assert loaded.dropped == ["weather::Forecast", "weather::Raincoat"]
+        let resumed = Game.start(move loaded.world)?
+        resumed.play(TICKS - 20)?
+        let whole = Game.start(new_shift()?)?
+        whole.play(TICKS)?
+        assert summary(resumed.world()) == summary(whole.world())
+    }
+}
+
+test "a save cut short reports where parsing stopped" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        let _ = save(world, SAVE)?
+        let text = std.sys.Fs.read_text(SAVE)?
+        std.sys.write_text(SAVE, text[0..400])?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        let .Decode(.Syntax(.Syntax(at))) = reason else { assert false; return }
+        assert at <= 400 && reason.explain(SAVE).contains("at byte $at.")
+        let .Err(missing) = try load("nowhere.scn.ron", .Drop) else { assert false; return }
+        assert missing is .Read(.NotFound) && missing.explain("nowhere.scn.ron").contains("nowhere.scn.ron")
+    }
+}
+
+test "a courier whose depot is gone is refused before play" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        let ada = roster(world)[0]
+        let .Some(route) = route(world, ada) else { assert false; return }
+        assert world.despawn(route.dropoff)
+        let _ = save(world, SAVE)?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        assert reason is .BrokenRoute("Ada")
+    }
+}
+
+test "a record without a position or crate count is refused and named" {
+    provide { std.sys.MemFs } {
+        let cases = [
+            ("Ada", "save_game.Position", "position of Ada"),
+            ("Ada", "save_game.Crates", "crate count of Ada"),
+            ("Harbor", "save_game.Position", "position of Harbor"),
+            ("Harbor", "save_game.Crates", "crate count of Harbor"),
+        ]
+        let registry = bevy.ecs.ComponentRegistry.new<Part>()?
+        for (owner, part, missing) in cases {
+            let world = new_shift()?
+            for id in world.query(bevy.ecs.Query {}) {
+                if label(world, id) == owner { world.remove_reflect(id, part, registry)? }
+            }
+            let _ = save(world, SAVE)?
+            let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+            assert reason is .Incomplete(what) && what == missing
+            assert reason.explain(SAVE).contains("is missing the $missing")
+        }
+    }
+}
+
+priv fn named(w: bevy.ecs.World<Part>, name: str) -> Option<bevy.ecs.Entity> {
+    for id in w.query(bevy.ecs.Query {}) { if label(w, id) == name { return .Some(id) } }
+    .None
+}
+
+test "a record that lost its courier or depot is refused" {
+    provide { std.sys.MemFs } {
+        let registry = bevy.ecs.ComponentRegistry.new<Part>()?
+        for (owner, part) in [("Cy", "save_game.Courier"), ("Tower", "save_game.Depot")] {
+            let world = new_shift()?
+            let .Some(id) = named(world, owner) else { assert false; return }
+            world.remove_reflect(id, part, registry)?
+            let _ = save(world, SAVE)?
+            let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+            assert reason is .Unowned && reason.explain(SAVE).contains(SAVE)
+        }
+    }
+}
+
+test "a shift without couriers is refused" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        for id in roster(world) { assert world.despawn(id) }
+        let _ = save(world, SAVE)?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        assert reason is .NoCouriers
+    }
+}
+
+test "a missing or repeated record is refused with its crates" {
+    provide { std.sys.MemFs } {
+        let game = Game.start(new_shift()?)?
+        game.play(20)?
+        let _ = save(game.world(), SAVE)?
+        let text = std.sys.Fs.read_text(SAVE)?
+        let held: Vec<str> = []
+        for id in roster(game.world()) {
+            assert crates(game.world(), id) > 0
+            held.push(id.display())
+        }
+        // Give Bo's record the ID of Ada's, so that one replaces the other.
+        std.sys.write_text(SAVE, text.replace("\"${held[1]}\": (", "\"${held[0]}\": ("))?
+        let .Err(merged) = try load(SAVE, .Refuse) else { assert false; return }
+        assert merged is .LostCrates { expected, .. } && expected == 23
+    }
+    provide { std.sys.MemFs } {
+        let game = Game.start(new_shift()?)?
+        game.play(20)?
+        let .Some(ada) = named(game.world(), "Ada") else { assert false; return }
+        let kept = 23 - crates(game.world(), ada)
+        let _ = save(game.world(), SAVE)?
+        let copy = load(SAVE, .Refuse)?.world
+        let .Some(lost) = named(copy, "Ada") else { assert false; return }
+        assert copy.despawn(lost)
+        let _ = save(copy, SAVE)?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        assert kept < 23 && reason is .LostCrates { found, .. } && found == kept
+        assert reason.explain(SAVE).contains("holds $kept of its 23 crates")
+    }
+}
+
+test "values that would stall or crash play are refused and named" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(str, Part, str)> = [
+            ("Mill", .Crates(Crates { count: std.u64.MAX }), "crate count of Mill"),
+            ("Mill", .Position(Position { x: std.f64.INFINITY }), "position of Mill"),
+            ("Mill", .Position(Position { x: 1.0e300 }), "position of Mill"),
+            ("Ada", .Position(Position { x: std.f64.NAN }), "position of Ada"),
+            ("Ada", .Courier(Courier { name: "Ada", speed: 0.0, capacity: 2 }), "speed of Ada"),
+            ("Ada", .Courier(Courier { name: "Ada", speed: -2.6, capacity: 2 }), "speed of Ada"),
+            ("Ada", .Courier(Courier { name: "Ada", speed: 1.0e-300, capacity: 2 }), "speed of Ada"),
+            ("Ada", .Courier(Courier { name: "Ada", speed: std.f64.INFINITY, capacity: 2 }), "speed of Ada"),
+            ("Ada", .Courier(Courier { name: "Ada", speed: 2.6, capacity: 0 }), "capacity of Ada"),
+            ("Ada", .Depot(Depot { name: "Van" }), "depot on courier Ada"),
+        ]
+        for (owner, part, what) in move cases {
+            let world = new_shift()?
+            let .Some(id) = named(world, owner) else { assert false; return }
+            let _ = world.insert_typed(id, move part)?
+            let _ = save(world, SAVE)?
+            let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+            assert reason is .Impossible(found) && found == what
+        }
+        let world = new_shift()?
+        let .Some(ada) = named(world, "Ada") else { assert false; return }
+        let .Some(harbor) = named(world, "Harbor") else { assert false; return }
+        let _ = world.insert_typed(ada, .Route(Route { pickup: harbor, dropoff: harbor }))?
+        let _ = save(world, SAVE)?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        assert reason is .Impossible(found) && found == "route of Ada"
+    }
+}
+
+test "a shift with impossible totals or an unknown last courier is refused" {
+    provide { std.sys.MemFs } {
+        let cases = [
+            (Shift { crates: 23, delivered: std.u64.MAX }, "number of delivered crates"),
+            (Shift { crates: 23, tick: std.u64.MAX }, "tick"),
+            (Shift { crates: std.u64.MAX }, "number of crates"),
+        ]
+        for (totals, what) in cases {
+            let world = new_shift()?
+            let _ = world.insert_typed_resource(.Shift(totals))?
+            let _ = save(world, SAVE)?
+            let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+            assert reason is .Impossible(found) && found == what
+        }
+        let world = new_shift()?
+        let .Some(cy) = named(world, "Cy") else { assert false; return }
+        let _ = world.insert_typed_resource(.Shift(Shift { crates: 23, last_courier: .Some(cy) }))?
+        assert world.despawn(cy)
+        let _ = save(world, SAVE)?
+        let .Err(gone) = try load(SAVE, .Refuse) else { assert false; return }
+        assert gone is .Incomplete(what) && what == "courier of the last delivery"
+    }
+}

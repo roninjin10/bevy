@@ -1,0 +1,96 @@
+namespace bevy.audio
+
+pub struct AudioSource { pub bytes: Vec<u8> }
+
+pub struct Pcm {
+    pub sample_rate: u32
+    pub channels: u16
+    pub samples: Vec<f32>
+}
+
+pub fn Pcm.frames(pcm: Pcm) -> u64 {
+    if pcm.channels == 0 { return 0 }
+    pcm.samples.len() / pcm.channels.to_u64()
+}
+
+@derive(Copy, Eq)
+pub enum WavError { InvalidHeader, InvalidChunk, InvalidFormat, UnsupportedFormat, InvalidFrame, Limit, NonFinite }
+
+@derive(Copy)
+priv struct WaveFormat { channels: u16, rate: u32, width: u64, float_samples: bool }
+
+priv fn wave_format(data: [u8]) -> WaveFormat fails { WavError } {
+    if data.len() < 16 { fail .InvalidFormat }
+    if data.len() != 16 {
+        if data.len() < 18 || std.bytes.load_u16_le(data, 16).to_u64() + 18 != data.len() {
+            fail .InvalidFormat
+        }
+    }
+    let tag = std.bytes.load_u16_le(data, 0)
+    let channels = std.bytes.load_u16_le(data, 2)
+    let rate = std.bytes.load_u32_le(data, 4)
+    let byte_rate = std.bytes.load_u32_le(data, 8)
+    let stride = std.bytes.load_u16_le(data, 12).to_u64()
+    let bits = std.bytes.load_u16_le(data, 14)
+    if channels == 0 || rate == 0 { fail .InvalidFormat }
+    if tag == 1 {
+        if bits != 8 && bits != 16 && bits != 24 && bits != 32 { fail .UnsupportedFormat }
+    } else if tag != 3 || bits != 32 { fail .UnsupportedFormat }
+    let width = bits.to_u64() / 8
+    if stride != width * channels.to_u64() || byte_rate.to_u64() != rate.to_u64() * stride {
+        fail .InvalidFormat
+    }
+    WaveFormat { channels, rate, width, float_samples: tag == 3 }
+}
+
+priv fn wave_sample(data: [u8], offset: u64, fmt: WaveFormat) -> f32 fails { WavError } {
+    if fmt.float_samples {
+        let sample = std.f32.from_bits(std.bytes.load_u32_le(data, offset))
+        if !sample.is_finite() { fail .NonFinite }
+        return sample
+    }
+    if fmt.width == 1 { return (data[offset].to_f32() - 128.0) / 128.0 }
+    // Sign-extend before rounding to f32 so that 32-bit -1 remains negative.
+    let (raw, half) = match fmt.width {
+        2 => (std.bytes.load_u16_le(data, offset).to_i64(), 32768i64),
+        3 => (std.bytes.load_u16_le(data, offset).to_i64() + data[offset + 2].to_i64() * 65536, 8388608i64),
+        _ => (std.bytes.load_u32_le(data, offset).to_i64(), 2147483648i64)
+    }
+    let signed = if raw >= half { raw - 2 * half } else { raw }
+    signed.to_f32() / half.to_f32()
+}
+
+/// Decode one interleaved PCM or IEEE float stream. Validate the whole RIFF
+/// envelope and the caller's sample budget before allocating the output.
+pub fn AudioSource.decode_wav(source: AudioSource, max_samples: u64) -> Pcm from {} fails { WavError } {
+    let data = source.bytes.view_of()
+    if data.len() < 12 || std.bytes.load_u32_le(data, 0) != 0x46464952 ||
+        std.bytes.load_u32_le(data, 8) != 0x45564157 ||
+        std.bytes.load_u32_le(data, 4).to_u64() + 8 != data.len() { fail .InvalidHeader }
+    let cursor = 12u64
+    let format: Option<WaveFormat> = .None
+    let payload: Option<(u64, u64)> = .None
+    while cursor < data.len() {
+        if data.len() - cursor < 8 { fail .InvalidChunk }
+        let kind = std.bytes.load_u32_le(data, cursor)
+        let length = std.bytes.load_u32_le(data, cursor + 4).to_u64()
+        let start = cursor + 8
+        cursor = start + length + length % 2
+        if cursor > data.len() { fail .InvalidChunk }
+        if kind == 0x20746d66 {
+            if format.is_some() { fail .InvalidChunk }
+            format = .Some(wave_format(data[start..start + length])?)
+        } else if kind == 0x61746164 {
+            if payload.is_some() || format.is_none() { fail .InvalidChunk }
+            payload = .Some((start, length))
+        }
+    }
+    let .Some(fmt) = format else { fail .InvalidFormat }
+    let .Some((offset, size)) = payload else { fail .InvalidChunk }
+    if size % (fmt.width * fmt.channels.to_u64()) != 0 { fail .InvalidFrame }
+    let count = size / fmt.width
+    if count > max_samples { fail .Limit }
+    let samples = Vec.with_capacity<f32>(count)
+    for i in 0..count { samples.push(wave_sample(data, offset + i * fmt.width, fmt)?) }
+    Pcm { sample_rate: fmt.rate, channels: fmt.channels, samples: move samples }
+}

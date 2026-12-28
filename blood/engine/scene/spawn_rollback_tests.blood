@@ -1,0 +1,60 @@
+namespace bevy.scene
+
+/// The first child is complete before the second one fails to build.
+priv fn interrupted_family() -> ResolvedScene<Piece> from {} fails { bevy.ecs.EntityError } {
+    let root = named("Root")
+    let good = named("Good")
+    good.add_child(named("Nested"))
+    root.add_child(move good)
+    let bad = named("Bad")
+    let _ = bad.reference(.None)?
+    root.add_child(move bad)
+    root.add_child(named("Unreached"))
+    move root
+}
+
+test "Scene spawn removes completed descendants when a later child fails and never reports that child or its root ready" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let _ = world.add_observer(bevy.reflect.TypeId.of<Ready>())?
+    let before = world.entity_count()
+    let scene = interrupted_family()?
+    let seen: Vec<str> = []
+    let result = try scene.spawn_observed(mut world,{ w,mut _,mut event =>
+        let .Some(label) = w.name(event.entity) else { assert false; return }
+        seen.push(label.to_owned())
+    })
+    assert result is .Err(.Template(.Unspecified))
+    assert world.entity_count() == before
+    for label in seen { assert label != "Root" && label != "Bad" && label != "Unreached" }
+}
+
+test "Scene list failure detaches its partial root from a surviving parent, which accepts another list" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let parent = world.spawn_empty()?
+    let old = world.spawn_empty()?
+    world.add_child(parent,old)?
+    let before = world.entity_count()
+    let list = ResolvedSceneListRoot.new<Piece>()
+    list.scenes.push(interrupted_family()?)
+    assert (try list.spawn_related(mut world,parent)) is .Err(.Template(.Unspecified))
+    assert world.entity_count() == before && world.children(parent) == [old]
+    let next = ResolvedSceneListRoot.new<Piece>()
+    next.scenes.push(named("Later"))
+    let roots = next.spawn_related(mut world,parent)?
+    assert roots.len() == 1 && world.children(parent) == [old,roots[0]]
+}
+
+test "Scene apply keeps a live target after a child fails and leaves no entity detached from it" {
+    let world = bevy.ecs.World.new<Piece>()?
+    let before = world.entity_count()
+    let owner = world.spawn_typed([.Score(7)])?
+    let old = world.spawn_empty()?
+    world.add_child(owner,old)?
+    let scene = interrupted_family()?
+    assert (try scene.apply(mut world,owner)) is .Err(.Template(.Unspecified))
+    assert world.contains(owner) && world.children(owner)[0] == old
+    assert world.get_typed(owner,bevy.reflect.TypeId.of<u64>()) is .Some(.Score(7))
+    for id in world.children(owner) { assert world.name(id) != .Some("Bad") }
+    // Recursive removal misses any failed child that was never attached.
+    assert world.despawn(owner) && world.entity_count() == before
+}
