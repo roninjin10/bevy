@@ -1,0 +1,81 @@
+namespace bevy.ecs
+
+@derive(Copy)
+priv struct TransformBatch {}
+
+impl bevy.tasks.SliceMapper<GlobalInput,Vec<bevy.transform.GlobalTransform>> for TransformBatch {
+    fn map_chunk(_: Self,_: u64,inputs: [GlobalInput]) -> Vec<bevy.transform.GlobalTransform> {
+        let outputs: Vec<bevy.transform.GlobalTransform> = []
+        outputs.reserve(inputs.len())
+        for input in inputs { outputs.push(compute_global(input)) }
+        move outputs
+    }
+}
+
+// Keep every path to a dirty node. An unchanged parent can skip all of its
+// other children without losing an independently edited grandchild.
+priv fn transform_roots<B>(w: World<B>,dirty: Set<Entity>,mut paths: Set<Entity>,mut roots: Vec<Entity>) {
+    for start in dirty.items_view() {
+        let current = start
+        while paths.insert(current) {
+            let .Some(parent) = w.parent(current) else { roots.push(current); break }
+            if !participates(w,parent,.Transform) { roots.push(current); break }
+            current = parent
+        }
+    }
+}
+
+priv fn enqueue_children<B>(w: World<B>,id: Entity,changed: bool,paths: Set<Entity>,mut next: Vec<Entity>,mut dirty: Set<Entity>) {
+    let .Some(children) = w.children_view(id) else { return }
+    for child in children[..] {
+        if changed {
+            if !participates(w,child,.Transform) { continue }
+            let _ = dirty.insert(child)
+        } else if !paths.contains(child) { continue }
+        next.push(child)
+    }
+}
+
+/// The world stays on the calling thread. Workers multiply independent
+/// transforms at one depth, then the caller commits that depth in order.
+pub fn World.propagate_transforms_parallel<B>(mut w: World<B>,pool: bevy.tasks.TaskPool) needs { std.tasks.Tasks } {
+    if pool.workers <= 1 { w.propagate_transforms(); return }
+    let dirty = dirty_spatial(w,.Transform,w.storage.builtins.spatial.transform_run)
+    let paths = Set.new<Entity>()
+    let level: Vec<Entity> = []
+    let inputs: Vec<GlobalInput> = []
+    transform_roots(w,dirty,mut paths,mut level)
+    let next: Vec<Entity> = []
+    while !level.is_empty() {
+        inputs.clear()
+        next.clear()
+        for id in level.view_of() {
+            if dirty.contains(id) && global_input(w,id) is .Some(input) {
+                inputs.push(move input)
+            } else {
+                enqueue_children(w,id,false,paths,mut next,mut dirty)
+            }
+        }
+        if inputs.len() == 1 {
+            let id = inputs[0].id
+            let changed = write_global(mut w,id,compute_global(inputs[0]))
+            enqueue_children(w,id,changed,paths,mut next,mut dirty)
+        } else if inputs.len() > 1 {
+            let batches = bevy.tasks.TaskPool.par_splat_map<GlobalInput,Vec<bevy.transform.GlobalTransform>,TransformBatch>(
+                pool,inputs.view_of(),.None,TransformBatch {}
+            )
+            let offset = 0u64
+            for batch in batches.view_of() {
+                for value in batch.view_of() {
+                    let id = inputs[offset].id
+                    let changed = write_global(mut w,id,value)
+                    enqueue_children(w,id,changed,paths,mut next,mut dirty)
+                    offset += 1
+                }
+            }
+        }
+        std.mem.swap(mut level,mut next)
+    }
+    let now = w.advance_tick()
+    w.storage.builtins.spatial.transform_run = now
+}

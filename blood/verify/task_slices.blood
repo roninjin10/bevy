@@ -1,0 +1,62 @@
+namespace parity
+
+@derive(Copy)
+priv struct ChunkSum {}
+
+impl bevy.tasks.SliceMapper<u64,u64> for ChunkSum {
+    fn map_chunk(_: Self,index: u64,values: [u64]) -> u64 {
+        let sum = 100 * index
+        for v in values { sum += v }
+        sum
+    }
+}
+
+impl bevy.tasks.SliceMapperMut<u64,u64> for ChunkSum {
+    fn map_chunk_mut(op: Self,index: u64,mut values: [u64]) -> u64 {
+        for value in mut values { value += index + 1 }
+        op.map_chunk(index,values)
+    }
+}
+
+priv fn same_row(mut reader: std.bytes.Reader,values: [u64]) -> bool from {} {
+    if reader.u8() != .Some(values.len().to_u8()) { return false }
+    for v in values {
+        if reader.u64_le() != .Some(v) { return false }
+    }
+    true
+}
+
+priv fn slice_case(mut reader: std.bytes.Reader,workers: u64,length: u64,case: u64)
+    needs { std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError,VerificationError } {
+    let pool = bevy.tasks.TaskPool { workers }
+    let sizes = [1u64,3,8,129]
+    let limits: Vec<Option<u64>> = [.None,.Some(0),.Some(2),.Some(5)]
+    let input: Vec<u64> = []
+    for n in 0..length { input.push(n+1) }
+    let sums = if case < 4 {
+        bevy.tasks.TaskPool.par_chunk_map<u64,u64,ChunkSum>(pool,input.view_of(),sizes[case],ChunkSum {}) catch { _ => { fail .SliceMismatch } }
+    } else {
+        pool.par_splat_map(input.view_of(),limits[case-4],ChunkSum {})
+    }
+    let changed = if case < 4 {
+        bevy.tasks.TaskPool.par_chunk_map_mut<u64,u64,ChunkSum>(pool,mut input[..],sizes[case],ChunkSum {}) catch { _ => { fail .SliceMismatch } }
+    } else {
+        pool.par_splat_map_mut(mut input[..],limits[case-4],ChunkSum {})
+    }
+    if !same_row(mut reader,sums.view_of()) || !same_row(mut reader,changed.view_of()) || !same_row(mut reader,input.view_of()) {
+        std.sys.Stdio.write_out("Task slices differ for $workers workers, length $length, case $case at byte ${reader.pos()}\n")?
+        fail .SliceMismatch
+    }
+}
+
+priv fn slice_trace(data: [u8]) needs { std.sys.Stdio,std.tasks.Tasks } fails { std.sys.IoError,VerificationError } {
+    let reader = std.bytes.Reader.new(data)
+    for workers in [1u64,2,3,8] {
+        for length in [0u64,1,2,7,16,31,64,127] {
+            for case in 0..8 {
+                slice_case(mut reader,workers,length,case)?
+            }
+        }
+    }
+    if !reader.is_empty() { fail .SliceMismatch }
+}

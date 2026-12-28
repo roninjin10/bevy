@@ -1,0 +1,43 @@
+namespace parity
+
+priv fn shader_field(mut reader: std.bytes.Reader) -> str from {} fails { VerificationError } {
+    let .Some(size) = reader.u32_le() else { fail .ShaderSourceMismatch }
+    let .Some(bytes) = reader.take(size.to_u64()) else { fail .ShaderSourceMismatch }
+    let .Ok(text) = try std.bytes.to_str(bytes) else { fail .ShaderSourceMismatch }
+    move text
+}
+
+priv fn shader_import(mut reader: std.bytes.Reader) -> bevy.shader.ShaderImport from {} fails { VerificationError } {
+    let .Some(kind) = reader.u8() else { fail .ShaderSourceMismatch }
+    let name = shader_field(mut reader)?
+    if kind == 0 { return .AssetPath(move name) }
+    if kind != 1 { fail .ShaderSourceMismatch }
+    .Custom(move name)
+}
+
+priv fn shader_sources(data: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError,VerificationError } {
+    let reader = std.bytes.Reader.new(data)
+    for i in 0..218 {
+        let path = shader_field(mut reader)?
+        let text = shader_field(mut reader)?
+        let actual = bevy.shader.Shader.from_wesl(move text,path)
+        let module = shader_import(mut reader)?
+        if actual.import_path != module {
+            std.sys.Stdio.write_out("Shader $i module path mismatch in $path\n")?
+            fail .ShaderSourceMismatch
+        }
+        let .Some(n) = reader.u32_le() else { fail .ShaderSourceMismatch }
+        if actual.imports.len() != n.to_u64() {
+            std.sys.Stdio.write_out("Shader $i expected $n import candidates in $path, got ${actual.imports.len()}\n")?
+            fail .ShaderSourceMismatch
+        }
+        for j in 0..n.to_u64() {
+            let expected = shader_import(mut reader)?
+            if actual.imports[j] != expected {
+                std.sys.Stdio.write_out("Shader $i import $j differs in $path\n")?
+                fail .ShaderSourceMismatch
+            }
+        }
+    }
+    if !reader.is_empty() { fail .ShaderSourceMismatch }
+}

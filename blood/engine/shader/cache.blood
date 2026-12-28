@@ -1,0 +1,190 @@
+namespace bevy.shader
+
+pub enum ShaderCacheError {
+    ShaderNotLoaded(bevy.asset.AssetId<Shader>),
+    ShaderImportNotYetAvailable,
+    ProcessShaderError(str)
+}
+
+pub struct ShaderLibrary {
+    priv sources: Map<bevy.asset.AssetId<Shader>,Shader>
+    priv paths: Map<ShaderImport,bevy.asset.AssetId<Shader>>
+    priv readers: Map<ShaderImport,Set<bevy.asset.AssetId<Shader>>>
+}
+
+pub fn ShaderLibrary.resolve(lib: ShaderLibrary,path: ShaderImport) -> Option<bevy.asset.AssetId<Shader>> {
+    lib.paths.lookup(path)
+}
+
+pub fn ShaderLibrary.source(lib: ShaderLibrary,id: bevy.asset.AssetId<Shader>) -> Option<view Shader> from { lib } {
+    lib.sources.get_view(id)
+}
+
+pub struct ShaderOptions {
+    pub flags: Map<str,bool>
+    priv constants: Map<str,str>
+}
+
+priv fn apply_defs(mut options: ShaderOptions,defs: [ShaderDefVal]) {
+    for def in defs {
+        match def {
+            .Bool(key,value) => options.flags.insert(key.clone(),value),
+            .Int(key,_) => {
+                options.flags.insert(key.clone(),true)
+                options.constants.insert(key.clone(),def.value_as_string())
+            },
+            .UInt(key,_) => {
+                options.flags.insert(key.clone(),true)
+                options.constants.insert(key.clone(),def.value_as_string())
+            },
+        }
+    }
+}
+
+pub fn ShaderOptions.constants_source(options: ShaderOptions) -> str from {} {
+    let keys = options.constants.keys()
+    keys.sort()
+    let result = ""
+    for name in keys {
+        let .Some(value) = options.constants.get_view(name) else { continue }
+        result.push("const $name = $value;\n")
+    }
+    move result
+}
+
+// Match Bevy's depth-first definition order, including repeated imports
+// and cycles. Pipeline overrides come before the root shader's own values.
+priv fn options_for(lib: ShaderLibrary,id: bevy.asset.AssetId<Shader>,root: Shader,defs: [ShaderDefVal]) -> ShaderOptions from {} {
+    let options = ShaderOptions { flags: Map.new(),constants: Map.new() }
+    if !(root.source is .Wesl(_)) { return move options }
+    let pending: Vec<bevy.asset.AssetId<Shader>> = [id]
+    let seen = Set.new<bevy.asset.AssetId<Shader>>()
+    while pending.try_pop() is .Some(current) {
+        if !seen.insert(current) { continue }
+        let .Some(shader) = lib.source(current) else { continue }
+        if current != id { apply_defs(mut options,shader.shader_defs.view_of()) }
+        for dep in shader.imports.view_of() {
+            if lib.resolve(dep) is .Some(key) { pending.push(key) }
+        }
+    }
+    apply_defs(mut options,defs)
+    apply_defs(mut options,root.shader_defs.view_of())
+    move options
+}
+
+@derive(Copy)
+pub struct ShaderModule<M> { pub value: M }
+
+priv struct ShaderVariants<M> {
+    pipelines: Set<u64>
+    modules: Map<Vec<ShaderDefVal>,ShaderModule<M>>
+}
+
+pub struct ShaderCache<M> {
+    priv library: ShaderLibrary
+    priv data: Map<bevy.asset.AssetId<Shader>,ShaderVariants<M>>
+}
+
+pub fn ShaderCache.new<M>() -> ShaderCache<M> {
+    ShaderCache {
+        library: ShaderLibrary { sources: Map.new(),paths: Map.new(),readers: Map.new() }
+        data: Map.new()
+    }
+}
+
+priv fn record_pipeline<M>(mut data: Map<bevy.asset.AssetId<Shader>,ShaderVariants<M>>,i: u64,pipeline: u64) {
+    let rows = data.values_view_mut()
+    let _ = rows[i].pipelines.insert(pipeline)
+}
+
+pub fn ShaderCache.prepare<M: std.Storable>(
+    mut cache: ShaderCache<M>,pipeline: u64,id: bevy.asset.AssetId<Shader>,defs: [ShaderDefVal],
+    compile: (Shader,ShaderOptions,ShaderLibrary) -> Result<M,ShaderCacheError> from {}
+) fails { ShaderCacheError } {
+    let .Some(shader) = cache.library.source(id) else { fail .ShaderNotLoaded(id) }
+    if !(shader.source is .Wesl(_)) {
+        for path in shader.imports.view_of() {
+            if path is .AssetPath(_) && cache.library.resolve(path).is_none() { fail .ShaderImportNotYetAvailable }
+        }
+    }
+    if !cache.data.contains(id) {
+        cache.data.insert(id,ShaderVariants { pipelines: Set.new(),modules: Map.new() })
+    }
+    let .Some(i) = cache.data.index_of_opt(id) else { fail .ShaderNotLoaded(id) }
+    record_pipeline(mut cache.data,i,pipeline)
+    if cache.data.values_view()[i].modules.index_of_slice_opt(defs).is_none() {
+        let options = options_for(cache.library,id,shader,defs)
+        match compile(shader,options,cache.library) {
+            .Ok(module) => {
+                let rows = cache.data.values_view_mut()
+                rows[i].modules.insert(defs.to_vec(),ShaderModule { value: move module })
+            },
+            .Err(err) => { fail move err },
+        }
+    }
+}
+
+pub fn ShaderCache.get<M>(cache: ShaderCache<M>,id: bevy.asset.AssetId<Shader>,defs: [ShaderDefVal]) -> Option<view ShaderModule<M>> from { cache } {
+    let .Some(row) = cache.data.get_view(id) else { return .None }
+    row.modules.get_view(defs.to_vec())
+}
+
+priv fn invalidate<M>(mut cache: ShaderCache<M>,mut pending: Vec<bevy.asset.AssetId<Shader>>) -> Vec<u64> from {} {
+    let seen = Set.new<bevy.asset.AssetId<Shader>>()
+    let pipelines: Vec<u64> = []
+    while pending.try_pop() is .Some(id) {
+        if !seen.insert(id) { continue }
+        if cache.data.index_of_opt(id) is .Some(i) {
+            let rows = cache.data.values_view_mut()
+            rows[i].modules.clear()
+            for pipeline in rows[i].pipelines.items_view() { pipelines.push(pipeline) }
+        }
+        let .Some(shader) = cache.library.source(id) else { continue }
+        if cache.library.resolve(shader.import_path) != .Some(id) { continue }
+        if cache.library.readers.get_view(shader.import_path) is .Some(users) {
+            for user in users.items_view() { pending.push(user) }
+        }
+    }
+    move pipelines
+}
+
+priv fn unlink(mut lib: ShaderLibrary,id: bevy.asset.AssetId<Shader>) {
+    let .Some(shader) = lib.sources.remove(id) else { return }
+    if lib.resolve(shader.import_path) == .Some(id) { let _ = lib.paths.remove(shader.import_path) }
+    for dep in shader.imports.view_of() {
+        let .Some(i) = lib.readers.index_of_opt(dep) else { continue }
+        let rows = lib.readers.values_view_mut()
+        let _ = rows[i].remove(id)
+        if rows[i].is_empty() { let _ = lib.readers.remove(dep) }
+    }
+}
+
+pub fn ShaderCache.set_shader<M>(mut cache: ShaderCache<M>,id: bevy.asset.AssetId<Shader>,move shader: Shader) -> Vec<u64> from {} {
+    let pending: Vec<bevy.asset.AssetId<Shader>> = [id]
+    if cache.library.resolve(shader.import_path) is .Some(owner) && owner != id {
+        pending.push(owner)
+    }
+    let pipelines = invalidate(mut cache,mut pending)
+    unlink(mut cache.library,id)
+    for dep in shader.imports.view_of() {
+        if cache.library.readers.index_of_opt(dep) is .Some(i) {
+            let rows = cache.library.readers.values_view_mut()
+            let _ = rows[i].insert(id)
+        } else {
+            let users = Set.new<bevy.asset.AssetId<Shader>>()
+            let _ = users.insert(id)
+            cache.library.readers.insert(dep.clone(),move users)
+        }
+    }
+    cache.library.paths.insert(shader.import_path.clone(),id)
+    cache.library.sources.insert(id,move shader)
+    move pipelines
+}
+
+pub fn ShaderCache.remove<M>(mut cache: ShaderCache<M>,id: bevy.asset.AssetId<Shader>) -> Vec<u64> from {} {
+    let pending: Vec<bevy.asset.AssetId<Shader>> = [id]
+    let pipelines = invalidate(mut cache,mut pending)
+    unlink(mut cache.library,id)
+    let _ = cache.data.remove(id)
+    move pipelines
+}

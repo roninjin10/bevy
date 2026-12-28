@@ -1,0 +1,150 @@
+namespace bevy.audio
+
+@derive(Copy, Eq)
+pub enum PlaybackError { InvalidSource, InvalidSpeed, InvalidVolume, InvalidOutput, InvalidPosition, Stopped }
+
+/// Pull-based mono/stereo playback. The cursor is measured in source frames
+/// relative to the clipped region, independent of the output sample rate.
+pub struct AudioSink {
+    priv pcm: Pcm
+    priv mode: PlaybackMode
+    priv start: u64
+    priv length: u64
+    priv cursor: f64 = 0.0
+    priv speed: f32 = 1.0
+    priv stopped: bool = false
+    priv paused: bool
+    priv gain: f32 = 1.0
+    priv spatial: Option<(f32, f32)> = .None
+    priv managed: Option<Volume> = .None
+}
+
+priv fn clipped_frames(d: bevy.time.Duration, rate: u64, available: u64) -> u64 {
+    if d.secs > available / rate { return available }
+    let whole = d.secs * rate
+    let fraction = d.nanos.to_u64() * rate / 1000000000
+    if fraction > available - whole { available } else { whole + fraction }
+}
+
+pub fn AudioSink.new(move pcm: Pcm, settings: PlaybackSettings, global: GlobalVolume)
+    -> AudioSink from {} fails { PlaybackError } {
+    if pcm.sample_rate == 0 || (pcm.channels != 1 && pcm.channels != 2) ||
+        pcm.samples.len() % pcm.channels.to_u64() != 0 { fail .InvalidSource }
+    for sample in pcm.samples.view_of() {
+        if !sample.is_finite() { fail .InvalidSource }
+    }
+    let rate = pcm.sample_rate.to_u64()
+    let start = clipped_frames(settings.start_position ?? bevy.time.Duration {}, rate, pcm.frames())
+    let length = clipped_frames(settings.duration ?? bevy.time.MAX_DURATION, rate, pcm.frames() - start)
+    let sink = AudioSink { pcm: move pcm, mode: settings.mode, start, length, paused: settings.paused }
+    if settings.spatial {
+        sink.set_positions(settings.positions(DefaultSpatialScale {}, .None, .None))?
+    }
+    if settings.muted { sink.mute() }
+    sink.set_speed(settings.speed)?
+    sink.set_volume(settings.volume.mul(global.volume))?
+    move sink
+}
+
+pub fn AudioSink.mode(s: AudioSink) -> PlaybackMode { s.mode }
+pub fn AudioSink.speed(s: AudioSink) -> f32 { s.speed }
+pub fn AudioSink.set_speed(mut s: AudioSink, speed: f32) fails { PlaybackError } {
+    if !speed.is_finite() || speed <= 0.0 { fail .InvalidSpeed }
+    s.speed = speed
+}
+
+pub fn AudioSink.is_paused(s: AudioSink) -> bool { s.paused }
+pub fn AudioSink.pause(mut s: AudioSink) { s.paused = true }
+pub fn AudioSink.play(mut s: AudioSink) { s.paused = false }
+pub fn AudioSink.toggle_playback(mut s: AudioSink) { s.paused = !s.paused }
+pub fn AudioSink.stop(mut s: AudioSink) {
+    s.stopped = true
+    s.cursor = s.length.to_f64()
+}
+
+pub fn AudioSink.try_seek(mut s: AudioSink, position: bevy.time.Duration) fails { PlaybackError } {
+    if s.stopped { fail .Stopped }
+    s.cursor = clipped_frames(position, s.pcm.sample_rate.to_u64(), s.length).to_f64()
+}
+
+pub fn AudioSink.empty(s: AudioSink) -> bool { s.cursor >= s.length.to_f64() }
+
+pub fn AudioSink.position(s: AudioSink) -> bevy.time.Duration {
+    let seconds = s.cursor / s.pcm.sample_rate.to_f64()
+    let secs = seconds.floor().to_u64()
+    let nanos = ((seconds - secs.to_f64()) * 1000000000.0).round().to_u64()
+    bevy.time.Duration { secs: secs + nanos / 1000000000, nanos: (nanos % 1000000000).to_u32() }
+}
+
+pub fn AudioSink.volume(s: AudioSink) -> Volume { s.managed ?? .Linear(s.gain) }
+pub fn AudioSink.is_muted(s: AudioSink) -> bool { s.managed.is_some() }
+
+pub fn AudioSink.set_volume(mut s: AudioSink, volume: Volume) fails { PlaybackError } {
+    let gain = volume.to_linear()
+    if !gain.is_finite() { fail .InvalidVolume }
+    if s.is_muted() { s.managed = .Some(volume) } else { s.gain = gain }
+}
+
+pub fn AudioSink.mute(mut s: AudioSink) {
+    s.managed = .Some(s.volume())
+    s.gain = 0.0
+}
+
+pub fn AudioSink.unmute(mut s: AudioSink) {
+    if s.managed is .Some(volume) {
+        s.gain = volume.to_linear()
+        s.managed = .None
+    }
+}
+
+pub fn AudioSink.toggle_mute(mut s: AudioSink) {
+    if s.is_muted() { s.unmute() } else { s.mute() }
+}
+
+pub fn AudioSink.set_positions(mut s: AudioSink, positions: SpatialPositions) fails { PlaybackError } {
+    let gains = positions.gains()?
+    s.spatial = .Some(gains)
+}
+
+priv fn interpolated(samples: [f32], start: u64, end: u64, fraction: f64) -> f32 {
+    let a = samples[start].to_f64()
+    let b = samples[end].to_f64()
+    (a + (b - a) * fraction).to_f32()
+}
+
+/// Add to an interleaved stereo bus without allocating. Returns the number
+/// of frames mixed. An exhausted voice leaves the rest of the bus untouched.
+pub fn AudioSink.mix_stereo(mut s: AudioSink, mut output: [f32], rate: u32) -> u64 fails { PlaybackError } {
+    if rate == 0 || output.len() % 2 != 0 { fail .InvalidOutput }
+    if s.paused || s.empty() { return 0 }
+    let step = s.pcm.sample_rate.to_f64() * s.speed.to_f64() / rate.to_f64()
+    let channels = s.pcm.channels.to_u64()
+    let end = s.length.to_f64()
+    let written = 0u64
+    while written < output.len() / 2 {
+        let i = s.cursor.floor().to_u64()
+        let next = if i + 1 < s.length { i + 1 } else if s.mode == .Loop { 0u64 } else { i }
+        let fraction = s.cursor - i.to_f64()
+        let first = (s.start + i) * channels
+        let second = (s.start + next) * channels
+        let values = s.pcm.samples.view_of()
+        let l = interpolated(values, first, second, fraction)
+        let r = if channels == 2 { interpolated(values, first + 1, second + 1, fraction) } else { l }
+        if s.spatial is .Some((left, right)) {
+            // Rodio 0.23 ChannelVolume sums the channels without averaging.
+            let mono = if channels == 2 { l + r } else { l }
+            output[written * 2] += mono * left * s.gain
+            output[written * 2 + 1] += mono * right * s.gain
+        } else {
+            output[written * 2] += l * s.gain
+            output[written * 2 + 1] += r * s.gain
+        }
+        written += 1
+        s.cursor += step
+        if s.cursor >= end {
+            if s.mode != .Loop { s.cursor = end; break }
+            s.cursor = s.cursor.rem_euclid(end)
+        }
+    }
+    written
+}

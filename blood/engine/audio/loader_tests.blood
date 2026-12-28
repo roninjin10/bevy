@@ -1,0 +1,33 @@
+namespace bevy.audio
+
+test "Audio player retains the WAV asset and new playback uses the reloaded data" {
+    let path = bevy.asset.AssetPath.parse("sounds/a.wav")?
+    let source = bevy.asset.MemorySource.new()
+    let before = wave_fixture(1, 8, 1, [64, 128])
+    source.insert(path.path, .Asset, before.bytes.clone())?
+    source.watch(.Automatic)
+    let app = bevy.asset.MemoryAssetServer.new<AudioSource, AudioLoader>(move source)
+    defer { app.deinit() }
+    let loader = AudioLoader.register(mut app.loaders)
+    assert app.loaders.by_extension("wav") == .Some(loader)
+    assert app.loaders.by_extension("mp3").is_none()
+    let original = AudioPlayer.new(app.load(path))
+    let player = original.share()
+    original.release()
+    defer { player.release() }
+    app.update(bevy.ecs.Tick { value: 1 }, AudioLoader.load)
+    let .Some(first) = app.server.get(player.source.id()) else { assert false; return }
+    assert first.bytes == before.bytes
+    let active = AudioSink.new(first.decode_wav(2)?, ONCE, GlobalVolume.default())?
+    let after = wave_fixture(1, 8, 1, [192, 255])
+    app.source.insert(path.path, .Asset, after.bytes.clone())?
+    app.update(bevy.ecs.Tick { value: 2 }, AudioLoader.load)
+    app.update(bevy.ecs.Tick { value: 3 }, AudioLoader.load)
+    let .Some(updated) = app.server.get(player.source.id()) else { assert false; return }
+    let fresh = AudioSink.new(updated.decode_wav(2)?, ONCE, GlobalVolume.default())?
+    let output = [0.0f32; 4]
+    assert active.mix_stereo(mut output[..], 8000)? == 2
+    assert output == [-0.5,-0.5,0.0,0.0]
+    assert fresh.mix_stereo(mut output[..], 8000)? == 2
+    assert output == [0.0,0.0,0.9921875,0.9921875]
+}

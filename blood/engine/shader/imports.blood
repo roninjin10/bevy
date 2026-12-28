@@ -1,0 +1,162 @@
+namespace bevy.shader
+
+// The loader needs dependency candidates before compilation. Only imports
+// occur in the translation unit prefix. Attributes can precede each import.
+@derive(Copy)
+priv enum ImportError { InvalidImport }
+
+priv fn eat(source: str,mut at: u64,token: str) -> bool {
+    if token.len() > source.len()-at { return false }
+    for i in 0..token.len() { if source.byte(at+i) != token.byte(i) { return false } }
+    at += token.len()
+    true
+}
+
+priv fn trivia(source: str,mut at: u64) fails { ImportError } {
+    while at < source.len() {
+        let c = source.byte(at)
+        if c == 32 || (c >= 9 && c <= 13) { at += 1; continue }
+        if eat(source,mut at,"//") {
+            while at < source.len() && source.byte(at) != 10 && source.byte(at) != 13 { at += 1 }
+            continue
+        }
+        if !eat(source,mut at,"/*") { break }
+        let depth = 1u64
+        while depth > 0 {
+            if at == source.len() { fail .InvalidImport }
+            if eat(source,mut at,"/*") { depth += 1 }
+            else if eat(source,mut at,"*/") { depth -= 1 }
+            else { at += 1 }
+        }
+    }
+}
+
+priv fn ident(source: str,mut at: u64) -> str from {} fails { ImportError } {
+    let start = at
+    while at < source.len() {
+        let c = source.byte(at)
+        if c < 128 && c != 95 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) &&
+            !(at > start && c >= 48 && c <= 57) { break }
+        at += 1
+    }
+    if at == start { fail .InvalidImport }
+    let value = source[start..at].clone()
+    trivia(source,mut at)?
+    move value
+}
+
+priv fn skip_attrs(source: str,mut at: u64) fails { ImportError } {
+    while eat(source,mut at,"@") {
+        trivia(source,mut at)?
+        let _ = ident(source,mut at)?
+        if !eat(source,mut at,"(") { continue }
+        let depth = 1u64
+        while depth != 0 {
+            trivia(source,mut at)?
+            if at == source.len() { fail .InvalidImport }
+            let c = source.byte(at)
+            if c == 40 { depth += 1 }
+            if c == 41 { depth -= 1 }
+            at += 1
+        }
+        trivia(source,mut at)?
+    }
+}
+
+priv fn add_candidate(mut out: Vec<ShaderImport>,path: Vec<str>,asset: bool) {
+    let candidate: ShaderImport = if asset {
+        let name = std.text.join(path,"/")
+        .AssetPath("/$name")
+    } else {
+        .Custom(std.text.join(path,"::"))
+    }
+    if !out.contains(candidate) { out.push(move candidate) }
+}
+
+priv fn import_item(source: str,mut at: u64,mut path: Vec<str>,asset: bool,mut out: Vec<ShaderImport>,depth: u64)
+    fails { ImportError } {
+    if depth > 128 { fail .InvalidImport }
+    let base = path.len()
+    loop {
+        if eat(source,mut at,"{") {
+            trivia(source,mut at)?
+            loop {
+                import_item(source,mut at,mut path,asset,mut out,depth+1)?
+                if !eat(source,mut at,",") { break }
+                trivia(source,mut at)?
+                if at < source.len() && source.byte(at) == 125 { break }
+            }
+            if !eat(source,mut at,"}") { fail .InvalidImport }
+            trivia(source,mut at)?
+            break
+        }
+        let name = ident(source,mut at)?
+        if eat(source,mut at,"::") {
+            path.push(move name)
+            trivia(source,mut at)?
+            continue
+        }
+        if eat(source,mut at,"as") {
+            trivia(source,mut at)?
+            let _ = ident(source,mut at)?
+        }
+        if asset || !path.is_empty() {
+            add_candidate(mut out,path,asset)
+            path.push(move name)
+            add_candidate(mut out,path,asset)
+        }
+        break
+    }
+    while path.len() > base { let _ = path.try_pop() }
+}
+
+priv fn import_statement(source: str,mut at: u64,module: ShaderImport,mut out: Vec<ShaderImport>) fails { ImportError } {
+    let path: Vec<str> = []
+    let asset = false
+    if at < source.len() && source.byte(at) != 123 {
+        let first = ident(source,mut at)?
+        if eat(source,mut at,";") { return }
+        if !eat(source,mut at,"::") { fail .InvalidImport }
+        trivia(source,mut at)?
+        if first == "super" || first == "self" || first == "package" {
+            match module {
+                .Custom(name) => path = name.split("::"),
+                .AssetPath(name) => {
+                    asset = true
+                    for part in name.split("/") {
+                        if !part.is_empty() { path.push(part.clone()) }
+                    }
+                },
+            }
+            let root = if asset { 0u64 } else { 1u64 }
+            if first == "package" {
+                while path.len() > root { let _ = path.try_pop() }
+            } else if first == "super" {
+                loop {
+                    if path.len() > root { let _ = path.try_pop() }
+                    let start = at
+                    if !eat(source,mut at,"super") { break }
+                    trivia(source,mut at)?
+                    if !eat(source,mut at,"::") { at = start; break }
+                    trivia(source,mut at)?
+                }
+            }
+        } else { path.push(move first) }
+    }
+    import_item(source,mut at,mut path,asset,mut out,0)?
+    if !eat(source,mut at,";") { fail .InvalidImport }
+}
+
+priv fn scan_imports(source: str,module: ShaderImport) -> Vec<ShaderImport> from {} fails { ImportError } {
+    let out: Vec<ShaderImport> = []
+    let at = 0u64
+    loop {
+        trivia(source,mut at)?
+        skip_attrs(source,mut at)?
+        if eat(source,mut at,"pub") { trivia(source,mut at)? }
+        if !eat(source,mut at,"import") { break }
+        trivia(source,mut at)?
+        import_statement(source,mut at,module,mut out)?
+    }
+    move out
+}

@@ -1,0 +1,98 @@
+namespace bevy.audio
+
+priv fn wave_fixture(tag: u16, bits: u16, channels: u16, payload: [u8]) -> AudioSource {
+    let stride = (bits / 8) * channels
+    let pad = payload.len() % 2
+    let bytes: Vec<u8> = []
+    bytes.push_str("RIFF")
+    bytes.push_u32_le((46 + payload.len() + pad).to_u32())
+    bytes.push_str("WAVEJUNK")
+    bytes.push_u32_le(1)
+    bytes.push_u16_le(42)
+    bytes.push_str("fmt ")
+    bytes.push_u32_le(16)
+    bytes.push_u16_le(tag)
+    bytes.push_u16_le(channels)
+    bytes.push_u32_le(8000)
+    bytes.push_u32_le(8000 * stride.to_u32())
+    bytes.push_u16_le(stride)
+    bytes.push_u16_le(bits)
+    bytes.push_str("data")
+    bytes.push_u32_le(payload.len().to_u32())
+    for b in payload { bytes.push(b) }
+    if pad != 0 { bytes.push(0) }
+    AudioSource { bytes: move bytes }
+}
+
+test "Audio WAV skips padded metadata and normalizes integer PCM" {
+    let u8s = wave_fixture(1, 8, 1, [0,128,255]).decode_wav(3)?
+    assert u8s.frames() == 3 && u8s.sample_rate == 8000 && u8s.channels == 1
+    assert u8s.samples == [-1.0, 0.0, 0.9921875]
+    let stereo = wave_fixture(1, 16, 2, [0,128,0,64,0,192,255,127]).decode_wav(4)?
+    assert stereo.frames() == 2 && stereo.channels == 2
+    assert stereo.samples == [-1.0, 0.5, -0.5, 32767.0 / 32768.0]
+    let wide = wave_fixture(1, 24, 1, [0,0,128,0,0,64,255,255,255]).decode_wav(3)?
+    assert wide.samples == [-1.0, 0.5, -1.0 / 8388608.0]
+    let full = wave_fixture(1, 32, 1, [0,0,0,128,255,255,255,255]).decode_wav(2)?
+    assert full.samples == [-1.0, -1.0 / 2147483648.0]
+}
+
+test "Audio WAV float data preserves finite headroom and rejects nonfinite samples" {
+    let floats = wave_fixture(3, 32, 1, [0,0,192,63,0,0,128,191]).decode_wav(2)?
+    assert floats.samples == [1.5, -1.0]
+    assert (try wave_fixture(3, 32, 1, [0,0,128,127]).decode_wav(1)) is .Err(.NonFinite)
+    assert (try wave_fixture(3, 32, 1, [0,0,192,127]).decode_wav(1)) is .Err(.NonFinite)
+}
+
+test "Audio WAV rejects malformed chunks, incomplete frames and oversized output" {
+    let valid = wave_fixture(1, 16, 1, [1,2,3,4])
+    assert (try valid.decode_wav(1)) is .Err(.Limit)
+    for n in 0..valid.bytes.len() {
+        let cut = AudioSource { bytes: valid.bytes[..n].to_vec() }
+        assert (try cut.decode_wav(2)) is .Err(_)
+    }
+    for i in [0u64,8,16,22,26,34,38,42,46,50] {
+        let bad = valid.clone()
+        bad.bytes[i] = 255
+        assert (try bad.decode_wav(2)) is .Err(_)
+    }
+    assert (try wave_fixture(1,16,2,[1,2]).decode_wav(4)) is .Err(.InvalidFrame)
+    assert (try wave_fixture(1,16,0,[]).decode_wav(4)) is .Err(.InvalidFormat)
+    assert (try wave_fixture(3,16,1,[]).decode_wav(4)) is .Err(.UnsupportedFormat)
+    assert (try wave_fixture(6,8,1,[]).decode_wav(4)) is .Err(.UnsupportedFormat)
+    assert wave_fixture(1,16,1,[]).decode_wav(0)?.frames() == 0
+}
+
+test "Audio WAV checks internal boundaries even with consistent RIFF length" {
+    let valid = wave_fixture(1, 8, 1, [0,128,255])
+    for n in 12..valid.bytes.len() {
+        let cut = AudioSource { bytes: valid.bytes[..n].to_vec() }
+        std.bytes.store_u32_le_slice(mut cut.bytes[..], 4, (n - 8).to_u32())
+        assert (try cut.decode_wav(3)) is .Err(_)
+    }
+    for offset in [16u64,26,50] {
+        let oversized = valid.clone()
+        std.bytes.store_u32_le_slice(mut oversized.bytes[..], offset, 0xffffffff)
+        assert (try oversized.decode_wav(3)) is .Err(.InvalidChunk)
+    }
+    let duplicate = valid.clone()
+    duplicate.bytes.push_str("data")
+    duplicate.bytes.push_u32_le(0)
+    let size = (duplicate.bytes.len() - 8).to_u32()
+    std.bytes.store_u32_le_slice(mut duplicate.bytes[..], 4, size)
+    assert (try duplicate.decode_wav(3)) is .Err(.InvalidChunk)
+}
+
+test "Audio WAV rejects inconsistent extended format metadata" {
+    let extended = wave_fixture(1, 16, 1, [0,0])
+    // Repurpose the first two bytes after fmt as cbSize while keeping a
+    // complete data chunk. A nonzero cbSize cannot fit in an 18-byte fmt.
+    extended.bytes = extended.bytes[..46].to_vec()
+    extended.bytes.push_u16_le(7)
+    extended.bytes.push_str("data")
+    extended.bytes.push_u32_le(0)
+    std.bytes.store_u32_le_slice(mut extended.bytes[..], 26, 18)
+    assert (try extended.decode_wav(2)) is .Err(.InvalidFormat)
+    std.bytes.store_u16_le_slice(mut extended.bytes[..], 46, 0)
+    assert extended.decode_wav(2)?.frames() == 0
+}

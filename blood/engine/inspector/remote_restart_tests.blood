@@ -1,0 +1,124 @@
+namespace bevy.inspector
+
+// One thread drives both ends. The session and the operator client only reach
+// the world through the port, so closing `http` is a real outage.
+priv fn serve_game(mut http: bevy.remote.RemoteHttpServer,mut w: bevy.ecs.World<Data>,reg: bevy.ecs.ComponentRegistry<Data>)
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    let service = bevy.remote.BrpServer { app_name: "Arena" }
+    let _ = http.poll({ _,post => .Some(service.handle_mut(mut w,reg,post.body)) })?
+}
+
+priv fn operate(
+    mut client: bevy.remote.BrpClient,mut http: bevy.remote.RemoteHttpServer,mut w: bevy.ecs.World<Data>,
+    reg: bevy.ecs.ComponentRegistry<Data>,method: str,params: str
+) -> bevy.remote.BrpPayload from {} needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock }
+    fails { bevy.remote.HttpError,std.sys.IoError,std.sys.DnsError,std.json.Bad,bevy.remote.ProtocolError } {
+    let call = client.start_call(method,.Some(std.json.Value.parse(params)?))?
+    defer { call.close() }
+    let deadline = std.sys.Clock.now()+3000000000
+    while std.sys.Clock.now() < deadline {
+        serve_game(mut http,mut w,reg)?
+        let .Some(reply) = call.poll_once()? else { continue }
+        return move reply.payload
+    }
+    .Error(bevy.remote.BrpError { code: 0,message: "the game did not reply" })
+}
+
+/// Finish every poll due at `now` against the live listener.
+priv fn settle(
+    mut session: RemoteSession,mut http: bevy.remote.RemoteHttpServer,mut w: bevy.ecs.World<Data>,
+    reg: bevy.ecs.ComponentRegistry<Data>,now: bevy.time.Duration
+) needs { std.sys.Net,std.sys.Dns,std.sys.Poll,std.sys.Clock } fails { std.sys.IoError } {
+    let labels = bevy.dev_tools.LabelResolutionRegistry.new()
+    let deadline = std.sys.Clock.now()+3000000000
+    session.tick(reg,labels,now)
+    while session.connection.is_polling() && std.sys.Clock.now() < deadline {
+        serve_game(mut http,mut w,reg)?
+        session.tick(reg,labels,now)
+    }
+    assert !session.connection.is_polling()
+}
+
+/// Freed ids return in batches. Churn until the slot of `gone` is live again.
+priv fn respawn_into(mut w: bevy.ecs.World<Data>,gone: bevy.ecs.Entity) -> bevy.ecs.Entity fails { bevy.ecs.EntityError } {
+    let id = w.spawn_empty()?
+    for _ in 0..1024 {
+        if id.index_u32() == gone.index_u32() { break }
+        assert w.despawn(id)
+        id = w.spawn_empty()?
+    }
+    assert id.index_u32() == gone.index_u32() && id != gone
+    id
+}
+
+test "Inspector mirror and operator writes recover over TCP after a game reopens its port with a reused entity slot" {
+    provide { std.sys.Host } {
+        let w = bevy.ecs.World.new<Data>()?
+        let reg = bevy.ecs.ComponentRegistry.new<Data>()?
+        let labels = bevy.dev_tools.LabelResolutionRegistry.new()
+        let hero = bevy.reflect.TypeId.of<Hero>()
+        let session = RemoteSession.new()
+        defer { session.close() }
+        let remote = RemoteWorld.new<Data>()?
+        let selection: Option<InspectableEntity> = .None
+        let rig = w.spawn_empty()?
+        w.insert_input(rig,[.Name("Rig")])?
+        let lamp = rig
+        let port = 0u16
+        {
+            let http = bevy.remote.RemoteHttpPlugin { port: 0 }.listen(false)?
+            defer { http.close() }
+            port = http.port
+            let client = bevy.remote.BrpClient.localhost(port)
+            let spawn = "{\"components\":{\"game.Hero\":{\"level\":3,\"name\":\"Ada\"}}}"
+            let .Result(made) = operate(mut client,mut http,mut w,reg,"world.spawn_entity",spawn)? else { assert false; return }
+            lamp = bevy.ecs.Entity.from_bits(made.get("entity")?.as_u64().get()?)?
+            let link = "{\"entities\":[${lamp.to_bits()}],\"parent\":${rig.to_bits()}}"
+            assert operate(mut client,mut http,mut w,reg,"world.reparent_entities",link)? is .Result(.Null)
+            let source = RemoteSource { host: "127.0.0.1",port }
+            assert session.bind(.Some(source.clone()))
+            settle(mut session,mut http,mut w,reg,at_ms(0))?
+            assert session.connection.state is .Connected(info) && info.app_name == "Arena"
+            assert remote.sync(mut session.connection,reg,mut selection)?.tree
+            assert remote.entities().len() == 2 && remote.world().parent(lamp) == .Some(rig)
+            selection = .Some(InspectableEntity { entity: lamp,source: .Remote(move source) })
+            // Leave the next poll unanswered so the outage interrupts it.
+            let deadline = std.sys.Clock.now()+3000000000
+            while !session.sent() && std.sys.Clock.now() < deadline { session.tick(reg,labels,at_ms(500)) }
+            assert session.sent() && session.connection.state is .Connected(_)
+        }
+        for ms in [500u64,2500] {
+            let deadline = std.sys.Clock.now()+3000000000
+            session.tick(reg,labels,at_ms(ms))
+            while session.connection.is_polling() && std.sys.Clock.now() < deadline { session.tick(reg,labels,at_ms(ms)) }
+            assert !session.connection.is_polling() && session.connection.state is .Failed(_)
+            assert remote.sync(mut session.connection,reg,mut selection)?.reset == (ms == 500)
+            assert remote.entities().is_empty() && selection.is_none()
+        }
+        // The game keeps running without its listener and recycles the slot.
+        assert w.despawn(lamp)
+        let spare = respawn_into(mut w,lamp)?
+        assert w.insert_typed(spare,.Player(Hero { level: 5,name: "Mia",cache: 7 }))?
+        w.insert_input(spare,[.Name("Spare")])?
+        w.add_child(rig,spare)?
+        let http = bevy.remote.RemoteHttpPlugin { port }.listen(false)?
+        defer { http.close() }
+        settle(mut session,mut http,mut w,reg,at_ms(4499))?
+        assert session.connection.state is .Failed(_)
+        settle(mut session,mut http,mut w,reg,at_ms(4500))?
+        assert session.connection.state is .Connected(_) && remote.sync(mut session.connection,reg,mut selection)?.tree
+        assert remote.entities().len() == 2 && remote.contains(rig) && !remote.contains(lamp)
+        assert remote.world().parent(spare) == .Some(rig) && remote.world().name(spare) is .Some(n) && n == "Spare"
+        // An operator still holding the old id must not reach its successor.
+        let client = bevy.remote.BrpClient.localhost(port)
+        let edit = "\"component\":\"game.Hero\",\"path\":\"level\",\"value\":9}"
+        let stale = operate(mut client,mut http,mut w,reg,"world.mutate_components","{\"entity\":${lamp.to_bits()},$edit")?
+        assert stale is .Error(e) && e.code == -23401
+        assert w.get_typed(spare,hero) is .Some(.Player(p)) && p.level == 5
+        assert operate(mut client,mut http,mut w,reg,"world.mutate_components","{\"entity\":${spare.to_bits()},$edit")? is .Result(.Null)
+        assert w.get_typed(spare,hero) is .Some(.Player(p)) && p.level == 9 && p.name == "Mia"
+        assert operate(mut client,mut http,mut w,reg,"world.despawn_entity","{\"entity\":${spare.to_bits()}}")? is .Result(.Null)
+        settle(mut session,mut http,mut w,reg,at_ms(5000))?
+        assert remote.sync(mut session.connection,reg,mut selection)?.tree && remote.entities() == [rig] && http.connections() == 0
+    }
+}

@@ -1,0 +1,61 @@
+namespace bevy.ecs
+
+test "Parallel transform propagation agrees with serial writes through hierarchy changes" {
+    provide { std.tasks.PoolTasks } {
+        let serial = World.new<u32>()?
+        let parallel = World.new<u32>()?
+        let ids: Vec<Entity> = []
+        for i in 0..257 {
+            let id = serial.spawn_empty()?
+            assert parallel.spawn_empty()? == id
+            ids.push(id)
+        }
+        for i in 0..257 {
+            let id = ids[256-i]
+            let t = bevy.transform.Transform {
+                translation: bevy.math.Vec3.new(i.to_f32(),2.0,3.0)
+                scale: bevy.math.Vec3.new(0.5,1.0,1.5)
+            }
+            serial.insert_spatial(id,[.Transform(t)])?
+            parallel.insert_spatial(id,[.Transform(t)])?
+            if i < 256 {
+                let parent = ids[(255-i)/8]
+                serial.add_child(parent,id)?
+                parallel.add_child(parent,id)?
+            }
+        }
+        for frame in 0..12 {
+            if frame == 2 || frame == 3 || frame == 9 {
+                for i in [0u64,1,17,186] {
+                    serial.insert_spatial(ids[i],[translated(i.to_f32())])?
+                    parallel.insert_spatial(ids[i],[translated(i.to_f32())])?
+                }
+            }
+            if frame == 4 {
+                serial.add_child(ids[8],ids[9])?
+                parallel.add_child(ids[8],ids[9])?
+            }
+            if frame == 5 || frame == 7 {
+                assert serial.set_disabled(ids[8],frame == 5)
+                assert parallel.set_disabled(ids[8],frame == 5)
+            }
+            if frame == 6 || frame == 8 {
+                serial.insert_spatial(ids[9],[translated(frame.to_f32())])?
+                parallel.insert_spatial(ids[9],[translated(frame.to_f32())])?
+            }
+            if frame == 10 {
+                serial.detach_all_children(ids[0])
+                parallel.detach_all_children(ids[0])
+            }
+            serial.propagate_transforms()
+            parallel.propagate_transforms_parallel(bevy.tasks.TaskPool { workers: 4 })
+            assert serial.tick == parallel.tick
+            for id in ids.view_of() {
+                assert serial.global_transform(id) == parallel.global_transform(id)
+                assert serial.is_changed(id,GLOBAL_TRANSFORM) == parallel.is_changed(id,GLOBAL_TRANSFORM)
+            }
+            serial.clear_trackers()
+            parallel.clear_trackers()
+        }
+    }
+}

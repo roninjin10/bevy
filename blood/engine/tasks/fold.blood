@@ -1,0 +1,29 @@
+namespace bevy.tasks
+
+pub trait Folder<T,A> {
+    fn initial(op: Self) -> A from {}
+    fn accumulate(op: Self,move accumulator: A,value: T) -> A from { accumulator }
+}
+
+priv fn drain_batches<T,I: ParallelIterator<T>>(move iter: I) -> Vec<Vec<T>> {
+    let batches: Vec<Vec<T>> = []
+    while iter.next_batch() is .Some(batch) { batches.push(move batch) }
+    move batches
+}
+
+priv fn fold_batch<T,A,F: Folder<T,A>>(batch: [T],op: F) -> A from {} {
+    let result = op.initial()
+    for value in batch { result = op.accumulate(move result,value) }
+    move result
+}
+
+/// Initialize independently per batch, including batches with no elements.
+pub fn TaskPool.fold<T: std.Shareable,A: std.Portable,I: ParallelIterator<T>,F: Folder<T,A> + std.Shareable>(
+    pool: TaskPool,move iter: I,op: F
+) -> Vec<A> from {} needs { std.tasks.Tasks } {
+    let batches = drain_batches<T,I>(move iter)
+    if batches.is_empty() { return [] }
+    std.tasks.for_n_bounded(batches.len(),worker_width(pool,batches.len()),{ i =>
+        fold_batch<T,A,F>(batches[i].view_of(),op)
+    })
+}
