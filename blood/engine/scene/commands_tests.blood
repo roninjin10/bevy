@@ -41,3 +41,42 @@ test "Scene commands queued by Ready observers finish in the same spawn stage wi
     })?
     assert finished.len() == 1 && seen.len() == 6 && queue.len() == 0
 }
+
+test "Invalid asset paths in observer scene commands are reported without dropping later commands" {
+    let w = bevy.ecs.World.new<Piece>()?
+    let reg = registry()?
+    let assets = bevy.asset.AssetServer.new<ResolvedScene<Piece>>()
+    defer { assets.deinit() }
+    let queue = QueuedScenes.new<Piece>()
+    defer { queue.release() }
+    let _ = w.add_observer(bevy.reflect.TypeId.of<Ready>())?
+    let first = queue.queue_spawn_scene(mut w,mut assets,bevy.bsn.parse_bsn("#Start")?)?
+    let bad = bevy.bsn.parse_bsn(":\"file#\"")?
+    let mixed = bevy.bsn.parse_list("[:\"valid\" -- :\"file#\"]")?
+    let next = bevy.bsn.parse_bsn("#Next")?
+    let last = bevy.bsn.parse_list("[#Last]")?
+    let seen: Vec<str> = []
+    let reports = queue.spawn_queued_observed(mut w,mut assets,reg,{ world,mut _,mut event,mut commands =>
+        let .Some(label) = world.name(event.entity) else { assert false; return }
+        seen.push(label.to_owned())
+        if label == "Start" {
+            commands.queue_spawn_scene(bad.clone())
+            commands.queue_spawn_scene_list(mixed.clone())
+            commands.queue_spawn_related_scenes(first,mixed.clone())
+            commands.queue_spawn_scene(next.clone())
+            commands.queue_spawn_scene_list(last.clone())
+        }
+    })?
+    assert seen == ["Start","Next","Last"]
+    assert reports.len() == 6
+    assert reports[0].target == .Single(first) && reports[0].outcome is .Applied
+    for i in 1..4 {
+        assert reports[i].roots.is_empty()
+        assert reports[i].outcome is .ResolveFailed(.InvalidAssetPath(.MissingLabel))
+    }
+    assert reports[1].target is .Single(root) && root != first && w.contains(root) && w.name(root).is_none()
+    assert reports[2].target == .Independent && reports[3].target == .Related(first)
+    assert reports[4].outcome is .Applied && reports[5].outcome is .Applied
+    assert w.children(first).is_empty()
+    assert queue.len() == 0 && queue.take_requests().is_empty()
+}

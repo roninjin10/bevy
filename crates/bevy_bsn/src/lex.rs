@@ -291,13 +291,12 @@ fn lex_string(input: Span) -> IResult<Span, SpannedToken> {
                 '\\' => out.push('\\'),
                 '"' => out.push('"'),
                 'x' => {
-                    if rest.len() >= 2 {
-                        let hex = &rest[..2];
-                        if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                            out.push(byte as char);
-                            input = rest.take_from(2);
-                            continue;
-                        }
+                    if let Some(hex) = rest.get(..2)
+                        && let Ok(byte) = u8::from_str_radix(hex, 16)
+                    {
+                        out.push(byte as char);
+                        input = rest.take_from(2);
+                        continue;
                     }
                     out.push('\\');
                     out.push('x');
@@ -393,5 +392,19 @@ mod tests {
                 Token::DoubleMinus,
             ]
         );
+    }
+
+    #[test]
+    fn hex_escape_before_multibyte_character_stays_literal() {
+        // `'中'` is three bytes and `'é'` is two, so the byte range `..2` can end inside a character.
+        for (source, expected) in [
+            (r#""\x中""#, r"\x中"),
+            (r#""\x4é""#, r"\x4é"),
+            (r#""\xé""#, r"\xé"),
+            (r#""\x41中""#, "A中"),
+        ] {
+            let tokens = Span::from(source).lex_all().unwrap();
+            assert_eq!(tokens, vec![Token::StringLit(expected.to_string())]);
+        }
     }
 }

@@ -5,8 +5,12 @@ priv struct ChunkReader {
     remaining: Option<u64> = .None
     trailers: bool = false
     scanned: u64 = 0
-    overhead: u64 = 0
+    metadata: u64 = 0
 }
+
+// A u64 size needs at most 16 hex digits. Payload bounds the number of
+// chunks, so charge only extensions and excess padding to the metadata limit.
+priv const SIZE_DIGITS: u64 = 16
 
 priv fn chunk_length(line: [u8]) -> u64 fails { HttpError } {
     let end = std.bytes.find_byte_opt(line,59) ?? line.len()
@@ -26,7 +30,6 @@ priv fn read_chunks(mut reader: ChunkReader,buf: std.bytes.Bytes,mut at: u64,lim
             if buf.byte(at+n) != 13 || buf.byte(at+n+1) != 10 { fail .InvalidHttp }
             reader.data.push_bytes(buf.view_range(at,at+n))
             at += n+2
-            reader.overhead += 2
             reader.remaining = .None
         }
         let pos = at+reader.scanned
@@ -35,9 +38,8 @@ priv fn read_chunks(mut reader: ChunkReader,buf: std.bytes.Bytes,mut at: u64,lim
             pos += 1
         }
         reader.scanned = pos-at
-        if reader.overhead+reader.scanned > HEADER_LIMIT { fail .TooLarge }
+        if reader.scanned > HEADER_LIMIT { fail .TooLarge }
         if pos+1 >= end { return .None }
-        reader.overhead += reader.scanned+2
         reader.scanned = 0
         let line = buf.view_range(at,pos)
         at = pos+2
@@ -48,8 +50,13 @@ priv fn read_chunks(mut reader: ChunkReader,buf: std.bytes.Bytes,mut at: u64,lim
                 return .Some(move body)
             }
             if std.bytes.find_byte_opt(line,58).is_none() { fail .InvalidHttp }
+            reader.metadata += line.len()+2
+            if reader.metadata > HEADER_LIMIT { fail .TooLarge }
             continue
         }
+        let digits = std.bytes.find_byte_opt(line,59) ?? line.len()
+        reader.metadata += line.len()-(if digits < SIZE_DIGITS { digits } else { SIZE_DIGITS })
+        if reader.metadata > HEADER_LIMIT { fail .TooLarge }
         let size = chunk_length(line)?
         if size > limit-reader.data.len() { fail .TooLarge }
         if size == 0 { reader.trailers = true } else { reader.remaining = .Some(size) }
