@@ -1,6 +1,9 @@
-# Bevy in Blood
+# Bevy in Blood (DEPRECATED · ARCHIVED)
 
-This fork is porting [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff) to [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The [Blood implementation](blood/) is in progress. The original Rust sources remain available for reference tests.
+> [!CAUTION]
+> **Deprecated and archived (2026-12-28).** All Anomaly Blood projects across the portfolio have been discontinued. This Bevy-in-Blood port fork is archived and unmaintained. Use upstream [bevyengine/bevy](https://github.com/bevyengine/bevy) instead.
+
+This fork was porting [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff) to [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19). The [Blood implementation](blood/) is discontinued. The original Rust sources remain available for reference tests.
 
 On this fork's `main` branch, run `python3 tools/ci/check_examples.py` with
 Python 3.11 or newer before building the Rust examples. It checks registrations,

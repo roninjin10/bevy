@@ -1,6 +1,9 @@
-# Bevy in Blood
+# Bevy in Blood (DEPRECATED · ARCHIVED)
 
-This is an in-progress port of [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff). All ported engine code and its tests use [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), pinned in `workspace.blood`. The upstream Rust tree provides reference behavior.
+> [!CAUTION]
+> **Deprecated and archived (2026-12-28).** All Anomaly Blood projects across the portfolio have been discontinued. This port is frozen and unmaintained.
+
+This was an experimental port of [Bevy at 640b4445](https://github.com/bevyengine/bevy/tree/640b444543059a94fe39fc14692c9cdb5bff29ff). All ported engine code and its tests used [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), pinned in `workspace.blood`. The upstream Rust tree provides reference behavior.
 
 From this directory run
 
