@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path"
 import { test } from "node:test"
 import { decide, host } from "../flow.ts"
 import { pendingWrites, propose, writeAll } from "../workspace.ts"
-import { checkout, fakeTools, finished, treeHash, withTide } from "./fixture.ts"
+import { checkout, fakeTools, finished, program, treeHash, verifier, withTide } from "./fixture.ts"
 
 const MAIN = resolve(import.meta.dirname, "../main.ts")
 
@@ -93,6 +93,45 @@ test("approve, apply, then rerun as a no-op", async () => {
   assert.match(cli(root, tools.path, "request").out, /Every comparison is registered/)
   assert.equal(cli(root, tools.path, "apply", "--run", run).code, 0)
   assert.equal(treeHash(root), after, "nothing changed on any rerun")
+})
+
+test("apply registers the ready comparison and reports the blocked one as incomplete", async () => {
+  const root = checkout({ ...withTide(), "verify/ecs/foam.rs": program(), "verify/foam.blood": verifier("foam") })
+  const { path } = fakeTools()
+  const asked = cli(root, path, "request")
+  assert.equal(asked.code, 3, asked.out)
+  assert.match(asked.out, /blocked  foam: trace size unknown/)
+  const { digest, run } = requested(asked)
+  await person(root, "approve", run, digest)
+  const applied = cli(root, path, "apply", "--run", run)
+  const harness = readFileSync(join(root, "verify/parity.blood"), "utf8")
+  assert.match(harness, /TideMismatch => 11/)
+  assert.doesNotMatch(harness, /[Ff]oam/)
+  assert.equal(applied.code, 1, applied.out)
+  assert.match(applied.out, /5 registration sites still missing/)
+  assert.match(applied.out, /blocked  foam: trace size unknown/)
+})
+
+test("registered comparisons still need their reference, verifier and lockfile", () => {
+  const { path } = fakeTools()
+  for (const [file, reason] of [
+    ["verify/ui/flex.rs", /blocked  flex: .*has no source file/],
+    ["verify/flex.blood", /blocked  flex: no verifier/],
+    ["verify/ui/Cargo.lock", /blocked  flex: .*Cargo\.lock is missing/]
+  ] as const) {
+    const files = finished()
+    delete files[file]
+    const root = checkout(files)
+    const before = treeHash(root)
+    for (const command of ["preview", "request"]) {
+      const ran = cli(root, path, command)
+      assert.equal(ran.code, 1, ran.out)
+      assert.match(ran.out, reason)
+      assert.doesNotMatch(ran.out, /Every comparison is registered|approve --run/)
+    }
+    assert.equal(treeHash(root), before)
+    assert.ok(!existsSync(join(root, ".blood")))
+  }
 })
 
 test("an approval does not survive a change to the harness or to the sources", async () => {

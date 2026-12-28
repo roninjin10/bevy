@@ -28,6 +28,11 @@ node main.ts apply --run R
 nothing. Exit codes: 0 complete, 1 incomplete or refused, 2 bad arguments, 3
 waiting for a decision.
 
+A blocked comparison can share a request with one that is ready. In that
+case, `apply` writes the approved changes, reports the remaining sites and
+blockers, and exits with code 1. Restore missing reference programs, verifiers
+or required lockfiles even if their registrations are already in place.
+
 Some facts are the author's, and the tool asks for them instead of guessing:
 
 | Option | Meaning |

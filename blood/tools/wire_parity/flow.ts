@@ -51,7 +51,12 @@ const Check = Schema.Struct({
   detail: Schema.String
 })
 const Previewed = Schema.Struct({ report: Report, checks: Schema.Array(Check) })
-const Applied = Schema.Struct({ written: Schema.Array(Schema.String), remaining: Schema.Number })
+const Applied = Schema.Struct({
+  written: Schema.Array(Schema.String),
+  remaining: Schema.Number,
+  blockers: Schema.Array(Entry),
+  faults: Schema.Array(Schema.String)
+})
 
 export class Stale extends Schema.TaggedError<Stale>()("blood/wire-parity/Stale", { reason: Schema.String }) {
   override get message(): string {
@@ -200,9 +205,8 @@ const write = (state: string) =>
 
 const confirm = Confirm.toLayer(({ settings, written }) =>
   Effect.sync(() => {
-    const { blockers, findings } = propose(settings).plan
-    const blocked = new Set(blockers.map(({ name }) => name))
-    return { written, remaining: findings.filter(({ name }) => !blocked.has(name)).length }
+    const { blockers, faults, findings } = propose(settings).plan
+    return { written, remaining: findings.length, blockers, faults }
   })
 )
 

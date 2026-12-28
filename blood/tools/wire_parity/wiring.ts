@@ -263,7 +263,7 @@ const LENGTH = /(?:assert (?:[^\n]*&& )?data\.len\(\) == |if data\.len\(\) != )(
 /** Integer arithmetic over literals and named constants, nothing that depends on the data. */
 const CONSTANT = /^(?:\d+|[A-Z][A-Z0-9_]*)(?: [*+] (?:\d+|[A-Z][A-Z0-9_]*))*$/
 
-const parseVerifiers = (tree: Tree, files: ReadonlyArray<string>): Array<Verifier> => {
+const parseVerifiers = (tree: Tree, files: ReadonlyArray<string>, called: ReadonlySet<string>): Array<Verifier> => {
   const sources = files
     .filter((path) => /^verify\/\w+\.blood$/.test(path) && path !== HARNESS && !path.endsWith("_tests.blood"))
     .map((path) => ({ path, text: tree.read(path) ?? "" }))
@@ -271,10 +271,12 @@ const parseVerifiers = (tree: Tree, files: ReadonlyArray<string>): Array<Verifie
   for (const { text } of sources) {
     for (const [, name] of text.matchAll(/\b(\w+)\(/g)) uses.set(name!, (uses.get(name!) ?? 0) + 1)
   }
+  // A few existing verifiers live in the harness itself.
+  sources.push({ path: HARNESS, text: tree.read(HARNESS) ?? "" })
   return sources.flatMap(({ path, text }) =>
     [...text.matchAll(ENTRY)]
-      // A helper is called by another verifier. An entry point is called only by the harness.
-      .filter((match) => uses.get(match[1]!) === 1)
+      // A harness call identifies the entry point even if a method shares its name.
+      .filter((match) => called.has(match[1]!) || (path !== HARNESS && uses.get(match[1]!) === 1))
       .map((match) => {
         const length = LENGTH.exec(text)?.[1]?.trim()
         return {
@@ -283,7 +285,8 @@ const parseVerifiers = (tree: Tree, files: ReadonlyArray<string>): Array<Verifie
           fn: match[1]!,
           needs: list(match[2]),
           fails: list(match[3]),
-          variants: [...new Set([...text.matchAll(/(?:^|[\s(])(?:VerificationError)?\.(\w+Mismatch)\b/g)].map((m) => m[1]!))],
+          // The harness also contains the exit arms of every other comparison.
+          variants: path === HARNESS ? [] : [...new Set([...text.matchAll(/(?:^|[\s(])(?:VerificationError)?\.(\w+Mismatch)\b/g)].map((m) => m[1]!))],
           length: length !== undefined && CONSTANT.test(length) ? length : undefined
         }
       })
@@ -430,11 +433,11 @@ export const plan = (tree: Tree, inputs: Inputs = noInputs): Plan => {
     if (!harness.variants.includes(variant)) faults.push(`${HARNESS}: exit code ${code} names unknown failure ${variant}`)
   }
 
-  const verifiers = parseVerifiers(tree, files)
-  const programs = parsePrograms(tree, files)
-  const producers = parseProducers(read(SCRIPT))
   const calls = harness.groups.flatMap((group) => group.calls)
   const called = new Set(calls.map(({ fn }) => fn))
+  const verifiers = parseVerifiers(tree, files, called)
+  const programs = parsePrograms(tree, files)
+  const producers = parseProducers(read(SCRIPT))
   const byName = new Map<string, Verifier>()
   for (const verifier of verifiers) {
     if (byName.has(verifier.name)) {
@@ -476,7 +479,6 @@ export const plan = (tree: Tree, inputs: Inputs = noInputs): Plan => {
     for (const variant of unlisted) miss("variant", HARNESS, `VerificationError has no ${variant}`)
     for (const variant of uncoded) miss("exit-code", HARNESS, `${variant} has no exit code`)
     if (wired === undefined) miss("check", HARNESS, `the ${name} trace is never compared`)
-    if (missing.length === 0) continue
     findings.push(...missing)
     if (blocked.has(name)) continue
 
@@ -488,6 +490,8 @@ export const plan = (tree: Tree, inputs: Inputs = noInputs): Plan => {
     if (locked && !files.includes(`verify/${program.crate}/Cargo.lock`)) {
       reasons.push(`verify/${program.crate}/Cargo.lock is missing and parity.sh runs with --locked`)
     }
+    // A registered call and producer can outlive their source files.
+    if (missing.length === 0 && reasons.length === 0) continue
     if (typeof program !== "string" && program.crate === undefined && !produced) {
       const external = [...read(program.path).matchAll(/^use (?!std\b|core\b|alloc\b|crate\b|self\b|super\b)(\w+)::/gm)]
         .map((m) => m[1]!)

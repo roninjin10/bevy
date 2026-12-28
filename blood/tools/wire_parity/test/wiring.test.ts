@@ -18,6 +18,15 @@ test("a finished workspace has nothing to report", () => {
   assert.deepEqual(result.notes, ["245 exit codes remain after 10 before main's u8 result runs out"])
 })
 
+test("harness calls identify inline verifiers and entry points that share names with methods", () => {
+  const files = finished()
+  files["verify/parity.blood"] += "\npriv fn world_cases(data: [u8]) { }\n"
+  delete files["verify/world.blood"]
+  files["verify/decoder.blood"] = files["verify/decoder.blood"]!.replace("let at = 0u64", "state.flex_cases(data)")
+  const result = plan(memoryTree(files))
+  assert.deepEqual([result.findings, result.blockers, result.changes], [[], [], []])
+})
+
 test("a new batch comparison is registered at every site", () => {
   const result = plan(memoryTree(withTide()), { ...noInputs, messages: { tide: "Matched 32 tides against Bevy." } })
   assert.deepEqual(result.blockers, [])

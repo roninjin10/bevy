@@ -91,8 +91,9 @@ const main = async (): Promise<number> => {
       return 1
     }
     if (report.files.length === 0) {
-      say(report.findings.length === 0 ? "\nEvery comparison is registered." : "\nNothing can be proposed until the blocked items are resolved.")
-      return report.findings.length === 0 ? 0 : 1
+      const complete = report.findings.length === 0 && report.blockers.length === 0
+      say(complete ? "\nEvery comparison is registered." : "\nNothing can be proposed until the blocked items are resolved.")
+      return complete ? 0 : 1
     }
     if (command === "preview") {
       say(`\ndigest ${report.digest}\nDry run, nothing was written. Use request to run the Cargo and Blood checks and ask for approval.`)
@@ -139,7 +140,9 @@ const main = async (): Promise<number> => {
     }
     for (const path of result.written) say(`wrote ${path}`)
     say(`${result.remaining} registration sites still missing`)
-    return result.remaining === 0 ? 0 : 1
+    for (const { detail, name } of result.blockers) say(`blocked  ${name}: ${detail}`)
+    for (const fault of result.faults) say(`fault    ${fault}`)
+    return result.remaining === 0 && result.blockers.length === 0 && result.faults.length === 0 ? 0 : 1
   }
 
   if (values.digest === undefined) throw new UsageError(`${command} needs --digest`)
