@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 PORT = HERE.parents[1]
 FLOW = "ArenaCheck"
 FRAMES = 33
-CUT = 13
+CUT = 14  # 150 ms into a step, so a resume that drops the remainder runs one step fewer
 # smithers-blood 8f5172530837a824ba751fb562eb23f871209d3a
 SMITHERS_SOURCE = "24020fb9fe9629f52258258b548ccf9b16543707bc360e503f5e703d69541d96"
 MISMATCH = {"_tag": "SceneRejected", "reason": "digest_mismatch"}
@@ -236,10 +236,11 @@ def check_wrong_data(pair, folder, plan, values):
     for index, (action, payload, reason) in enumerate([
         ("bevy/advance", {"frames": 10001}, "frames"), ("bevy/advance", {"frames": -1}, "shape"),
         ("bevy/advance", {"frames": 1, "speed": 2}, "shape"), ("bevy/compare", {"expected": values["whole"]}, "shape"),
+        ("bevy/advance", {"frames": 1, "checkpoint": None}, "shape"),
     ]):
         expect_failure(pair.run(db, f"input-{index}", single(action, payload)), "only",
                        {"_tag": "InvalidInput", "reason": reason})
-    print(f"wrong data: {len(cases)} stored checkpoints and 4 inputs refused at the expected step")
+    print("wrong data: 4 changed checkpoints and 5 inputs refused, 1 resealed checkpoint caught by the comparison")
 
 
 def check_plan_drift(pair, folder, plan):
