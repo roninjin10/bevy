@@ -1,0 +1,163 @@
+namespace bevy_smithers
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct AdvanceInput {
+    pub frames: u64
+    /// Omit it to start from the built-in arena.
+    pub checkpoint: Option<simulation.Checkpoint> = .None
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct CompareInput {
+    pub expected: simulation.Checkpoint
+    pub actual: simulation.Checkpoint
+}
+
+/// What a plan author needs in order to pin this host's actions.
+@derive(std.Json)
+pub struct Contract {
+    pub action: str
+    pub version: str
+    pub digest: str
+    @std.Json(raw: true)
+    pub declaration: str
+}
+
+const checkpoint_shape: str = r#"{"type":"object","properties":{"ron":{"type":"string"},"sha256":{"type":"string"}},"required":["ron","sha256"],"additionalProperties":false}"#
+
+priv fn schema(shape: str) -> str { "{\"definitions\":{},\"dialect\":\"draft-2020-12\",\"schema\":$shape}" }
+
+priv fn object(properties: str, required: str) -> str {
+    "{\"type\":\"object\",\"properties\":{$properties},\"required\":[$required],\"additionalProperties\":false}"
+}
+
+priv fn tagged(tags: str, detail: str) -> str {
+    let name = std.json.encode(detail)
+    object("\"_tag\":{\"type\":\"string\",\"enum\":[$tags]},$name:{\"type\":\"string\"}", "\"_tag\",$name")
+}
+
+/// The version ends with a digest of the scene a reference run saves, so a port
+/// change that alters its stepping, arithmetic or scene text also changes the
+/// version. Ten frames stop exactly on a fixed step, where the clock's boundary
+/// comparison is visible.
+pub fn version() -> str needs { smithers.keys.Digest } fails { simulation.SimulationError } {
+    let reference = simulation.advance(simulation.arena()?, 10)?
+    "1+scene.${reference.sha256[0..16]}"
+}
+
+/// JSON Schemas in the form Smithers declarations use.
+priv struct Shapes { payload: str, success: str, error: str }
+
+priv fn contract(action: str, version: str, shapes: Shapes) -> Contract
+    needs { smithers.keys.Digest } fails { simulation.SimulationError } {
+    let release = std.json.encode(version)
+    let payload = schema(shapes.payload)
+    let success = schema(shapes.success)
+    let error = schema(shapes.error)
+    let declaration = "{\"payload\":$payload,\"success\":$success,\"error\":$error,\"implementationVersion\":$release}"
+    let digest = try { smithers.keys.derive_key(declaration)? } catch { _ => fail .Engine { stage: "contract" } }
+    Contract { action: action.clone(), version: version.clone(), digest: move digest, declaration: move declaration }
+}
+
+pub fn contracts() -> Vec<Contract> needs { smithers.keys.Digest } fails { simulation.SimulationError } {
+    let release = version()?
+    [
+        contract("bevy/advance", release, Shapes {
+            payload: object("\"frames\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":${simulation.max_frames}},\"checkpoint\":$checkpoint_shape",
+                "\"frames\"")
+            success: checkpoint_shape
+            error: tagged("\"InvalidInput\",\"SceneRejected\",\"EngineFailed\"", "reason")
+        })?,
+        contract("bevy/compare", release, Shapes {
+            payload: object("\"expected\":$checkpoint_shape,\"actual\":$checkpoint_shape", "\"expected\",\"actual\"")
+            success: "{\"type\":\"string\"}"
+            error: tagged("\"InvalidInput\",\"SceneRejected\",\"SceneDiverged\",\"EngineFailed\"", "reason")
+        })?,
+    ]
+}
+
+@derive(std.Json)
+priv struct Failure {
+    @std.Json(rename: "_tag")
+    pub tag: str
+    pub reason: str
+}
+
+priv fn failed(tag: str, reason: str) -> smithers.workflow.ActionResult {
+    .Failed { error: std.json.encode(Failure { tag: tag.clone(), reason: reason.clone() }) }
+}
+
+priv fn answer(action: str, input: str) -> smithers.workflow.ActionResult
+    needs { smithers.keys.Digest } fails { smithers.workflow.WorkflowError } {
+    try {
+        match action {
+            "bevy/advance" => {
+                let request = std.json.decode<AdvanceInput>(input)?
+                if request.frames > simulation.max_frames { return failed("InvalidInput", "frames") }
+                let start = if request.checkpoint is .Some(saved) { saved.clone() } else { simulation.arena()? }
+                .Succeeded { value: std.json.encode(simulation.advance(start, request.frames)?) }
+            },
+            "bevy/compare" => {
+                let request = std.json.decode<CompareInput>(input)?
+                simulation.compare(request.expected, request.actual)?
+                .Succeeded { value: std.json.encode(request.actual.sha256) }
+            },
+            _ => fail smithers.workflow.WorkflowError.UnknownAction,
+        }
+    } catch {
+        std.json.Bad { .. } => failed("InvalidInput", "shape"),
+        simulation.SimulationError.Rejected { reason } => failed("SceneRejected", reason),
+        simulation.SimulationError.Diverged { at } => failed("SceneDiverged", at),
+        simulation.SimulationError.Engine { stage } => failed("EngineFailed", stage),
+        _ => ?,
+    }
+}
+
+/// Both actions are pure functions of their input, so an interrupted attempt
+/// may run again and neither declares an effect. Parallel workers share this
+/// layer, but not the digest service, so each call provides its own.
+priv layer smithers.workflow.Actions.Bevy(move table: Vec<Contract>): smithers.workflow.Actions {
+    fn describe(action: str) -> Option<smithers.workflow.ActionDeclaration> {
+        for entry in table {
+            if entry.action == action {
+                return .Some(smithers.workflow.ActionDeclaration { version: entry.version.clone(), replayable: true,
+                    contract_digest: .Some(entry.digest.clone()) })
+            }
+        }
+        .None
+    }
+
+    fn invoke(call: smithers.workflow.Call) -> smithers.workflow.ActionResult fails { smithers.workflow.WorkflowError } {
+        provide { smithers.keys.Digest.Native } { answer(call.action, call.input)? }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    let args = std.os.args()
+    // Smithers renews the run lease by starting this executable again.
+    if args.len() == 1 && args[0] == "workflow-pulse" {
+        return provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Live } {
+            smithers.workflow_pulse_command()
+        }
+    }
+    provide { smithers.keys.Digest.Native } {
+        let .Ok(table) = try contracts() else {
+            std.sys.Stdio.eprintln("bevy_contract_unavailable")
+            return 1
+        }
+        if args.len() == 1 && args[0] == "contracts" {
+            std.sys.Stdio.write_out("${std.json.encode(table)}\n") catch { std.sys.IoError { .. } => { return 1 } }
+            return 0
+        }
+        if args.len() == 2 && args[0] == "workflow" && !args[1].is_empty() {
+            return provide { std.Unsafe, smithers.sqlite.Native, std.mem.Arena, std.sys.SystemFs, std.sys.Clock.Live,
+                std.tasks.PoolTasks, smithers.workflow.Actions.Bevy(move table) } {
+                smithers.workflow_sqlite_command(args[1])
+            }
+        }
+        std.sys.Stdio.eprintln("Usage: bevy-smithers contracts | workflow STATE < request.json")
+        2
+    }
+}
