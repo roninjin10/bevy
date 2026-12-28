@@ -118,3 +118,68 @@ test "a record without a position or crate count is refused and named" {
         }
     }
 }
+
+priv fn named(w: bevy.ecs.World<Part>, name: str) -> Option<bevy.ecs.Entity> {
+    for id in w.query(bevy.ecs.Query {}) { if label(w, id) == name { return .Some(id) } }
+    .None
+}
+
+test "a record that lost its courier or depot is refused" {
+    provide { std.sys.MemFs } {
+        let registry = bevy.ecs.ComponentRegistry.new<Part>()?
+        for (owner, part) in [("Cy", "save_game.Courier"), ("Tower", "save_game.Depot")] {
+            let world = new_shift()?
+            let .Some(id) = named(world, owner) else { assert false; return }
+            world.remove_reflect(id, part, registry)?
+            let _ = save(world, SAVE)?
+            let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+            assert reason is .Unowned && reason.explain(SAVE).contains(SAVE)
+        }
+    }
+}
+
+test "a shift without couriers is refused" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        for id in roster(world) { assert world.despawn(id) }
+        let _ = save(world, SAVE)?
+        let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+        assert reason is .NoCouriers
+    }
+}
+
+test "values that would stall or crash play are refused and named" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(str, Part, str)> = [
+            ("Mill", .Crates(Crates { count: std.u64.MAX }), "crate count of Mill"),
+            ("Mill", .Position(Position { x: std.f64.INFINITY }), "position of Mill"),
+            ("Ada", .Position(Position { x: std.f64.NAN }), "position of Ada"),
+            ("Ada", .Courier(Courier { name: "Ada", speed: 0.0, capacity: 2 }), "speed of Ada"),
+        ]
+        for (owner, part, what) in move cases {
+            let world = new_shift()?
+            let .Some(id) = named(world, owner) else { assert false; return }
+            let _ = world.insert_typed(id, move part)?
+            let _ = save(world, SAVE)?
+            let .Err(reason) = try load(SAVE, .Refuse) else { assert false; return }
+            assert reason is .Impossible(found) && found == what
+        }
+    }
+}
+
+test "a shift with impossible totals or an unknown last courier is refused" {
+    provide { std.sys.MemFs } {
+        let world = new_shift()?
+        let _ = world.insert_typed_resource(.Shift(Shift { delivered: std.u64.MAX }))?
+        let _ = save(world, SAVE)?
+        let .Err(total) = try load(SAVE, .Refuse) else { assert false; return }
+        assert total is .Impossible(found) && found == "number of delivered crates"
+
+        let .Some(cy) = named(world, "Cy") else { assert false; return }
+        let _ = world.insert_typed_resource(.Shift(Shift { last_courier: .Some(cy) }))?
+        assert world.despawn(cy)
+        let _ = save(world, SAVE)?
+        let .Err(gone) = try load(SAVE, .Refuse) else { assert false; return }
+        assert gone is .Incomplete(what) && what == "courier of the last delivery"
+    }
+}

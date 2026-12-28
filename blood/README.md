@@ -658,7 +658,7 @@ For the VM or a build without native bindings, use `provide { bevy.color.Portabl
 
 Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6. Each update joins a dense position with a sparse velocity. The example tests check that a stationary entity and a disabled entity keep their initial positions and that the observer counts all three initial positions once and detects four frames of movement.
 
-Run `blood run save_game.main` to stop a [courier shift](examples/save_game/shift.blood) halfway, save it to `.blood/save_game.scn.ron` and finish it in a new world. It needs no GPU. The last line reports whether the resumed shift ended exactly like one that never stopped. A [save](examples/save_game/save.blood) replaces the file atomically and leaves out trails, which play rebuilds. Loading assigns new entity IDs and changes query order. The routes are remapped, and the [systems](examples/save_game/play.blood) visit couriers by name.
+Run `blood run save_game.main` to stop a [courier shift](examples/save_game/shift.blood) halfway, save it to `.blood/save_game.scn.ron` and finish it in a new world. It needs no GPU. The last line reports whether the resumed shift ended exactly like one that never stopped. A [save](examples/save_game/save.blood) replaces the file atomically and leaves out trails, which start again after a load. Loading assigns new entity IDs and changes query order. The routes are remapped, and the [systems](examples/save_game/play.blood) visit couriers by name.
 
 Keep a shift in your own file with these commands:
 
@@ -667,7 +667,7 @@ blood run save_game.main -- --ticks 20 --save .blood/shift.scn.ron
 blood run save_game.main -- --load .blood/shift.scn.ron --ticks 20
 ```
 
-A load builds a separate world, so a rejected file cannot damage the one in play. The [sample save](examples/save_game/saves/raincoat_addon.scn.ron) contains two types from an add-on that this build lacks. The first command below lists both and exits with status 1. The second drops them, finishes the shift and writes a new file.
+A load builds a separate world, so a rejected file cannot damage the one in play. It refuses a shift with missing couriers, depots or components, and values that play cannot use. The [sample save](examples/save_game/saves/raincoat_addon.scn.ron) contains two types from an add-on that this build lacks. The first command below lists both and exits with status 1. The second drops them, finishes the shift and writes a new file.
 
 ```sh
 blood run save_game.main -- --load examples/save_game/saves/raincoat_addon.scn.ron --ticks 20

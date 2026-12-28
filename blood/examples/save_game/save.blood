@@ -29,6 +29,11 @@ pub enum LoadError {
     MissingShift
     /// Names the absent component and its owner, such as "position of Ada".
     Incomplete(str)
+    /// A record has crates or a route but is neither a courier nor a depot.
+    Unowned
+    NoCouriers
+    /// Names a value that would stall or crash play, such as "speed of Ada".
+    Impossible(str)
     BrokenRoute(str)
     Setup
 }
@@ -64,15 +69,32 @@ pub fn load(path: str, unknown: UnknownTypes) -> Loaded needs { std.sys.Fs } fai
     Loaded { world: move w, dropped: move dropped }
 }
 
+/// Largest tick or crate count a load accepts. Real shifts stay far below it,
+/// and play cannot overflow a sum of such counts.
+priv const MAX_COUNT: u64 = 1000000000
+
 /// The engine loads an entity whose record lacks a component, and maps a
-/// reference to an unsaved entity to a dead ID. Find both here, because play
-/// would read a missing position or crate count as zero.
+/// reference to an unsaved entity to a dead ID. Play would skip a courier or
+/// depot without that component and read a missing position or crate count as
+/// zero, so refuse them here.
 priv fn check_shift(w: bevy.ecs.World<Part>) fails { LoadError } {
-    if shift(w).is_none() { fail .MissingShift }
+    let .Some(now) = shift(w) else { fail .MissingShift }
+    if now.tick > MAX_COUNT { fail .Impossible("tick") }
+    if now.delivered > MAX_COUNT { fail .Impossible("number of delivered crates") }
     let stops = depots(w)
+    let crew = roster(w)
+    for id in w.query(bevy.ecs.Query {}) {
+        if stops.contains(id) || crew.contains(id) { continue }
+        if route(w, id).is_some() || w.get_typed(id, bevy.reflect.TypeId.of<Crates>()).is_some() { fail .Unowned }
+    }
+    if crew.is_empty() { fail .NoCouriers }
+    if now.last_courier is .Some(id) && !crew.contains(id) { fail .Incomplete("courier of the last delivery") }
     for id in stops { check_record(w, id)? }
-    for id in roster(w) {
+    for id in crew {
         check_record(w, id)?
+        if w.get_typed(id, bevy.reflect.TypeId.of<Courier>()) is .Some(.Courier(c)) && !(c.speed > 0.0 && c.speed.is_finite()) {
+            fail .Impossible("speed of ${label(w, id)}")
+        }
         let .Some(r) = route(w, id) else { fail .BrokenRoute(label(w, id)) }
         if !stops.contains(r.pickup) || !stops.contains(r.dropoff) { fail .BrokenRoute(label(w, id)) }
     }
@@ -81,6 +103,8 @@ priv fn check_shift(w: bevy.ecs.World<Part>) fails { LoadError } {
 priv fn check_record(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) fails { LoadError } {
     if w.get_typed(id, bevy.reflect.TypeId.of<Position>()).is_none() { fail .Incomplete("position of ${label(w, id)}") }
     if w.get_typed(id, bevy.reflect.TypeId.of<Crates>()).is_none() { fail .Incomplete("crate count of ${label(w, id)}") }
+    if !position(w, id).is_finite() { fail .Impossible("position of ${label(w, id)}") }
+    if crates(w, id) > MAX_COUNT { fail .Impossible("crate count of ${label(w, id)}") }
 }
 
 /// Take out component and resource entries whose type is not in `registry` and
@@ -138,6 +162,9 @@ pub fn LoadError.explain(e: LoadError, path: str) -> str {
         .Import(_) => "$path has a component this build cannot construct",
         .MissingShift => "$path has no save_game::Shift resource, so it is not a save from this game",
         .Incomplete(what) => "$path is missing the $what. It was edited or written by another build. Load an older copy.",
+        .Unowned => "$path has crates or a route without their courier or depot. It was edited or written by another build. Load an older copy.",
+        .NoCouriers => "$path has no couriers, so its shift could never finish. Load an older copy.",
+        .Impossible(what) => "$path has an impossible $what. It was edited. Load an older copy.",
         .BrokenRoute(name) => "$path has no depot at one end of the route of $name",
         .Setup => "the engine could not prepare a world for $path",
     }
