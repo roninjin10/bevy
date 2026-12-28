@@ -1,0 +1,186 @@
+namespace save_game
+
+/// Write every saved component to `path` as RON and return the byte count.
+/// The file is replaced in one step, so a crash leaves the previous save.
+pub fn save(w: bevy.ecs.World<Part>, path: str) -> u64 needs { std.sys.Fs }
+    fails { bevy.ecs.ComponentError, bevy.ecs.ReflectComponentError, bevy.reflect.SerializeError, std.sys.IoError } {
+    let registry = bevy.ecs.ComponentRegistry.new<Part>()?
+    let builder = bevy.world_serialization.DynamicWorldBuilder.from_world(w, registry)
+    builder.component_filter.deny<Trail>()
+    for i in 0..w.archetype_count() { builder.extract_entities(w.archetype_entities(i))? }
+    builder.extract_resources()?
+    let text = builder.build().serialize(registry.types)?
+    std.sys.Fs.write_atomic(path, text)?
+    text.len()
+}
+
+/// What to do with component types that this build does not define.
+@derive(Copy, Eq)
+pub enum UnknownTypes { Refuse, Drop }
+
+pub struct Loaded { pub world: bevy.ecs.World<Part>, pub dropped: Vec<str> }
+
+pub enum LoadError {
+    Read(std.sys.IoKind)
+    NotText
+    Unknown(Vec<str>)
+    Decode(bevy.reflect.DeserializeError)
+    Import(bevy.world_serialization.WorldInstanceSpawnError)
+    MissingShift
+    /// Names the absent component and its owner, such as "position of Ada".
+    Incomplete(str)
+    /// A record has crates or a route but is neither a courier nor a depot.
+    Unowned
+    NoCouriers
+    /// Names a value that would stall or crash play, such as "speed of Ada".
+    Impossible(str)
+    LostCrates { found: u64, expected: u64 }
+    BrokenRoute(str)
+    Setup
+}
+
+/// Build a separate world from the file. An import can fail after it has
+/// spawned entities, so callers replace the world in play only on success.
+pub fn load(path: str, unknown: UnknownTypes) -> Loaded needs { std.sys.Fs } fails { LoadError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail .Read(kind),
+        std.Malformed { .. } => fail .NotText,
+    }
+    let .Ok(registry) = try bevy.ecs.ComponentRegistry.new<Part>() else { fail .Setup }
+    let .Ok(w) = try bevy.ecs.World.new<Part>() else { fail .Setup }
+    let names = Set.new<str>()
+    let known = match (try bevy.ron.Value.parse(text.clone())) {
+        .Ok(document) => keep_known(move document, registry, mut names),
+        .Err(e) => fail .Decode(.Syntax(e)),
+    }
+    let dropped = names.items_view().to_vec()
+    dropped.sort()
+    if !dropped.is_empty() {
+        if unknown == .Refuse { fail .Unknown(move dropped) }
+        let .Ok(rest) = try known.pretty_with_indent("  ") else { fail .Setup }
+        text = move rest
+    }
+    let scene = match (try bevy.world_serialization.DynamicWorld.deserialize(move text, registry.types)) {
+        .Ok(scene) => move scene,
+        .Err(e) => fail .Decode(e),
+    }
+    let ids = Map.new<bevy.ecs.Entity, bevy.ecs.Entity>()
+    if (try scene.write_to_world_with(mut w, mut ids, registry)) is .Err(e) { fail .Import(e.clone()) }
+    check_shift(w)?
+    Loaded { world: move w, dropped: move dropped }
+}
+
+/// Largest tick or crate count a load accepts. Real shifts stay far below it,
+/// and play cannot overflow a sum of such counts.
+priv const MAX_COUNT: u64 = 1000000000
+/// With these limits every step moves a courier, so each one arrives.
+priv const MAX_DISTANCE: f64 = 1000000.0
+priv const MIN_SPEED: f64 = 0.01
+
+/// The engine loads an entity whose record lacks a component, and maps a
+/// reference to an unsaved entity to a dead ID. Play would skip a courier or
+/// depot without that component and read a missing position or crate count as
+/// zero, so refuse them here.
+priv fn check_shift(w: bevy.ecs.World<Part>) fails { LoadError } {
+    let .Some(now) = shift(w) else { fail .MissingShift }
+    if now.tick > MAX_COUNT { fail .Impossible("tick") }
+    if now.delivered > MAX_COUNT { fail .Impossible("number of delivered crates") }
+    if now.crates > MAX_COUNT { fail .Impossible("number of crates") }
+    let stops = depots(w)
+    let crew = roster(w)
+    for id in w.query(bevy.ecs.Query {}) {
+        if stops.contains(id) || crew.contains(id) { continue }
+        if route(w, id).is_some() || w.get_typed(id, bevy.reflect.TypeId.of<Crates>()).is_some() { fail .Unowned }
+    }
+    if crew.is_empty() { fail .NoCouriers }
+    if now.last_courier is .Some(id) && !crew.contains(id) { fail .Incomplete("courier of the last delivery") }
+    for id in stops { check_record(w, id)? }
+    for id in crew {
+        check_record(w, id)?
+        if stops.contains(id) { fail .Impossible("depot on courier ${label(w, id)}") }
+        if w.get_typed(id, bevy.reflect.TypeId.of<Courier>()) is .Some(.Courier(c)) {
+            if !(c.speed >= MIN_SPEED && c.speed.is_finite()) { fail .Impossible("speed of ${label(w, id)}") }
+            if c.capacity == 0 { fail .Impossible("capacity of ${label(w, id)}") }
+        }
+        let .Some(r) = route(w, id) else { fail .BrokenRoute(label(w, id)) }
+        if !stops.contains(r.pickup) || !stops.contains(r.dropoff) { fail .BrokenRoute(label(w, id)) }
+        if r.pickup == r.dropoff { fail .Impossible("route of ${label(w, id)}") }
+    }
+    // A record that is gone, or merged into another by a repeated ID, takes its crates with it.
+    let found = 0u64
+    for id in stops { found += crates(w, id) }
+    for id in crew { found += crates(w, id) }
+    if found != now.crates { fail .LostCrates { found, expected: now.crates } }
+}
+
+priv fn check_record(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) fails { LoadError } {
+    if w.get_typed(id, bevy.reflect.TypeId.of<Position>()).is_none() { fail .Incomplete("position of ${label(w, id)}") }
+    if w.get_typed(id, bevy.reflect.TypeId.of<Crates>()).is_none() { fail .Incomplete("crate count of ${label(w, id)}") }
+    // The comparison is false for a position that is not a number.
+    if !(position(w, id).abs() <= MAX_DISTANCE) { fail .Impossible("position of ${label(w, id)}") }
+    if crates(w, id) > MAX_COUNT { fail .Impossible("crate count of ${label(w, id)}") }
+}
+
+/// Take out component and resource entries whose type is not in `registry` and
+/// collect all of their names. The engine's own reader stops at the first one.
+priv fn keep_known(
+    move value: bevy.ron.Value, registry: bevy.ecs.ComponentRegistry<Part>, mut names: Set<str>
+) -> bevy.ron.Value {
+    match move value {
+        .Record(name, fields) => {
+            let kept = Map.new<str, bevy.ron.Value>()
+            for pair in move fields.into_entries() {
+                let (key, child) = move pair
+                let typed = key == "resources" || key == "components"
+                kept.insert(move key, if typed { known_entries(move child, registry, mut names) }
+                    else { keep_known(move child, registry, mut names) })
+            }
+            .Record(move name, move kept)
+        },
+        .Entries(pairs) => .Entries([(move pair.0, keep_known(move pair.1, registry, mut names)) for pair in move pairs]),
+        other => move other,
+    }
+}
+
+priv fn known_entries(
+    move value: bevy.ron.Value, registry: bevy.ecs.ComponentRegistry<Part>, mut names: Set<str>
+) -> bevy.ron.Value {
+    let kept: Vec<(bevy.ron.Value, bevy.ron.Value)> = []
+    match move value {
+        .Entries(pairs) => {
+            for pair in move pairs {
+                if pair.0 is .Text(path) && registry.by_path(path.replace("::", ".")).is_none() {
+                    let _ = names.insert(path.clone())
+                    continue
+                }
+                kept.push(move pair)
+            }
+            .Entries(move kept)
+        },
+        other => move other,
+    }
+}
+
+/// Say what is wrong with the file and what the player can do about it.
+pub fn LoadError.explain(e: LoadError, path: str) -> str {
+    match e {
+        .Read(kind) => "cannot read $path: ${kind.message()}",
+        .NotText => "$path is not UTF-8 text, so it is not a save",
+        .Unknown(names) => "$path uses types this build does not define:\n  ${std.text.join(names, "\n  ")}\nLoad it with the build that wrote it. To continue without them, add --drop-unknown and save to a different file.",
+        .Decode(.Syntax(.Syntax(at) | .DuplicateField(at) | .DepthLimit(at))) =>
+            "$path stops being a valid save at byte $at. It was cut short or edited. Load an older copy.",
+        .Decode(.UnknownField(name)) => "$path has a field this build does not define: $name",
+        .Decode(.TypeMismatch(ty) | .OutOfRange(ty)) => "$path has a value that does not fit $ty",
+        .Decode(_) => "$path does not have the layout of a save",
+        .Import(.Write(.Construction(.MissingField(name)))) => "$path has a component without its field $name",
+        .Import(_) => "$path has a component this build cannot construct",
+        .MissingShift => "$path has no save_game::Shift resource, so it is not a save from this game",
+        .Incomplete(what) => "$path is missing the $what. It was edited or written by another build. Load an older copy.",
+        .Unowned => "$path has crates or a route without their courier or depot. The file was edited, or --drop-unknown removed the type that owned them. Load an older copy or use the build that wrote it.",
+        .NoCouriers => "$path has no couriers, so its shift could never finish. Load an older copy.",
+        .Impossible(what) => "$path has an impossible $what. It was edited. Load an older copy.",
+        .LostCrates { found, expected } => "$path holds $found of its $expected crates. A record is missing or repeated, or a count was edited. Load an older copy.",
+        .BrokenRoute(name) => "$path has no depot at one end of the route of $name",
+        .Setup => "the engine could not prepare a world for $path",
+    }
+}
