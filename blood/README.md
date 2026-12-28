@@ -56,7 +56,7 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 
 - [Metadata writing](engine/asset/meta_write.blood) emits version 1.0 defaults using the selected loader and preserves existing files. The verifier compares 194 files byte for byte with Bevy, including pretty-printed settings, processed dependencies, Unicode, and mixed numeric values. It also reparses and rewrites the 192 generated examples. A pending loader returns `LoaderPending` so the caller can retry after registration.
 
-- [Loader registration](engine/asset/loaders.blood) uses stable IDs. A lookup can distinguish missing names, pending reservations and ready loaders. Recheck the same ID after registration. The verifier compares 2,400 lookups by name, extension and path across six registry states. This covers loader selection. Async execution and operating system file watchers are still outstanding.
+- [Loader registration](engine/asset/loaders.blood) uses stable IDs. A lookup can distinguish missing names, pending reservations and ready loaders. Recheck the same ID after registration. The verifier compares 2,400 lookups by name, extension and path across six registry states. This covers loader selection. Async execution is still outstanding.
 
 - [Asset dependencies](engine/asset/dependencies.blood) track the asset, its direct dependencies and its recursive dependencies separately. Completion propagates iteratively through reverse edges. Failure retains the original cause even after the failing handle retires. [Readiness queries](engine/asset/wait.blood) check direct or recursive state for a set of IDs. `poll_asset` returns `None` while pending, then a result that distinguishes an unknown ID, a failed load and a failed dependency. For a task that should suspend, call `wait_for_asset(id)` on the updating thread and send the linear receiver to a worker. Consume it with `wait()` or `cancel()`. A pending receiver gets the first terminal result observed at the end of an update. A retired ID or closed server yields `NotLoaded`. Cancellation closes the receiver immediately and the server releases the sender when the load resolves or the server closes. A Rust app gates asynchronous loads across 64 scenarios and compares 4,608 state snapshots, dependency queries and wait polls against 512 persistent Blood waiters plus 576 sets of completion events. Sibling event order is unspecified. The graph currently handles one typed index space.
 
@@ -77,6 +77,8 @@ PATH="/opt/homebrew/opt/llvm/bin:$PATH" BLOOD_TEST_CC=clang blood test --asan --
 - `MemoryAssetServer.reload(path)` reads a live path again, including metadata. Failed reloads keep the last successful value. Decoder and label errors trigger Bevy’s fallback attempt. A watched source can reload a base file while only its labels remain live. The verifier checks 240 traces with watching enabled or disabled, including temporary parent lifetimes and reused IDs. The verifier compares 192 initial and repeated loads across root and labeled paths, including event order, repeated failures and recovery.
 
 - [Memory source events](engine/asset/watch.blood) default to `Off`. Use `source.watch(.Manual)` to send explicit `notify` events, or `source.watch(.Automatic)` to emit notifications when writing memory files. Added assets and changes to existing assets or metadata schedule reloads for the next update. The verifier compares 288 frames against Bevy’s watcher channel, including duplicate notifications, added files and recovery from invalid metadata.
+
+- A [file source](engine/asset/file_source.blood) copies a directory into a memory source. Create it with `FileAssetSource.new(root)`, call `files.sync(mut source)` once before loading, then set `source.watch(.Automatic)` and sync between frames for hot reloading. A changed file is read once two calls see the same size and times, so an editor can finish writing. Each call lists every directory and stats every file. All files are held in memory, up to `max_file_bytes` each. Links are followed, including links that leave the root. Dot files are skipped unless `hidden` is set. Unreadable files are reported and keep their last copy. It polls and does not use operating system notifications. Relative roots start at the working directory. The [tests](engine/asset/file_source_tests.blood) use both an in-memory and a real disk. They do not compare traces against Bevy.
 
 - A [load context](engine/asset/context.blood) gives a decoder its base path and a reader for auxiliary files. Use `update_with_context` for unit settings or `update_with_settings` for typed settings. Each successful `context.read_asset(path)` registers a loader dependency without creating a handle. Changes reload transitive readers once per frame, even when inputs overlap. The graph retains prior successful inputs until the asset retires, matching the pinned engine when a decoder switches inputs. The verifier checks 288 frames of values, states and events, including missing inputs and failed retries.
 
@@ -667,7 +669,25 @@ For the VM or a build without native bindings, use `provide { bevy.color.Portabl
 
 ## Headless example
 
+Run `blood run hot_reload.main -- DIRECTORY` to print `message.txt` from a directory each time its text changes. This [console version](examples/hot_reload/hot_reload.blood) of [Bevy’s hot reloading example](../examples/asset/hot_asset_reloading.rs) uses the file source. It stops after 200 frames of 50 ms unless you pass a frame count. A file that is not UTF-8 reports an error and leaves the last text loaded.
+
 Run `blood run fixed.main` to execute the [fixed timestep example](examples/fixed/simulation.blood). The initial frame sets the time origin. Twenty subsequent 100 ms frames at 3 units per second produce four fixed updates and a final position of 6. Each update joins a dense position with a sparse velocity. The example tests check that a stationary entity and a disabled entity keep their initial positions and that the observer counts all three initial positions once and detects four frames of movement.
+
+Run `blood run save_game.main` to stop a [courier shift](examples/save_game/shift.blood) halfway, save it to `.blood/save_game.scn.ron` and finish it in a new world. It needs no GPU. The last line reports whether the resumed shift ended exactly like one that never stopped. A [save](examples/save_game/save.blood) replaces the file atomically and leaves out trails, which start again after a load. Loading assigns new entity IDs and changes query order. The routes are remapped, and the [systems](examples/save_game/play.blood) visit couriers by name.
+
+Keep a shift in your own file with these commands:
+
+```sh
+blood run save_game.main -- --ticks 20 --save .blood/shift.scn.ron
+blood run save_game.main -- --load .blood/shift.scn.ron --ticks 20
+```
+
+A load builds a separate world, so a rejected file cannot damage the one in play. It refuses a shift with missing crates or components, with no couriers, or with values that play cannot use. The [sample save](examples/save_game/saves/raincoat_addon.scn.ron) contains two types from an add-on that this build lacks. The first command below lists both and exits with status 1. The second drops them, finishes the shift and writes a new file.
+
+```sh
+blood run save_game.main -- --load examples/save_game/saves/raincoat_addon.scn.ron --ticks 20
+blood run save_game.main -- --load examples/save_game/saves/raincoat_addon.scn.ron --ticks 20 --drop-unknown --save .blood/without_addon.scn.ron
+```
 
 Run `blood run inspector.main` on macOS to render the [inspector](examples/inspector/inspector.blood) to `.blood/inspector.png`. Add `-- --window` to edit the [3D studio](examples/inspector/studio.blood). Click a mesh to edit its tint, roughness or metallic value. Select a light to change its beam and intensity. Try `Lamp !Pose` in Query to find the fill and rim lights. Pause with F9 or step the moon's orbit with F10. Preview mode disables scene selection and outlines. The example uses an app-local clipboard and a single selection.
 
