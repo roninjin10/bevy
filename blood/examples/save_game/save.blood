@@ -27,6 +27,8 @@ pub enum LoadError {
     Decode(bevy.reflect.DeserializeError)
     Import(bevy.world_serialization.WorldInstanceSpawnError)
     MissingShift
+    /// Names the absent component and its owner, such as "position of Ada".
+    Incomplete(str)
     BrokenRoute(str)
     Setup
 }
@@ -62,15 +64,23 @@ pub fn load(path: str, unknown: UnknownTypes) -> Loaded needs { std.sys.Fs } fai
     Loaded { world: move w, dropped: move dropped }
 }
 
-/// The engine maps a reference to an unsaved entity to a dead ID. Find those
-/// here instead of partway through the shift.
+/// The engine loads an entity whose record lacks a component, and maps a
+/// reference to an unsaved entity to a dead ID. Find both here, because play
+/// would read a missing position or crate count as zero.
 priv fn check_shift(w: bevy.ecs.World<Part>) fails { LoadError } {
     if shift(w).is_none() { fail .MissingShift }
     let stops = depots(w)
+    for id in stops { check_record(w, id)? }
     for id in roster(w) {
+        check_record(w, id)?
         let .Some(r) = route(w, id) else { fail .BrokenRoute(label(w, id)) }
         if !stops.contains(r.pickup) || !stops.contains(r.dropoff) { fail .BrokenRoute(label(w, id)) }
     }
+}
+
+priv fn check_record(w: bevy.ecs.World<Part>, id: bevy.ecs.Entity) fails { LoadError } {
+    if w.get_typed(id, bevy.reflect.TypeId.of<Position>()).is_none() { fail .Incomplete("position of ${label(w, id)}") }
+    if w.get_typed(id, bevy.reflect.TypeId.of<Crates>()).is_none() { fail .Incomplete("crate count of ${label(w, id)}") }
 }
 
 /// Take out component and resource entries whose type is not in `registry` and
@@ -127,6 +137,7 @@ pub fn LoadError.explain(e: LoadError, path: str) -> str {
         .Import(.Write(.Construction(.MissingField(name)))) => "$path has a component without its field $name",
         .Import(_) => "$path has a component this build cannot construct",
         .MissingShift => "$path has no save_game::Shift resource, so it is not a save from this game",
+        .Incomplete(what) => "$path is missing the $what. It was edited or written by another build. Load an older copy.",
         .BrokenRoute(name) => "$path has no depot at one end of the route of $name",
         .Setup => "the engine could not prepare a world for $path",
     }
