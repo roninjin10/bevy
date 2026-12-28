@@ -37,6 +37,57 @@ test "Blur playground scene renders moving colored lights and spinning meshes ov
     }
 }
 
+@target(os: "macos")
+test "Blur playground repaints slider labels and captions when the algorithm changes but the values are equal" {
+    provide { std.sys.Host, bevy_zstd.LibZstd, bevy_zstd.NativeZstd, bevy_metal.Metal, bevy.color.PortableMath, bevy.math.PortableTrig } {
+        let device = bevy_metal.Device.open()?
+        defer { device.release() }
+        let app = bevy.app.App.new<u8>()
+        let world = bevy.ecs.World.new<bevy.gltf.SceneComponent>()?
+        let scene = device.offscreen_3d(mut app, 960, 540, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let motion = setup(device, mut scene, mut world)?
+        let ui = device.ui_pass()?
+        defer { ui.release() }
+        let messages = bevy.window.WindowMessages.new()
+        let controls = panel(mut ui, messages)?
+        let atlas = bevy.text.FontAtlasSet.new()
+        defer { atlas.deinit() }
+        let face = bevy.text.FontFace.parse(std.sys.Fs.read_regular_bounded("../crates/bevy_text/src/FiraMono-subset.ttf", 32768)?)?
+        let resolution = bevy.window.WindowResolution.new(960, 540)
+        let window = motion.camera
+        sample(controls, ui.world, mut messages, window, 0)?
+        synchronize(mut controls, mut ui, messages, window, resolution, bevy.time.Duration.from_nanos(0))?
+        controls.state.algorithm = .DualKawase
+        adjust(mut controls.state, 0, 4.0)
+        adjust(mut controls.state, 1, 1.9)
+        controls.state.algorithm = .BoxBlur
+        adjust(mut controls.state, 0, 4.0)
+        adjust(mut controls.state, 1, 1.9)
+        for i in 0..2 {
+            assert controls.state.params[row(.BoxBlur)][i] == controls.state.params[row(.DualKawase)][i]
+        }
+        paint(mut controls, mut ui.world, mut scene, mut atlas, face)?
+        assert ui.world.get(controls.bars[0].id)?.accessible_label == .Some("Kernel radius")
+        // Stale markers make a skipped refresh visible even where both algorithms format a value identically.
+        for i in 0..2 {
+            let _ = ui.world.modify(controls.bars[i].id, { mut n, _ => n.accessible_label = .Some("stale") })
+            let _ = ui.world.modify(controls.bars[i].caption, { mut n, _ => n.text_spans = ["stale"] })
+        }
+        controls.state.algorithm = .DualKawase
+        paint(mut controls, mut ui.world, mut scene, mut atlas, face)?
+        for i in 0..2 {
+            let spec = parameter(controls.state, i)
+            let value = controls.state.params[row(.DualKawase)][i]
+            let digits = (spec.slider.precision ?? bevy.ui_widgets.SliderPrecision { digits: 0 }).digits
+            assert ui.world.get(controls.bars[i].id)?.accessible_label == .Some(spec.label)
+            let caption = ui.world.get(controls.bars[i].caption)?
+            assert caption.text_spans.len() == 1
+            assert caption.text_spans[0] == bevy.feathers.slider_text(value, digits)
+        }
+    }
+}
+
 test "Blur playground restores each algorithm's edited parameters and disables the unused bokeh control" {
     let state = BlurDemoState {}
     assert settings(state) == bevy.ui_render.GAUSSIAN

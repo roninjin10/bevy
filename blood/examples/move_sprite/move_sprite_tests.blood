@@ -41,3 +41,69 @@ test "moving sprite presents the same four samples on the native window schedule
         }
     }
 }
+
+@target(os: "macos")
+test "sprite movement keeps its direction exactly on each edge and reverses only past it" {
+    provide { std.sys.Host, bevy_metal.Metal, bevy_metal.AppKit, bevy.color.PortableMath } {
+        let mode: bevy_example.Mode = .Headless
+        let app = bevy.app.App.new<bevy_metal.DesktopSystem<System>>()
+        app.add_time()?
+        let w = bevy.ecs.World.new<Value>()?
+        let plugin = mode.plugin("Moving Sprite Edges", 768, 256)
+        let desktop = bevy_metal.Desktop.build(mut app, mut w, move plugin)?
+        defer { desktop.release() }
+        let device = bevy_metal.Device.open()?
+        defer { device.release() }
+        let scene = device.offscreen_2d(mut app, 768, 256, bevy.image.ImagePlugin.default_linear())?
+        defer { scene.release() }
+        let path = bevy.asset.AssetPath.parse("branding/icon.png")?
+        let bytes = std.sys.Fs.read_regular_bounded("../assets/branding/icon.png", 1048576)?
+        let slot = scene.loaders.by_path(path).get()?
+        let .Some(loader) = scene.loaders.get(slot) else { fail NotFound {} }
+        let icon = loader.load(path, bytes, bevy.image.ImageLoaderSettings {})?
+        let key = w.register_component("Direction", .Table)?
+        let id = w.spawn_empty()?
+        scene.sprites.insert(mut w, id, bevy.sprite.Sprite.from_image(scene.images.add(move icon)))?
+
+        let steps: Vec<f32> = [1.0, 0.0, 1.0, 1.0, 1.0]
+
+        let right_start = w.transform(id).get()?
+        right_start.translation.x = 50.0
+        w.insert_spatial(id, [.Transform(right_start)])?
+        let _ = w.insert_component(id, key, .Direction(.Right))?
+        let right_x: Vec<f32> = [200.0, 200.0, 350.0, 200.0, 50.0]
+        let right_directions: Vec<Direction> = [.Right, .Right, .Left, .Left, .Left]
+        for i in 0..steps.len() {
+            sprite_movement(mut w, key, steps[i])?
+            let .Direction(direction) = w.component(id, key)?.value else { fail NotFound {} }
+            assert w.transform(id).get()?.translation.x == right_x[i]
+            assert direction == right_directions[i]
+        }
+
+        let left_start = w.transform(id).get()?
+        left_start.translation.x = -50.0
+        w.insert_spatial(id, [.Transform(left_start)])?
+        let _ = w.insert_component(id, key, .Direction(.Left))?
+        let left_x: Vec<f32> = [-200.0, -200.0, -350.0, -200.0, -50.0]
+        let left_directions: Vec<Direction> = [.Left, .Left, .Right, .Right, .Right]
+        for i in 0..steps.len() {
+            sprite_movement(mut w, key, steps[i])?
+            let .Direction(direction) = w.component(id, key)?.value else { fail NotFound {} }
+            assert w.transform(id).get()?.translation.x == left_x[i]
+            assert direction == left_directions[i]
+        }
+    }
+}
+
+@target(os: "macos")
+test "sprite movement preserves the direction of an entity without a transform" {
+    let w = bevy.ecs.World.new<Value>()?
+    let key = w.register_component("Direction", .Table)?
+    let id = w.spawn_empty()?
+    let _ = w.insert_component(id, key, .Direction(.Right))?
+    assert w.transform(id) is .None
+    sprite_movement(mut w, key, 2.0)?
+    let .Direction(direction) = w.component(id, key)?.value else { fail NotFound {} }
+    assert direction == .Right
+    assert w.transform(id) is .None
+}
